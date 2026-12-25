@@ -121,9 +121,13 @@ for line in sys.stdin:
     elif method == "session/prompt":
         # Emit two notifications together to exercise byte buffering
         sys.stdout.write(
-            json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"content": {"text": "hel"}}}})
+            json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"content": {"text": "hello"}}}})
             + "\\n"
-            + json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"content": {"text": "lo"}}}})
+            + json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"update": {"content": {"text": " world"}}},
+            })
             + "\\n"
         )
         sys.stdout.flush()
@@ -144,12 +148,12 @@ for line in sys.stdin:
     assert acp_adapter.build_command(acp_rw) == [acp_bin, "acp"]
     res_rw = acp_adapter.run(acp_rw, host_env={"PATH": "/usr/bin"})
     assert res_rw.exit_code == 0
-    assert res_rw.stdout == "hello:ok"
+    assert res_rw.stdout == "hello world:ok"
 
     acp_ro = acp_req.model_copy(update={"read_only": True})
     res_ro = acp_adapter.run(acp_ro, host_env={"PATH": "/usr/bin"})
     assert res_ro.exit_code == 0
-    assert res_ro.stdout == "hello:no"
+    assert res_ro.stdout == "hello world:no"
 
     # ACP hung process times out cleanly via select.select
     hang_bin = _write_exec(tmp_path / "hang_acp.py", "import time\ntime.sleep(5)\n")
