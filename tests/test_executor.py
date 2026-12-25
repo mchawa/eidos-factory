@@ -226,7 +226,11 @@ def test_stage_executor_lifecycle_and_tamper_rejection(tmp_path: Path) -> None:
         sandbox_runner=sandbox,
         artifact_store=store,
         eidos_verifier=verifier,
-        holdout=HoldoutConfig(command=(sys.executable, "-c", "pass"), suite_dir=holdout_dir),
+        holdout=HoldoutConfig(
+            command=(sys.executable, "-c", "pass"),
+            suite_dir=holdout_dir,
+            allow_unsafe_host_exec=True,
+        ),
         reviewer_provider="openai",
         reviewer_model="gpt-5",
     )

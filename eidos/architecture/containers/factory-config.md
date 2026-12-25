@@ -31,6 +31,8 @@ Core library validating repository-native `factory.yaml` files against Open Fact
 - `FactoryConfig`
 - `FactoryConfigError`
 - `TemporalConfig`
+- `is_forbidden_sandbox_env_key`
 - `load_factory_config`
 - `load_unique_yaml_mapping`
 - `parse_factory_yaml`
+- `validate_sandbox_env_key`

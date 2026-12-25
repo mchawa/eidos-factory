@@ -29,8 +29,12 @@ from eidos_factory.forge_broker.base import (
     PullRequestRef,
 )
 from eidos_factory.gatekeeper.contract_hash import DEFAULT_HASH_SECTIONS
-from eidos_factory.gatekeeper.holdout import HoldoutSuiteResult, run_holdout_suite
-from eidos_factory.gatekeeper.protected_paths import extract_patch_paths, find_protected_path_violations
+from eidos_factory.gatekeeper.holdout import DockerHoldoutConfig, HoldoutSuiteResult, run_holdout_suite
+from eidos_factory.gatekeeper.protected_paths import (
+    extract_patch_paths,
+    extract_patch_symlink_paths,
+    find_protected_path_violations,
+)
 from eidos_factory.gatekeeper.spec_approval import (
     SpecApprovalCheckResult,
     SpecApprovalError,
@@ -39,7 +43,12 @@ from eidos_factory.gatekeeper.spec_approval import (
     extract_delta_mutations,
     parse_spec_delta_frontmatter,
 )
-from eidos_factory.runner.docker_runner import DockerRunConfig, LocalDockerRunner
+from eidos_factory.runner.docker_runner import (
+    _SAFE_GIT_CONFIG_FLAGS,
+    DockerRunConfig,
+    LocalDockerRunner,
+    _minimal_git_env,
+)
 from eidos_factory.workflows.archive import DeltaArchiveResult
 from eidos_factory.workflows.single_pr import (
     BuildVerifyOutcome,
@@ -153,42 +162,71 @@ def _apply_patch_to_temp_clone(repo_path: Path, base_ref: str, patch_text: str) 
     temp_dir = Path(tempfile.mkdtemp(prefix="eidos-factory-verify-"))
     clone_dir = temp_dir / "workspace"
     try:
+        git_env = _minimal_git_env()
         clone = subprocess.run(
-            ["git", "clone", "--no-hardlinks", "--quiet", str(repo_path.resolve()), str(clone_dir)],
+            [
+                "git",
+                *_SAFE_GIT_CONFIG_FLAGS,
+                "clone",
+                "--no-hardlinks",
+                "--quiet",
+                str(repo_path.resolve()),
+                str(clone_dir),
+            ],
+            env=git_env,
             capture_output=True,
             text=True,
             shell=False,
+            timeout=60,
             check=False,
         )
         if clone.returncode != 0:
             raise RuntimeError(f"git clone failed: {(clone.stderr.strip() or clone.stdout.strip())[:300]}")
         sha_proc = subprocess.run(
-            ["git", "-C", str(repo_path.resolve()), "rev-parse", "--verify", f"{base_ref}^{{commit}}"],
+            [
+                "git",
+                *_SAFE_GIT_CONFIG_FLAGS,
+                "-C",
+                str(repo_path.resolve()),
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                f"{base_ref}^{{commit}}",
+            ],
+            env=git_env,
             capture_output=True,
             text=True,
             shell=False,
+            timeout=60,
             check=False,
         )
         if sha_proc.returncode != 0:
             raise RuntimeError(f"Cannot resolve base_ref '{base_ref}'.")
         base_sha = sha_proc.stdout.strip()
         checkout = subprocess.run(
-            ["git", "-C", str(clone_dir), "checkout", "--quiet", "--detach", base_sha],
+            ["git", *_SAFE_GIT_CONFIG_FLAGS, "-C", str(clone_dir), "checkout", "--quiet", "--detach", base_sha],
+            env=git_env,
             capture_output=True,
             text=True,
             shell=False,
+            timeout=60,
             check=False,
         )
         if checkout.returncode != 0:
             raise RuntimeError(f"git checkout failed: {checkout.stderr.strip()[:300]}")
         if patch_text.strip():
+            symlinks = extract_patch_symlink_paths(patch_text)
+            if symlinks:
+                raise ValueError(f"Patch contains forbidden symlink entries: {', '.join(symlinks)}")
             patch_file = temp_dir / "patch.diff"
             patch_file.write_text(patch_text, encoding="utf-8")
             applied = subprocess.run(
-                ["git", "-C", str(clone_dir), "apply", "--whitespace=nowarn", str(patch_file)],
+                ["git", *_SAFE_GIT_CONFIG_FLAGS, "-C", str(clone_dir), "apply", "--whitespace=nowarn", str(patch_file)],
+                env=git_env,
                 capture_output=True,
                 text=True,
                 shell=False,
+                timeout=60,
                 check=False,
             )
             if applied.returncode != 0:
@@ -202,9 +240,11 @@ def _apply_patch_to_temp_clone(repo_path: Path, base_ref: str, patch_text: str) 
 def _extract_file_changes_from_clone(clone_dir: Path) -> tuple[FileChange, ...]:
     """Read modified, added, and deleted workspace entries relative to detached HEAD."""
     status = subprocess.run(
-        ["git", "-C", str(clone_dir), "status", "--porcelain", "-z", "-uall"],
+        ["git", *_SAFE_GIT_CONFIG_FLAGS, "-C", str(clone_dir), "status", "--porcelain", "-z", "-uall"],
+        env=_minimal_git_env(),
         capture_output=True,
         shell=False,
+        timeout=60,
         check=False,
     )
     if status.returncode != 0:
@@ -233,7 +273,8 @@ def _extract_file_changes_from_clone(clone_dir: Path) -> tuple[FileChange, ...]:
                 content = full.read_text(encoding="utf-8")
             except UnicodeDecodeError as exc:
                 raise RuntimeError(f"Non-UTF-8 or binary file in sandbox patch: '{rel_path}'.") from exc
-            changes.append(FileChange(path=rel_path, content=content, action=action))
+            executable = bool(full.lstat().st_mode & 0o111)
+            changes.append(FileChange(path=rel_path, content=content, action=action, executable=executable))
     return tuple(changes)
 
 
@@ -712,11 +753,13 @@ async def verify_pinned_spec_approval(
 
 @dataclass(frozen=True, slots=True)
 class HoldoutConfig:
-    """Optional external holdout suite executed outside the builder sandbox."""
+    """Optional external holdout suite executed in an isolated container outside the builder sandbox."""
 
     command: tuple[str, ...]
     suite_dir: Path
     timeout_seconds: int = 300
+    docker_config: DockerHoldoutConfig | None = None
+    allow_unsafe_host_exec: bool = False
 
 
 class FactoryStageExecutor:
@@ -940,8 +983,10 @@ class FactoryStageExecutor:
             return BuildVerifyOutcome(ok=False, error=str(exc))
 
         violations = self._check_protected(output.patch_text, output.file_changes)
-        if violations:
-            return BuildVerifyOutcome(ok=False, error=f"Protected path violations: {', '.join(violations)}")
+        symlink_paths = extract_patch_symlink_paths(output.patch_text)
+        if violations or symlink_paths:
+            all_bad = list(dict.fromkeys([*violations, *symlink_paths]))
+            return BuildVerifyOutcome(ok=False, error=f"Protected path or symlink violations: {', '.join(all_bad)}")
 
         # Planned mode: reject duplicates/deletions and re-hash emitted SpecDelta.
         if is_planned and spec_id is not None:
@@ -994,6 +1039,8 @@ class FactoryStageExecutor:
                         suite_dir=holdout_cfg.suite_dir,
                         workspace_dir=verify_root,
                         timeout_seconds=holdout_cfg.timeout_seconds,
+                        docker_config=holdout_cfg.docker_config,
+                        allow_unsafe_host_exec=holdout_cfg.allow_unsafe_host_exec,
                     )
                 )
                 if not holdout_res.passed:

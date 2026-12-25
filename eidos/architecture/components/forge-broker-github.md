@@ -10,7 +10,7 @@ domain: DOM-ORCHESTRATION
 # Component: GitHub REST Forge Broker
 
 ## Responsibility
-Implements `ForgeBroker` over GitHub REST API v3 (Git Data API atomic commits), GraphQL `markPullRequestReadyForReview`, constant-time `X-Hub-Signature-256` webhook verification, commit status checks, and SHA-guarded merges without embedding tokens in URLs or shell commands.
+Implements `ForgeBroker` over GitHub REST API v3 (Git Data API atomic commits preserving executable bit `100755`), GraphQL `markPullRequestReadyForReview`, constant-time `X-Hub-Signature-256` webhook verification with maintainer `author_association` / `allowed_approvers` / open-PR / non-bot / unquoted-command authorization, live PR head SHA lookup (`get_pr_head_sha`), commit status checks, and SHA-guarded merges without embedding tokens in URLs or shell commands.
 
 ## Public Surface
 - `DEFAULT_GITHUB_API_URL`

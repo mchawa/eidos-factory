@@ -123,7 +123,9 @@ def test_run_end_to_end_protected_path_rejection(tmp_path: Path, monkeypatch) ->
         "import pathlib, sys\n"
         "args = sys.argv[1:]\n"
         "if args[0] == 'run':\n"
-        "    ws = pathlib.Path(args[args.index('--volume') + 1].split(':', 1)[0])\n"
+        "    mount_val = args[args.index('--mount') + 1]\n"
+        "    src_part = [p for p in mount_val.split(',') if p.startswith('source=')][0]\n"
+        "    ws = pathlib.Path(src_part.split('=', 1)[1])\n"
         "    (ws / 'eidos' / 'policies' / 'rule.md').write_text('tampered\\n', encoding='utf-8')\n",
         encoding="utf-8",
     )
@@ -371,7 +373,7 @@ def test_metrics_and_serve_worker_cli(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost/db")
     monkeypatch.setenv("GITHUB_TOKEN", "ghp-secret")
     coll_res = runner.invoke(app, ["serve-worker", "--config", str(bad_cfg), "--repo", str(tmp_path)])
-    assert coll_res.exit_code == 1 and "control-plane secret" in " ".join(coll_res.output.split())
+    assert coll_res.exit_code == 1 and "control-plane" in " ".join(coll_res.output.split()).lower()
 
     # serve-worker fails closed on missing DB/API keys/repo
     monkeypatch.delenv("DATABASE_URL", raising=False)

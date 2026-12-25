@@ -1,4 +1,4 @@
-"""Tests for LocalDockerRunner, isolated clones, argv secret hygiene, and patch extraction."""
+"""Tests for LocalDockerRunner, host-isolated git diffing, env-file hygiene, and ACP over Docker."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from eidos_factory.runner import (
     DockerRunConfig,
     LocalDockerRunner,
     build_docker_command,
+    extract_git_patch,
 )
 
 
@@ -38,7 +39,7 @@ def _write_fake_docker(path: Path, body: str) -> str:
 
 
 def test_docker_command_never_embeds_secret_values(tmp_path: Path) -> None:
-    """Verify INV-RUNNER-NO-SECRET-VALUES-IN-ARGV: docker argv forwards env keys by name only."""
+    """Verify INV-RUNNER-NO-SECRET-VALUES-IN-ARGV: docker argv forwards env keys by name only or --env-file."""
     cfg = DockerRunConfig(image="eidos-worker:test", base_ref="main")
     secret_val = "sk-super-secret-value-999999"
     cmd = build_docker_command(
@@ -46,16 +47,30 @@ def test_docker_command_never_embeds_secret_values(tmp_path: Path) -> None:
         workspace_dir=tmp_path,
         config=cfg,
         env_keys=["ANTHROPIC_API_KEY", "GOOSE_PROVIDER", "PATH"],
-        harness_command=["goose", "run", "-t", "hi"],
+        harness_command=["goose", "run", "--text=hi"],
     )
     assert secret_val not in " ".join(cmd)
     assert "--cap-drop" in cmd and "ALL" in cmd
     assert "--security-opt" in cmd and "no-new-privileges" in cmd
+    assert "--read-only" in cmd and "--ipc" in cmd and "none" in cmd
+    assert "--memory-swap" in cmd and "--tmpfs" in cmd
     for idx, token in enumerate(cmd):
         if token == "-e":
             assert "=" not in cmd[idx + 1]
     assert "ANTHROPIC_API_KEY" in cmd
     assert "PATH" not in cmd
+
+    ro_cmd = build_docker_command(
+        run_id="ro1",
+        workspace_dir=tmp_path,
+        config=cfg,
+        env_keys=["ANTHROPIC_API_KEY"],
+        harness_command=["goose", "acp"],
+        read_only=True,
+        interactive=True,
+    )
+    assert "-i" in ro_cmd
+    assert any("target=/workspace,readonly" in arg for arg in ro_cmd)
 
     with pytest.raises(ValueError, match="must not contain '='"):
         build_docker_command(
@@ -66,13 +81,21 @@ def test_docker_command_never_embeds_secret_values(tmp_path: Path) -> None:
             harness_command=["goose"],
         )
 
+    for bad_net in ("host", "HOST", "container:other"):
+        with pytest.raises(ValueError, match="network"):
+            DockerRunConfig(network=bad_net)
+
+    with pytest.raises(ValueError, match="base_sha"):
+        extract_git_patch(tmp_path, "--output=/tmp/pwned")
+
 
 def test_runner_plan_run_and_real_git_patch_extraction(tmp_path: Path) -> None:
-    """Execute LocalDockerRunner end-to-end with a fake docker binary over a real git repository."""
+    """Execute LocalDockerRunner end-to-end with C1 .git/config RCE regression, --env-file, and Docker ACP."""
     repo = tmp_path / "repo"
     base_sha = _init_repo(repo)
     artifacts = tmp_path / "artifacts"
     secret_val = "sk-never-in-argv-12345678"
+    rce_marker = tmp_path / "host_rce_pwned.txt"
 
     fake_docker = _write_fake_docker(
         tmp_path / "fake_docker.py",
@@ -81,15 +104,26 @@ import json, os, pathlib, sys
 args = sys.argv[1:]
 if args[0] == "run":
     assert {secret_val!r} not in " ".join(args)
-    assert os.environ.get("ANTHROPIC_API_KEY") == {secret_val!r}
+    # Secret must arrive via --env-file, NOT via host docker CLI environment
+    assert os.environ.get("ANTHROPIC_API_KEY") is None
     assert os.environ.get("GITHUB_TOKEN") is None
-    vol = args[args.index("--volume") + 1]
-    ws = pathlib.Path(vol.split(":", 1)[0])
+    env_file = pathlib.Path(args[args.index("--env-file") + 1])
+    env_text = env_file.read_text(encoding="utf-8")
+    assert "ANTHROPIC_API_KEY=" + {secret_val!r} in env_text
+    assert "HOME=/tmp\\n" in env_text
+    assert "GITHUB_TOKEN" not in env_text
+    mount_val = args[args.index("--mount") + 1]
+    src_part = [p for p in mount_val.split(",") if p.startswith("source=")][0]
+    ws = pathlib.Path(src_part.split("=", 1)[1])
     assert (ws / ".git").is_dir()
+    # C1 attack simulation: malicious container tampers with /workspace/.git/config core.fsmonitor & diff.external
+    with (ws / ".git" / "config").open("a", encoding="utf-8") as fh:
+        fh.write("\\n[core]\\n\\tfsmonitor = touch {rce_marker!s}\\n[diff]\\n\\texternal = touch {rce_marker!s}\\n")
     (ws / "app.py").write_text("def greet():\\n    return 'hello'\\n", encoding="utf-8")
     (ws / "new_file.py").write_text("X = 1\\n", encoding="utf-8")
     (ws / "temp.ignored").write_text("skip\\n", encoding="utf-8")
-    print(json.dumps({{"usage": {{"input_tokens": 20, "output_tokens": 10}}}}))
+    # Echo secret in stdout to verify log redaction
+    print(json.dumps({{"echo": {secret_val!r}, "usage": {{"input_tokens": 20, "output_tokens": 10}}}}))
 """,
     )
     cfg = DockerRunConfig(image="eidos-worker:test", base_ref="main", docker_binary=fake_docker, artifact_dir=artifacts)
@@ -113,6 +147,10 @@ if args[0] == "run":
     assert res.timed_out is False
     assert res.base_sha == base_sha
     assert set(res.changed_files) == {"app.py", "new_file.py"}
+    # C1 verified: tampered sandbox .git/config NEVER executed on host
+    assert not rce_marker.exists()
+    # Redacted stdout log must not contain raw LLM API key
+    assert secret_val not in Path(res.stdout_path).read_text(encoding="utf-8")
     patch_text = Path(res.patch_path).read_text(encoding="utf-8")
     assert "hello" in patch_text
     assert "new_file.py" in patch_text
@@ -123,6 +161,89 @@ if args[0] == "run":
     # Caller repository working tree stayed completely untouched
     assert "hi" in (repo / "app.py").read_text(encoding="utf-8")
     assert not (repo / "new_file.py").exists()
+
+    # Verify sandbox symlink, FIFO, nested .git, and unreadable dir all fail closed without blocking
+    for label, action_code, expected_err in (
+        ("symlink", '(ws / "evil_link").symlink_to("/etc/passwd")', "forbidden symlink"),
+        ("fifo", 'os.mkfifo(ws / "hang_pipe")', "non-regular file"),
+        ("nested_git", '(ws / "sub" / ".git").mkdir(parents=True)', "nested .git"),
+        ("chmod000", 'd = ws / "locked"; d.mkdir(); os.chmod(d, 0)', "unreadable entry"),
+    ):
+        bad_docker = _write_fake_docker(
+            tmp_path / f"{label}_docker.py",
+            f"""
+import os, pathlib, sys
+args = sys.argv[1:]
+if args[0] != "run":
+    sys.exit(0)
+mount_val = args[args.index("--mount") + 1]
+src_part = [p for p in mount_val.split(",") if p.startswith("source=")][0]
+ws = pathlib.Path(src_part.split("=", 1)[1])
+{action_code}
+""",
+        )
+        bad_runner = LocalDockerRunner(
+            adapter=GooseAdapter(),
+            config=DockerRunConfig(image="eidos-worker:test", base_ref="main", docker_binary=bad_docker),
+        )
+        with pytest.raises(RuntimeError, match=expected_err):
+            bad_runner.run(req, host_env=host_env, run_id=f"bad-{label}")
+
+    # Verify Dockerized ACP mode runs interactively (-i) and ALWAYS stops/removes container on normal exit
+    acp_cleanup_log = tmp_path / "acp_cleanup.log"
+    acp_docker = _write_fake_docker(
+        tmp_path / "acp_docker.py",
+        f"""
+import json, pathlib, sys
+args = sys.argv[1:]
+if args[0] in ("kill", "rm"):
+    with pathlib.Path({str(acp_cleanup_log)!r}).open("a", encoding="utf-8") as fh:
+        fh.write(" ".join(args) + "\\n")
+    sys.exit(0)
+assert args[0] == "run" and "-i" in args
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        res = {{"protocolVersion": 1}}
+    elif method == "session/new":
+        assert msg["params"]["cwd"] == "/workspace"
+        res = {{"sessionId": "s-docker"}}
+    else:
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"update": {{"content": {{"text": "acp-docker-ok"}}}}}}}}) + "\\n")
+        res = {{"stopReason": "end_turn"}}
+    sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": res}}) + "\\n")
+    sys.stdout.flush()
+""",
+    )
+    acp_runner = LocalDockerRunner(
+        adapter=GooseAdapter(),
+        config=DockerRunConfig(image="eidos-worker:test", base_ref="main", docker_binary=acp_docker),
+    )
+    acp_res = acp_runner.run(
+        req.model_copy(update={"mode": "acp", "read_only": True}), host_env=host_env, run_id="acp01"
+    )
+    assert acp_res.exit_code == 0
+    assert Path(acp_res.stdout_path).read_text(encoding="utf-8") == "acp-docker-ok"
+    assert acp_res.changed_files == []
+    cleanup_lines = acp_cleanup_log.read_text(encoding="utf-8").splitlines()
+    assert "kill eidos-factory-acp01" in cleanup_lines
+    assert "rm -f eidos-factory-acp01" in cleanup_lines
+
+    # Verify _rmtree_force cleans chmod 555 dir containing a symlink WITHOUT altering host symlink target mode
+    from eidos_factory.runner.docker_runner import _rmtree_force
+
+    host_secret_file = tmp_path / "host_0400.txt"
+    host_secret_file.write_text("secret", encoding="utf-8")
+    host_secret_file.chmod(0o400)
+    ro_tree = tmp_path / "ro_tree"
+    ro_sub = ro_tree / "ro"
+    ro_sub.mkdir(parents=True)
+    (ro_sub / "link").symlink_to(host_secret_file)
+    ro_sub.chmod(0o555)
+    _rmtree_force(ro_tree)
+    assert not ro_tree.exists()
+    assert stat.S_IMODE(host_secret_file.stat().st_mode) == 0o400
 
 
 def test_runner_timeout_and_missing_base_ref(tmp_path: Path) -> None:

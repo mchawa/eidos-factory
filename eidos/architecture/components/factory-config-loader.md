@@ -10,7 +10,7 @@ domain: DOM-ORCHESTRATION
 # Component: Unique-Key YAML Config Loader
 
 ## Responsibility
-Parses `factory.yaml` using a custom `yaml.SafeLoader` subclass that rejects duplicate mapping keys and non-scalar keys before validating against `FactoryConfig`.
+Parses `factory.yaml` and SpecDelta YAML frontmatter via `fastyaml-rs` (YAML 1.2.2), rejecting duplicate mapping keys (`fast_yaml.lint.lint`), YAML anchors/aliases, `<<:` merge keys, multi-document streams, excessive nesting/node counts, and non-scalar keys before validating against `FactoryConfig`.
 
 ## Public Surface
 - `FactoryConfigError`

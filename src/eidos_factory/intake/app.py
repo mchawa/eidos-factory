@@ -22,6 +22,7 @@ from eidos_factory.forge_broker import (
     ApprovalEvidence,
     ForgeBroker,
     ForgeBrokerError,
+    ForgeConfigurationError,
     ForgeWebhookAuthError,
 )
 from eidos_factory.scheduler.locks import _normalize_file_path
@@ -343,13 +344,24 @@ def create_intake_app(
             )
         except ForgeWebhookAuthError:
             return JSONResponse({"error": "Webhook authentication failed."}, status_code=401)
-        except ForgeBrokerError as exc:
-            if "is not set" in str(exc):
-                return JSONResponse({"error": f"{forge_name} webhook secret not configured."}, status_code=503)
+        except ForgeConfigurationError:
+            return JSONResponse({"error": f"{forge_name} webhook secret not configured."}, status_code=503)
+        except ForgeBrokerError:
             return JSONResponse({"error": "Malformed webhook payload."}, status_code=400)
 
         if evidence is None:
             return JSONResponse({"ignored": True, "forge": forge_name}, status_code=200)
+        head_sha_fn: Any = getattr(broker, "get_pr_head_sha", None)
+        if evidence.head_sha is None and callable(head_sha_fn):
+            try:
+                live_sha = await head_sha_fn(evidence.pr_number)
+                if isinstance(live_sha, str) and live_sha:
+                    evidence = evidence.model_copy(update={"head_sha": live_sha})
+            except ForgeConfigurationError:
+                # Token may not be configured on webhook-only intake nodes; defer SHA verification to Stage 2.
+                pass
+            except ForgeBrokerError:
+                return JSONResponse({"error": "Unable to verify live PR head SHA."}, status_code=503)
         try:
             signaled = await dispatcher.signal_approval(evidence)
         except DispatchUnavailableError:

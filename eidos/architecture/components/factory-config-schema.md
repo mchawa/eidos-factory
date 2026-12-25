@@ -10,9 +10,14 @@ domain: DOM-ORCHESTRATION
 # Component: Open Factory Spec v0.1 Schema Models
 
 ## Responsibility
-Defines strict (`extra="forbid"`) Pydantic v2 models covering Open Factory Spec v0.1 fields plus the `x-eidos` extension and enforces env-var-only secret references.
+Defines strict (`extra="forbid"`) Pydantic v2 models covering Open Factory Spec v0.1 fields plus the `x-eidos` extension, enforces env-var-only secret references, provides the unified control-plane/host-injection sandbox environment denylist (`is_forbidden_sandbox_env_key`, `validate_sandbox_env_key`), enforces `mutations` in `hashSections`, supports `allowedApprovers`, and requires `https://` for non-localhost `apiBaseUrl`.
 
 ## Public Surface
+- `FORBIDDEN_SANDBOX_ENV_KEYS`
+- `FORBIDDEN_SANDBOX_ENV_PREFIXES`
+- `FORBIDDEN_SANDBOX_ENV_SUFFIXES`
+- `is_forbidden_sandbox_env_key`
+- `validate_sandbox_env_key`
 - `FactoryConfig`
 - `EidosFactoryExtension`
 - `WorkerDefaults`

@@ -138,6 +138,7 @@ x-eidos:
         parse_factory_yaml(extended.replace("tokenEnv: GITLAB_TOKEN", 'tokenEnv: "GITLAB_TOKEN\\n"'))
     for bad_url in (
         "ftp://gitlab.example",
+        "http://gitlab.example/api/v4",
         "https://",
         "https://:8080/api/v4",
         "https://oauth2:glpat-1234567890abcdef@gitlab.example/api/v4",
@@ -145,6 +146,58 @@ x-eidos:
     ):
         with pytest.raises(FactoryConfigError, match="apiBaseUrl"):
             parse_factory_yaml(extended.replace("https://gitlab.example/api/v4/", bad_url))
+
+    # H11/H1/H3 + Blocker #4/Warning #6 regressions: merge keys (even after plain-scalar apostrophes),
+    # scalar/mapping aliases, block-scalar prose safety, null multi-doc, missing mutations, forbidden apiKeyEnv
+    with pytest.raises(FactoryConfigError, match=r"anchors/aliases|merge keys"):
+        parse_factory_yaml(
+            'schemaVersion: "0.1"\nname: t\nbase: &b\n  k: 1\nrepositories:\n  - <<: *b\n    owner: a\n    name: b\n'
+        )
+    with pytest.raises(FactoryConfigError, match="merge keys"):
+        parse_factory_yaml(
+            'schemaVersion: "0.1"\nname: it\'s fine\nrepositories:\n  - <<: {owner: a}\n    name: b\n'
+            "workerDefaults:\n  harness: goose\n  runner: r\n"
+        )
+    with pytest.raises(FactoryConfigError, match="merge keys"):
+        parse_factory_yaml(
+            'schemaVersion: "0.1"\nname: hello \'world\nrepositories:\n  - <<: {owner: a}\n    name: b\n'
+            "workerDefaults:\n  harness: goose\n  runner: r\n"
+        )
+    with pytest.raises(FactoryConfigError, match="anchors/aliases"):
+        parse_factory_yaml(
+            'schemaVersion: "0.1"\nname: &s "payload"\nrepositories:\n  - owner: *s\n    name: *s\n'
+            "workerDefaults:\n  harness: goose\n  runner: r\n"
+        )
+    # Block scalars containing `<<:` or `*alias` prose must NOT trigger false positives, and exit cleanly to next keys
+    from eidos_factory.config import load_unique_yaml_mapping
+
+    block_doc = load_unique_yaml_mapping("note: |\n  <<: not a merge key\n\n  *not_an_alias\nafter: ok\n")
+    assert "<<: not a merge key" in block_doc["note"]
+    assert block_doc["after"] == "ok"
+    # Comma + *prose* and multiline next-line *prose* must NOT false-positive as aliases
+    prose_doc = load_unique_yaml_mapping("note: handles foo, *all* cases\ndetails:\n  first line\n  *second* line\n")
+    assert prose_doc["note"] == "handles foo, *all* cases"
+    assert prose_doc["details"] == "first line *second* line"
+    # Comma, bracket, aligned sequence/next-line plain-scalar, and flow `foo:'bar` quotes must NOT mask anchors/aliases/merge keys
+    for sneaky_yaml in (
+        "note: hello, 'world\nbase: &b\n  k: 1\n",
+        "note: foo['bar\nbase: &b\n  k: 1\n",
+        "note: hello\n  'world\nbase: &b\n  k: 1\n",
+        "items: [hello\n  'world, &b 1]\n",
+        "items:\n  - hello\n    'world\nbase: &b\n  k: 1\n# '\n",
+        "note:\n  hello\n  'world\nbase: &b\n  k: 1\n# '\n",
+        "items: [foo:'bar]\nbase: &b\n  k: 1\n# '\n",
+        "items:\n  - hello\n    'world\nm:\n  <<: {k: 1}\n# '\n",
+        "a: !!str &x val\nb: *x\n",
+    ):
+        with pytest.raises(FactoryConfigError, match=r"anchors/aliases|merge keys"):
+            load_unique_yaml_mapping(sneaky_yaml)
+    with pytest.raises(FactoryConfigError, match="single YAML document"):
+        parse_factory_yaml("---\n---\n" + MINIMAL_YAML)
+    with pytest.raises(FactoryConfigError, match="mutations"):
+        parse_factory_yaml(MINIMAL_YAML + "  specApproval:\n    hashSections:\n      - expect\n")
+    with pytest.raises(FactoryConfigError, match="Forbidden control-plane"):
+        parse_factory_yaml(MINIMAL_YAML.replace("apiKeyEnv: OPENAI_API_KEY", "apiKeyEnv: DATABASE_URL"))
 
 
 def test_binary_config_file_raises_config_error(tmp_path: Path) -> None:

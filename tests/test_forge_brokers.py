@@ -46,6 +46,12 @@ def test_forge_webhook_auth_and_secret_redaction() -> None:
         owner="group/sub",
         repo="demo",
         host_env={"GITLAB_TOKEN": gl_token, "GITLAB_WEBHOOK_TOKEN": gl_secret},
+        allowed_approvers=["carol", "dave"],
+    )
+    gl_no_allowlist = GitLabForgeBroker(
+        owner="group/sub",
+        repo="demo",
+        host_env={"GITLAB_TOKEN": gl_token, "GITLAB_WEBHOOK_TOKEN": gl_secret},
     )
 
     assert gh_token not in repr(gh)
@@ -65,13 +71,17 @@ def test_forge_webhook_auth_and_secret_redaction() -> None:
             url="https://x",
         )
 
-    # GitHub comment command, label, wrong repo, null login, non-ASCII header, bool PR number
+    # GitHub comment command, maintainer authorization, bot/fenced-code rejection, label, wrong repo, null login
     comment_body = json.dumps(
         {
             "repository": {"full_name": "mchawa/demo"},
             "action": "created",
-            "issue": {"number": 42, "pull_request": {}},
-            "comment": {"body": "Looks good\n/approve-spec", "user": {"login": "alice"}},
+            "issue": {"number": 42, "state": "open", "pull_request": {}},
+            "comment": {
+                "body": "Looks good\n/approve-spec",
+                "author_association": "OWNER",
+                "user": {"login": "alice", "type": "User"},
+            },
         }
     ).encode("utf-8")
     ev = gh.verify_and_parse_approval(
@@ -80,6 +90,106 @@ def test_forge_webhook_auth_and_secret_redaction() -> None:
     )
     assert ev is not None
     assert (ev.forge, ev.pr_number, ev.approver, ev.trigger) == ("github", 42, "alice", "comment_command")
+
+    # C3 + Warning #7 + NIT #2 regressions: external commenter, Bot, 3/4-backtick fences, 4-space/tab indented code, closed/missing state
+    for unauth_payload in (
+        {
+            "repository": {"full_name": "mchawa/demo"},
+            "action": "created",
+            "issue": {"number": 42, "state": "open", "pull_request": {}},
+            "comment": {
+                "body": "/approve-spec",
+                "author_association": "NONE",
+                "user": {"login": "mallory", "type": "User"},
+            },
+        },
+        {
+            "repository": {"full_name": "mchawa/demo"},
+            "action": "created",
+            "issue": {"number": 42, "state": "open", "pull_request": {}},
+            "comment": {
+                "body": "/approve-spec",
+                "author_association": "OWNER",
+                "user": {"login": "bot-app", "type": "Bot"},
+            },
+        },
+        {
+            "repository": {"full_name": "mchawa/demo"},
+            "action": "created",
+            "issue": {"number": 42, "state": "open", "pull_request": {}},
+            "comment": {
+                "body": "Example:\n```\n/approve-spec\n```",
+                "author_association": "OWNER",
+                "user": {"login": "alice", "type": "User"},
+            },
+        },
+        {
+            "repository": {"full_name": "mchawa/demo"},
+            "action": "created",
+            "issue": {"number": 42, "state": "open", "pull_request": {}},
+            "comment": {
+                "body": "````\n```\n/approve-spec\n````",
+                "author_association": "OWNER",
+                "user": {"login": "alice", "type": "User"},
+            },
+        },
+        {
+            "repository": {"full_name": "mchawa/demo"},
+            "action": "created",
+            "issue": {"number": 42, "state": "open", "pull_request": {}},
+            "comment": {
+                "body": "    /approve-spec\n\t/approve-spec",
+                "author_association": "OWNER",
+                "user": {"login": "alice", "type": "User"},
+            },
+        },
+        {
+            "repository": {"full_name": "mchawa/demo"},
+            "action": "created",
+            "issue": {"number": 42, "state": "closed", "pull_request": {}},
+            "comment": {
+                "body": "/approve-spec",
+                "author_association": "OWNER",
+                "user": {"login": "alice", "type": "User"},
+            },
+        },
+        {
+            "repository": {"full_name": "mchawa/demo"},
+            "action": "created",
+            "issue": {"number": 42, "pull_request": {}},
+            "comment": {
+                "body": "/approve-spec",
+                "author_association": "OWNER",
+                "user": {"login": "alice", "type": "User"},
+            },
+        },
+        {
+            "repository": {"full_name": "mchawa/demo"},
+            "action": "created",
+            "issue": {"number": 42, "state": "open", "pull_request": None},
+            "comment": {
+                "body": "/approve-spec",
+                "author_association": "OWNER",
+                "user": {"login": "alice", "type": "User"},
+            },
+        },
+    ):
+        raw_unauth = json.dumps(unauth_payload).encode("utf-8")
+        assert (
+            gh.verify_and_parse_approval(
+                headers={"X-GitHub-Event": "issue_comment", "X-Hub-Signature-256": _sign_github(gh_secret, raw_unauth)},
+                raw_body=raw_unauth,
+            )
+            is None
+        )
+
+    # H2 regression: trailing newline in secret env is stripped and escaped forms are redacted
+    from eidos_factory.forge_broker import redact_secret, resolve_secret_env
+
+    assert resolve_secret_env("T", {"T": "ghp_secret123\n"}) == "ghp_secret123"
+    with pytest.raises(ForgeBrokerError, match="control characters"):
+        resolve_secret_env("T", {"T": "ghp_part1\npart2"})
+    assert "ghp_secret123" not in redact_secret("Illegal header value b'Bearer ghp_secret123\\n'", "ghp_secret123\n")
 
     wrong_repo_body = comment_body.replace(b"mchawa/demo", b"other/repo")
     assert (
@@ -97,8 +207,8 @@ def test_forge_webhook_auth_and_secret_redaction() -> None:
         {
             "repository": {"full_name": "mchawa/demo"},
             "action": "created",
-            "issue": {"number": 42, "pull_request": {}},
-            "comment": {"body": "/approve-spec", "user": {"login": None}},
+            "issue": {"number": 42, "state": "open", "pull_request": {}},
+            "comment": {"body": "/approve-spec", "author_association": "OWNER", "user": {"login": None}},
         }
     ).encode("utf-8")
     assert (
@@ -117,8 +227,8 @@ def test_forge_webhook_auth_and_secret_redaction() -> None:
             "repository": {"full_name": "mchawa/demo"},
             "action": "labeled",
             "label": {"name": "spec:approved"},
-            "pull_request": {"number": 7, "head": {"sha": "abc123"}},
-            "sender": {"login": "bob"},
+            "pull_request": {"number": 7, "state": "open", "head": {"sha": "abc123"}},
+            "sender": {"login": "bob", "type": "User"},
         }
     ).encode("utf-8")
     ev_lbl = gh.verify_and_parse_approval(
@@ -133,7 +243,7 @@ def test_forge_webhook_auth_and_secret_redaction() -> None:
             "repository": {"full_name": "mchawa/demo"},
             "action": "labeled",
             "label": {"name": "spec:approved"},
-            "pull_request": {"number": True, "head": {"sha": "abc123"}},
+            "pull_request": {"number": True, "state": "open", "head": {"sha": "abc123"}},
             "sender": {"login": "bob"},
         }
     ).encode("utf-8")
@@ -153,19 +263,38 @@ def test_forge_webhook_auth_and_secret_redaction() -> None:
             raw_body=comment_body,
         )
 
-    # GitLab note command, wrong project, system/edited note, null labels, non-ASCII token
+    # GitLab note command, empty allowed_approvers fail-closed, GitLab 16+ bot rejection, self-approval, wrong project, system note
     gl_note = json.dumps(
         {
             "project": {"path_with_namespace": "group/sub/demo"},
             "object_kind": "note",
-            "user": {"username": "carol"},
+            "user": {"id": 2, "username": "carol", "bot": False},
             "object_attributes": {"noteable_type": "MergeRequest", "note": "/approve-spec"},
-            "merge_request": {"iid": 9, "last_commit": {"id": "def456"}},
+            "merge_request": {"iid": 9, "state": "opened", "author_id": 1, "last_commit": {"id": "def456"}},
         }
     ).encode("utf-8")
+    # Blocker #3 regression: empty allowed_approvers on GitLab MUST fail closed
+    assert gl_no_allowlist.verify_and_parse_approval(headers={"X-Gitlab-Token": gl_secret}, raw_body=gl_note) is None
     gl_ev = gl.verify_and_parse_approval(headers={"X-Gitlab-Token": gl_secret}, raw_body=gl_note)
     assert gl_ev is not None
     assert (gl_ev.forge, gl_ev.pr_number, gl_ev.approver, gl_ev.head_sha) == ("gitlab", 9, "carol", "def456")
+
+    # Self-approval, bot flag, and GitLab 16+ project/group bot usernames rejected even if allowlisted
+    gl_self = gl_note.replace(b'"author_id": 1', b'"author_id": 2')
+    assert gl.verify_and_parse_approval(headers={"X-Gitlab-Token": gl_secret}, raw_body=gl_self) is None
+    gl_bot = gl_note.replace(b'"bot": false', b'"bot": true')
+    assert gl.verify_and_parse_approval(headers={"X-Gitlab-Token": gl_secret}, raw_body=gl_bot) is None
+    gl_bot_allow = GitLabForgeBroker(
+        owner="group/sub",
+        repo="demo",
+        host_env={"GITLAB_WEBHOOK_TOKEN": gl_secret},
+        allowed_approvers=["project_123_bot_deadbeef", "group_42_bot1"],
+    )
+    for bot_name in ("project_123_bot_deadbeef", "group_42_bot1"):
+        raw_bot_user = gl_note.replace(b'"carol"', f'"{bot_name}"'.encode())
+        assert (
+            gl_bot_allow.verify_and_parse_approval(headers={"X-Gitlab-Token": gl_secret}, raw_body=raw_bot_user) is None
+        )
 
     assert (
         gl.verify_and_parse_approval(
@@ -181,7 +310,7 @@ def test_forge_webhook_auth_and_secret_redaction() -> None:
             "object_kind": "note",
             "user": {"username": "carol"},
             "object_attributes": {"noteable_type": "MergeRequest", "note": "/approve-spec", "system": True},
-            "merge_request": {"iid": 9},
+            "merge_request": {"iid": 9, "state": "opened"},
         }
     ).encode("utf-8")
     assert gl.verify_and_parse_approval(headers={"X-Gitlab-Token": gl_secret}, raw_body=gl_system_note) is None
@@ -191,7 +320,7 @@ def test_forge_webhook_auth_and_secret_redaction() -> None:
             "project": {"path_with_namespace": "group/sub/demo"},
             "object_kind": "merge_request",
             "user": {"username": "dave"},
-            "object_attributes": {"action": "update", "iid": 11},
+            "object_attributes": {"action": "update", "state": "opened", "iid": 11},
             "changes": {"labels": {"previous": None, "current": None}},
         }
     ).encode("utf-8")
@@ -202,13 +331,17 @@ def test_forge_webhook_auth_and_secret_redaction() -> None:
             "project": {"path_with_namespace": "group/sub/demo"},
             "object_kind": "merge_request",
             "user": {"username": "dave"},
-            "object_attributes": {"action": "update", "iid": 11, "last_commit": {"id": None}},
+            "object_attributes": {"action": "update", "state": "opened", "iid": 11, "last_commit": {"id": None}},
             "changes": {"labels": {"previous": [], "current": [{"title": "spec:approved"}]}},
         }
     ).encode("utf-8")
     gl_ev_lbl = gl.verify_and_parse_approval(headers={"X-Gitlab-Token": gl_secret}, raw_body=gl_label_added)
     assert gl_ev_lbl is not None
     assert (gl_ev_lbl.pr_number, gl_ev_lbl.trigger, gl_ev_lbl.head_sha) == (11, "label", None)
+
+    # Missing MR state fails closed on GitLab
+    gl_no_state = gl_label_added.replace(b'"state": "opened", ', b"")
+    assert gl.verify_and_parse_approval(headers={"X-Gitlab-Token": gl_secret}, raw_body=gl_no_state) is None
 
     with pytest.raises(ForgeWebhookAuthError):
         gl.verify_and_parse_approval(headers={"X-Gitlab-Token": "invalid-\u00e9"}, raw_body=gl_note)

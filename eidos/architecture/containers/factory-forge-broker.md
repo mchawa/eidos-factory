@@ -23,9 +23,11 @@ Isolated broker layer holding forge credentials outside agent sandboxes. Impleme
 - `GitHubForgeBroker`
 - `GitLabForgeBroker`
 - `ForgeBrokerError`
+- `ForgeConfigurationError`
 - `ForgeWebhookAuthError`
 - `DraftSpecPRRequest`
 - `CodePushRequest`
 - `CommitStatusReport`
 - `ApprovalEvidence`
 - `PullRequestRef`
+- `has_unquoted_command_line`

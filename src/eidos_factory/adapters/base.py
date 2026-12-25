@@ -6,7 +6,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from eidos_factory.config.schema import validate_sandbox_env_key
 
 
 class _StrictModel(BaseModel):
@@ -34,6 +36,20 @@ class AdapterRequest(_StrictModel):
     read_only: bool = False
     mode: Literal["cli", "acp"] = "cli"
     extra_env: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("api_key_env")
+    @classmethod
+    def _validate_api_key_env(cls, value: str) -> str:
+        return validate_sandbox_env_key(value, allow_api_key=True)
+
+    @field_validator("extra_env")
+    @classmethod
+    def _validate_extra_env(cls, values: dict[str, str]) -> dict[str, str]:
+        for key, val in values.items():
+            validate_sandbox_env_key(key, allow_api_key=False)
+            if "\x00" in val or "\n" in val or "\r" in val:
+                raise ValueError(f"Invalid control character in extra_env value for '{key}'.")
+        return values
 
 
 class AdapterResult(_StrictModel):

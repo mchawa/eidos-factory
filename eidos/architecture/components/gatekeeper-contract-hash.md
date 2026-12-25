@@ -10,7 +10,7 @@ domain: DOM-GOVERNANCE
 # Component: Canonical SpecDelta Contract Hasher
 
 ## Responsibility
-Computes and verifies deterministic SHA-256 digests over approved `SpecDelta` contract sections (`mutations`, `expect`) while ignoring lifecycle fields (`status`, `vcs`).
+Computes and constant-time verifies deterministic SHA-256 digests over approved `SpecDelta` contract sections (`mutations`, `expect`) while preserving semantic string whitespace (normalizing CRLF/CR to LF only), rejecting non-string mapping keys, non-finite floats, and shared YAML alias containers, and ignoring lifecycle fields (`status`, `vcs`).
 
 ## Public Surface
 - `DEFAULT_HASH_SECTIONS`

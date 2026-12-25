@@ -16,19 +16,22 @@ contracts:
 # Container: Deterministic Verification Gatekeeper
 
 ## Architectural Boundary
-Core verification layer executed outside agent sandboxes. Provides canonical SHA-256 contract hashing for Option 1 single-PR SpecDelta approvals, deterministic protected-path verification on emitted `patch.diff` artifacts, and out-of-repo holdout scenario execution (`run_holdout_suite`).
+Core verification layer executed outside agent sandboxes. Provides canonical SHA-256 contract hashing for Option 1 single-PR SpecDelta approvals (preserving semantic whitespace and rejecting alias/non-string-key tampering), stateful protected-path and symlink verification on emitted `patch.diff` artifacts, and container-isolated out-of-repo holdout scenario execution (`run_holdout_suite`).
 
 ## Public Surface
 - `DEFAULT_HASH_SECTIONS`
-- `compute_contract_hash`
-- `verify_contract_hash`
+- `DockerHoldoutConfig`
 - `HoldoutSuiteResult`
-- `run_holdout_suite`
-- `extract_patch_paths`
-- `find_protected_path_violations`
-- `SpecApprovalError`
 - `SpecApprovalCheckResult`
-- `parse_spec_delta_frontmatter`
+- `SpecApprovalError`
+- `build_holdout_docker_command`
+- `compute_contract_hash`
 - `compute_delta_contract_hash`
 - `evaluate_spec_approval`
 - `extract_delta_mutations`
+- `extract_patch_paths`
+- `extract_patch_symlink_paths`
+- `find_protected_path_violations`
+- `parse_spec_delta_frontmatter`
+- `run_holdout_suite`
+- `verify_contract_hash`

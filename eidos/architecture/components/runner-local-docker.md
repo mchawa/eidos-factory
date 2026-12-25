@@ -10,7 +10,7 @@ domain: DOM-ORCHESTRATION
 # Component: Local Docker & Worktree Sandbox Runner
 
 ## Responsibility
-Implements `LocalDockerRunner`, creating self-contained detached Git clones with remotes stripped, assembling hardened `docker run` argv that passes environment keys by name only (`-e KEY`), enforcing timeouts via `docker kill`, and writing `patch.diff`, logs, and `receipt.json`.
+Implements `LocalDockerRunner`, maintaining a host-owned detached Git clone outside the container mount so host `git` never executes against sandbox-writable `.git/` config, mirroring only regular non-symlink working-tree files for patch extraction, forwarding container env vars via `0o600` `--env-file` (or `-e KEY` in dry-run plans) with `--read-only`, `--ipc none`, `--memory-swap`, and `--mount`, supporting Dockerized ACP stdio (`-i`), redacting secret values from persisted logs, and enforcing timeouts via `docker kill`/`rm -f`.
 
 ## Public Surface
 - `DockerRunConfig`

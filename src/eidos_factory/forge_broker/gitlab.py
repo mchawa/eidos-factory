@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import hmac
-from collections.abc import Mapping
+import re
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -21,6 +22,7 @@ from eidos_factory.forge_broker.base import (
     PullRequestRef,
     encode_project_path,
     encode_ref_segment,
+    has_unquoted_command_line,
     normalize_repo_file_path,
     parse_webhook_json,
     redact_secret,
@@ -29,6 +31,7 @@ from eidos_factory.forge_broker.base import (
 )
 
 DEFAULT_GITLAB_API_URL = "https://gitlab.com/api/v4"
+_GITLAB_BOT_USERNAME_RE = re.compile(r"\A(?:project|group)_\d+_bot(?:[0-9]+|_[0-9a-f]+)?\Z", re.IGNORECASE)
 _GITLAB_STATUS_MAP: dict[str, str] = {
     "pending": "pending",
     "success": "success",
@@ -80,6 +83,7 @@ class GitLabForgeBroker:
         api_base_url: str = DEFAULT_GITLAB_API_URL,
         http_client: httpx.AsyncClient | None = None,
         host_env: Mapping[str, str] | None = None,
+        allowed_approvers: Sequence[str] | None = None,
     ) -> None:
         self.owner = owner.strip("/")
         self.repo = repo.strip("/")
@@ -89,6 +93,15 @@ class GitLabForgeBroker:
         self._encoded_project = encode_project_path(self.owner, self.repo)
         self._http_client = http_client
         self._host_env = host_env
+        self._allowed_approvers: frozenset[str] = frozenset(
+            a.strip().lower() for a in (allowed_approvers or ()) if a.strip()
+        )
+
+    def _is_approver_allowed(self, username: str) -> bool:
+        # GitLab webhooks carry no project access-level role field; fail closed unless allowed_approvers is configured.
+        if not self._allowed_approvers:
+            return False
+        return username.strip().lower() in self._allowed_approvers
 
     def __repr__(self) -> str:
         return (
@@ -129,8 +142,8 @@ class GitLabForgeBroker:
             return {}
         try:
             data = response.json()
-        except ValueError as exc:
-            raise ForgeBrokerError("GitLab API returned invalid JSON.") from exc
+        except ValueError:
+            raise ForgeBrokerError("GitLab API returned invalid JSON.") from None
         if not isinstance(data, dict):
             raise ForgeBrokerError("Unexpected non-object response from GitLab API.")
         return data
@@ -143,9 +156,9 @@ class GitLabForgeBroker:
         approval_label: str = "spec:approved",
         approval_command: str = "/approve-spec",
     ) -> ApprovalEvidence | None:
-        """Verify X-Gitlab-Token (constant-time) and extract project-scoped Option 1 approval evidence."""
+        """Verify X-Gitlab-Token (constant-time), approver allowlist, and project-scoped Option 1 evidence."""
         expected = resolve_secret_env(self.webhook_secret_env, self._host_env)
-        token = _header_get(headers, "X-Gitlab-Token")
+        token = _header_get(headers, "X-Gitlab-Token").strip()
         if not token or not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
             raise ForgeWebhookAuthError("GitLab webhook token verification failed.")
 
@@ -161,20 +174,33 @@ class GitLabForgeBroker:
         attrs = payload.get("object_attributes")
         user = payload.get("user")
         approver = user.get("username") if isinstance(user, Mapping) else None
-        if not isinstance(attrs, Mapping) or not isinstance(approver, str) or not approver:
+        if (
+            not isinstance(attrs, Mapping)
+            or not isinstance(user, Mapping)
+            or not isinstance(approver, str)
+            or not approver
+        ):
             return None
+        if user.get("bot") is True or _GITLAB_BOT_USERNAME_RE.fullmatch(approver):
+            return None
+        if not self._is_approver_allowed(approver):
+            return None
+        user_id = user.get("id")
 
         if kind == "note" and attrs.get("noteable_type") == "MergeRequest":
-            if attrs.get("system") is True or attrs.get("action") == "update":
+            if attrs.get("system") is True or attrs.get("action") not in (None, "create"):
                 return None
             note_text = attrs.get("note")
-            if not isinstance(note_text, str) or not any(
-                line.strip() == approval_command for line in note_text.splitlines()
-            ):
+            if not isinstance(note_text, str) or not has_unquoted_command_line(note_text, approval_command):
                 return None
             mr = payload.get("merge_request")
             iid = _valid_positive_int(mr.get("iid")) if isinstance(mr, Mapping) else None
             if not isinstance(mr, Mapping) or iid is None:
+                return None
+            if str(mr.get("state", "")).lower() != "opened":
+                return None
+            # Reject self-approval when both author_id and user.id are present.
+            if user_id is not None and mr.get("author_id") is not None and user_id == mr.get("author_id"):
                 return None
             last_commit = mr.get("last_commit")
             raw_sha = last_commit.get("id") if isinstance(last_commit, Mapping) else None
@@ -188,6 +214,10 @@ class GitLabForgeBroker:
             )
 
         if kind == "merge_request" and attrs.get("action") == "update":
+            if str(attrs.get("state", "")).lower() != "opened":
+                return None
+            if user_id is not None and attrs.get("author_id") is not None and user_id == attrs.get("author_id"):
+                return None
             changes = payload.get("changes")
             if not isinstance(changes, Mapping) or not isinstance(changes.get("labels"), Mapping):
                 return None
@@ -216,6 +246,14 @@ class GitLabForgeBroker:
                     head_sha=head_sha,
                 )
         return None
+
+    async def get_pr_head_sha(self, pr_number: int) -> str:
+        """Fetch the live head commit SHA of a GitLab merge request."""
+        data = await self._request("GET", self._project_url(f"/merge_requests/{pr_number}"))
+        sha = data.get("sha")
+        if not isinstance(sha, str) or not sha:
+            raise ForgeBrokerError(f"GitLab MR !{pr_number} response is missing sha.")
+        return sha
 
     async def get_file_contents(self, ref: str, path: str) -> str:
         normalized = normalize_repo_file_path(path)

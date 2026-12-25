@@ -6,15 +6,111 @@ import re
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 _ENV_VAR_NAME_RE = re.compile(r"\A[A-Z][A-Z0-9_]*\Z")
+_SIMPLE_IDENTIFIER_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+_REPO_SEGMENT_RE = re.compile(r"\A[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\Z")
+_IMAGE_REF_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:/@-]*\Z")
 _LITERAL_SECRET_PATTERNS = (
     re.compile(r"\Ask-[A-Za-z0-9_-]{12,}\Z"),
     re.compile(r"\Agh[pousr]_[A-Za-z0-9]{12,}\Z"),
     re.compile(r"\Aglpat-[A-Za-z0-9_-]{12,}\Z"),
     re.compile(r"\AAIza[A-Za-z0-9_-]{20,}\Z"),
 )
+
+# Unified case-insensitive denylist for environment keys that must never be forwarded into sandboxes.
+FORBIDDEN_SANDBOX_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "DATABASE_URL",
+        "FACTORY_API_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_WEBHOOK_SECRET",
+        "GITLAB_TOKEN",
+        "GL_TOKEN",
+        "GITLAB_WEBHOOK_TOKEN",
+        "SSH_AUTH_SOCK",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "KUBECONFIG",
+        "BASH_ENV",
+        "ENV",
+        "NODE_OPTIONS",
+        "JAVA_TOOL_OPTIONS",
+        "PERL5OPT",
+        "RUBYOPT",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+    }
+)
+FORBIDDEN_SANDBOX_ENV_PREFIXES: tuple[str, ...] = (
+    "LD_",
+    "DYLD_",
+    "DOCKER_",
+    "PYTHON",
+    "GIT_",
+    "SSH_",
+    "AWS_",
+    "GCP_",
+    "GOOGLE_CLOUD_",
+    "AZURE_",
+    "KUBERNETES_",
+    "TEMPORAL_",
+)
+FORBIDDEN_SANDBOX_ENV_SUFFIXES: tuple[str, ...] = (
+    "_TOKEN",
+    "_SECRET",
+    "_PASSWORD",
+    "_PRIVATE_KEY",
+)
+
+
+def is_forbidden_sandbox_env_key(
+    key: str,
+    *,
+    allow_api_key: bool = False,
+    extra_forbidden: frozenset[str] | set[str] = frozenset(),
+) -> bool:
+    """Return True if key is malformed or references a control-plane/host-injection env var."""
+    if not key or "=" in key or "\x00" in key or "\n" in key or "\r" in key:
+        return True
+    upper = key.upper()
+    if upper in FORBIDDEN_SANDBOX_ENV_KEYS or upper in {k.upper() for k in extra_forbidden}:
+        return True
+    if upper.startswith(FORBIDDEN_SANDBOX_ENV_PREFIXES):
+        return True
+    if upper.endswith(FORBIDDEN_SANDBOX_ENV_SUFFIXES):
+        return True
+    return not allow_api_key and (upper.endswith("_API_KEY") or upper.endswith("_KEY"))
+
+
+def validate_sandbox_env_key(
+    key: str,
+    *,
+    allow_api_key: bool = False,
+    extra_forbidden: frozenset[str] | set[str] = frozenset(),
+) -> str:
+    """Validate an env var name for sandbox forwarding, raising ValueError if unsafe."""
+    if not _ENV_VAR_NAME_RE.match(key):
+        raise ValueError(f"Environment variable name '{key}' must be uppercase ASCII letters, digits, or '_'.")
+    if is_forbidden_sandbox_env_key(key, allow_api_key=allow_api_key, extra_forbidden=extra_forbidden):
+        raise ValueError(f"Forbidden control-plane or host-injection environment variable: '{key}'.")
+    return key
 
 
 def _validate_env_var_reference(value: str) -> str:
@@ -40,6 +136,21 @@ class RepositoryRef(_StrictModel):
     webhook_secret_env: str | None = Field(default=None, alias="webhookSecretEnv")
     api_base_url: str | None = Field(default=None, alias="apiBaseUrl", min_length=1)
 
+    @field_validator("owner")
+    @classmethod
+    def _validate_owner(cls, value: str) -> str:
+        stripped = value.strip("/")
+        if not stripped or ".." in stripped.split("/") or not _REPO_SEGMENT_RE.match(stripped):
+            raise ValueError(f"Repository owner '{value}' must be a valid forge namespace.")
+        return stripped
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        if "/" in value or ".." in value or not _SIMPLE_IDENTIFIER_RE.match(value):
+            raise ValueError(f"Repository name '{value}' must be a valid single repository identifier.")
+        return value
+
     @field_validator("token_env", "webhook_secret_env")
     @classmethod
     def _validate_optional_secret_env(cls, value: str | None) -> str | None:
@@ -53,8 +164,10 @@ class RepositoryRef(_StrictModel):
         if value is None:
             return None
         parsed = urlparse(value)
+        is_localhost = parsed.hostname in ("localhost", "127.0.0.1", "::1")
         if (
             parsed.scheme not in ("https", "http")
+            or (parsed.scheme == "http" and not is_localhost)
             or not parsed.hostname
             or parsed.username is not None
             or parsed.password is not None
@@ -62,7 +175,8 @@ class RepositoryRef(_StrictModel):
             or parsed.fragment
         ):
             raise ValueError(
-                "apiBaseUrl must be a valid https:// or http:// base URL with a hostname, no credentials, and no query/fragment."
+                "apiBaseUrl must be a valid https:// URL (http:// allowed for localhost only) "
+                "with a hostname, no credentials, and no query/fragment."
             )
         return value.rstrip("/")
 
@@ -81,7 +195,7 @@ class WorkerDefaults(_StrictModel):
     @field_validator("runner")
     @classmethod
     def _validate_runner(cls, value: str) -> str:
-        if "/" in value or ".." in value:
+        if "/" in value or "\\" in value or ".." in value or not _SIMPLE_IDENTIFIER_RE.match(value):
             raise ValueError(f"Runner name '{value}' must be a simple identifier.")
         return value
 
@@ -97,6 +211,25 @@ class SpecApprovalConfig(_StrictModel):
     hash_sections: list[str] = Field(
         default_factory=lambda: ["mutations", "expect"], alias="hashSections", min_length=1
     )
+    allowed_approvers: list[str] = Field(default_factory=list, alias="allowedApprovers")
+
+    @field_validator("hash_sections")
+    @classmethod
+    def _validate_hash_sections(cls, values: list[str]) -> list[str]:
+        cleaned = [item.strip() for item in values]
+        if any(not item for item in cleaned):
+            raise ValueError("hashSections entries must be non-empty strings.")
+        if "mutations" not in cleaned:
+            raise ValueError("hashSections must include 'mutations' to bind SpecDelta mutations.")
+        return cleaned
+
+    @field_validator("allowed_approvers")
+    @classmethod
+    def _validate_allowed_approvers(cls, values: list[str]) -> list[str]:
+        cleaned = [item.strip() for item in values]
+        if any(not item for item in cleaned):
+            raise ValueError("allowedApprovers entries must be non-empty usernames.")
+        return cleaned
 
 
 class MergePolicyConfig(_StrictModel):
@@ -113,13 +246,21 @@ class ProviderConfig(_StrictModel):
     @field_validator("api_key_env")
     @classmethod
     def _validate_api_key_env(cls, value: str) -> str:
-        return _validate_env_var_reference(value)
+        checked = _validate_env_var_reference(value)
+        return validate_sandbox_env_key(checked, allow_api_key=True)
 
 
 class RunnerLimitsConfig(_StrictModel):
     default_timeout_seconds: int = Field(default=1800, alias="defaultTimeoutSeconds", ge=30, le=86400)
     max_turns_per_stage: int = Field(default=40, alias="maxTurnsPerStage", ge=1, le=500)
     prebaked_image: str = Field(default="ghcr.io/mchawa/eidos/eidos:1", alias="prebakedImage", min_length=1)
+
+    @field_validator("prebaked_image")
+    @classmethod
+    def _validate_prebaked_image(cls, value: str) -> str:
+        if not _IMAGE_REF_RE.match(value):
+            raise ValueError(f"prebakedImage '{value}' must be a valid container image reference.")
+        return value
 
 
 class EidosFactoryExtension(_StrictModel):
@@ -149,3 +290,18 @@ class FactoryConfig(_StrictModel):
     @classmethod
     def _validate_secrets(cls, values: list[str]) -> list[str]:
         return [_validate_env_var_reference(value) for value in values]
+
+    @model_validator(mode="after")
+    def _validate_provider_keys_not_control_plane_secrets(self) -> FactoryConfig:
+        repo_secret_vars: set[str] = set()
+        for repo in self.repositories:
+            if repo.token_env:
+                repo_secret_vars.add(repo.token_env.upper())
+            if repo.webhook_secret_env:
+                repo_secret_vars.add(repo.webhook_secret_env.upper())
+        for provider_name, pcfg in self.x_eidos.providers.items():
+            if pcfg.api_key_env.upper() in repo_secret_vars:
+                raise ValueError(
+                    f"Provider '{provider_name}' apiKeyEnv '{pcfg.api_key_env}' must not reference a repository secret."
+                )
+        return self

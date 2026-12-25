@@ -27,13 +27,13 @@ class SpecApprovalCheckResult:
 
 def parse_spec_delta_frontmatter(markdown_text: str) -> dict[str, Any]:
     """Parse YAML frontmatter from a SpecDelta markdown document, failing closed."""
-    normalized = markdown_text.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = markdown_text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     lines = normalized.split("\n")
-    if not lines or lines[0] != "---":
+    if not lines or lines[0].rstrip(" \t") != "---":
         raise SpecApprovalError("SpecDelta markdown must start with a '---' YAML frontmatter delimiter.")
     end_idx: int | None = None
     for idx in range(1, len(lines)):
-        if lines[idx] == "---":
+        if lines[idx].rstrip(" \t") == "---":
             end_idx = idx
             break
     if end_idx is None:
@@ -54,8 +54,13 @@ def compute_delta_contract_hash(
     """Parse a SpecDelta markdown file and return its canonical contract SHA-256 hash."""
     frontmatter = parse_spec_delta_frontmatter(markdown_text)
     extract_delta_mutations(frontmatter)
+    section_set = set(sections)
+    if "mutations" not in section_set:
+        raise SpecApprovalError("Contract hash sections must include 'mutations'.")
+    # Bind SpecDelta identity (type/id) alongside contract sections so Stage 2 cannot swap targets/IDs.
+    effective_sections = tuple(sorted(section_set | {"type", "id"}))
     try:
-        return compute_contract_hash(frontmatter, sections=sections)
+        return compute_contract_hash(frontmatter, sections=effective_sections)
     except (ValueError, TypeError) as exc:
         raise SpecApprovalError(str(exc)) from exc
 
@@ -121,10 +126,10 @@ def evaluate_spec_approval(
 
 
 def extract_delta_mutations(frontmatter: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Return validated mutation mappings from parsed SpecDelta frontmatter."""
+    """Return non-empty validated mutation mappings from parsed SpecDelta frontmatter."""
     raw = frontmatter.get("mutations")
-    if not isinstance(raw, list):
-        raise SpecApprovalError("SpecDelta 'mutations' must be a list.")
+    if not isinstance(raw, list) or not raw:
+        raise SpecApprovalError("SpecDelta 'mutations' must be a non-empty list.")
     mutations: list[dict[str, Any]] = []
     for item in raw:
         if not isinstance(item, Mapping):

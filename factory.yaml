@@ -33,9 +33,20 @@ x-eidos:
       - expect
   protectedPaths:
     - "eidos/policies/**"
+    - "eidos/eidos.yaml"
     - ".github/workflows/**"
+    - ".github/actions/**"
+    - ".github/CODEOWNERS"
+    - "docs/CODEOWNERS"
     - ".gitlab-ci.yml"
+    - ".gitlab-ci.yaml"
+    - ".gitattributes"
     - "CODEOWNERS"
+    - "factory.yaml"
+    - "workers/**"
+    - "runners/**"
+    - "docker/**"
+    - "deploy/**"
   mergePolicy:
     mode: human
     waveBatchSize: 15

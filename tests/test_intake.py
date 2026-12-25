@@ -74,7 +74,12 @@ def test_intake_bearer_auth_and_webhook_routing() -> None:
     gh_secret = "gh-webhook-secret"
     gl_secret = "gl-webhook-secret"
     gh = GitHubForgeBroker(owner="mchawa", repo="demo", host_env={"GITHUB_WEBHOOK_SECRET": gh_secret})
-    gl = GitLabForgeBroker(owner="mchawa", repo="demo", host_env={"GITLAB_WEBHOOK_TOKEN": gl_secret})
+    gl = GitLabForgeBroker(
+        owner="mchawa",
+        repo="demo",
+        host_env={"GITLAB_WEBHOOK_TOKEN": gl_secret},
+        allowed_approvers=["bob"],
+    )
     gh_no_secret = GitHubForgeBroker(owner="mchawa", repo="demo", host_env={"GITHUB_WEBHOOK_SECRET": "   "})
     dispatcher = _FakeDispatcher()
 
@@ -111,8 +116,12 @@ def test_intake_bearer_auth_and_webhook_routing() -> None:
         {
             "repository": {"full_name": "mchawa/demo"},
             "action": "created",
-            "issue": {"number": 5, "pull_request": {}},
-            "comment": {"body": "/approve-spec", "user": {"login": "alice"}},
+            "issue": {"number": 5, "state": "open", "pull_request": {}},
+            "comment": {
+                "body": "/approve-spec",
+                "author_association": "OWNER",
+                "user": {"login": "alice", "type": "User"},
+            },
         }
     ).encode("utf-8")
     gh_sig = "sha256=" + hmac.new(gh_secret.encode("utf-8"), gh_payload, hashlib.sha256).hexdigest()
@@ -123,7 +132,7 @@ def test_intake_bearer_auth_and_webhook_routing() -> None:
             "object_kind": "note",
             "user": {"username": "bob"},
             "object_attributes": {"noteable_type": "MergeRequest", "note": "/approve-spec"},
-            "merge_request": {"iid": 9},
+            "merge_request": {"iid": 9, "state": "opened"},
         }
     ).encode("utf-8")
 

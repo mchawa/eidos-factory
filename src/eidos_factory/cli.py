@@ -16,7 +16,7 @@ from temporalio.client import Client
 
 from eidos_factory import __version__
 from eidos_factory.adapters import AdapterRequest, GooseAdapter
-from eidos_factory.config import FactoryConfigError, load_factory_config
+from eidos_factory.config import FactoryConfigError, is_forbidden_sandbox_env_key, load_factory_config
 from eidos_factory.forge_broker import (
     DEFAULT_GITHUB_API_URL,
     DEFAULT_GITLAB_API_URL,
@@ -29,6 +29,7 @@ from eidos_factory.gatekeeper import (
     compute_delta_contract_hash,
     evaluate_spec_approval,
     extract_patch_paths,
+    extract_patch_symlink_paths,
     find_protected_path_violations,
 )
 from eidos_factory.index_service import ReadOnlyIndexService, build_index_http_app
@@ -171,6 +172,16 @@ def run_ticket(
         console.print(f"[red]Error:[/red] Provider '{provider}' is not defined under x-eidos.providers.")
         raise typer.Exit(code=1)
 
+    extra_forbidden = {
+        env_name for r in cfg.repositories for env_name in (r.token_env, r.webhook_secret_env) if env_name
+    }
+    if is_forbidden_sandbox_env_key(provider_cfg.api_key_env, allow_api_key=True, extra_forbidden=extra_forbidden):
+        console.print(
+            f"[red]Error:[/red] Provider '{provider}' apiKeyEnv '{provider_cfg.api_key_env}' "
+            "must not reference a control-plane secret."
+        )
+        raise typer.Exit(code=1)
+
     adapter = GooseAdapter()
     runner = LocalDockerRunner(
         adapter=adapter,
@@ -205,7 +216,10 @@ def run_ticket(
     result = runner.run(request)
     patch_text = Path(result.patch_path).read_text(encoding="utf-8")
     touched_paths = list(dict.fromkeys([*result.changed_files, *extract_patch_paths(patch_text)]))
-    violations = find_protected_path_violations(touched_paths, cfg.x_eidos.protected_paths)
+    symlink_paths = extract_patch_symlink_paths(patch_text)
+    violations = list(
+        dict.fromkeys([*find_protected_path_violations(touched_paths, cfg.x_eidos.protected_paths), *symlink_paths])
+    )
     ok = result.exit_code == 0 and not result.timed_out and not violations
     payload = {
         **result.model_dump(mode="json"),
@@ -326,6 +340,7 @@ def serve_intake(
         console.print(f"[red]Error:[/red] Required database DSN env var '{database_url_env}' is not set.")
         raise typer.Exit(code=1)
 
+    allowed_approvers = cfg.x_eidos.spec_approval.allowed_approvers
     github_broker: GitHubForgeBroker | None = None
     gitlab_broker: GitLabForgeBroker | None = None
     for repo in cfg.repositories:
@@ -340,11 +355,17 @@ def serve_intake(
                 token_env=repo.token_env or "GITHUB_TOKEN",
                 webhook_secret_env=secret_env,
                 api_base_url=repo.api_base_url or DEFAULT_GITHUB_API_URL,
+                allowed_approvers=allowed_approvers,
             )
         elif repo.forge == "gitlab" and gitlab_broker is None:
             secret_env = repo.webhook_secret_env or "GITLAB_WEBHOOK_TOKEN"
             if not os.environ.get(secret_env, "").strip():
                 console.print(f"[red]Error:[/red] Required GitLab webhook secret env var '{secret_env}' is not set.")
+                raise typer.Exit(code=1)
+            if not allowed_approvers:
+                console.print(
+                    "[red]Error:[/red] x-eidos.specApproval.allowedApprovers must be non-empty when GitLab webhooks are enabled."
+                )
                 raise typer.Exit(code=1)
             gitlab_broker = GitLabForgeBroker(
                 owner=repo.owner,
@@ -352,6 +373,7 @@ def serve_intake(
                 token_env=repo.token_env or "GITLAB_TOKEN",
                 webhook_secret_env=secret_env,
                 api_base_url=repo.api_base_url or DEFAULT_GITLAB_API_URL,
+                allowed_approvers=allowed_approvers,
             )
 
     temporal_address = os.environ.get("TEMPORAL_ADDRESS") or cfg.x_eidos.temporal.address
@@ -548,6 +570,19 @@ def serve_worker(
         console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(code=1) from exc
 
+    extra_forbidden = {database_url_env}
+    for repo_ref in cfg.repositories:
+        if repo_ref.token_env:
+            extra_forbidden.add(repo_ref.token_env)
+        if repo_ref.webhook_secret_env:
+            extra_forbidden.add(repo_ref.webhook_secret_env)
+    for name, pcfg in sorted(cfg.x_eidos.providers.items()):
+        if is_forbidden_sandbox_env_key(pcfg.api_key_env, allow_api_key=True, extra_forbidden=extra_forbidden):
+            console.print(
+                f"[red]Error:[/red] Provider '{name}' apiKeyEnv '{pcfg.api_key_env}' must not reference a control-plane secret."
+            )
+            raise typer.Exit(code=1)
+
     topology = {
         "temporal_address": os.environ.get("TEMPORAL_ADDRESS") or cfg.x_eidos.temporal.address,
         "temporal_namespace": os.environ.get("TEMPORAL_NAMESPACE") or cfg.x_eidos.temporal.namespace,
@@ -579,6 +614,7 @@ def serve_worker(
             token_env=token_env,
             webhook_secret_env=primary.webhook_secret_env or "GITHUB_WEBHOOK_SECRET",
             api_base_url=primary.api_base_url or DEFAULT_GITHUB_API_URL,
+            allowed_approvers=cfg.x_eidos.spec_approval.allowed_approvers,
         )
     elif primary.forge == "gitlab":
         token_env = primary.token_env or "GITLAB_TOKEN"
@@ -588,26 +624,13 @@ def serve_worker(
             token_env=token_env,
             webhook_secret_env=primary.webhook_secret_env or "GITLAB_WEBHOOK_TOKEN",
             api_base_url=primary.api_base_url or DEFAULT_GITLAB_API_URL,
+            allowed_approvers=cfg.x_eidos.spec_approval.allowed_approvers,
         )
     else:
         console.print(f"[red]Error:[/red] Unsupported primary forge for serve-worker: '{primary.forge}'.")
         raise typer.Exit(code=1)
 
-    forbidden_sandbox_envs = {
-        database_url_env,
-        token_env,
-        "GITHUB_TOKEN",
-        "GITLAB_TOKEN",
-        "GITHUB_WEBHOOK_SECRET",
-        "GITLAB_WEBHOOK_TOKEN",
-        "FACTORY_API_TOKEN",
-    }
     for name, pcfg in sorted(cfg.x_eidos.providers.items()):
-        if pcfg.api_key_env in forbidden_sandbox_envs:
-            console.print(
-                f"[red]Error:[/red] Provider '{name}' apiKeyEnv '{pcfg.api_key_env}' must not reference a control-plane secret."
-            )
-            raise typer.Exit(code=1)
         if not os.environ.get(pcfg.api_key_env, "").strip():
             console.print(f"[red]Error:[/red] Required API key env var '{pcfg.api_key_env}' for '{name}' is not set.")
             raise typer.Exit(code=1)

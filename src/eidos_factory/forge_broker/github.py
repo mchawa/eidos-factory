@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -22,6 +22,7 @@ from eidos_factory.forge_broker.base import (
     MergeMethod,
     PullRequestRef,
     encode_ref_segment,
+    has_unquoted_command_line,
     normalize_repo_file_path,
     parse_webhook_json,
     redact_secret,
@@ -30,6 +31,7 @@ from eidos_factory.forge_broker.base import (
 )
 
 DEFAULT_GITHUB_API_URL = "https://api.github.com"
+_GITHUB_MAINTAINER_ASSOCIATIONS: frozenset[str] = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 
 def _header_get(headers: Mapping[str, str], name: str) -> str:
@@ -68,6 +70,7 @@ class GitHubForgeBroker:
         api_base_url: str = DEFAULT_GITHUB_API_URL,
         http_client: httpx.AsyncClient | None = None,
         host_env: Mapping[str, str] | None = None,
+        allowed_approvers: Sequence[str] | None = None,
     ) -> None:
         self.owner = owner.strip("/")
         self.repo = repo.strip("/")
@@ -76,6 +79,14 @@ class GitHubForgeBroker:
         self.api_base_url = api_base_url.rstrip("/")
         self._http_client = http_client
         self._host_env = host_env
+        self._allowed_approvers: frozenset[str] = frozenset(
+            a.strip().lower() for a in (allowed_approvers or ()) if a.strip()
+        )
+
+    def _is_approver_allowed(self, login: str) -> bool:
+        if not self._allowed_approvers:
+            return True
+        return login.strip().lower() in self._allowed_approvers
 
     def __repr__(self) -> str:
         return (
@@ -122,8 +133,8 @@ class GitHubForgeBroker:
             return {}
         try:
             data = response.json()
-        except ValueError as exc:
-            raise ForgeBrokerError("GitHub API returned invalid JSON.") from exc
+        except ValueError:
+            raise ForgeBrokerError("GitHub API returned invalid JSON.") from None
         if not isinstance(data, dict):
             raise ForgeBrokerError("Unexpected non-object response from GitHub API.")
         return data
@@ -136,7 +147,7 @@ class GitHubForgeBroker:
         approval_label: str = "spec:approved",
         approval_command: str = "/approve-spec",
     ) -> ApprovalEvidence | None:
-        """Verify X-Hub-Signature-256 (HMAC-SHA256) and extract repository-scoped Option 1 approval evidence."""
+        """Verify X-Hub-Signature-256 (HMAC-SHA256), maintainer authorization, and Option 1 approval evidence."""
         secret = resolve_secret_env(self.webhook_secret_env, self._host_env)
         signature = _header_get(headers, "X-Hub-Signature-256").strip()
         if not signature.startswith("sha256="):
@@ -157,15 +168,26 @@ class GitHubForgeBroker:
         if event == "issue_comment" and payload.get("action") == "created":
             issue = payload.get("issue")
             comment = payload.get("comment")
-            if not isinstance(issue, Mapping) or "pull_request" not in issue or not isinstance(comment, Mapping):
+            if (
+                not isinstance(issue, Mapping)
+                or not isinstance(issue.get("pull_request"), Mapping)
+                or not isinstance(comment, Mapping)
+            ):
+                return None
+            if str(issue.get("state", "")).lower() != "open":
+                return None
+            assoc = str(comment.get("author_association", "")).upper()
+            if assoc not in _GITHUB_MAINTAINER_ASSOCIATIONS:
                 return None
             body = comment.get("body")
-            if not isinstance(body, str) or not any(line.strip() == approval_command for line in body.splitlines()):
+            if not isinstance(body, str) or not has_unquoted_command_line(body, approval_command):
                 return None
             user = comment.get("user")
-            login = user.get("login") if isinstance(user, Mapping) else None
+            if not isinstance(user, Mapping) or str(user.get("type", "")).lower() == "bot":
+                return None
+            login = user.get("login")
             number = _valid_positive_int(issue.get("number"))
-            if not isinstance(login, str) or not login or number is None:
+            if not isinstance(login, str) or not login or number is None or not self._is_approver_allowed(login):
                 return None
             return ApprovalEvidence(forge="github", pr_number=number, approver=login, trigger="comment_command")
 
@@ -177,12 +199,16 @@ class GitHubForgeBroker:
                 return None
             if not isinstance(pr, Mapping) or not isinstance(sender, Mapping):
                 return None
+            if str(pr.get("state", "")).lower() != "open":
+                return None
+            if str(sender.get("type", "")).lower() == "bot":
+                return None
             number = _valid_positive_int(pr.get("number"))
             login = sender.get("login")
             head = pr.get("head")
             raw_sha = head.get("sha") if isinstance(head, Mapping) else None
             head_sha = raw_sha if isinstance(raw_sha, str) and raw_sha else None
-            if not isinstance(login, str) or not login or number is None:
+            if not isinstance(login, str) or not login or number is None or not self._is_approver_allowed(login):
                 return None
             return ApprovalEvidence(
                 forge="github",
@@ -192,6 +218,15 @@ class GitHubForgeBroker:
                 head_sha=head_sha,
             )
         return None
+
+    async def get_pr_head_sha(self, pr_number: int) -> str:
+        """Fetch the live head commit SHA of a GitHub pull request."""
+        data = await self._request("GET", self._repo_path(f"/pulls/{pr_number}"))
+        head = data.get("head")
+        sha = head.get("sha") if isinstance(head, Mapping) else None
+        if not isinstance(sha, str) or not sha:
+            raise ForgeBrokerError(f"GitHub PR #{pr_number} response is missing head.sha.")
+        return sha
 
     async def get_file_contents(self, ref: str, path: str) -> str:
         normalized = normalize_repo_file_path(path)
@@ -206,8 +241,8 @@ class GitHubForgeBroker:
             raise ForgeBrokerError(f"GitHub contents response for '{normalized}' is missing base64 content.")
         try:
             return base64.b64decode(encoded).decode("utf-8")
-        except Exception as exc:
-            raise ForgeBrokerError(f"Failed to decode GitHub file content for '{normalized}'.") from exc
+        except Exception:
+            raise ForgeBrokerError(f"Failed to decode GitHub file content for '{normalized}'.") from None
 
     async def _commit_files(
         self,
@@ -223,15 +258,16 @@ class GitHubForgeBroker:
         base_tree_sha = str(parent_commit["tree"]["sha"])
         tree_entries: list[dict[str, Any]] = []
         for change in files:
+            mode = "100755" if change.executable else "100644"
             if change.action == "delete":
-                tree_entries.append({"path": change.path, "mode": "100644", "type": "blob", "sha": None})
+                tree_entries.append({"path": change.path, "mode": mode, "type": "blob", "sha": None})
             else:
                 blob = await self._request(
                     "POST",
                     self._repo_path("/git/blobs"),
                     json_body={"content": change.content, "encoding": "utf-8"},
                 )
-                tree_entries.append({"path": change.path, "mode": "100644", "type": "blob", "sha": blob["sha"]})
+                tree_entries.append({"path": change.path, "mode": mode, "type": "blob", "sha": blob["sha"]})
         tree = await self._request(
             "POST",
             self._repo_path("/git/trees"),
@@ -252,6 +288,7 @@ class GitHubForgeBroker:
 
     async def open_draft_pr(self, request: DraftSpecPRRequest) -> PullRequestRef:
         encoded_base = encode_ref_segment(request.base_branch, label="base branch", safe="/")
+        encode_ref_segment(request.branch, label="branch", safe="/")
         base_ref = await self._request("GET", self._repo_path(f"/git/ref/heads/{encoded_base}"))
         base_sha = str(base_ref["object"]["sha"])
         await self._request(
