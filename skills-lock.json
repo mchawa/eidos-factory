@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "skills": {
+    "eidos": {
+      "source": "mchawa/eidos",
+      "sourceType": "github",
+      "skillPath": "skills/eidos/SKILL.md",
+      "computedHash": "9ada04bf9e3cf46a85bc30378c8f9fae8ec6a8537d92a3051c4855e08d022229"
+    },
+    "eidos-memory": {
+      "source": "mchawa/eidos",
+      "sourceType": "github",
+      "skillPath": "skills/eidos-memory/SKILL.md",
+      "computedHash": "f375ca3bbabc96b1f70599a61759907bf6629b6e89e80ec94b8b886fd5697822"
+    },
+    "eidos-ops": {
+      "source": "mchawa/eidos",
+      "sourceType": "github",
+      "skillPath": "skills/eidos-ops/SKILL.md",
+      "computedHash": "466d9f805e8541b78407bc47e4542558e433eadd4e80444651f0e06e74fc66d5"
+    },
+    "eidos-plan": {
+      "source": "mchawa/eidos",
+      "sourceType": "github",
+      "skillPath": "skills/eidos-plan/SKILL.md",
+      "computedHash": "f3903f14ad2da874cb8c8e65e2e0c2073fea086cb19af2fecfa6b30ffa8e1598"
+    },
+    "eidos-spec": {
+      "source": "mchawa/eidos",
+      "sourceType": "github",
+      "skillPath": "skills/eidos-spec/SKILL.md",
+      "computedHash": "a17207c40ccaf93bd030a94971994bee657d860361f73329c7e0ba023983f8ba"
+    }
+  }
+}

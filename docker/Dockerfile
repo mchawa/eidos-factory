@@ -16,5 +16,6 @@ ENV PATH="/home/worker/.local/bin:${PATH}" \
 
 RUN pip install --no-cache-dir --user uv \
     && uv tool install eidos-ai \
+    && uvx npx-skills add mchawa/eidos --skill '*' --agent universal -g -y \
     && curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh \
         | CONFIGURE=false GOOSE_BIN_DIR=/home/worker/.local/bin bash

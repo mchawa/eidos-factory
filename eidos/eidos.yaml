@@ -13,12 +13,13 @@ version: 1
 #   subprojects_exclude:
 #     - "examples/**"
 
-# drift:
+drift:
+  ignore_paths:
+    - ".agents/skills/**"
 #   base_ref: null
 #   strict: false
 #   warn_only: false
 #   fail_on_warnings: false
-#   ignore_paths: []
 #   structural_globs: []           # opt-in IaC/YAML globs for structural drift (e.g. charts/**/values*.yaml, .gitlab/ci/*.yml)
 #   checks:
 #     mermaid: error               # error | warn | off
