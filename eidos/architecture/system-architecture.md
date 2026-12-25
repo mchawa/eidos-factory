@@ -75,4 +75,4 @@ C4Context
 | `CNT-FACTORY-INDEX-SERVICE` | `service` | `active` | `src/eidos_factory/index_service` |
 | `CNT-FACTORY-METRICS` | `core` | `active` | `src/eidos_factory/metrics` |
 
-See [`docs/design.md`](../../docs/design.md) for the complete architecture, sequence diagram, PostgreSQL DDL, and scaling roadmap.
+See [`docs/src/explanation/architecture.md`](../../docs/src/explanation/architecture.md) for the narrative architecture guide, [`workflows.md`](../../docs/src/explanation/workflows.md) for the Option 1 sequence diagram, [`data-model.md`](../../docs/src/reference/data-model.md) for the PostgreSQL schema overview, and [`scaling.md`](../../docs/src/explanation/scaling.md) for the scaling roadmap.

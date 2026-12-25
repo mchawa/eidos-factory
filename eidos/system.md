@@ -68,7 +68,7 @@ decisions:
 
 ## System Vision & Scope
 
-`eidos-factory` is an open-source (MIT), high-concurrency software factory control plane built around [Eidos](https://github.com/mchawa/eidos) living specifications, declarative SpecDeltas (`DLT-*`), and deterministic drift gates. See [`docs/design.md`](../docs/design.md) for the full architecture blueprint.
+`eidos-factory` is an open-source (MIT), high-concurrency software factory control plane built around [Eidos](https://github.com/mchawa/eidos) living specifications, declarative SpecDeltas (`DLT-*`), and deterministic drift gates. See [`docs/src/explanation/architecture.md`](../docs/src/explanation/architecture.md) for the full architecture documentation.
 
 ## Operating Envelope & Non-Goals
 

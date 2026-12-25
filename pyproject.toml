@@ -41,6 +41,9 @@ dev = [
     "ruff>=0.4.0",
     "ty>=1.1.0",
 ]
+docs = [
+    "zensical>=0.1.8",
+]
 
 [project.scripts]
 eidos-factory = "eidos_factory.cli:app"

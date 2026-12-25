@@ -15,6 +15,10 @@ src/eidos_factory/_version.py
 # Eidos local cache
 eidos/.cache/
 
+# Zensical built site and cache
+docs/.cache/
+docs/site/
+
 # Env / local secrets
 .env
 .env.*

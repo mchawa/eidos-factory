@@ -4,7 +4,7 @@ Open-source (MIT) high-concurrency software factory control plane built around [
 
 This repository is itself governed by Eidos under [`eidos/`](eidos/) and follows the same Python / `uv` / `ruff` / `ty` / `pytest` / `prek` conventions as `mchawa/eidos`.
 
-> **Status:** Phase 4 complete on Python 3.14 (`fastyaml-rs`, `orjson`, `SQLModel`, `Alembic` + `SQLAlchemy[asyncio]` + `Psycopg v3`). Includes local Docker `goose` runner, Temporal workflows & worker daemon, concrete `FactoryStageExecutor` + holdout gate + readiness metrics/ramp, GitHub + GitLab Forge Brokers, single-repo conflict locks & wave-bisect coordinator, `intake` HTTP server, read-only `index_service`, Docker Compose, and cloud-agnostic Kustomize manifests. See [`docs/design.md`](docs/design.md) for the full architecture.
+> **Status:** Phase 4 complete on Python 3.14 (`fastyaml-rs`, `orjson`, `SQLModel`, `Alembic` + `SQLAlchemy[asyncio]` + `Psycopg v3`). Includes local Docker `goose` runner, Temporal workflows & worker daemon, concrete `FactoryStageExecutor` + holdout gate + readiness metrics/ramp, GitHub + GitLab Forge Brokers, single-repo conflict locks & wave-bisect coordinator, `intake` HTTP server, read-only `index_service`, Docker Compose, and cloud-agnostic Kustomize manifests. See [`docs/src/`](docs/src/index.md) for the full documentation (Zensical + scaled Diátaxis).
 
 ## Core Principles
 
@@ -19,7 +19,7 @@ This repository is itself governed by Eidos under [`eidos/`](eidos/) and follows
 
 ```text
 eidos-factory/
-├── docs/design.md              # Architecture & rollout blueprint
+├── docs/                       # Zensical documentation site (docs/zensical.toml + docs/src/)
 ├── eidos/                      # Living specifications, SpecDeltas, policies & eidos.yaml
 ├── alembic.ini                 # Alembic config pointing to packaged Psycopg v3 migrations
 ├── src/eidos_factory/

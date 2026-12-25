@@ -1,0 +1,110 @@
+[project]
+site_name = "eidos-factory"
+site_description = "Open-source high-concurrency software factory control plane built on Eidos living specifications."
+site_url = "https://mchawa.github.io/eidos-factory/"
+copyright = "MIT License &copy; Eidos Contributors"
+
+repo_url = "https://github.com/mchawa/eidos-factory"
+repo_name = "mchawa/eidos-factory"
+edit_uri = "edit/main/docs/src/"
+
+# Paths are relative to this config file (docs/zensical.toml).
+docs_dir = "src"
+site_dir = "site"
+
+# Scaled Diátaxis navigation: only quadrants with real content today.
+# Add a "Tutorials" section once an end-to-end walkthrough is authored.
+nav = [
+  { "Overview" = "index.md" },
+  { "How-to guides" = [
+    "how-to/index.md",
+    { "Deploy with Docker Compose" = "how-to/deploy-compose.md" },
+    { "Deploy on Kubernetes" = "how-to/deploy-kubernetes.md" },
+    { "Evaluate Readiness & Ramp Concurrency" = "how-to/ramp-concurrency.md" },
+  ] },
+  { "Reference" = [
+    "reference/index.md",
+    { "Configuration (factory.yaml)" = "reference/configuration.md" },
+    { "Data Model (PostgreSQL)" = "reference/data-model.md" },
+    { "CLI & Intake API" = "reference/cli-and-api.md" },
+  ] },
+  { "Explanation" = [
+    "explanation/index.md",
+    { "System Architecture" = "explanation/architecture.md" },
+    { "Workflows & Edge Cases" = "explanation/workflows.md" },
+    { "Security & Rate Limits" = "explanation/security.md" },
+    { "Scaling & Rollout" = "explanation/scaling.md" },
+    { "Design Decisions" = "explanation/decisions.md" },
+  ] },
+  { "Living Specs (eidos/)" = "https://github.com/mchawa/eidos-factory/tree/main/eidos" },
+]
+
+[project.theme]
+language = "en"
+features = [
+  "content.action.edit",
+  "content.action.view",
+  "content.code.copy",
+  "content.tabs.link",
+  "navigation.footer",
+  "navigation.indexes",
+  "navigation.instant",
+  "navigation.instant.prefetch",
+  "navigation.path",
+  "navigation.sections",
+  "navigation.tabs",
+  "navigation.top",
+  "navigation.tracking",
+  "search.highlight",
+  "toc.follow",
+]
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme)"
+toggle.icon = "lucide/sun-moon"
+toggle.name = "Switch to light mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to system preference"
+
+[[project.extra.social]]
+icon = "fontawesome/brands/github"
+link = "https://github.com/mchawa/eidos-factory"
+
+[project.markdown_extensions]
+abbr = {}
+admonition = {}
+attr_list = {}
+def_list = {}
+footnotes = {}
+md_in_html = {}
+toc.permalink = true
+pymdownx.betterem = {}
+pymdownx.caret = {}
+pymdownx.details = {}
+pymdownx.emoji.emoji_generator = "zensical.extensions.emoji.to_svg"
+pymdownx.emoji.emoji_index = "zensical.extensions.emoji.twemoji"
+pymdownx.highlight.anchor_linenums = true
+pymdownx.highlight.line_spans = "__span"
+pymdownx.highlight.pygments_lang_class = true
+pymdownx.inlinehilite = {}
+pymdownx.keys = {}
+pymdownx.magiclink = {}
+pymdownx.mark = {}
+pymdownx.smartsymbols = {}
+pymdownx.superfences.custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]
+pymdownx.tabbed.alternate_style = true
+pymdownx.tabbed.combine_header_slug = true
+pymdownx.tasklist.custom_checkbox = true
+pymdownx.tilde = {}

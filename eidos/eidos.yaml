@@ -63,11 +63,12 @@ drift:
 # doctor:
 #   updates_check: true
 
-# portal:
+portal:
+  build:
+    out_dir: "dist/portal"
 #   serve:
 #     host: "127.0.0.1"
 #     port: 3000
 #     open_browser: false
 #   build:
-#     out_dir: "site"
 #     single_file: false
