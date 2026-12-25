@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import orjson
 from alembic import command
@@ -20,13 +21,22 @@ def normalize_psycopg_url(url: str) -> str:
     cleaned = url.strip()
     if not cleaned:
         raise ValueError("DATABASE_URL must not be empty.")
-    if cleaned.startswith("postgresql+psycopg://"):
-        return cleaned
-    if cleaned.startswith("postgresql://"):
-        return "postgresql+psycopg://" + cleaned.removeprefix("postgresql://")
-    if cleaned.startswith("postgres://"):
-        return "postgresql+psycopg://" + cleaned.removeprefix("postgres://")
-    raise ValueError("DATABASE_URL must use a postgres://, postgresql://, or postgresql+psycopg:// scheme.")
+    if "://" not in cleaned:
+        raise ValueError("DATABASE_URL must use a postgres://, postgresql://, or postgresql+psycopg:// scheme.")
+    scheme, rest = cleaned.split("://", 1)
+    scheme_lower = scheme.lower()
+    if scheme_lower not in {"postgres", "postgresql", "postgresql+psycopg"}:
+        raise ValueError("DATABASE_URL must use a postgres://, postgresql://, or postgresql+psycopg:// scheme.")
+    if not rest.strip():
+        raise ValueError("DATABASE_URL must include a host or database target.")
+    normalized = cleaned if scheme == "postgresql+psycopg" else f"postgresql+psycopg://{rest}"
+    try:
+        parsed = urlsplit(normalized)
+    except ValueError:
+        raise ValueError("DATABASE_URL is not a valid PostgreSQL URL.") from None
+    if not parsed.hostname and not parsed.path.strip("/"):
+        raise ValueError("DATABASE_URL must include a host or database target.")
+    return normalized
 
 
 def _orjson_dumps(value: Any) -> str:

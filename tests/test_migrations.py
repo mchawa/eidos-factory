@@ -107,6 +107,27 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
     assert "uq_tickets_awaiting_approval_pr" in ticket_indexes
     assert "idx_delta_locks_active" in lock_indexes
 
+    expected_constraints = {
+        "repos": {"repos_slug_key", "repos_forge_check"},
+        "spec_allocations": {"spec_allocations_pkey", "spec_allocations_prefix_check"},
+        "tickets": {
+            "tickets_repo_id_external_forge_external_issue_id_key",
+            "tickets_mode_check",
+            "tickets_state_check",
+        },
+        "delta_locks": {
+            "delta_locks_pkey",
+            "delta_locks_scope_kind_check",
+            "delta_locks_operation_check",
+            "delta_locks_lock_state_check",
+        },
+        "worker_runs": {"worker_runs_stage_check"},
+        "wave_batches": {"wave_batches_state_check"},
+    }
+    for table_name, required_names in expected_constraints.items():
+        actual_names = {c.name for c in SQLModel.metadata.tables[table_name].constraints if c.name}
+        assert required_names.issubset(actual_names), f"Constraint drift on {table_name}: {actual_names}"
+
     downgrade_buf = io.StringIO()
     with redirect_stdout(downgrade_buf):
         run_downgrade("0002:base", sql=True)
@@ -115,15 +136,38 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
     assert "DROP COLUMN IF EXISTS reverted" in downgrade_sql
     assert "DROP TABLE IF EXISTS repos" in downgrade_sql
 
-    # 6. normalize_psycopg_url accepts postgres schemes, rejects asyncpg/sqlite/mysql, handles % safely
+    # 6. normalize_psycopg_url accepts postgres schemes (case-insensitive), rejects hostless/invalid DSNs, handles % safely
     assert normalize_psycopg_url("postgres://u:p%40ss@db:5432/f") == "postgresql+psycopg://u:p%40ss@db:5432/f"
+    assert normalize_psycopg_url("POSTGRES://u:p%40ss@db:5432/f") == "postgresql+psycopg://u:p%40ss@db:5432/f"
     assert normalize_psycopg_url("postgresql://u:p@db:5432/f") == "postgresql+psycopg://u:p@db:5432/f"
+    assert normalize_psycopg_url("PostgreSQL://u:p@db:5432/f") == "postgresql+psycopg://u:p@db:5432/f"
     assert normalize_psycopg_url("postgresql+psycopg://u:p@db:5432/f") == "postgresql+psycopg://u:p@db:5432/f"
+    assert normalize_psycopg_url("PostgreSQL+Psycopg://u:p@db:5432/f") == "postgresql+psycopg://u:p@db:5432/f"
+    assert (
+        normalize_psycopg_url("postgresql:///eidos_factory?host=/var/run/postgresql")
+        == "postgresql+psycopg:///eidos_factory?host=/var/run/postgresql"
+    )
     cfg_with_pct = build_alembic_config(database_url="postgres://u:p%40ss@db:5432/f")
     assert cfg_with_pct.attributes["database_url"] == "postgresql+psycopg://u:p%40ss@db:5432/f"
-    for bad_url in ("", "   ", "sqlite:///tmp.db", "mysql://db/f", "postgresql+asyncpg://u:p@db/f"):
-        with pytest.raises(ValueError, match="DATABASE_URL"):
+    for bad_url in (
+        "",
+        "   ",
+        "no-scheme",
+        "sqlite:///tmp.db",
+        "mysql://db/f",
+        "postgresql+asyncpg://u:p@db/f",
+        "postgresql://",
+        "postgres://",
+        "postgresql+psycopg://",
+        "postgresql:///",
+        "postgresql://?sslmode=require",
+        "postgresql://user@",
+        "postgresql://:5432/",
+        "postgresql://u:s3cr3t@[::1/db",
+    ):
+        with pytest.raises(ValueError, match="DATABASE_URL") as exc_info:
             normalize_psycopg_url(bad_url)
+        assert "s3cr3t" not in str(exc_info.value)
 
     engine = create_postgres_engine("postgresql://u:p@localhost:5432/eidos")
     assert engine.url.drivername == "postgresql+psycopg"

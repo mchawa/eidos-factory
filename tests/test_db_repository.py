@@ -341,3 +341,39 @@ def test_postgres_store_sqlmodel_and_advisory_locking() -> None:
             await store.record_ticket_approval(999, approved_contract_hash="0" * 64, approved_by="bob")
 
     asyncio.run(_run())
+
+
+def test_postgres_store_chunks_large_lock_batches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify try_acquire_locks stays under PostgreSQL's 65,535 bind parameter limit inside one transaction."""
+    from eidos_factory.db import repository as repo_mod
+
+    assert repo_mod._LOCK_LOOKUP_CHUNK_SIZE + 3 < 65_535
+    assert repo_mod._LOCK_UPSERT_CHUNK_SIZE * 6 + 2 < 65_535
+    monkeypatch.setattr(repo_mod, "_LOCK_LOOKUP_CHUNK_SIZE", 2)
+    monkeypatch.setattr(repo_mod, "_LOCK_UPSERT_CHUNK_SIZE", 2)
+
+    async def _run() -> None:
+        session = _FakeSession()
+        session.rows = [{"ticket_id": 99, "scope_key": "CMP-4", "operation": "modify"}]
+        store = PostgresFactoryStateStore(session_factory=_session_factory(session))
+        reqs = [LockRequest("entity_direct", f"CMP-{i}", "read_guard") for i in range(5)]
+        res = await store.try_acquire_locks(1, 20, reqs)
+
+        assert res.acquired is False
+        assert res.conflicting_ticket_ids == (99,)
+        assert res.conflicting_scope_keys == ("CMP-4",)
+        advisory = [s for s in session.statements if "hashtextextended" in s[0]]
+        lookups = [s for s in session.statements if s[0].startswith("SELECT delta_locks.ticket_id")]
+        upserts = [s for s in session.statements if s[0].startswith("INSERT INTO delta_locks")]
+        assert len(advisory) == 1
+        assert len(lookups) == 3
+        assert len(upserts) == 3
+        assert session.tx_events == ["BEGIN", "COMMIT"]
+        total_rows = 0
+        for _, params in upserts:
+            row_states = [v for k, v in params.items() if k.startswith("lock_state_m")]
+            assert row_states and all(state == "declared" for state in row_states)
+            total_rows += len(row_states)
+        assert total_rows == 5
+
+    asyncio.run(_run())

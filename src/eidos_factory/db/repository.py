@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from itertools import batched
 from typing import Any, Literal, Protocol, cast
 
 from sqlalchemy import and_, func, not_, select, text, update
@@ -404,6 +405,10 @@ class InMemoryFactoryStateStore:
             return (chosen.id, str(chosen.approved_contract_hash))
 
 
+_LOCK_LOOKUP_CHUNK_SIZE = 10_000
+_LOCK_UPSERT_CHUNK_SIZE = 5_000
+
+
 class PostgresFactoryStateStore:
     """PostgreSQL implementation backed by SQLModel models, SQLAlchemy async, and Psycopg v3."""
 
@@ -456,55 +461,57 @@ class PostgresFactoryStateStore:
                 text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
                 {"lock_key": f"eidos-factory:delta_locks:{repo_id}"},
             )
-            existing_stmt = select(
-                col(DeltaLock.ticket_id),
-                col(DeltaLock.scope_key),
-                col(DeltaLock.operation),
-            ).where(
-                col(DeltaLock.repo_id) == repo_id,
-                col(DeltaLock.ticket_id) != ticket_id,
-                col(DeltaLock.lock_state) == "held",
-                col(DeltaLock.scope_key).in_(all_keys),
-            )
-            rows = (await session.execute(existing_stmt)).mappings().all()
             conflicting_tickets: set[int] = set()
             conflicting_scopes: set[str] = set()
-            for row in rows:
-                scope_key = str(row["scope_key"])
-                existing_op = str(row["operation"])
-                if scope_key in write_keys or existing_op in WRITE_LOCK_OPERATIONS:
-                    conflicting_tickets.add(int(row["ticket_id"]))
-                    conflicting_scopes.add(scope_key)
+            for key_chunk in batched(all_keys, _LOCK_LOOKUP_CHUNK_SIZE, strict=False):
+                existing_stmt = select(
+                    col(DeltaLock.ticket_id),
+                    col(DeltaLock.scope_key),
+                    col(DeltaLock.operation),
+                ).where(
+                    col(DeltaLock.repo_id) == repo_id,
+                    col(DeltaLock.ticket_id) != ticket_id,
+                    col(DeltaLock.lock_state) == "held",
+                    col(DeltaLock.scope_key).in_(key_chunk),
+                )
+                rows = (await session.execute(existing_stmt)).mappings().all()
+                for row in rows:
+                    scope_key = str(row["scope_key"])
+                    existing_op = str(row["operation"])
+                    if scope_key in write_keys or existing_op in WRITE_LOCK_OPERATIONS:
+                        conflicting_tickets.add(int(row["ticket_id"]))
+                        conflicting_scopes.add(scope_key)
 
             target_state: LockState = "declared" if conflicting_tickets else "held"
-            upsert_stmt = pg_insert(DeltaLock).values(
-                [
-                    {
-                        "repo_id": repo_id,
-                        "ticket_id": ticket_id,
-                        "scope_kind": req.scope_kind,
-                        "scope_key": req.scope_key,
-                        "operation": req.operation,
-                        "lock_state": target_state,
-                    }
-                    for req in deduped
-                ]
-            )
-            upsert_stmt = upsert_stmt.on_conflict_do_update(
-                index_elements=["repo_id", "ticket_id", "scope_kind", "scope_key"],
-                set_={
-                    "operation": upsert_stmt.excluded.operation,
-                    "lock_state": upsert_stmt.excluded.lock_state,
-                    "updated_at": func.now(),
-                },
-                where=not_(
-                    and_(
-                        col(DeltaLock.lock_state) == "held",
-                        upsert_stmt.excluded.lock_state == "declared",
-                    )
-                ),
-            )
-            await session.execute(upsert_stmt)
+            for req_chunk in batched(deduped, _LOCK_UPSERT_CHUNK_SIZE, strict=False):
+                upsert_stmt = pg_insert(DeltaLock).values(
+                    [
+                        {
+                            "repo_id": repo_id,
+                            "ticket_id": ticket_id,
+                            "scope_kind": req.scope_kind,
+                            "scope_key": req.scope_key,
+                            "operation": req.operation,
+                            "lock_state": target_state,
+                        }
+                        for req in req_chunk
+                    ]
+                )
+                upsert_stmt = upsert_stmt.on_conflict_do_update(
+                    index_elements=["repo_id", "ticket_id", "scope_kind", "scope_key"],
+                    set_={
+                        "operation": upsert_stmt.excluded.operation,
+                        "lock_state": upsert_stmt.excluded.lock_state,
+                        "updated_at": func.now(),
+                    },
+                    where=not_(
+                        and_(
+                            col(DeltaLock.lock_state) == "held",
+                            upsert_stmt.excluded.lock_state == "declared",
+                        )
+                    ),
+                )
+                await session.execute(upsert_stmt)
 
             return LockAcquireResult(
                 acquired=not conflicting_tickets,

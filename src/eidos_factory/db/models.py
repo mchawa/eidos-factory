@@ -28,10 +28,13 @@ class Repo(SQLModel, table=True):
     """Registered forge repository row."""
 
     __tablename__ = "repos"  # type: ignore[assignment]
-    __table_args__ = (CheckConstraint("forge IN ('github', 'gitlab', 'bare_git')", name="ck_repos_forge"),)
+    __table_args__ = (
+        UniqueConstraint("slug", name="repos_slug_key"),
+        CheckConstraint("forge IN ('github', 'gitlab', 'bare_git')", name="repos_forge_check"),
+    )
 
     id: int | None = Field(default=None, sa_column=Column(BigInteger(), primary_key=True, autoincrement=True))
-    slug: str = Field(sa_column=Column(Text(), nullable=False, unique=True))
+    slug: str = Field(sa_column=Column(Text(), nullable=False))
     forge: str = Field(sa_column=Column(Text(), nullable=False))
     default_branch: str = Field(default="main", sa_column=Column(Text(), nullable=False, server_default=text("'main'")))
     internal_remote_url: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
@@ -47,8 +50,8 @@ class SpecAllocation(SQLModel, table=True):
 
     __tablename__ = "spec_allocations"  # type: ignore[assignment]
     __table_args__ = (
-        PrimaryKeyConstraint("repo_id", "prefix", "year"),
-        CheckConstraint("prefix IN ('DLT', 'EXP')", name="ck_spec_allocations_prefix"),
+        PrimaryKeyConstraint("repo_id", "prefix", "year", name="spec_allocations_pkey"),
+        CheckConstraint("prefix IN ('DLT', 'EXP')", name="spec_allocations_prefix_check"),
     )
 
     repo_id: int = Field(sa_column=Column(BigInteger(), ForeignKey("repos.id"), nullable=False))
@@ -62,15 +65,20 @@ class Ticket(SQLModel, table=True):
 
     __tablename__ = "tickets"  # type: ignore[assignment]
     __table_args__ = (
-        UniqueConstraint("repo_id", "external_forge", "external_issue_id"),
-        CheckConstraint("mode IN ('direct', 'planned', 'exploration')", name="ck_tickets_mode"),
+        UniqueConstraint(
+            "repo_id",
+            "external_forge",
+            "external_issue_id",
+            name="tickets_repo_id_external_forge_external_issue_id_key",
+        ),
+        CheckConstraint("mode IN ('direct', 'planned', 'exploration')", name="tickets_mode_check"),
         CheckConstraint(
             "state IN ("
             "'queued', 'triaging', 'planning', 'awaiting_spec_approval', "
             "'waiting_lock', 'building', 'verifying', 'reviewing', "
             "'awaiting_merge', 'merging', 'merged', 'blocked', 'failed', 'cancelled'"
             ")",
-            name="ck_tickets_state",
+            name="tickets_state_check",
         ),
         Index(
             "uq_tickets_awaiting_approval_pr",
@@ -129,16 +137,16 @@ class DeltaLock(SQLModel, table=True):
 
     __tablename__ = "delta_locks"  # type: ignore[assignment]
     __table_args__ = (
-        PrimaryKeyConstraint("repo_id", "ticket_id", "scope_kind", "scope_key"),
+        PrimaryKeyConstraint("repo_id", "ticket_id", "scope_kind", "scope_key", name="delta_locks_pkey"),
         CheckConstraint(
             "scope_kind IN ('entity_direct', 'entity_blast_radius', 'file_path')",
-            name="ck_delta_locks_scope_kind",
+            name="delta_locks_scope_kind_check",
         ),
         CheckConstraint(
             "operation IN ('add', 'modify', 'remove', 'deprecate', 'read_guard')",
-            name="ck_delta_locks_operation",
+            name="delta_locks_operation_check",
         ),
-        CheckConstraint("lock_state IN ('declared', 'held', 'released')", name="ck_delta_locks_lock_state"),
+        CheckConstraint("lock_state IN ('declared', 'held', 'released')", name="delta_locks_lock_state_check"),
         Index(
             "idx_delta_locks_active",
             "repo_id",
@@ -167,7 +175,7 @@ class WorkerRun(SQLModel, table=True):
     __table_args__ = (
         CheckConstraint(
             "stage IN ('triage', 'explore', 'plan', 'build', 'verify', 'review')",
-            name="ck_worker_runs_stage",
+            name="worker_runs_stage_check",
         ),
     )
 
@@ -197,7 +205,7 @@ class WaveBatch(SQLModel, table=True):
     __table_args__ = (
         CheckConstraint(
             "state IN ('assembling', 'testing', 'bisecting', 'merged', 'aborted')",
-            name="ck_wave_batches_state",
+            name="wave_batches_state_check",
         ),
     )
 
