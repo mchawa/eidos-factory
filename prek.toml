@@ -17,7 +17,7 @@ hooks = [
   { id = "destroyed-symlinks" },
   { id = "forbid-new-submodules" },
   { id = "check-added-large-files" },
-  { id = "check-yaml" },
+  { id = "check-yaml", args = ["--allow-multiple-documents"] },
   { id = "check-toml" },
   { id = "check-json" },
   { id = "check-merge-conflict" },
