@@ -60,11 +60,11 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert node.module.split(".")[0] not in {"json", "yaml", "asyncpg"}, py_file
 
-    # 3. Single linear Alembic head covering 0001 -> 0002
+    # 3. Single linear Alembic head covering 0001 -> 0002 -> 0003
     cfg = build_alembic_config()
     scripts = ScriptDirectory.from_config(cfg)
-    assert scripts.get_heads() == ["0002"]
-    assert [rev.revision for rev in scripts.walk_revisions()] == ["0002", "0001"]
+    assert scripts.get_heads() == ["0003"]
+    assert [rev.revision for rev in scripts.walk_revisions()] == ["0003", "0002", "0001"]
 
     # 4. Offline PostgreSQL upgrade/downgrade SQL emission contains full schema and reversibility
     upgrade_buf = io.StringIO()
@@ -79,18 +79,28 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
         "worker_runs",
         "wave_batches",
         "audit_events",
+        "staged_artifacts",
     )
     for table in expected_tables:
-        assert f"CREATE TABLE {table}" in upgrade_sql
+        assert f"CREATE TABLE {table}" in upgrade_sql or f"CREATE TABLE IF NOT EXISTS {table}" in upgrade_sql
     assert "uq_tickets_awaiting_approval_pr" in upgrade_sql
-    for col_name in ("gate_passed_at", "merged_at", "missed_conflict", "reverted"):
+    for col_name in ("gate_passed_at", "merged_at", "missed_conflict", "reverted", "draft_head_sha"):
         assert f"ADD COLUMN IF NOT EXISTS {col_name}" in upgrade_sql
+    for idx_name in (
+        "idx_tickets_repo_state",
+        "idx_tickets_parent_ticket_id",
+        "idx_tickets_repo_pr",
+        "idx_worker_runs_ticket_id",
+        "idx_audit_events_ticket_id",
+        "idx_staged_artifacts_repo_ticket",
+    ):
+        assert idx_name in upgrade_sql
     assert ";;" not in upgrade_sql
 
-    # 5. SQLModel metadata tables, columns, and partial indexes stay in parity with SQL DDL migrations
+    # 5. SQLModel metadata tables, columns, and partial/concurrency indexes stay in parity with SQL DDL migrations
     assert set(SQLModel.metadata.tables) == set(expected_tables)
     for table_name in expected_tables:
-        match = re.search(rf"CREATE TABLE {table_name}\s*\((.*?)\n\);", upgrade_sql, re.DOTALL)
+        match = re.search(rf"CREATE TABLE (?:IF NOT EXISTS )?{table_name}\s*\((.*?)\n\);", upgrade_sql, re.DOTALL)
         assert match is not None, table_name
         sql_cols: set[str] = set()
         for raw_line in match.group(1).splitlines():
@@ -99,13 +109,24 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
                 continue
             sql_cols.add(line.split()[0])
         if table_name == "tickets":
-            sql_cols.update(("gate_passed_at", "merged_at", "missed_conflict", "reverted"))
+            sql_cols.update(("gate_passed_at", "merged_at", "missed_conflict", "reverted", "draft_head_sha"))
         model_cols = set(SQLModel.metadata.tables[table_name].columns.keys())
         assert model_cols == sql_cols, f"Column drift on {table_name}: model={model_cols} sql={sql_cols}"
     ticket_indexes = {idx.name for idx in SQLModel.metadata.tables["tickets"].indexes}
     lock_indexes = {idx.name for idx in SQLModel.metadata.tables["delta_locks"].indexes}
-    assert "uq_tickets_awaiting_approval_pr" in ticket_indexes
+    worker_run_indexes = {idx.name for idx in SQLModel.metadata.tables["worker_runs"].indexes}
+    audit_indexes = {idx.name for idx in SQLModel.metadata.tables["audit_events"].indexes}
+    artifact_indexes = {idx.name for idx in SQLModel.metadata.tables["staged_artifacts"].indexes}
+    assert {
+        "uq_tickets_awaiting_approval_pr",
+        "idx_tickets_repo_state",
+        "idx_tickets_parent_ticket_id",
+        "idx_tickets_repo_pr",
+    } <= ticket_indexes
     assert "idx_delta_locks_active" in lock_indexes
+    assert "idx_worker_runs_ticket_id" in worker_run_indexes
+    assert "idx_audit_events_ticket_id" in audit_indexes
+    assert "idx_staged_artifacts_repo_ticket" in artifact_indexes
 
     expected_constraints = {
         "repos": {"repos_slug_key", "repos_forge_check"},
@@ -123,6 +144,7 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
         },
         "worker_runs": {"worker_runs_stage_check"},
         "wave_batches": {"wave_batches_state_check"},
+        "staged_artifacts": {"staged_artifacts_pkey"},
     }
     for table_name, required_names in expected_constraints.items():
         actual_names = {c.name for c in SQLModel.metadata.tables[table_name].constraints if c.name}
@@ -130,8 +152,10 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
 
     downgrade_buf = io.StringIO()
     with redirect_stdout(downgrade_buf):
-        run_downgrade("0002:base", sql=True)
+        run_downgrade("0003:base", sql=True)
     downgrade_sql = downgrade_buf.getvalue()
+    assert "DROP TABLE IF EXISTS staged_artifacts" in downgrade_sql
+    assert "DROP COLUMN IF EXISTS draft_head_sha" in downgrade_sql
     assert "DROP INDEX IF EXISTS uq_tickets_awaiting_approval_pr" in downgrade_sql
     assert "DROP COLUMN IF EXISTS reverted" in downgrade_sql
     assert "DROP TABLE IF EXISTS repos" in downgrade_sql
@@ -187,21 +211,22 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
     assert "VALUES ('x;y')" in stmts[1]
     assert stmts[2] == "SELECT 1"
 
-    # 8. CLI db-upgrade --sql emits DDL offline; missing/invalid/failing DSNs fail closed and redact secrets
+    # 8. CLI db-upgrade --sql emits DDL offline even with invalid ambient DATABASE_URL; missing/failing DSNs fail closed and redact passwords
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///invalid-ambient.db")
     cli_sql = runner.invoke(app, ["db-upgrade", "--sql"])
-    assert cli_sql.exit_code == 0 and "CREATE TABLE repos" in cli_sql.output
+    assert cli_sql.exit_code == 0 and "CREATE TABLE repos" in cli_sql.output and "staged_artifacts" in cli_sql.output
     monkeypatch.delenv("DATABASE_URL", raising=False)
     cli_missing = runner.invoke(app, ["db-upgrade"])
     assert cli_missing.exit_code == 1 and "DATABASE_URL" in cli_missing.output
     monkeypatch.setenv("DATABASE_URL", "sqlite:///nope.db")
     cli_bad = runner.invoke(app, ["db-upgrade"])
     assert cli_bad.exit_code == 1 and "sqlite:///nope.db" not in cli_bad.output
-    raw_dsn = "postgres://factory:s3cr3t@db.internal:5432/eidos"
-    norm_dsn = "postgresql+psycopg://factory:s3cr3t@db.internal:5432/eidos"
+    raw_dsn = "postgres://factory:s3cr3t%40pass@db.internal:5432/eidos"
+    norm_dsn = "postgresql+psycopg://factory:s3cr3t%40pass@db.internal:5432/eidos"
     monkeypatch.setenv("DATABASE_URL", raw_dsn)
 
     def _boom(*args: object, **kwargs: object) -> None:
-        raise RuntimeError(f"failed on {raw_dsn} and {norm_dsn}")
+        raise RuntimeError(f"failed on {raw_dsn}, {norm_dsn}, isolated=s3cr3t@pass and s3cr3t%40pass")
 
     monkeypatch.setattr("eidos_factory.db.run_upgrade", _boom)
     cli_redact = runner.invoke(app, ["db-upgrade"])

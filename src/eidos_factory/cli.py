@@ -307,6 +307,68 @@ def spec_hash(
     typer.echo(digest)
 
 
+@app.command(name="register-repo", rich_help_panel="Hosting")
+def register_repo(
+    config_path: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yaml.")] = Path("factory.yaml"),
+    database_url_env: Annotated[
+        str, typer.Option("--database-url-env", help="Env var holding PostgreSQL DSN.")
+    ] = "DATABASE_URL",
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Idempotently register repositories from factory.yaml in PostgreSQL repos table."""
+    from eidos_factory.db import PostgresFactoryStateStore, create_postgres_engine
+
+    try:
+        cfg = load_factory_config(config_path)
+    except FactoryConfigError as exc:
+        console.print(f"[red]Invalid configuration:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+    database_url = os.environ.get(database_url_env, "").strip()
+    if not database_url:
+        console.print(f"[red]Error:[/red] Required database DSN env var '{database_url_env}' is not set.")
+        raise typer.Exit(code=1)
+
+    default_branch = cfg.x_eidos.base_ref.removeprefix("origin/")
+
+    async def _register() -> list[dict[str, object]]:
+        engine = create_postgres_engine(database_url)
+        try:
+            store = PostgresFactoryStateStore(engine)
+            rows: list[dict[str, object]] = []
+            for repo_cfg in cfg.repositories:
+                slug = f"{repo_cfg.owner.strip('/')}/{repo_cfg.name.strip('/')}"
+                rec = await store.register_repo(
+                    slug,
+                    repo_cfg.forge,
+                    default_branch=default_branch,
+                    internal_remote_url=repo_cfg.api_base_url,
+                )
+                rows.append(
+                    {
+                        "id": rec.id,
+                        "forge": rec.forge,
+                        "slug": rec.slug,
+                        "default_branch": rec.default_branch,
+                    }
+                )
+            return rows
+        finally:
+            await engine.dispose()
+
+    registered = asyncio.run(_register())
+    if as_json:
+        typer.echo(orjson.dumps({"repositories": registered}, option=orjson.OPT_INDENT_2).decode("utf-8"))
+        return
+    table = Table(title="Registered Repositories")
+    table.add_column("ID", style="cyan")
+    table.add_column("Forge")
+    table.add_column("Slug")
+    table.add_column("Default Branch")
+    for item in registered:
+        table.add_row(str(item["id"]), str(item["forge"]), str(item["slug"]), str(item["default_branch"]))
+    console.print(table)
+
+
 @app.command(name="serve-intake", rich_help_panel="Hosting")
 def serve_intake(
     config_path: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yaml.")] = Path("factory.yaml"),
@@ -318,13 +380,12 @@ def serve_intake(
     database_url_env: Annotated[
         str, typer.Option("--database-url-env", help="Env var holding PostgreSQL DSN for approval lookups.")
     ] = "DATABASE_URL",
+    reviewer_provider: Annotated[
+        str | None, typer.Option("--reviewer-provider", help="Configured provider queue for independent review.")
+    ] = None,
 ) -> None:
     """Start the bearer-authenticated ticket intake and GitHub/GitLab webhook HTTP server."""
-    from sqlalchemy import func
-    from sqlmodel import col, select
-    from sqlmodel.ext.asyncio.session import AsyncSession
-
-    from eidos_factory.db import PostgresFactoryStateStore, Repo, create_postgres_engine
+    from eidos_factory.db import PostgresFactoryStateStore, create_postgres_engine
     from eidos_factory.intake import StoreApprovalResolver
 
     try:
@@ -332,6 +393,9 @@ def serve_intake(
     except FactoryConfigError as exc:
         console.print(f"[red]Invalid configuration:[/red] {exc}")
         raise typer.Exit(code=1) from exc
+    if reviewer_provider is not None and reviewer_provider not in cfg.x_eidos.providers:
+        console.print(f"[red]Error:[/red] --reviewer-provider '{reviewer_provider}' is not configured.")
+        raise typer.Exit(code=1)
     if not os.environ.get(api_token_env, "").strip():
         console.print(f"[red]Error:[/red] Required API token env var '{api_token_env}' is not set.")
         raise typer.Exit(code=1)
@@ -384,30 +448,32 @@ def serve_intake(
     for repo in cfg.repositories:
         if repo.forge in ("github", "gitlab") and repo.forge not in seen_forges:
             seen_forges.add(repo.forge)
-            slug = f"{repo.owner.strip('/').lower()}/{repo.name.strip('/').lower()}"
+            slug = f"{repo.owner.strip('/')}/{repo.name.strip('/')}"
             configured_forges.append((repo.forge, slug))
 
     async def _serve() -> None:
         engine = create_postgres_engine(database_url)
         try:
-            repo_ids_by_forge: dict[Literal["github", "gitlab"], int] = {}
-            async with AsyncSession(engine, expire_on_commit=False) as session:
-                for forge_name, slug in configured_forges:
-                    stmt = select(Repo.id).where(Repo.forge == forge_name, func.lower(col(Repo.slug)) == slug).limit(1)
-                    repo_id = (await session.exec(stmt)).first()
-                    if repo_id is None:
-                        console.print(
-                            f"[red]Error:[/red] Repository '{forge_name}:{slug}' is not registered in repos table."
-                        )
-                        raise typer.Exit(code=1)
-                    repo_ids_by_forge[forge_name] = int(repo_id)
             store = PostgresFactoryStateStore(engine)
+            repo_ids_by_forge: dict[Literal["github", "gitlab"], int] = {}
+            for forge_name, slug in configured_forges:
+                rec = await store.get_repo_by_forge_slug(forge_name, slug)
+                if rec is None:
+                    console.print(
+                        f"[red]Error:[/red] Repository '{forge_name}:{slug}' is not registered in repos table. "
+                        "Run `eidos-factory register-repo` first."
+                    )
+                    raise typer.Exit(code=1)
+                repo_ids_by_forge[forge_name] = rec.id
             resolver = StoreApprovalResolver(store, repo_ids_by_forge=repo_ids_by_forge)
             client = await Client.connect(temporal_address, namespace=temporal_namespace)
             dispatcher = TemporalTicketDispatcher(
                 client,
                 base_queue=cfg.x_eidos.temporal.task_queue,
                 approval_resolver=resolver,
+                state_store=store,
+                repo_ids_by_forge=repo_ids_by_forge,
+                reviewer_provider=reviewer_provider,
             )
             asgi_app = create_intake_app(
                 dispatcher=dispatcher,
@@ -421,6 +487,10 @@ def serve_intake(
             server = uvicorn.Server(uvicorn.Config(asgi_app, host=host, port=port, log_level="info"))
             await server.serve()
         finally:
+            if github_broker is not None:
+                await github_broker.aclose()
+            if gitlab_broker is not None:
+                await gitlab_broker.aclose()
             await engine.dispose()
 
     asyncio.run(_serve())
@@ -518,8 +588,12 @@ def serve_worker(
     database_url_env: Annotated[
         str, typer.Option("--database-url-env", help="Env var holding PostgreSQL DSN.")
     ] = "DATABASE_URL",
+    artifact_backend: Annotated[
+        Literal["postgres", "filesystem"],
+        typer.Option("--artifact-backend", help="Staged patch artifact backend: postgres (multi-pod) or filesystem."),
+    ] = "postgres",
     artifact_dir: Annotated[
-        Path, typer.Option("--artifact-dir", help="Shared directory staging verified patch artifacts.")
+        Path, typer.Option("--artifact-dir", help="Directory for sandbox runs and filesystem artifact backend.")
     ] = Path(".eidos-factory-artifacts"),
     max_control_activities: Annotated[
         int, typer.Option("--max-control-activities", help="Max concurrent control-plane activities.")
@@ -551,6 +625,8 @@ def serve_worker(
     if reviewer_provider is not None and reviewer_provider not in cfg.x_eidos.providers:
         console.print(f"[red]Error:[/red] --reviewer-provider '{reviewer_provider}' is not configured.")
         raise typer.Exit(code=1)
+
+    resolved_reviewer_model = (reviewer_model or cfg.worker_defaults.model or "").strip()
 
     base_queue = cfg.x_eidos.temporal.task_queue
     try:
@@ -589,14 +665,20 @@ def serve_worker(
         "control_queue": base_queue,
         "max_control_activities": max_control_activities,
         "reviewer_provider": reviewer_provider,
-        "reviewer_model": reviewer_model,
+        "reviewer_model": resolved_reviewer_model or None,
         "providers": providers_topology,
+        "artifact_backend": artifact_backend,
         "artifact_dir": str(artifact_dir),
     }
     if dry_run:
         typer.echo(orjson.dumps(topology, option=orjson.OPT_INDENT_2).decode("utf-8"))
         return
 
+    if not resolved_reviewer_model:
+        console.print(
+            "[red]Error:[/red] Configure --reviewer-model or workerDefaults.model before starting serve-worker."
+        )
+        raise typer.Exit(code=1)
     if not repo.is_dir():
         console.print(f"[red]Error:[/red] Repository directory not found: {repo}")
         raise typer.Exit(code=1)
@@ -646,6 +728,8 @@ def serve_worker(
         FactoryStageExecutor,
         LocalDockerSandboxRunner,
         PatchArtifactStore,
+        PatchArtifactStoreProtocol,
+        PostgresPatchArtifactStore,
         run_workers,
     )
 
@@ -655,11 +739,25 @@ def serve_worker(
             "namespace": topology["temporal_namespace"],
         }
     )
+    primary_slug = f"{primary.owner.strip('/')}/{primary.name.strip('/')}"
 
     async def _run() -> None:
         engine = create_postgres_engine(database_url)
         try:
             store = PostgresFactoryStateStore(engine)
+            repo_rec = await store.get_repo_by_forge_slug(primary.forge, primary_slug)
+            if repo_rec is None:
+                console.print(
+                    f"[red]Error:[/red] Repository '{primary.forge}:{primary_slug}' is not registered in repos table. "
+                    "Run `eidos-factory register-repo` first."
+                )
+                raise typer.Exit(code=1)
+            artifact_store: PatchArtifactStoreProtocol = (
+                PostgresPatchArtifactStore(store)
+                if artifact_backend == "postgres"
+                else PatchArtifactStore(artifact_dir)
+            )
+            index_svc = ReadOnlyIndexService(repo) if (repo / "eidos").is_dir() else None
             executor = FactoryStageExecutor(
                 config=cfg,
                 repo_path=repo,
@@ -671,9 +769,12 @@ def serve_worker(
                         artifact_dir=artifact_dir / "sandbox-runs",
                     )
                 ),
-                artifact_store=PatchArtifactStore(artifact_dir),
+                artifact_store=artifact_store,
                 reviewer_provider=reviewer_provider,
-                reviewer_model=reviewer_model,
+                reviewer_model=resolved_reviewer_model,
+                state_store=store,
+                expected_repo_id=repo_rec.id,
+                index_service=index_svc,
             )
             activities = FactoryActivities(
                 spec_allocator=SpecIdAllocator(store),
@@ -687,9 +788,41 @@ def serve_worker(
                 max_control_activities=max_control_activities,
             )
         finally:
+            await broker.aclose()
             await engine.dispose()
 
     asyncio.run(_run())
+
+
+def _redact_dsn_secrets(text: str, raw_dsn: str) -> str:
+    """Scrub full DSN, normalized DSN, and encoded/decoded password tokens from migration errors."""
+    from urllib.parse import unquote, urlsplit
+
+    from eidos_factory.db import normalize_psycopg_url
+
+    if not raw_dsn:
+        return text
+    candidates: list[str] = [raw_dsn]
+    try:
+        normalized = normalize_psycopg_url(raw_dsn)
+        if normalized:
+            candidates.append(normalized)
+    except ValueError:
+        pass
+    try:
+        parsed = urlsplit(raw_dsn)
+        if parsed.password:
+            candidates.append(parsed.password)
+            decoded = unquote(parsed.password)
+            if decoded:
+                candidates.append(decoded)
+    except ValueError:
+        pass
+    out = text
+    for secret in sorted(set(candidates), key=len, reverse=True):
+        if secret and secret in out:
+            out = out.replace(secret, "[REDACTED]")
+    return out
 
 
 @app.command(name="db-upgrade", rich_help_panel="Hosting")
@@ -701,7 +834,7 @@ def db_upgrade(
     sql: Annotated[bool, typer.Option("--sql", help="Emit offline PostgreSQL DDL SQL without connecting.")] = False,
 ) -> None:
     """Apply Alembic PostgreSQL schema migrations (or emit offline SQL with --sql)."""
-    from eidos_factory.db import normalize_psycopg_url, run_upgrade
+    from eidos_factory.db import run_upgrade
 
     database_url: str | None = None
     if not sql:
@@ -712,16 +845,8 @@ def db_upgrade(
     try:
         run_upgrade(revision, database_url=database_url, sql=sql)
     except Exception as exc:
-        detail = str(exc)
         candidate = database_url or os.environ.get(database_url_env, "").strip()
-        if candidate:
-            detail = detail.replace(candidate, "[REDACTED]")
-            try:
-                normalized = normalize_psycopg_url(candidate)
-            except ValueError:
-                normalized = ""
-            if normalized:
-                detail = detail.replace(normalized, "[REDACTED]")
+        detail = _redact_dsn_secrets(str(exc), candidate)
         console.print(f"[red]Error:[/red] Migration failed: {detail}")
         raise typer.Exit(code=1) from exc
 

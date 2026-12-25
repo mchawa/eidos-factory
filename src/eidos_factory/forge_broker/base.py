@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import posixpath
 from collections.abc import Mapping
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, Literal, Protocol
 from urllib.parse import quote, urlparse
 
+import httpx
 import orjson
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 ForgeStatusState = Literal["pending", "success", "failure", "error"]
 MergeMethod = Literal["squash", "merge", "rebase"]
 FileAction = Literal["create", "update", "delete"]
+_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 
 
 class ForgeBrokerError(RuntimeError):
@@ -158,6 +163,82 @@ def parse_webhook_json(raw_body: bytes) -> dict[str, Any]:
     return parsed
 
 
+def parse_retry_after_seconds(value: str | None) -> float | None:
+    """Parse an HTTP Retry-After header (seconds or HTTP-date) into a non-negative delay in seconds."""
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    try:
+        seconds = float(stripped)
+        return max(0.0, seconds)
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(stripped)
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return max(0.0, (dt - datetime.now(tz=UTC)).total_seconds())
+
+
+def is_retryable_response(response: httpx.Response) -> bool:
+    """Return True for transient rate-limit (429, GitHub 403 rate limit) or 5xx responses."""
+    if response.status_code in _RETRYABLE_STATUS_CODES:
+        return True
+    if response.status_code == 403:
+        remaining = response.headers.get("X-RateLimit-Remaining")
+        if remaining is not None and remaining.strip() == "0":
+            return True
+        if response.headers.get("Retry-After") is not None:
+            return True
+    return False
+
+
+async def request_with_retry(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    headers: Mapping[str, str],
+    json_body: dict[str, Any] | None = None,
+    params: dict[str, str] | None = None,
+    secret: str,
+    forge_label: str,
+    max_retries: int = 3,
+    retry_backoff_seconds: float = 0.5,
+    max_retry_delay_seconds: float = 60.0,
+) -> httpx.Response:
+    """Execute an httpx request with exponential backoff and Retry-After handling for transient errors."""
+    attempts = max(0, max_retries)
+    for attempt in range(attempts + 1):
+        try:
+            response = await client.request(method, url, headers=headers, json=json_body, params=params)
+        except httpx.TransportError as exc:
+            if attempt < attempts:
+                delay = min(max_retry_delay_seconds, max(0.0, retry_backoff_seconds * (2**attempt)))
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                continue
+            raise ForgeBrokerError(redact_secret(f"{forge_label} API transport error: {exc}", secret)) from None
+        except httpx.HTTPError as exc:
+            raise ForgeBrokerError(redact_secret(f"{forge_label} API transport error: {exc}", secret)) from None
+
+        if is_retryable_response(response) and attempt < attempts:
+            retry_after = parse_retry_after_seconds(response.headers.get("Retry-After"))
+            if retry_after is not None:
+                delay = min(max_retry_delay_seconds, retry_after)
+            else:
+                delay = min(max_retry_delay_seconds, max(0.0, retry_backoff_seconds * (2**attempt)))
+            if delay > 0:
+                await asyncio.sleep(delay)
+            continue
+        return response
+    raise ForgeBrokerError(f"{forge_label} API request exhausted retries.")  # pragma: no cover
+
+
 class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -190,7 +271,7 @@ class PullRequestRef(_StrictModel):
 
 
 class DraftSpecPRRequest(_StrictModel):
-    """Stage 1 request opening a Draft PR/MR containing only a DLT-* SpecDelta."""
+    """Stage 1 request opening a PR/MR (Draft by default) containing SpecDelta or direct-mode files."""
 
     branch: str = Field(min_length=1)
     base_branch: str = Field(default="main", min_length=1)
@@ -198,6 +279,7 @@ class DraftSpecPRRequest(_StrictModel):
     body: str = ""
     commit_message: str = Field(min_length=1)
     files: list[FileChange] = Field(min_length=1)
+    draft: bool = True
 
 
 class CodePushRequest(_StrictModel):
@@ -241,6 +323,15 @@ class ApprovalEvidence(_StrictModel):
     head_sha: str | None = None
 
 
+class PRClosedEvent(_StrictModel):
+    """Verified webhook event indicating a PR/MR was closed or merged."""
+
+    forge: Literal["github", "gitlab"]
+    pr_number: int = Field(ge=1)
+    merged: bool
+    branch: str | None = None
+
+
 class ForgeBroker(Protocol):
     """Scoped broker holding forge credentials outside agent sandboxes."""
 
@@ -256,6 +347,15 @@ class ForgeBroker(Protocol):
         approval_command: str = "/approve-spec",
     ) -> ApprovalEvidence | None:
         """Authenticate webhook signature/token and return approval evidence if triggered."""
+        ...
+
+    def verify_and_parse_pr_closed(
+        self,
+        *,
+        headers: Mapping[str, str],
+        raw_body: bytes,
+    ) -> PRClosedEvent | None:
+        """Authenticate webhook signature/token and return a PRClosedEvent when a PR/MR closes or merges."""
         ...
 
     async def get_file_contents(self, ref: str, path: str) -> str:

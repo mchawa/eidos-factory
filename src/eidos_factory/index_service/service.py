@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hmac
 import os
 import subprocess
@@ -9,7 +11,6 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
-import anyio
 import orjson
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -23,7 +24,13 @@ DEFAULT_MAX_INDEX_BODY_BYTES = 256 * 1024
 _MAX_CONTEXT_FILES = 200
 _VALID_TIERS: frozenset[str] = frozenset({"anchor", "guardrails", "deep"})
 _VALID_CONFIDENCE: frozenset[str] = frozenset({"observed", "derived", "inferred"})
-_FORBIDDEN_CSV_CHARS = (",", "{", "}", "\x00", "\n", "\r")
+_FORBIDDEN_CSV_CHARS = (",", "{", "}", "*", "?", "[", "]", "\x00", "\n", "\r")
+_ALLOWLISTED_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "LANG", "TERM")
+
+
+def _minimal_index_env() -> dict[str, str]:
+    """Strip FACTORY_API_TOKEN, forge secrets, and DB DSNs from eidos CLI subprocesses."""
+    return {key: os.environ[key] for key in _ALLOWLISTED_ENV_KEYS if key in os.environ}
 
 
 class IndexServiceError(RuntimeError):
@@ -104,12 +111,50 @@ class ReadOnlyIndexService:
         *,
         eidos_binary: str = "eidos",
         timeout_seconds: int = 30,
+        max_concurrent_queries: int = 8,
     ) -> None:
         if timeout_seconds < 1:
             raise ValueError("timeout_seconds must be >= 1.")
+        if max_concurrent_queries < 1:
+            raise ValueError("max_concurrent_queries must be >= 1.")
         self.repo_path = Path(repo_path)
         self.eidos_binary = eidos_binary
         self.timeout_seconds = timeout_seconds
+        self.max_concurrent_queries = max_concurrent_queries
+        self._semaphore: asyncio.Semaphore | None = None
+        self._semaphore_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._semaphore is None or self._semaphore_loop is not loop:
+            self._semaphore = asyncio.Semaphore(self.max_concurrent_queries)
+            self._semaphore_loop = loop
+        return self._semaphore
+
+    @staticmethod
+    def _parse_cli_output(returncode: int, stdout: str, stderr: str) -> dict[str, Any]:
+        if returncode != 0:
+            detail = (stderr or stdout).strip()[:300]
+            raise IndexServiceError(
+                f"Eidos CLI exited {returncode}: {detail}",
+                status_code=502,
+                public_message="Index query failed.",
+            )
+        try:
+            data = orjson.loads(stdout)
+        except orjson.JSONDecodeError as exc:
+            raise IndexServiceError(
+                "Eidos CLI returned invalid JSON.",
+                status_code=502,
+                public_message="Index backend returned invalid JSON.",
+            ) from exc
+        if not isinstance(data, dict):
+            raise IndexServiceError(
+                "Eidos CLI JSON response must be an object.",
+                status_code=502,
+                public_message="Index backend returned unexpected JSON.",
+            )
+        return data
 
     def _run_eidos_json(self, args: Sequence[str]) -> dict[str, Any]:
         argv = [self.eidos_binary, *args]
@@ -117,8 +162,11 @@ class ReadOnlyIndexService:
             proc = subprocess.run(
                 argv,
                 cwd=self.repo_path,
+                env=_minimal_index_env(),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 shell=False,
                 timeout=self.timeout_seconds,
                 check=False,
@@ -135,39 +183,61 @@ class ReadOnlyIndexService:
                 status_code=502,
                 public_message="Index backend unavailable.",
             ) from exc
+        return self._parse_cli_output(proc.returncode, proc.stdout, proc.stderr)
 
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout).strip()[:300]
-            raise IndexServiceError(
-                f"Eidos CLI exited {proc.returncode}: {detail}",
-                status_code=502,
-                public_message="Index query failed.",
-            )
-        try:
-            data = orjson.loads(proc.stdout)
-        except orjson.JSONDecodeError as exc:
-            raise IndexServiceError(
-                "Eidos CLI returned invalid JSON.",
-                status_code=502,
-                public_message="Index backend returned invalid JSON.",
-            ) from exc
-        if not isinstance(data, dict):
-            raise IndexServiceError(
-                "Eidos CLI JSON response must be an object.",
-                status_code=502,
-                public_message="Index backend returned unexpected JSON.",
-            )
-        return data
+    async def _arun_eidos_json(self, args: Sequence[str]) -> dict[str, Any]:
+        sem = self._get_semaphore()
+        async with sem:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    self.eidos_binary,
+                    *args,
+                    cwd=self.repo_path,
+                    env=_minimal_index_env(),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+            except OSError as exc:
+                raise IndexServiceError(
+                    f"Failed to run Eidos CLI query: {exc}",
+                    status_code=502,
+                    public_message="Index backend unavailable.",
+                ) from exc
 
-    def get_context(
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=self.timeout_seconds)
+            except TimeoutError as exc:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.wait()
+                raise IndexServiceError(
+                    f"Eidos CLI timed out after {self.timeout_seconds}s.",
+                    status_code=504,
+                    public_message="Index query timed out.",
+                ) from exc
+            except asyncio.CancelledError:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.wait()
+                raise
+
+            rc = proc.returncode if proc.returncode is not None else 1
+            return self._parse_cli_output(
+                rc,
+                stdout_b.decode("utf-8", errors="replace"),
+                stderr_b.decode("utf-8", errors="replace"),
+            )
+
+    def _build_context_args(
         self,
         *,
-        files: Sequence[str] = (),
-        component: str | None = None,
-        components: Sequence[str] = (),
-        tier: ContextTier = "guardrails",
-    ) -> dict[str, Any]:
-        """Return a read-only Eidos governance context slice for files or a single entity ID."""
+        files: Sequence[str],
+        component: str | None,
+        components: Sequence[str],
+        tier: ContextTier,
+    ) -> list[str]:
         if tier not in _VALID_TIERS:
             raise IndexServiceError(f"Invalid context tier: '{tier}'")
         if len(files) > _MAX_CONTEXT_FILES:
@@ -186,16 +256,15 @@ class ReadOnlyIndexService:
         if target_component is not None:
             safe_component = _validate_token_safe(target_component, label="component ID")
             args.extend(["-c", safe_component])
-        return self._run_eidos_json(args)
+        return args
 
-    def get_blast_radius(
+    def _build_blast_radius_args(
         self,
         target: str,
         *,
-        depth: int = 2,
-        min_confidence: BlastConfidence = "derived",
-    ) -> dict[str, Any]:
-        """Return k-hop AST/spec dependents for an entity ID or repo-relative path."""
+        depth: int,
+        min_confidence: BlastConfidence,
+    ) -> list[str]:
         if isinstance(depth, bool) or depth < 1 or depth > 3:
             raise IndexServiceError("depth must be between 1 and 3.")
         if min_confidence not in _VALID_CONFIDENCE:
@@ -207,19 +276,63 @@ class ReadOnlyIndexService:
             root_resolved = self.repo_path.resolve()
             if not (root_resolved / safe_target).resolve().is_relative_to(root_resolved):
                 raise IndexServiceError(f"Path escapes repository root: '{target}'")
-        return self._run_eidos_json(
-            [
-                "index",
-                "blast-radius",
-                "--depth",
-                str(depth),
-                "--min-confidence",
-                min_confidence,
-                "--json",
-                "--",
-                safe_target,
-            ]
-        )
+        return [
+            "index",
+            "blast-radius",
+            "--depth",
+            str(depth),
+            "--min-confidence",
+            min_confidence,
+            "--json",
+            "--",
+            safe_target,
+        ]
+
+    def get_context(
+        self,
+        *,
+        files: Sequence[str] = (),
+        component: str | None = None,
+        components: Sequence[str] = (),
+        tier: ContextTier = "guardrails",
+    ) -> dict[str, Any]:
+        """Return a read-only Eidos governance context slice for files or a single entity ID."""
+        args = self._build_context_args(files=files, component=component, components=components, tier=tier)
+        return self._run_eidos_json(args)
+
+    async def aget_context(
+        self,
+        *,
+        files: Sequence[str] = (),
+        component: str | None = None,
+        components: Sequence[str] = (),
+        tier: ContextTier = "guardrails",
+    ) -> dict[str, Any]:
+        """Async concurrency-bounded read-only Eidos governance context query."""
+        args = self._build_context_args(files=files, component=component, components=components, tier=tier)
+        return await self._arun_eidos_json(args)
+
+    def get_blast_radius(
+        self,
+        target: str,
+        *,
+        depth: int = 2,
+        min_confidence: BlastConfidence = "derived",
+    ) -> dict[str, Any]:
+        """Return k-hop AST/spec dependents for an entity ID or repo-relative path."""
+        args = self._build_blast_radius_args(target, depth=depth, min_confidence=min_confidence)
+        return self._run_eidos_json(args)
+
+    async def aget_blast_radius(
+        self,
+        target: str,
+        *,
+        depth: int = 2,
+        min_confidence: BlastConfidence = "derived",
+    ) -> dict[str, Any]:
+        """Async concurrency-bounded k-hop AST/spec blast-radius query."""
+        args = self._build_blast_radius_args(target, depth=depth, min_confidence=min_confidence)
+        return await self._arun_eidos_json(args)
 
 
 def build_index_http_app(
@@ -255,13 +368,11 @@ def build_index_http_app(
         if not isinstance(tier, str):
             return JSONResponse({"error": "'tier' must be a string."}, status_code=400)
         try:
-            result = await anyio.to_thread.run_sync(
-                lambda: service.get_context(
-                    files=files,
-                    component=component,
-                    components=components,
-                    tier=tier,  # type: ignore[arg-type]
-                )
+            result = await service.aget_context(
+                files=files,
+                component=component,
+                components=components,
+                tier=tier,  # type: ignore[arg-type]
             )
         except IndexServiceError as exc:
             return JSONResponse({"error": exc.public_message}, status_code=exc.status_code)
@@ -283,12 +394,10 @@ def build_index_http_app(
         if not isinstance(min_confidence, str):
             return JSONResponse({"error": "'min_confidence' must be a string."}, status_code=400)
         try:
-            result = await anyio.to_thread.run_sync(
-                lambda: service.get_blast_radius(
-                    target,
-                    depth=depth,
-                    min_confidence=min_confidence,  # type: ignore[arg-type]
-                )
+            result = await service.aget_blast_radius(
+                target,
+                depth=depth,
+                min_confidence=min_confidence,  # type: ignore[arg-type]
             )
         except IndexServiceError as exc:
             return JSONResponse({"error": exc.public_message}, status_code=exc.status_code)

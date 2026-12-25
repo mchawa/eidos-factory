@@ -10,7 +10,7 @@ domain: DOM-ORCHESTRATION
 # Component: Single-Repo Conflict Lock & Wave Scheduler
 
 ## Responsibility
-Translates SpecDelta mutations, 1-hop blast-radius IDs, and Direct Mode paths into deduplicated `delta_locks` requests, coordinates atomic acquisition/release via `FactoryStateStore`, and greedily selects conflict-free priority-ordered execution waves.
+Translates SpecDelta mutations, 1-hop blast-radius IDs, and Direct Mode paths (strictly validating canonical repo-relative paths and rejecting control characters, empty `//` segments, `.`, and `..`) into deduplicated `delta_locks` requests, coordinates atomic acquisition/release via `FactoryStateStore`, and greedily selects conflict-free priority-ordered execution waves.
 
 ## Public Surface
 - `LockManager`

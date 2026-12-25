@@ -3,7 +3,7 @@ type: tech/contract
 id: CTR-FACTORY-CLI
 title: "Eidos Factory CLI Contract"
 status: active
-version: "0.6.1"
+version: "0.7.0"
 container: CNT-FACTORY-CLI
 specification_file: "src/eidos_factory/cli.py"
 protocol: cli_args
@@ -30,8 +30,11 @@ Runs one task using `GooseAdapter` inside `LocalDockerRunner` over an isolated d
 ### `eidos-factory spec-hash <DELTA_PATH> [--verify HASH] [--config PATH] [--json]`
 Computes or verifies the canonical SHA-256 Option 1 contract hash for a SpecDelta Markdown file using `x-eidos.specApproval.hashSections` (when `--config` is passed) or the default `mutations`/`expect` sections. Exits `0` on success or matching `--verify` hash, and `1` on missing files, malformed frontmatter, invalid config, or hash mismatch.
 
-### `eidos-factory serve-intake [--config PATH] [--host HOST] [--port PORT] [--api-token-env ENV] [--database-url-env ENV]`
-Starts the Starlette ticket submission API (`POST /v1/tickets`) and GitHub/GitLab webhook HTTP server (`POST /webhooks/github`, `POST /webhooks/gitlab`), backed by `PostgresFactoryStateStore` via `StoreApprovalResolver`, failing closed if `factory.yaml` is invalid or required token, database DSN, or enabled forge webhook secret environment variables are unset or whitespace-only.
+### `eidos-factory register-repo [--config PATH] [--database-url-env ENV] [--json]`
+Idempotently registers all repositories configured in `factory.yaml` into the PostgreSQL `repos` table (`INSERT ... ON CONFLICT (slug) DO UPDATE`) and prints the registered repository IDs as a Rich table or JSON (`--json`). Fails closed (`exit 1`) on invalid config or missing database DSN.
+
+### `eidos-factory serve-intake [--config PATH] [--host HOST] [--port PORT] [--api-token-env ENV] [--database-url-env ENV] [--reviewer-provider NAME]`
+Starts the Starlette ticket submission API (`POST /v1/tickets`) and GitHub/GitLab webhook HTTP server (`POST /webhooks/github`, `POST /webhooks/gitlab`), backed by `PostgresFactoryStateStore` via `StoreApprovalResolver` and registered `repos` lookups (routing PR-closed/merged webhooks to release `delta_locks`), failing closed if `factory.yaml` is invalid, repositories are unregistered in PostgreSQL, `--reviewer-provider` is invalid, or required token, database DSN, or enabled forge webhook secret environment variables are unset or whitespace-only.
 
 ### `eidos-factory serve-index [--repo PATH] [--host HOST] [--port PORT] [--eidos-binary BIN] [--api-token-env ENV]`
 Starts the read-only Eidos context and blast-radius HTTP index service (`GET /healthz`, `POST /v1/context`, `POST /v1/blast-radius`) against a checkout whose `eidos/.cache` directory is writable for SQLite WAL mode, failing closed if the repository directory is missing or the required Bearer token environment variable is unset or whitespace-only.
@@ -39,8 +42,8 @@ Starts the read-only Eidos context and blast-radius HTTP index service (`GET /he
 ### `eidos-factory metrics --input PATH [--current-concurrency N] [--min-samples N] [--min-merge-rate FLOAT] [--fail-on-rollback] [--json]`
 Evaluates Phase 4 readiness metrics and the concurrency ramp ladder (`5 -> 25 -> 100 -> 500 -> 1000`) from a JSON array of `TicketMetricSample` objects. Exits `0` on valid evaluation (`2` when `--fail-on-rollback` is set and decision action is `rollback`, `1` on missing or invalid input).
 
-### `eidos-factory serve-worker [--config PATH] [--repo PATH] [--database-url-env ENV] [--artifact-dir PATH] [--max-control-activities N] [--reviewer-provider NAME] [--reviewer-model ID] [--dry-run]`
-Starts Temporal control-plane and per-provider workers backed by `FactoryStageExecutor` and `PatchArtifactStore`. With `--dry-run`, prints the sanitized task-queue topology JSON without connecting to Temporal, PostgreSQL, or Docker; otherwise fails closed on missing repo, empty providers, `apiKeyEnv` collision with control-plane secrets, invalid `--reviewer-provider`, database DSN, provider `apiKeyEnv`, or primary forge token env var.
+### `eidos-factory serve-worker [--config PATH] [--repo PATH] [--database-url-env ENV] [--artifact-backend postgres|filesystem] [--artifact-dir PATH] [--max-control-activities N] [--reviewer-provider NAME] [--reviewer-model ID] [--dry-run]`
+Starts Temporal control-plane and per-provider workers backed by `FactoryStageExecutor`, `PostgresFactoryStateStore`, `ReadOnlyIndexService`, and `PostgresPatchArtifactStore` (default `--artifact-backend postgres`, or `FilesystemPatchArtifactStore` when `filesystem` is selected). With `--dry-run`, prints the sanitized task-queue topology JSON without connecting to Temporal, PostgreSQL, or Docker; otherwise fails closed on missing repo, empty providers, `apiKeyEnv` collision with control-plane secrets, invalid `--artifact-backend` / `--reviewer-provider`, missing explicit `--reviewer-model` (when `workerDefaults.model` is unset), unregistered repository in PostgreSQL, database DSN, provider `apiKeyEnv`, or primary forge token env var.
 
 ### `eidos-factory db-upgrade [--revision REV] [--database-url-env ENV] [--sql]`
-Applies Alembic PostgreSQL schema migrations up to `--revision` (default: `head`) over `postgresql+psycopg://` (Psycopg v3) using the DSN stored in `--database-url-env` (default: `DATABASE_URL`), or emits offline PostgreSQL DDL SQL without connecting when `--sql` is passed. Exits `0` on success and `1` on missing DSN or migration error (redacting the raw and normalized DSNs from error output).
+Applies Alembic PostgreSQL schema migrations up to `--revision` (default: `head`) over `postgresql+psycopg://` (Psycopg v3) using the DSN stored in `--database-url-env` (default: `DATABASE_URL`), or emits offline PostgreSQL DDL SQL without connecting when `--sql` is passed. Exits `0` on success and `1` on missing DSN or migration error (redacting the raw DSN, normalized DSN, and raw/URL-decoded password from error output).

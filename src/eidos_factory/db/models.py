@@ -1,4 +1,4 @@
-"""SQLModel table definitions mirroring the PostgreSQL schema (migrations 001 + 002)."""
+"""SQLModel table definitions mirroring the PostgreSQL schema (migrations 001 + 002 + 003)."""
 
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ class SpecAllocation(SQLModel, table=True):
 
 
 class Ticket(SQLModel, table=True):
-    """Mutable operational work-queue ticket state (including Phase 4 metric columns)."""
+    """Mutable operational work-queue ticket state (including Phase 4 metric and draft_head_sha columns)."""
 
     __tablename__ = "tickets"  # type: ignore[assignment]
     __table_args__ = (
@@ -87,6 +87,18 @@ class Ticket(SQLModel, table=True):
             unique=True,
             postgresql_where=text("state = 'awaiting_spec_approval' AND pr_number IS NOT NULL"),
         ),
+        Index(
+            "idx_tickets_parent_ticket_id",
+            "parent_ticket_id",
+            postgresql_where=text("parent_ticket_id IS NOT NULL"),
+        ),
+        Index("idx_tickets_repo_state", "repo_id", "state"),
+        Index(
+            "idx_tickets_repo_pr",
+            "repo_id",
+            "pr_number",
+            postgresql_where=text("pr_number IS NOT NULL"),
+        ),
     )
 
     id: int | None = Field(default=None, sa_column=Column(BigInteger(), primary_key=True, autoincrement=True))
@@ -106,6 +118,7 @@ class Ticket(SQLModel, table=True):
     exp_id: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
     dlt_id: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
     base_commit_sha: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    draft_head_sha: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
     approved_contract_hash: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
     approved_by: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
     approved_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
@@ -177,6 +190,7 @@ class WorkerRun(SQLModel, table=True):
             "stage IN ('triage', 'explore', 'plan', 'build', 'verify', 'review')",
             name="worker_runs_stage_check",
         ),
+        Index("idx_worker_runs_ticket_id", "ticket_id"),
     )
 
     id: int | None = Field(default=None, sa_column=Column(BigInteger(), primary_key=True, autoincrement=True))
@@ -225,6 +239,7 @@ class AuditEvent(SQLModel, table=True):
     """Append-only operational audit event with JSONB payload."""
 
     __tablename__ = "audit_events"  # type: ignore[assignment]
+    __table_args__ = (Index("idx_audit_events_ticket_id", "ticket_id"),)
 
     id: int | None = Field(default=None, sa_column=Column(BigInteger(), primary_key=True, autoincrement=True))
     ticket_id: int | None = Field(
@@ -238,6 +253,39 @@ class AuditEvent(SQLModel, table=True):
         sa_column=Column(JSONB(), nullable=False, server_default=text("'{}'::jsonb")),
     )
     created_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
+
+
+class StagedArtifact(SQLModel, table=True):
+    """PostgreSQL-backed immutable verified patch and review verdict store for multi-replica workers."""
+
+    __tablename__ = "staged_artifacts"  # type: ignore[assignment]
+    __table_args__ = (
+        PrimaryKeyConstraint("patch_sha256", name="staged_artifacts_pkey"),
+        Index("idx_staged_artifacts_repo_ticket", "repo_id", "ticket_id"),
+    )
+
+    patch_sha256: str = Field(sa_column=Column(Text(), nullable=False))
+    repo_id: int = Field(sa_column=Column(BigInteger(), ForeignKey("repos.id"), nullable=False))
+    ticket_id: int = Field(sa_column=Column(BigInteger(), ForeignKey("tickets.id", ondelete="CASCADE"), nullable=False))
+    pr_number: int | None = Field(default=None, sa_column=Column(Integer(), nullable=True))
+    branch: str = Field(sa_column=Column(Text(), nullable=False))
+    base_head_sha: str = Field(sa_column=Column(Text(), nullable=False))
+    spec_id: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    delta_path: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    spec_verified: bool = Field(
+        default=False, sa_column=Column(Boolean(), nullable=False, server_default=text("false"))
+    )
+    payload: dict[str, Any] = Field(sa_column=Column(JSONB(), nullable=False))
+    review_approved: bool | None = Field(default=None, sa_column=Column(Boolean(), nullable=True))
+    review_reason: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    created_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
+    updated_at: datetime | None = Field(
         default=None,
         sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
     )

@@ -245,9 +245,7 @@ def test_serve_commands_fail_closed(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_serve_intake_missing_repo_row_fails_closed(monkeypatch) -> None:
-    """Verify serve-intake queries repos table via SQLModel and exits 1 if configured forge/slug is unregistered."""
-    import sqlmodel.ext.asyncio.session as sm_async
-
+    """Verify serve-intake queries repos table via PostgresFactoryStateStore and exits 1 if unregistered."""
     import eidos_factory.db as factory_db
 
     repo_root = Path(__file__).resolve().parents[1]
@@ -256,53 +254,88 @@ def test_serve_intake_missing_repo_row_fails_closed(monkeypatch) -> None:
     monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost/db")
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "wh-secret")
 
-    from sqlalchemy.dialects import postgresql
-
     closed = {"engine": False}
-    seen_queries: list[tuple[str, dict[str, object]]] = []
+    seen_lookups: list[tuple[str, str]] = []
 
     class _FakeEngine:
         async def dispose(self) -> None:
             closed["engine"] = True
 
-    class _FakeResult:
-        def first(self) -> None:
-            return None
-
-    class _FakeSession:
-        def __init__(self, engine: object, *, expire_on_commit: bool = False) -> None:
+    class _FakeStore:
+        def __init__(self, engine: object) -> None:
             assert isinstance(engine, _FakeEngine)
 
-        async def __aenter__(self) -> _FakeSession:
-            return self
-
-        async def __aexit__(self, *args: object) -> None:
+        async def get_repo_by_forge_slug(self, forge: str, slug: str) -> None:
+            seen_lookups.append((forge, slug))
             return None
-
-        async def exec(self, stmt: Any) -> _FakeResult:
-            compiled = stmt.compile(dialect=postgresql.dialect())
-            seen_queries.append((str(compiled), dict(compiled.params or {})))
-            return _FakeResult()
 
     def _fake_create_engine(dsn: str, **kwargs: object) -> _FakeEngine:
         assert dsn == "postgresql://u:p@localhost/db"
         return _FakeEngine()
 
     monkeypatch.setattr(factory_db, "create_postgres_engine", _fake_create_engine)
-    monkeypatch.setattr(sm_async, "AsyncSession", _FakeSession)
+    monkeypatch.setattr(factory_db, "PostgresFactoryStateStore", _FakeStore)
     res = runner.invoke(app, ["serve-intake", "--config", factory_yaml])
     assert res.exit_code == 1 and "not registered in repos table" in " ".join(res.output.split())
     assert closed["engine"] is True
-    assert seen_queries
-    sql_text, sql_params = seen_queries[0]
-    assert "FROM repos" in sql_text and "lower(repos.slug)" in sql_text
-    assert sql_params["forge_1"] == "github" and sql_params["lower_1"] == "mchawa/eidos-factory"
+    assert seen_lookups == [("github", "mchawa/eidos-factory")]
+
+
+def test_register_repo_command(tmp_path: Path, monkeypatch) -> None:
+    """Verify eidos-factory register-repo idempotently registers configured repositories and fails closed on missing DSN."""
+    import eidos_factory.db as factory_db
+    from eidos_factory.db import RepoRecord
+
+    repo_root = Path(__file__).resolve().parents[1]
+    factory_yaml = str(repo_root / "factory.yaml")
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    missing_dsn = runner.invoke(app, ["register-repo", "--config", factory_yaml])
+    assert missing_dsn.exit_code == 1 and "DATABASE_URL" in missing_dsn.output
+
+    bad_cfg = runner.invoke(app, ["register-repo", "--config", str(tmp_path / "missing.yaml")])
+    assert bad_cfg.exit_code == 1
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost/db")
+    disposed = {"count": 0}
+    registered_calls: list[tuple[str, str, str]] = []
+
+    class _FakeEngine:
+        async def dispose(self) -> None:
+            disposed["count"] += 1
+
+    class _FakeStore:
+        def __init__(self, engine: object) -> None:
+            assert isinstance(engine, _FakeEngine)
+
+        async def register_repo(
+            self,
+            slug: str,
+            forge: Any,
+            *,
+            default_branch: str = "main",
+            internal_remote_url: str | None = None,
+        ) -> RepoRecord:
+            registered_calls.append((forge, slug, default_branch))
+            return RepoRecord(id=1, slug=slug, forge=forge, default_branch=default_branch)
+
+    monkeypatch.setattr(factory_db, "create_postgres_engine", lambda dsn, **kw: _FakeEngine())
+    monkeypatch.setattr(factory_db, "PostgresFactoryStateStore", _FakeStore)
+
+    res_json = runner.invoke(app, ["register-repo", "--config", factory_yaml, "--json"])
+    assert res_json.exit_code == 0
+    payload = json.loads(res_json.output)
+    assert payload["repositories"][0]["slug"] == "mchawa/eidos-factory"
+    assert payload["repositories"][0]["id"] == 1
+
+    res_table = runner.invoke(app, ["register-repo", "--config", factory_yaml])
+    assert res_table.exit_code == 0 and "mchawa/eidos-factory" in res_table.output
+    assert disposed["count"] == 2
+    assert registered_calls[0] == ("github", "mchawa/eidos-factory", "main")
 
 
 def test_metrics_and_serve_worker_cli(tmp_path: Path, monkeypatch) -> None:
-    """Verify eidos-factory metrics and serve-worker CLI contracts (CTR-FACTORY-CLI 0.6.1)."""
-    import json
-
+    """Verify eidos-factory metrics and serve-worker CLI contracts (CTR-FACTORY-CLI 0.7.0)."""
     repo_root = Path(__file__).resolve().parents[1]
     factory_yaml = str(repo_root / "factory.yaml")
 
@@ -331,7 +364,7 @@ def test_metrics_and_serve_worker_cli(tmp_path: Path, monkeypatch) -> None:
     bad_shape.write_text('{"not": "list"}', encoding="utf-8")
     assert runner.invoke(app, ["metrics", "--input", str(bad_shape)]).exit_code == 1
 
-    # serve-worker --dry-run prints queue topology without connecting or leaking secret values
+    # serve-worker --dry-run prints queue topology + artifact_backend without connecting or leaking secret values
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-super-secret-value")
     dry = runner.invoke(
         app,
@@ -341,6 +374,8 @@ def test_metrics_and_serve_worker_cli(tmp_path: Path, monkeypatch) -> None:
             factory_yaml,
             "--max-control-activities",
             "8",
+            "--artifact-backend",
+            "postgres",
             "--reviewer-provider",
             "openai",
             "--reviewer-model",
@@ -353,6 +388,7 @@ def test_metrics_and_serve_worker_cli(tmp_path: Path, monkeypatch) -> None:
     topo = json.loads(dry.output)
     assert topo["control_queue"] == "eidos-factory"
     assert topo["max_control_activities"] == 8
+    assert topo["artifact_backend"] == "postgres"
     assert topo["reviewer_provider"] == "openai" and topo["reviewer_model"] == "gpt-5"
     assert {"anthropic", "openai", "google"} <= set(topo["providers"])
     assert (
@@ -372,22 +408,143 @@ def test_metrics_and_serve_worker_cli(tmp_path: Path, monkeypatch) -> None:
     )
     monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost/db")
     monkeypatch.setenv("GITHUB_TOKEN", "ghp-secret")
-    coll_res = runner.invoke(app, ["serve-worker", "--config", str(bad_cfg), "--repo", str(tmp_path)])
+    coll_res = runner.invoke(
+        app, ["serve-worker", "--config", str(bad_cfg), "--repo", str(tmp_path), "--reviewer-model", "gpt-5"]
+    )
     assert coll_res.exit_code == 1 and "control-plane" in " ".join(coll_res.output.split()).lower()
 
-    # serve-worker fails closed on missing DB/API keys/repo
+    # serve-worker fails closed on missing reviewer model, repo, DB, API keys, and forge token
+    r_no_rev = runner.invoke(app, ["serve-worker", "--config", factory_yaml, "--repo", str(tmp_path)])
+    assert r_no_rev.exit_code == 1 and "--reviewer-model" in r_no_rev.output
+
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     assert (
-        runner.invoke(app, ["serve-worker", "--config", factory_yaml, "--repo", str(tmp_path / "nope")]).exit_code == 1
+        runner.invoke(
+            app,
+            ["serve-worker", "--config", factory_yaml, "--repo", str(tmp_path / "nope"), "--reviewer-model", "gpt-5"],
+        ).exit_code
+        == 1
     )
-    assert runner.invoke(app, ["serve-worker", "--config", factory_yaml, "--repo", str(tmp_path)]).exit_code == 1
+    assert (
+        runner.invoke(
+            app, ["serve-worker", "--config", factory_yaml, "--repo", str(tmp_path), "--reviewer-model", "gpt-5"]
+        ).exit_code
+        == 1
+    )
     monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost/db")
-    r_key = runner.invoke(app, ["serve-worker", "--config", factory_yaml, "--repo", str(tmp_path)])
+    r_key = runner.invoke(
+        app, ["serve-worker", "--config", factory_yaml, "--repo", str(tmp_path), "--reviewer-model", "gpt-5"]
+    )
     assert r_key.exit_code == 1 and "ANTHROPIC_API_KEY" in r_key.output
     monkeypatch.setenv("ANTHROPIC_API_KEY", "a")
     monkeypatch.setenv("OPENAI_API_KEY", "o")
     monkeypatch.setenv("GEMINI_API_KEY", "g")
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-    r_tok = runner.invoke(app, ["serve-worker", "--config", factory_yaml, "--repo", str(tmp_path)])
+    r_tok = runner.invoke(
+        app, ["serve-worker", "--config", factory_yaml, "--repo", str(tmp_path), "--reviewer-model", "gpt-5"]
+    )
     assert r_tok.exit_code == 1 and "GITHUB_TOKEN" in r_tok.output
+
+
+def test_serve_worker_runtime_wiring_and_db_upgrade_redaction(tmp_path: Path, monkeypatch) -> None:
+    """Verify serve-worker wires Postgres/Filesystem artifact stores, repo_id, and cleanup, and db-upgrade redacts passwords."""
+    import eidos_factory.db as factory_db
+    import eidos_factory.workflows as workflows_pkg
+    from eidos_factory.db import RepoRecord
+    from eidos_factory.workflows import PatchArtifactStore, PostgresPatchArtifactStore
+
+    repo_root = Path(__file__).resolve().parents[1]
+    factory_yaml = str(repo_root / "factory.yaml")
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost/db")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "a")
+    monkeypatch.setenv("OPENAI_API_KEY", "o")
+    monkeypatch.setenv("GEMINI_API_KEY", "g")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp-tok")
+
+    (tmp_path / "eidos").mkdir()
+    disposed = {"count": 0}
+    captured_executors: list[Any] = []
+    registered = {"repo": True}
+
+    class _FakeEngine:
+        async def dispose(self) -> None:
+            disposed["count"] += 1
+
+    class _FakeStore:
+        def __init__(self, engine: object) -> None:
+            assert isinstance(engine, _FakeEngine)
+
+        async def get_repo_by_forge_slug(self, forge: str, slug: str) -> RepoRecord | None:
+            if not registered["repo"]:
+                return None
+            return RepoRecord(id=7, slug=slug, forge="github", default_branch="main")
+
+    async def _fake_run_workers(
+        temporal_cfg: Any, *, providers: Any, activities: Any, max_control_activities: int
+    ) -> None:
+        captured_executors.append(activities._stage_executor)
+        assert max_control_activities == 32
+
+    monkeypatch.setattr(factory_db, "create_postgres_engine", lambda dsn, **kw: _FakeEngine())
+    monkeypatch.setattr(factory_db, "PostgresFactoryStateStore", _FakeStore)
+    monkeypatch.setattr(workflows_pkg, "run_workers", _fake_run_workers)
+
+    # Unregistered repository fails closed and still disposes engine
+    registered["repo"] = False
+    unreg = runner.invoke(
+        app,
+        [
+            "serve-worker",
+            "--config",
+            factory_yaml,
+            "--repo",
+            str(tmp_path),
+            "--reviewer-model",
+            "gpt-5",
+            "--artifact-dir",
+            str(tmp_path / "arts"),
+        ],
+    )
+    assert unreg.exit_code == 1 and "not registered" in " ".join(unreg.output.split())
+    assert disposed["count"] == 1
+
+    # Postgres backend (default) and Filesystem backend both wire cleanly
+    registered["repo"] = True
+    for backend, expected_cls in (("postgres", PostgresPatchArtifactStore), ("filesystem", PatchArtifactStore)):
+        res = runner.invoke(
+            app,
+            [
+                "serve-worker",
+                "--config",
+                factory_yaml,
+                "--repo",
+                str(tmp_path),
+                "--reviewer-model",
+                "gpt-5",
+                "--artifact-backend",
+                backend,
+                "--artifact-dir",
+                str(tmp_path / "arts"),
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        assert isinstance(captured_executors[-1]._artifact_store, expected_cls)
+        assert captured_executors[-1]._expected_repo_id == 7
+        assert captured_executors[-1]._index_service is not None
+    assert disposed["count"] == 3
+
+    # db-upgrade redacts raw DSN, normalized DSN, encoded password, and URL-decoded password
+    monkeypatch.setenv("DATABASE_URL", "postgresql://admin:p%40ss%2Fword@db.internal:5432/factory")
+
+    def _boom_upgrade(revision: str = "head", *, database_url: str | None = None, sql: bool = False) -> None:
+        raise RuntimeError(f"connection failed for {database_url} and raw password p@ss/word and encoded p%40ss%2Fword")
+
+    monkeypatch.setattr(factory_db, "run_upgrade", _boom_upgrade)
+    bad_up = runner.invoke(app, ["db-upgrade"])
+    assert bad_up.exit_code == 1
+    assert "p@ss/word" not in bad_up.output
+    assert "p%40ss%2Fword" not in bad_up.output
+    assert "db.internal" not in bad_up.output
+    assert "[REDACTED]" in bad_up.output

@@ -10,10 +10,12 @@ from typing import Any
 
 import httpx
 import pytest
+from temporalio.common import WorkflowIDReusePolicy
 from temporalio.exceptions import WorkflowAlreadyStartedError
+from temporalio.service import RPCError, RPCStatusCode
 
-from eidos_factory.db import InMemoryFactoryStateStore, TicketRecord
-from eidos_factory.forge_broker import ApprovalEvidence, GitHubForgeBroker, GitLabForgeBroker
+from eidos_factory.db import InMemoryFactoryStateStore, LockRequest
+from eidos_factory.forge_broker import ApprovalEvidence, GitHubForgeBroker, GitLabForgeBroker, PRClosedEvent
 from eidos_factory.intake import (
     DispatchReceipt,
     DispatchUnavailableError,
@@ -29,6 +31,7 @@ class _FakeDispatcher:
     def __init__(self, *, error: Exception | None = None) -> None:
         self.submissions: list[TicketSubmission] = []
         self.signals: list[ApprovalEvidence] = []
+        self.closed_events: list[PRClosedEvent] = []
         self.error = error
 
     async def submit_ticket(self, submission: TicketSubmission) -> DispatchReceipt:
@@ -45,25 +48,42 @@ class _FakeDispatcher:
         self.signals.append(evidence)
         return True
 
+    async def handle_pr_closed(self, event: PRClosedEvent) -> list[int]:
+        self.closed_events.append(event)
+        return [101]
+
 
 class _FakeWorkflowHandle:
-    def __init__(self) -> None:
+    def __init__(self, *, rpc_error_status: RPCStatusCode | None = None) -> None:
         self.signals: list[tuple[Any, Any]] = []
+        self.rpc_error_status = rpc_error_status
 
     async def signal(self, sig_fn: Any, arg: Any) -> None:
+        if self.rpc_error_status is not None:
+            raise RPCError("wf missing", self.rpc_error_status, b"")
         self.signals.append((sig_fn, arg))
 
 
 class _FakeTemporalClient:
-    def __init__(self, *, duplicate: bool = False) -> None:
+    def __init__(self, *, duplicate: bool = False, signal_error_status: RPCStatusCode | None = None) -> None:
         self.started: list[dict[str, Any]] = []
-        self.handle = _FakeWorkflowHandle()
+        self.handle = _FakeWorkflowHandle(rpc_error_status=signal_error_status)
         self.duplicate = duplicate
 
-    async def start_workflow(self, fn: Any, arg: Any, *, id: str, task_queue: str) -> None:
+    async def start_workflow(
+        self,
+        fn: Any,
+        arg: Any,
+        *,
+        id: str,
+        task_queue: str,
+        id_reuse_policy: Any = None,
+    ) -> None:
         if self.duplicate:
             raise WorkflowAlreadyStartedError(id, "SinglePRTicketWorkflow")
-        self.started.append({"fn": fn, "arg": arg, "id": id, "task_queue": task_queue})
+        self.started.append(
+            {"fn": fn, "arg": arg, "id": id, "task_queue": task_queue, "id_reuse_policy": id_reuse_policy}
+        )
 
     def get_workflow_handle(self, workflow_id: str) -> _FakeWorkflowHandle:
         return self.handle
@@ -222,6 +242,45 @@ def test_intake_bearer_auth_and_webhook_routing() -> None:
             )
             assert ignored.status_code == 200 and ignored.json()["ignored"] is True
 
+            gh_closed = json.dumps(
+                {
+                    "repository": {"full_name": "mchawa/demo"},
+                    "action": "closed",
+                    "pull_request": {"number": 5, "merged": True, "head": {"ref": "factory/ticket-101"}},
+                }
+            ).encode("utf-8")
+            gh_closed_sig = "sha256=" + hmac.new(gh_secret.encode("utf-8"), gh_closed, hashlib.sha256).hexdigest()
+            closed_res = await client.post(
+                "/webhooks/github",
+                headers={"X-GitHub-Event": "pull_request", "X-Hub-Signature-256": gh_closed_sig},
+                content=gh_closed,
+            )
+            assert closed_res.status_code == 200
+            assert closed_res.json()["handled"] is True and closed_res.json()["released_tickets"] == [101]
+            assert dispatcher.closed_events[-1].merged is True
+
+            # Verify ForgeBrokerError raised by verify_and_parse_pr_closed maps cleanly to 400 (not 500)
+            from eidos_factory.forge_broker import ForgeBrokerError
+
+            orig_parse_closed: Any = gh.verify_and_parse_pr_closed
+
+            def _raise_closed(**kwargs: Any) -> Any:
+                raise ForgeBrokerError("malformed close payload")
+
+            gh.verify_and_parse_pr_closed = _raise_closed  # type: ignore[method-assign]
+            try:
+                bad_closed = await client.post(
+                    "/webhooks/github",
+                    headers={
+                        "X-GitHub-Event": "pull_request",
+                        "X-Hub-Signature-256": gh_closed_sig,
+                    },
+                    content=gh_closed,
+                )
+                assert bad_closed.status_code == 400
+            finally:
+                gh.verify_and_parse_pr_closed = orig_parse_closed  # type: ignore[method-assign]
+
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_dup), base_url="http://test") as client:
             dup_res = await client.post(
                 "/v1/tickets",
@@ -252,26 +311,17 @@ def test_intake_bearer_auth_and_webhook_routing() -> None:
                 await client.post("/v1/tickets", headers={"Authorization": "Bearer    "}, json={})
             ).status_code == 401
 
-        # StoreApprovalResolver + TemporalTicketDispatcher end-to-end wiring with strict forge->repo_id isolation
+        # StoreApprovalResolver + TemporalTicketDispatcher end-to-end wiring with upsert_ticket, REJECT_DUPLICATE,
+        # strict forge->repo_id isolation, and PR-closed lock release (C6, C9, H7).
         store = InMemoryFactoryStateStore()
-        store.seed_ticket(
-            TicketRecord(
-                id=101,
-                repo_id=1,
-                title="Test",
-                body="Body",
-                mode="planned",
-                state="awaiting_spec_approval",
-                pr_number=5,
-                base_commit_sha="deadbeef",
-                approved_contract_hash="ab" * 32,
-            )
-        )
         fake_client = _FakeTemporalClient()
         t_disp = TemporalTicketDispatcher(
             fake_client,
             base_queue="eidos-factory",
             approval_resolver=StoreApprovalResolver(store, repo_ids_by_forge={"github": 1, "gitlab": 2}),
+            state_store=store,
+            repo_ids_by_forge={"github": 1, "gitlab": 2},
+            reviewer_provider="openai",
         )
         receipt = await t_disp.submit_ticket(
             TicketSubmission(
@@ -280,14 +330,34 @@ def test_intake_bearer_auth_and_webhook_routing() -> None:
                 title="Test",
                 body="Body",
                 mode="planned",
-                provider="openai",
-                model="gpt-5",
+                provider="anthropic",
+                model="claude-sonnet-4-6",
                 priority=7,
             )
         )
         assert receipt.workflow_id == "ticket-1-101"
+        assert store.get_ticket(101) is not None
+        assert fake_client.started[0]["id_reuse_policy"] == WorkflowIDReusePolicy.REJECT_DUPLICATE
         assert fake_client.started[0]["arg"].body == "Body"
         assert fake_client.started[0]["arg"].priority == 7
+        assert fake_client.started[0]["arg"].reviewer_provider == "openai"
+
+        # Cross-repo ticket_id reuse rejected cleanly
+        with pytest.raises(DuplicateTicketError, match="already belongs to repo_id=1"):
+            await t_disp.submit_ticket(
+                TicketSubmission(
+                    repo_id=2, ticket_id=101, title="Other", body="", mode="direct", provider="openai", model="m"
+                )
+            )
+
+        await store.record_draft_pr(
+            101,
+            pr_number=5,
+            branch_name="factory/ticket-101",
+            draft_head_sha="deadbeef",
+            dlt_id="DLT-2026-101",
+            approved_contract_hash="ab" * 32,
+        )
 
         # GitLab MR !5 must NOT spoof GitHub PR #5 on repo_id 1
         ev_cross_forge = ApprovalEvidence(forge="gitlab", pr_number=5, approver="mallory", trigger="comment_command")
@@ -300,6 +370,24 @@ def test_intake_bearer_auth_and_webhook_routing() -> None:
         ev = ApprovalEvidence(forge="github", pr_number=5, approver="alice", trigger="label", head_sha="deadbeef")
         assert await t_disp.signal_approval(ev) is True
         assert fake_client.handle.signals[0][1].contract_hash == "ab" * 32
+        approved_ticket = store.get_ticket(101)
+        assert approved_ticket is not None and approved_ticket.approved_by == "alice"
+
+        # Temporal NOT_FOUND returns False (HTTP 200) instead of raising 503
+        not_found_disp = TemporalTicketDispatcher(
+            _FakeTemporalClient(signal_error_status=RPCStatusCode.NOT_FOUND),
+            approval_resolver=StoreApprovalResolver(store, repo_ids_by_forge={"github": 1}),
+        )
+        assert await not_found_disp.signal_approval(ev) is False
+
+        # PR merged webhook releases held delta_locks and marks ticket merged (C9)
+        await store.try_acquire_locks(1, 101, [LockRequest("entity_direct", "CMP-DEMO", "modify")])
+        assert len(await store.list_active_locks(1)) == 1
+        released = await t_disp.handle_pr_closed(PRClosedEvent(forge="github", pr_number=5, merged=True))
+        assert released == [101]
+        assert await store.list_active_locks(1) == []
+        merged_ticket = store.get_ticket(101)
+        assert merged_ticket is not None and merged_ticket.state == "merged"
 
         ev_missing = ApprovalEvidence(forge="github", pr_number=99, approver="alice", trigger="comment_command")
         assert await t_disp.signal_approval(ev_missing) is False

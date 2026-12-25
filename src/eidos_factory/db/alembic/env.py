@@ -28,8 +28,8 @@ def _resolve_database_url() -> str:
 
 
 def run_migrations_offline() -> None:
-    """Emit PostgreSQL SQL DDL without opening a database connection."""
-    url = config.attributes.get("database_url") or os.environ.get("DATABASE_URL")
+    """Emit PostgreSQL SQL DDL without opening a database connection or parsing ambient DATABASE_URL."""
+    url = config.attributes.get("database_url")
     context.configure(
         url=normalize_psycopg_url(url) if url else None,
         target_metadata=target_metadata,

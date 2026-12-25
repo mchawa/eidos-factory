@@ -10,7 +10,7 @@ domain: DOM-ORCHESTRATION
 # Component: GitLab REST v4 Forge Broker
 
 ## Responsibility
-Implements `ForgeBroker` over GitLab REST API v4 for GitLab.com and self-hosted CE/EE, supporting Draft MR creation/promotion, atomic `/repository/commits` writes, constant-time `X-Gitlab-Token` webhook verification with open-MR / non-bot / anti-self-approval / `allowed_approvers` / unquoted-command authorization, live MR head SHA lookup (`get_pr_head_sha`), commit status checks, and SHA-guarded merges.
+Implements `ForgeBroker` over GitLab REST API v4 for GitLab.com and self-hosted CE/EE using a pooled loop-aware `httpx.AsyncClient` (`aclose()` / async context manager) with bounded retries on `429`/`5xx`/transport errors, idempotent Draft/ready MR creation and promotion (stripping repeating `Draft:`/`[Draft]`/`(Draft)` prefixes and verifying `draft != true`), atomic `/repository/commits` writes resolving per-file `X-Gitlab-Last-Commit-Id` via `HEAD` for updates/deletes and emitting `chmod` actions for executable files, constant-time `X-Gitlab-Token` webhook verification for both approvals (open-MR / non-bot / anti-self-approval / `allowed_approvers` / unquoted-command) and MR-closed/merged events (`verify_and_parse_pr_closed`), live MR head SHA lookup (`get_pr_head_sha`), idempotent commit status checks, and SHA-guarded merges (with fast-forward `sha` fallback).
 
 ## Public Surface
 - `DEFAULT_GITLAB_API_URL`

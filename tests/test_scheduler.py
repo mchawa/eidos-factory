@@ -106,8 +106,9 @@ def test_lock_manager_disjoint_writes_and_wave_selection() -> None:
 
         with pytest.raises(ValueError, match="Unsupported mutation operation"):
             build_lock_requests(mutations=[{"operation": "read_guard", "target": "CMP-X"}])
-        with pytest.raises(ValueError, match="Unsafe or empty lock file path"):
-            build_lock_requests(file_paths=["../escape.py"])
+        for bad_path in ("../escape.py", "src//a.py", "src/./a.py", ".", "src/a\x00b.py", "/etc/passwd"):
+            with pytest.raises(ValueError, match=r"Unsafe or non-canonical|Unsafe or empty|control character"):
+                build_lock_requests(file_paths=[bad_path])
         with pytest.raises(ValueError, match="max_batch_size"):
             manager.select_ready_wave(candidates, max_batch_size=0)
 

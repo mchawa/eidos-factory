@@ -14,8 +14,9 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
+from temporalio.common import WorkflowIDReusePolicy
 from temporalio.exceptions import WorkflowAlreadyStartedError
-from temporalio.service import RPCError
+from temporalio.service import RPCError, RPCStatusCode
 
 from eidos_factory.db.repository import FactoryStateStore
 from eidos_factory.forge_broker import (
@@ -24,6 +25,7 @@ from eidos_factory.forge_broker import (
     ForgeBrokerError,
     ForgeConfigurationError,
     ForgeWebhookAuthError,
+    PRClosedEvent,
 )
 from eidos_factory.scheduler.locks import _normalize_file_path
 from eidos_factory.workflows import (
@@ -43,6 +45,7 @@ _MAX_BIGINT = (1 << 63) - 1
 _MIN_INT32 = -(1 << 31)
 _MAX_INT32 = (1 << 31) - 1
 _PROVIDER_NAME_RE = re.compile(r"\A[a-zA-Z0-9][a-zA-Z0-9_-]*\Z")
+_WORKFLOW_ID_RE = re.compile(r"\Aticket-(\d+)-(\d+)\Z")
 _VALID_MODES: frozenset[str] = frozenset({"planned", "direct", "exploration"})
 
 
@@ -117,15 +120,17 @@ class StoreApprovalResolver:
 
 
 class TicketDispatcher(Protocol):
-    """Starts ticket workflows and delivers verified Option 1 approval signals."""
+    """Starts ticket workflows, delivers verified Option 1 approval signals, and handles PR close/merge."""
 
     async def submit_ticket(self, submission: TicketSubmission) -> DispatchReceipt: ...
 
     async def signal_approval(self, evidence: ApprovalEvidence) -> bool: ...
 
+    async def handle_pr_closed(self, event: PRClosedEvent) -> list[int]: ...
+
 
 class TemporalTicketDispatcher:
-    """TicketDispatcher backed by temporalio.client.Client."""
+    """TicketDispatcher backed by temporalio.client.Client and FactoryStateStore."""
 
     def __init__(
         self,
@@ -133,13 +138,33 @@ class TemporalTicketDispatcher:
         *,
         base_queue: str = "eidos-factory",
         approval_resolver: ApprovalTargetResolver | None = None,
+        state_store: FactoryStateStore | None = None,
+        repo_ids_by_forge: Mapping[Literal["github", "gitlab"], int] | None = None,
+        reviewer_provider: str | None = None,
     ) -> None:
         self._client = client
         self._base_queue = base_queue
         self._approval_resolver = approval_resolver
+        self._state_store = state_store
+        self._repo_ids_by_forge: dict[Literal["github", "gitlab"], int] = dict(repo_ids_by_forge or {})
+        self._reviewer_provider = reviewer_provider
 
     async def submit_ticket(self, submission: TicketSubmission) -> DispatchReceipt:
         workflow_id = f"ticket-{submission.repo_id}-{submission.ticket_id}"
+        if self._state_store is not None:
+            ticket_rec = await self._state_store.upsert_ticket(
+                submission.ticket_id,
+                repo_id=submission.repo_id,
+                title=submission.title,
+                body=submission.body,
+                mode=submission.mode,
+                state="queued",
+                priority=submission.priority,
+            )
+            if ticket_rec.repo_id != submission.repo_id:
+                raise DuplicateTicketError(
+                    f"Ticket ID {submission.ticket_id} already belongs to repo_id={ticket_rec.repo_id}."
+                )
         wf_input = TicketWorkflowInput(
             repo_id=submission.repo_id,
             ticket_id=submission.ticket_id,
@@ -151,6 +176,7 @@ class TemporalTicketDispatcher:
             model=submission.model,
             base_queue=self._base_queue,
             file_paths=submission.file_paths,
+            reviewer_provider=self._reviewer_provider,
         )
         try:
             await self._client.start_workflow(
@@ -158,6 +184,7 @@ class TemporalTicketDispatcher:
                 wf_input,
                 id=workflow_id,
                 task_queue=self._base_queue,
+                id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
             )
         except WorkflowAlreadyStartedError as exc:
             raise DuplicateTicketError(f"Ticket workflow '{workflow_id}' already exists.") from exc
@@ -183,8 +210,49 @@ class TemporalTicketDispatcher:
                 ),
             )
         except RPCError as exc:
+            if exc.status in (RPCStatusCode.NOT_FOUND, RPCStatusCode.FAILED_PRECONDITION):
+                return False
             raise DispatchUnavailableError("Temporal orchestrator unavailable.") from exc
+        if self._state_store is not None:
+            match = _WORKFLOW_ID_RE.fullmatch(workflow_id)
+            if match is not None:
+                ticket_id = int(match.group(2))
+                await self._state_store.record_ticket_approval(
+                    ticket_id,
+                    approved_contract_hash=contract_hash,
+                    approved_by=evidence.approver,
+                )
+                await self._state_store.append_audit_event(
+                    ticket_id=ticket_id,
+                    actor=f"webhook:{evidence.forge}:{evidence.approver}",
+                    event_type="spec_approved",
+                    payload={
+                        "pr_number": evidence.pr_number,
+                        "trigger": evidence.trigger,
+                        "contract_hash": contract_hash,
+                    },
+                )
         return True
+
+    async def handle_pr_closed(self, event: PRClosedEvent) -> list[int]:
+        if self._state_store is None:
+            return []
+        repo_id = self._repo_ids_by_forge.get(event.forge)
+        if repo_id is None:
+            return []
+        released_ticket_ids = await self._state_store.record_ticket_pr_closed(
+            repo_id,
+            event.pr_number,
+            merged=event.merged,
+        )
+        for tid in released_ticket_ids:
+            await self._state_store.append_audit_event(
+                ticket_id=tid,
+                actor=f"webhook:{event.forge}",
+                event_type="pr_merged" if event.merged else "pr_closed",
+                payload={"pr_number": event.pr_number, "merged": event.merged, "branch": event.branch},
+            )
+        return released_ticket_ids
 
 
 def _check_bearer_auth(request: Request, *, token_env: str, host_env: Mapping[str, str] | None) -> bool:
@@ -335,6 +403,7 @@ def create_intake_app(
         raw_body = await _read_bounded_body(request, max_bytes=max_webhook_bytes)
         if raw_body is None:
             return JSONResponse({"error": "Webhook payload exceeds maximum size."}, status_code=413)
+        closed_event = None
         try:
             evidence = broker.verify_and_parse_approval(
                 headers=dict(request.headers),
@@ -342,6 +411,11 @@ def create_intake_app(
                 approval_label=approval_label,
                 approval_command=approval_command,
             )
+            if evidence is None:
+                closed_event = broker.verify_and_parse_pr_closed(
+                    headers=dict(request.headers),
+                    raw_body=raw_body,
+                )
         except ForgeWebhookAuthError:
             return JSONResponse({"error": "Webhook authentication failed."}, status_code=401)
         except ForgeConfigurationError:
@@ -350,6 +424,22 @@ def create_intake_app(
             return JSONResponse({"error": "Malformed webhook payload."}, status_code=400)
 
         if evidence is None:
+            if closed_event is not None:
+                try:
+                    released_tickets = await dispatcher.handle_pr_closed(closed_event)
+                except DispatchUnavailableError:
+                    return JSONResponse({"error": "Orchestrator temporarily unavailable."}, status_code=503)
+                return JSONResponse(
+                    {
+                        "handled": True,
+                        "event": "pr_merged" if closed_event.merged else "pr_closed",
+                        "forge": closed_event.forge,
+                        "pr_number": closed_event.pr_number,
+                        "merged": closed_event.merged,
+                        "released_tickets": released_tickets,
+                    },
+                    status_code=200,
+                )
             return JSONResponse({"ignored": True, "forge": forge_name}, status_code=200)
         head_sha_fn: Any = getattr(broker, "get_pr_head_sha", None)
         if evidence.head_sha is None and callable(head_sha_fn):

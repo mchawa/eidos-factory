@@ -22,6 +22,7 @@ WorkflowStatus = Literal[
 
 _QUEUE_TOKEN_RE = re.compile(r"[^a-z0-9-]+")
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_MAX_REJECTED_APPROVALS = 50
 
 
 def provider_task_queue(provider: str, *, base_queue: str = "eidos-factory") -> str:
@@ -64,6 +65,7 @@ class TicketWorkflowInput:
     year: int | None = None
     body: str = ""
     priority: int = 100
+    reviewer_provider: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +86,7 @@ class DraftSpecPlan:
     head_sha: str
     contract_hash: str
     lock_scopes: tuple[str, ...] = ()
+    delta_path: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +149,10 @@ class SinglePRTicketWorkflow:
         self._approved_by: str | None = None
         self._rejected_approvals: list[str] = []
 
+    def _record_rejection(self, entry: str) -> None:
+        if len(self._rejected_approvals) < _MAX_REJECTED_APPROVALS:
+            self._rejected_approvals.append(entry)
+
     @workflow.signal
     def approve_spec(self, signal: SpecApprovalSignal) -> None:
         """Accept an Option 1 approval only when PR number and contract hash match Stage 1."""
@@ -153,10 +160,10 @@ class SinglePRTicketWorkflow:
             return
         normalized = signal.contract_hash.strip().lower()
         if self._expected_pr_number is not None and signal.pr_number != self._expected_pr_number:
-            self._rejected_approvals.append(f"pr_mismatch:{signal.pr_number}")
+            self._record_rejection(f"pr_mismatch:{signal.pr_number}")
             return
         if not self._expected_contract_hash or normalized != self._expected_contract_hash:
-            self._rejected_approvals.append(f"hash_mismatch:{signal.approver}")
+            self._record_rejection(f"hash_mismatch:{signal.approver}")
             return
         self._approved = True
         self._approved_by = signal.approver
@@ -171,7 +178,11 @@ class SinglePRTicketWorkflow:
         """Execute the ticket workflow while guaranteeing lock cleanup on failures, timeouts, and cancels."""
         retry = build_retry_policy(max_retries=inp.backoff_max_retries)
         stage_timeout = timedelta(seconds=inp.stage_timeout_seconds)
+        build_timeout = timedelta(seconds=inp.stage_timeout_seconds + 600)
+        heartbeat_timeout = timedelta(seconds=min(60, max(10, inp.stage_timeout_seconds)))
         worker_queue = provider_task_queue(inp.provider, base_queue=inp.base_queue)
+        review_provider = inp.reviewer_provider or inp.provider
+        review_queue = provider_task_queue(review_provider, base_queue=inp.base_queue)
 
         if inp.mode == "exploration":
             self._stage = "allocating_exp"
@@ -186,9 +197,10 @@ class SinglePRTicketWorkflow:
             # INV-SPIKE-ISOLATION: exploration spikes never publish or merge onto the 1-PR code track.
             await workflow.execute_activity(
                 "run_exploration_spike",
-                args=[inp.repo_id, inp.ticket_id, spec_id, inp.model],
+                args=[inp.repo_id, inp.ticket_id, spec_id, inp.title, inp.body, inp.provider, inp.model],
                 task_queue=worker_queue,
                 start_to_close_timeout=stage_timeout,
+                heartbeat_timeout=heartbeat_timeout,
                 retry_policy=retry,
             )
             self._stage = "exploration_complete"
@@ -204,6 +216,7 @@ class SinglePRTicketWorkflow:
         base_head_sha = ""
         branch = f"factory/ticket-{inp.ticket_id}"
         lock_scopes = inp.file_paths
+        delta_path = ""
 
         if inp.mode == "planned":
             self._stage = "allocating_dlt"
@@ -217,9 +230,10 @@ class SinglePRTicketWorkflow:
             self._stage = "planning"
             plan = await workflow.execute_activity(
                 "open_draft_spec_pr",
-                args=[inp.repo_id, inp.ticket_id, spec_id_opt, inp.title, inp.model],
+                args=[inp.repo_id, inp.ticket_id, spec_id_opt, inp.title, inp.body, inp.provider, inp.model],
                 task_queue=worker_queue,
                 start_to_close_timeout=stage_timeout,
+                heartbeat_timeout=heartbeat_timeout,
                 retry_policy=retry,
                 result_type=DraftSpecPlan,
             )
@@ -230,6 +244,7 @@ class SinglePRTicketWorkflow:
             branch = plan.branch
             base_head_sha = plan.head_sha
             lock_scopes = plan.lock_scopes
+            delta_path = plan.delta_path
             self._expected_pr_number = plan.pr_number
             self._expected_contract_hash = contract_hash
             self._stage = "awaiting_spec_approval"
@@ -294,10 +309,16 @@ class SinglePRTicketWorkflow:
                     branch,
                     base_head_sha,
                     self._expected_contract_hash,
+                    inp.provider,
                     inp.model,
+                    inp.title,
+                    inp.body,
+                    inp.file_paths,
+                    delta_path,
                 ],
                 task_queue=worker_queue,
-                start_to_close_timeout=stage_timeout,
+                start_to_close_timeout=build_timeout,
+                heartbeat_timeout=heartbeat_timeout,
                 retry_policy=retry,
                 result_type=BuildVerifyOutcome,
             )
@@ -317,9 +338,10 @@ class SinglePRTicketWorkflow:
             self._stage = "reviewing"
             review = await workflow.execute_activity(
                 "review_changes",
-                args=[inp.repo_id, inp.ticket_id, spec_id_opt, pr_number, build.patch_sha256],
-                task_queue=worker_queue,
+                args=[inp.repo_id, inp.ticket_id, spec_id_opt, pr_number, build.patch_sha256, review_provider],
+                task_queue=review_queue,
                 start_to_close_timeout=stage_timeout,
+                heartbeat_timeout=heartbeat_timeout,
                 retry_policy=retry,
                 result_type=ReviewOutcome,
             )
@@ -342,7 +364,7 @@ class SinglePRTicketWorkflow:
             try:
                 pub = await workflow.execute_activity(
                     "publish_and_mark_ready",
-                    args=[inp.repo_id, inp.ticket_id, pr_number, branch, base_head_sha, build.patch_sha256],
+                    args=[inp.repo_id, inp.ticket_id, pr_number, branch, base_head_sha, build.patch_sha256, inp.title],
                     start_to_close_timeout=timedelta(seconds=120),
                     retry_policy=retry,
                     cancellation_type=workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
@@ -351,6 +373,17 @@ class SinglePRTicketWorkflow:
             except Exception:
                 release_on_exit = True
                 raise
+
+            # Push has landed on the remote PR; never release locks if commit status reporting retries or fails.
+            self._stage = "reporting_statuses"
+            await workflow.execute_activity(
+                "publish_commit_statuses",
+                args=[inp.repo_id, inp.ticket_id, pub.pr_number, pub.head_sha, inp.mode == "planned"],
+                start_to_close_timeout=timedelta(seconds=60),
+                retry_policy=retry,
+                cancellation_type=workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+            )
+
             self._stage = "ready_for_merge"
             return TicketWorkflowResult(
                 ticket_id=inp.ticket_id,

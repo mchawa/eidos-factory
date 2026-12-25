@@ -17,6 +17,7 @@ from eidos_factory.db import (
     InMemoryFactoryStateStore,
     LockRequest,
     PostgresFactoryStateStore,
+    Repo,
     TicketRecord,
 )
 
@@ -138,6 +139,16 @@ def test_in_memory_store_lifecycle_and_audit() -> None:
         active = await store.list_active_locks(1)
         assert len(active) == 1 and active[0].operation == "modify"
 
+        # Same-ticket write lock must NOT downgrade to read_guard
+        res_same = await store.try_acquire_locks(
+            1,
+            1,
+            [LockRequest("entity_direct", "CMP-A", "read_guard")],
+        )
+        assert res_same.acquired is True
+        active_after = await store.list_active_locks(1)
+        assert len(active_after) == 1 and active_after[0].operation == "modify"
+
         # Another ticket holding CMP-B blocks ticket 1 from expanding without clobbering CMP-A 'held'
         await store.try_acquire_locks(1, 2, [LockRequest("entity_direct", "CMP-B", "modify")])
         res_conflict = await store.try_acquire_locks(
@@ -152,6 +163,82 @@ def test_in_memory_store_lifecycle_and_audit() -> None:
         assert await store.release_locks(1, 1) == 2
         assert await store.release_locks(1, 2) == 1
         assert await store.list_active_locks(1) == []
+
+        # Full repo/ticket/draft-PR/PR-closed/worker-run/wave-batch/staged-artifact lifecycle
+        repo1 = await store.register_repo("mchawa/Demo", "github", default_branch="main")
+        repo1_again = await store.register_repo("mchawa/demo", "github", default_branch="main")
+        assert repo1.id == repo1_again.id
+        found_repo = await store.get_repo_by_forge_slug("github", "MCHAWA/DEMO")
+        assert found_repo is not None and found_repo.id == repo1.id
+
+        t_rec = await store.upsert_ticket(
+            77, repo_id=repo1.id, title="T77", body="B77", mode="planned", state="queued", priority=5
+        )
+        assert t_rec.id == 77 and t_rec.state == "queued"
+        # Idempotent upsert preserves existing row
+        t_rec2 = await store.upsert_ticket(77, repo_id=repo1.id, title="Overwrite", body="", mode="direct")
+        assert t_rec2.title == "T77"
+
+        await store.record_draft_pr(
+            77,
+            pr_number=88,
+            branch_name="factory/ticket-77",
+            draft_head_sha="sha77",
+            dlt_id="DLT-2026-077",
+            approved_contract_hash="99" * 32,
+        )
+        assert await store.find_waiting_ticket_by_pr(repo1.id, 88, head_sha="SHA77") == (77, "99" * 32)
+        assert await store.find_waiting_ticket_by_pr(repo1.id, 88, head_sha="wrong") is None
+
+        await store.try_acquire_locks(repo1.id, 77, [LockRequest("entity_direct", "CMP-Z", "modify")])
+        closed_ids = await store.record_ticket_pr_closed(repo1.id, 88, merged=True)
+        assert closed_ids == [77]
+        closed_t = store.get_ticket(77)
+        assert closed_t is not None and closed_t.state == "merged" and closed_t.merged_at is not None
+        assert await store.list_active_locks(repo1.id) == []
+
+        run_id = await store.record_worker_run(
+            ticket_id=77, stage="build", provider="anthropic", model="claude", harness="goose", exit_code=0
+        )
+        assert run_id >= 1 and len(store.worker_runs) == 1
+        wave_id = await store.record_wave_batch(repo_id=repo1.id, wave_branch="wave/1", state="merged", ticket_ids=[77])
+        assert wave_id >= 1 and len(store.wave_batches) == 1
+
+        digest = "ab" * 32
+        await store.save_staged_artifact_row(
+            digest,
+            repo_id=repo1.id,
+            ticket_id=77,
+            pr_number=88,
+            branch="factory/ticket-77",
+            base_head_sha="sha77",
+            spec_id="DLT-2026-077",
+            delta_path="eidos/deltas/dlt-2026-077.md",
+            spec_verified=True,
+            payload={"patch_sha256": digest},
+        )
+        assert await store.load_staged_artifact_row(digest) == {"patch_sha256": digest}
+        assert (
+            await store.load_staged_review_row(
+                digest, repo_id=repo1.id, ticket_id=77, spec_id="DLT-2026-077", pr_number=88
+            )
+            is False
+        )
+        await store.save_staged_review_row(
+            digest,
+            repo_id=repo1.id,
+            ticket_id=77,
+            spec_id="DLT-2026-077",
+            pr_number=88,
+            approved=True,
+            reason="clean",
+        )
+        assert (
+            await store.load_staged_review_row(
+                digest, repo_id=repo1.id, ticket_id=77, spec_id="DLT-2026-077", pr_number=88
+            )
+            is True
+        )
 
         # find_waiting_ticket_by_pr matches only awaiting_spec_approval rows with a stored contract hash
         assert await store.find_waiting_ticket_by_pr(1, 42) is None
@@ -258,7 +345,7 @@ def test_postgres_store_sqlmodel_and_advisory_locking() -> None:
         # Empty locks short-circuit
         assert (await store.try_acquire_locks(1, 10, [])).acquired is True
 
-        # Overlapping write vs read_guard conflicts and uses domain advisory lock + ON CONFLICT WHERE guard
+        # Overlapping write vs read_guard conflicts and uses domain advisory lock + write-lock downgrade guard + WHERE guard
         session.rows = [{"ticket_id": 2, "scope_key": "CMP-A", "operation": "read_guard"}]
         conflict = await store.try_acquire_locks(
             1,
@@ -274,12 +361,12 @@ def test_postgres_store_sqlmodel_and_advisory_locking() -> None:
         )
         upsert_sql, upsert_params = next(s for s in session.statements if s[0].startswith("INSERT INTO delta_locks"))
         assert "ON CONFLICT (repo_id, ticket_id, scope_kind, scope_key) DO UPDATE" in upsert_sql
+        assert "CASE WHEN" in upsert_sql
         assert "WHERE NOT (delta_locks.lock_state = " in upsert_sql
         assert "excluded.lock_state = " in upsert_sql
         assert upsert_params["operation_m0"] == "modify"
         assert upsert_params["lock_state_m0"] == "declared"
-        assert upsert_params["lock_state_1"] == "held"
-        assert upsert_params["lock_state_2"] == "declared"
+        assert "held" in upsert_params.values() and "declared" in upsert_params.values()
         assert session.tx_events[-2:] == ["BEGIN", "COMMIT"]
 
         # Disjoint read_guard acquires held
@@ -290,7 +377,15 @@ def test_postgres_store_sqlmodel_and_advisory_locking() -> None:
         assert disjoint_sql.startswith("INSERT INTO delta_locks")
         assert disjoint_params["lock_state_m0"] == "held"
 
+        # release_locks takes per-repo pg_advisory_xact_lock before updating delta_locks
+        stmts_before_release = len(session.statements)
         assert await store.release_locks(1, 11) == 2
+        release_stmts = session.statements[stmts_before_release:]
+        assert any(
+            "hashtextextended" in sql and params.get("lock_key") == "eidos-factory:delta_locks:1"
+            for sql, params in release_stmts
+        )
+        assert any("UPDATE delta_locks SET lock_state=" in sql for sql, _ in release_stmts)
 
         now = datetime.now(UTC)
         session.scalars = [
@@ -322,7 +417,112 @@ def test_postgres_store_sqlmodel_and_advisory_locking() -> None:
         assert isinstance(session.added[0], AuditEvent)
         assert session.added[0].payload == {"ok": True}
 
-        session.rows = [{"id": 10, "approved_contract_hash": "ab" * 32, "base_commit_sha": "deadbeef"}]
+        # New Phase 2.1 SQLModel queries compile cleanly against PostgreSQL dialect
+        from eidos_factory.db import Ticket
+
+        session.rows = [
+            {
+                "id": 1,
+                "slug": "mchawa/demo",
+                "forge": "github",
+                "default_branch": "main",
+                "internal_remote_url": None,
+                "created_at": now,
+            }
+        ]
+        reg_repo = await store.register_repo("MCHAWA/Demo", "github")
+        assert reg_repo.id == 1 and reg_repo.slug == "mchawa/demo"
+        reg_sql, reg_params = session.statements[-1]
+        assert "INSERT INTO repos" in reg_sql and "ON CONFLICT (slug) DO UPDATE" in reg_sql
+        assert reg_params["slug"] == "mchawa/demo"
+
+        session.scalars = [
+            Repo(
+                id=1,
+                slug="mchawa/demo",
+                forge="github",
+                default_branch="main",
+                internal_remote_url=None,
+                created_at=now,
+            )
+        ]
+        got_repo = await store.get_repo_by_forge_slug("github", "MCHAWA/DEMO")
+        assert got_repo is not None and got_repo.id == 1
+        assert "ORDER BY repos.id ASC" in session.statements[-1][0]
+
+        # On ON CONFLICT (id) DO NOTHING, upsert_ticket must return the persisted row (repo_id=1), not caller args (repo_id=2)
+        session.scalars = [
+            Ticket(
+                id=10,
+                repo_id=1,
+                title="Original",
+                body="Original Body",
+                mode="planned",
+                state="queued",
+                priority=100,
+                created_at=now,
+                updated_at=now,
+            )
+        ]
+        up_ticket = await store.upsert_ticket(10, repo_id=2, title="Collision", body="Other", mode="direct")
+        assert up_ticket.id == 10 and up_ticket.repo_id == 1 and up_ticket.title == "Original"
+        assert any(
+            "INSERT INTO tickets" in sql and "ON CONFLICT (id) DO NOTHING" in sql for sql, _ in session.statements
+        )
+        assert "SELECT tickets.id" in session.statements[-1][0]
+
+        await store.record_draft_pr(
+            10,
+            pr_number=42,
+            branch_name="factory/t10",
+            draft_head_sha="deadbeef",
+            dlt_id="DLT-2026-010",
+            approved_contract_hash="ab" * 32,
+        )
+        assert any("draft_head_sha=" in sql for sql, _ in session.statements)
+
+        session.rows = [{"id": 10}]
+        session.scalars = [10]
+        closed_pg = await store.record_ticket_pr_closed(1, 42, merged=True)
+        assert closed_pg == [10]
+        assert any("UPDATE tickets SET state=" in sql and "merged_at=" in sql for sql, _ in session.statements)
+
+        session.scalar_one = 55
+        assert (
+            await store.record_worker_run(
+                ticket_id=10, stage="build", provider="openai", model="gpt-5", harness="goose", exit_code=0
+            )
+            == 55
+        )
+        assert await store.record_wave_batch(repo_id=1, wave_branch="w1", state="merged", ticket_ids=[10]) == 55
+
+        digest = "cd" * 32
+        await store.save_staged_artifact_row(
+            digest,
+            repo_id=1,
+            ticket_id=10,
+            pr_number=42,
+            branch="factory/t10",
+            base_head_sha="deadbeef",
+            spec_id="DLT-2026-010",
+            delta_path="eidos/deltas/dlt-2026-010.md",
+            spec_verified=True,
+            payload={"patch_sha256": digest},
+        )
+        session.rows = [{"payload": {"patch_sha256": digest}}]
+        assert await store.load_staged_artifact_row(digest) == {"patch_sha256": digest}
+        await store.save_staged_review_row(
+            digest, repo_id=1, ticket_id=10, spec_id="DLT-2026-010", pr_number=42, approved=True, reason="ok"
+        )
+        session.rows = [{"review_approved": True}]
+        assert (
+            await store.load_staged_review_row(digest, repo_id=1, ticket_id=10, spec_id="DLT-2026-010", pr_number=42)
+            is True
+        )
+
+        session.rows = [
+            {"id": 10, "approved_contract_hash": "ab" * 32, "draft_head_sha": "deadbeef", "base_commit_sha": None}
+        ]
         assert await store.find_waiting_ticket_by_pr(1, 42, head_sha="DEADBEEF") == (10, "ab" * 32)
         assert await store.find_waiting_ticket_by_pr(1, 42, head_sha="cafebabe") is None
         lookup_sql, lookup_params = next(s for s in session.statements if "ORDER BY tickets.updated_at DESC" in s[0])

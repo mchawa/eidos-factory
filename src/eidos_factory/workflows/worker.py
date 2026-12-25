@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+import contextlib
+import re
+import signal
+from collections.abc import Coroutine, Mapping, Sequence
 from datetime import timedelta
-from typing import Protocol
+from typing import Any, Protocol
 
 from temporalio import activity
 from temporalio.client import Client
@@ -26,14 +29,54 @@ from eidos_factory.workflows.single_pr import (
     provider_task_queue,
 )
 
+_ENTITY_ID_RE = re.compile(
+    r"\A(?:SYS|CNT|CMP|DOM|CAP|PER|POL|CTR|DEC|INV|DS|CLT|UIC|SCR|FLOW|ARCH|DLT|EXP)-[A-Z0-9][A-Z0-9_-]*\Z"
+)
+
+
+async def _run_with_heartbeats[T](coro: Coroutine[Any, Any, T], *, interval_seconds: float = 15.0) -> T:
+    """Emit periodic Temporal activity heartbeats while running a long-lived stage coroutine."""
+    if not activity.in_activity():
+        return await coro
+
+    async def _heartbeat_loop() -> None:
+        while True:
+            await asyncio.sleep(interval_seconds)
+            activity.heartbeat()
+
+    activity.heartbeat()
+    hb_task = asyncio.create_task(_heartbeat_loop())
+    try:
+        return await coro
+    finally:
+        hb_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await hb_task
+
 
 class StageExecutor(Protocol):
     """Pluggable executor for sandboxed planner, builder, reviewer, publisher, and archive stages."""
 
-    async def run_exploration_spike(self, repo_id: int, ticket_id: int, spec_id: str, model: str) -> None: ...
+    async def run_exploration_spike(
+        self,
+        repo_id: int,
+        ticket_id: int,
+        spec_id: str,
+        title: str,
+        body: str,
+        provider: str,
+        model: str,
+    ) -> None: ...
 
     async def open_draft_spec_pr(
-        self, repo_id: int, ticket_id: int, spec_id: str, title: str, model: str
+        self,
+        repo_id: int,
+        ticket_id: int,
+        spec_id: str,
+        title: str,
+        body: str,
+        provider: str,
+        model: str,
     ) -> DraftSpecPlan: ...
 
     async def build_and_verify(
@@ -45,7 +88,12 @@ class StageExecutor(Protocol):
         branch: str,
         base_head_sha: str,
         expected_contract_hash: str,
+        provider: str,
         model: str,
+        title: str = "",
+        body: str = "",
+        file_paths: Sequence[str] = (),
+        delta_path: str = "",
     ) -> BuildVerifyOutcome: ...
 
     async def review_changes(
@@ -55,6 +103,7 @@ class StageExecutor(Protocol):
         spec_id: str | None,
         pr_number: int | None,
         patch_sha256: str,
+        provider: str | None = None,
     ) -> ReviewOutcome: ...
 
     async def publish_and_mark_ready(
@@ -65,14 +114,29 @@ class StageExecutor(Protocol):
         branch: str,
         base_head_sha: str,
         patch_sha256: str,
+        title: str = "",
     ) -> PublishOutcome: ...
+
+    async def publish_commit_statuses(
+        self,
+        repo_id: int,
+        ticket_id: int,
+        pr_number: int,
+        head_sha: str,
+        is_planned: bool,
+    ) -> None: ...
 
     async def run_delta_archive(self, repo_id: int, repo_slug: str, keep_recent: int) -> DeltaArchiveResult: ...
 
 
 def _lock_request_from_scope(raw_scope: str) -> LockRequest:
     cleaned = raw_scope.strip()
-    if cleaned.startswith(("CMP-", "CNT-", "CTR-", "CAP-", "DOM-", "POL-", "SYS-", "ARCH-")):
+    if cleaned.startswith("blast:"):
+        target = cleaned[6:].strip()
+        if not target:
+            raise ValueError("Blast-radius lock scope cannot be empty.")
+        return LockRequest(scope_kind="entity_blast_radius", scope_key=target, operation="read_guard")
+    if _ENTITY_ID_RE.fullmatch(cleaned):
         return LockRequest(scope_kind="entity_direct", scope_key=cleaned, operation="modify")
     return LockRequest(scope_kind="file_path", scope_key=_normalize_file_path(cleaned), operation="modify")
 
@@ -86,10 +150,12 @@ class FactoryActivities:
         spec_allocator: SpecIdAllocator,
         lock_manager: LockManager,
         stage_executor: StageExecutor,
+        heartbeat_interval_seconds: float = 15.0,
     ) -> None:
         self._spec_allocator = spec_allocator
         self._lock_manager = lock_manager
         self._stage_executor = stage_executor
+        self._heartbeat_interval_seconds = heartbeat_interval_seconds
 
     @activity.defn(name="allocate_spec_id")
     async def allocate_spec_id(self, repo_id: int, prefix: str, year: int | None = None) -> str:
@@ -112,14 +178,36 @@ class FactoryActivities:
         return await self._lock_manager.release(repo_id, ticket_id)
 
     @activity.defn(name="run_exploration_spike")
-    async def run_exploration_spike(self, repo_id: int, ticket_id: int, spec_id: str, model: str) -> None:
-        await self._stage_executor.run_exploration_spike(repo_id, ticket_id, spec_id, model)
+    async def run_exploration_spike(
+        self,
+        repo_id: int,
+        ticket_id: int,
+        spec_id: str,
+        title: str,
+        body: str,
+        provider: str,
+        model: str,
+    ) -> None:
+        await _run_with_heartbeats(
+            self._stage_executor.run_exploration_spike(repo_id, ticket_id, spec_id, title, body, provider, model),
+            interval_seconds=self._heartbeat_interval_seconds,
+        )
 
     @activity.defn(name="open_draft_spec_pr")
     async def open_draft_spec_pr(
-        self, repo_id: int, ticket_id: int, spec_id: str, title: str, model: str
+        self,
+        repo_id: int,
+        ticket_id: int,
+        spec_id: str,
+        title: str,
+        body: str,
+        provider: str,
+        model: str,
     ) -> DraftSpecPlan:
-        return await self._stage_executor.open_draft_spec_pr(repo_id, ticket_id, spec_id, title, model)
+        return await _run_with_heartbeats(
+            self._stage_executor.open_draft_spec_pr(repo_id, ticket_id, spec_id, title, body, provider, model),
+            interval_seconds=self._heartbeat_interval_seconds,
+        )
 
     @activity.defn(name="build_and_verify")
     async def build_and_verify(
@@ -131,10 +219,30 @@ class FactoryActivities:
         branch: str,
         base_head_sha: str,
         expected_contract_hash: str,
+        provider: str,
         model: str,
+        title: str = "",
+        body: str = "",
+        file_paths: Sequence[str] = (),
+        delta_path: str = "",
     ) -> BuildVerifyOutcome:
-        return await self._stage_executor.build_and_verify(
-            repo_id, ticket_id, spec_id, pr_number, branch, base_head_sha, expected_contract_hash, model
+        return await _run_with_heartbeats(
+            self._stage_executor.build_and_verify(
+                repo_id,
+                ticket_id,
+                spec_id,
+                pr_number,
+                branch,
+                base_head_sha,
+                expected_contract_hash,
+                provider,
+                model,
+                title,
+                body,
+                file_paths,
+                delta_path,
+            ),
+            interval_seconds=self._heartbeat_interval_seconds,
         )
 
     @activity.defn(name="review_changes")
@@ -145,8 +253,12 @@ class FactoryActivities:
         spec_id: str | None,
         pr_number: int | None,
         patch_sha256: str,
+        provider: str | None = None,
     ) -> ReviewOutcome:
-        return await self._stage_executor.review_changes(repo_id, ticket_id, spec_id, pr_number, patch_sha256)
+        return await _run_with_heartbeats(
+            self._stage_executor.review_changes(repo_id, ticket_id, spec_id, pr_number, patch_sha256, provider),
+            interval_seconds=self._heartbeat_interval_seconds,
+        )
 
     @activity.defn(name="publish_and_mark_ready")
     async def publish_and_mark_ready(
@@ -157,10 +269,22 @@ class FactoryActivities:
         branch: str,
         base_head_sha: str,
         patch_sha256: str,
+        title: str = "",
     ) -> PublishOutcome:
         return await self._stage_executor.publish_and_mark_ready(
-            repo_id, ticket_id, pr_number, branch, base_head_sha, patch_sha256
+            repo_id, ticket_id, pr_number, branch, base_head_sha, patch_sha256, title
         )
+
+    @activity.defn(name="publish_commit_statuses")
+    async def publish_commit_statuses(
+        self,
+        repo_id: int,
+        ticket_id: int,
+        pr_number: int,
+        head_sha: str,
+        is_planned: bool,
+    ) -> None:
+        await self._stage_executor.publish_commit_statuses(repo_id, ticket_id, pr_number, head_sha, is_planned)
 
     @activity.defn(name="run_delta_archive")
     async def run_delta_archive(self, repo_id: int, repo_slug: str, keep_recent: int) -> DeltaArchiveResult:
@@ -189,6 +313,7 @@ def build_workers(
                 activities.acquire_locks,
                 activities.release_locks,
                 activities.publish_and_mark_ready,
+                activities.publish_commit_statuses,
                 activities.run_delta_archive,
             ],
             max_concurrent_activities=max_control_activities,
@@ -224,8 +349,9 @@ async def run_workers(
     providers: Mapping[str, ProviderConfig],
     activities: FactoryActivities,
     max_control_activities: int = 32,
+    stop_event: asyncio.Event | None = None,
 ) -> None:
-    """Connect to Temporal and run all control-plane and per-provider workers until cancelled."""
+    """Connect to Temporal and run all workers with graceful SIGTERM/SIGINT drain."""
     client = await Client.connect(temporal_cfg.address, namespace=temporal_cfg.namespace)
     workers = build_workers(
         client,
@@ -234,6 +360,30 @@ async def run_workers(
         activities=activities,
         max_control_activities=max_control_activities,
     )
-    async with asyncio.TaskGroup() as tg:
-        for worker in workers:
-            tg.create_task(worker.run())
+    shutdown_event = stop_event or asyncio.Event()
+    loop = asyncio.get_running_loop()
+    installed_signals: list[signal.Signals] = []
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, shutdown_event.set)
+            installed_signals.append(sig)
+        except (NotImplementedError, RuntimeError):
+            pass
+
+    async def _watch_shutdown() -> None:
+        await shutdown_event.wait()
+        await asyncio.gather(*(worker.shutdown() for worker in workers), return_exceptions=True)
+
+    watcher = asyncio.create_task(_watch_shutdown())
+    try:
+        async with asyncio.TaskGroup() as tg:
+            for worker in workers:
+                tg.create_task(worker.run())
+    finally:
+        for sig in installed_signals:
+            with contextlib.suppress(NotImplementedError, RuntimeError):
+                loop.remove_signal_handler(sig)
+        if not watcher.done():
+            watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watcher

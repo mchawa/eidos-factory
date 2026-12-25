@@ -19,7 +19,7 @@ contracts:
 # Container: Eidos Factory Command-Line Interface
 
 ## Architectural Boundary
-Presentation-tier Typer CLI wrapping configuration validation, metadata inspection, local runs, serving endpoints, readiness metrics, and Alembic database migrations.
+Presentation-tier Typer CLI wrapping configuration validation, metadata inspection, local runs, repository registration, serving endpoints, readiness metrics, and Alembic database migrations.
 
 ## Public Surface
 - `app`
@@ -29,6 +29,7 @@ Presentation-tier Typer CLI wrapping configuration validation, metadata inspecti
 - `config_show`
 - `run_ticket`
 - `spec_hash`
+- `register_repo`
 - `serve_intake`
 - `serve_index`
 - `metrics_cmd`

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Eidos Factory Intake API
-  version: 0.2.0
+  version: 0.3.0
 components:
   securitySchemes:
     bearerAuth:
@@ -12,14 +12,14 @@ components:
       type: object
       required: [ticket_id, title, provider, model]
       properties:
-        repo_id: { type: integer, minimum: 1, default: 1 }
-        ticket_id: { type: integer, minimum: 1 }
+        repo_id: { type: integer, minimum: 1, maximum: 9223372036854775807, default: 1 }
+        ticket_id: { type: integer, minimum: 1, maximum: 9223372036854775807 }
         title: { type: string, minLength: 1, maxLength: 300 }
-        body: { type: string, maxLength: 65536, default: "" }
+        body: { type: string, maxLength: 65536, default: "", description: "Up to 65536 UTF-8 bytes" }
         mode: { type: string, enum: [planned, direct, exploration], default: planned }
         provider: { type: string, minLength: 1 }
         model: { type: string, minLength: 1, maxLength: 200 }
-        priority: { type: integer, default: 100 }
+        priority: { type: integer, minimum: -2147483648, maximum: 2147483647, default: 100 }
         file_paths:
           type: array
           maxItems: 200
@@ -61,14 +61,14 @@ paths:
         "401":
           description: Missing or invalid Bearer token
         "409":
-          description: Ticket workflow already started
+          description: Ticket workflow already started or ticket_id belongs to another repository
         "413":
           description: Payload exceeds size limit
         "503":
           description: Orchestrator temporarily unavailable
   /webhooks/github:
     post:
-      summary: Receive HMAC-SHA256 verified GitHub Option 1 approval webhooks
+      summary: Receive HMAC-SHA256 verified GitHub Option 1 approval and PR-closed/merged webhooks
       parameters:
         - in: header
           name: X-GitHub-Event
@@ -80,7 +80,7 @@ paths:
           schema: { type: string }
       responses:
         "200":
-          description: Event ignored or no matching waiting workflow
+          description: Event ignored, PR-closed/merged locks released, or no matching waiting workflow
         "202":
           description: Approval signal delivered
         "400":
@@ -95,7 +95,7 @@ paths:
           description: Webhook secret not configured or orchestrator unavailable
   /webhooks/gitlab:
     post:
-      summary: Receive X-Gitlab-Token verified GitLab Option 1 approval webhooks
+      summary: Receive X-Gitlab-Token verified GitLab Option 1 approval and MR-closed/merged webhooks
       parameters:
         - in: header
           name: X-Gitlab-Token
@@ -103,7 +103,7 @@ paths:
           schema: { type: string }
       responses:
         "200":
-          description: Event ignored or no matching waiting workflow
+          description: Event ignored, MR-closed/merged locks released, or no matching waiting workflow
         "202":
           description: Approval signal delivered
         "400":

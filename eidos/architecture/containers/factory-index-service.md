@@ -16,7 +16,7 @@ contracts:
 # Container: Read-Only Eidos Context & Blast-Radius Index Service
 
 ## Architectural Boundary
-Service-tier read-only HTTP wrapper executing sanitized `eidos context --json` and `eidos index blast-radius --json` subprocesses (`shell=False`, no flag/comma/brace/path/symlink injection) against a mounted target repository checkout (writable for `eidos/.cache/index.db` WAL mode).
+Service-tier read-only HTTP wrapper executing sanitized `eidos context --json` and `eidos index blast-radius --json` async subprocesses (`shell=False`, minimal allowlisted env stripping ambient secrets, bounded by `asyncio.Semaphore`, rejecting flag/glob/comma/brace/path/symlink injection) against a mounted target repository checkout (writable for `eidos/.cache/index.db` WAL mode).
 
 ## Public Surface
 - `ReadOnlyIndexService`

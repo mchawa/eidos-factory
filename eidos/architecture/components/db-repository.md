@@ -10,15 +10,18 @@ domain: DOM-ORCHESTRATION
 # Component: Factory State Store & PostgreSQL Repository
 
 ## Responsibility
-Provides the `FactoryStateStore` persistence protocol (including `find_waiting_ticket_by_pr` for Option 1 webhook routing), `PostgresFactoryStateStore` (backed by SQLModel table models from `CMP-DB-MODELS`, SQLAlchemy `AsyncSession`, Psycopg v3, `orjson` JSONB serialization, and `pg_advisory_xact_lock` per repository), and `InMemoryFactoryStateStore` for deterministic unit tests.
+Provides the `FactoryStateStore` persistence protocol (covering repository registration, ticket upsert/Draft-PR/PR-closed lifecycle, `find_waiting_ticket_by_pr` preferring `draft_head_sha`, worker run & wave batch recording, staged artifact/review persistence, and write-lock downgrade-safe `delta_locks` acquisition/release), `PostgresFactoryStateStore` (backed by SQLModel table models from `CMP-DB-MODELS`, SQLAlchemy `AsyncSession`, Psycopg v3, `orjson` JSONB serialization, and per-repository `pg_advisory_xact_lock` on both acquire and release), and `InMemoryFactoryStateStore` for deterministic unit tests.
 
 ## Public Surface
 - `FactoryStateStore`
 - `InMemoryFactoryStateStore`
 - `PostgresFactoryStateStore`
+- `RepoRecord`
 - `LockRequest`
 - `DeltaLockRecord`
 - `LockAcquireResult`
 - `TicketRecord`
+- `WorkerRunRecord`
+- `WaveBatchRecord`
 - `AuditEventRecord`
 - `locks_conflict`

@@ -18,7 +18,8 @@ def _write_fake_eidos(tmp_path: Path) -> str:
     script = tmp_path / "fake_eidos"
     script.write_text(
         f"#!{sys.executable}\n"
-        "import json, sys\n"
+        "import json, os, sys\n"
+        "assert 'FACTORY_API_TOKEN' not in os.environ, 'leaked FACTORY_API_TOKEN'\n"
         "args = sys.argv[1:]\n"
         "if 'fail-now' in args:\n"
         "    sys.stderr.write('secret-internal-stderr')\n"
@@ -33,10 +34,11 @@ def _write_fake_eidos(tmp_path: Path) -> str:
     return str(script)
 
 
-def test_index_service_blocks_injection_and_serves_queries(tmp_path: Path) -> None:
+def test_index_service_blocks_injection_and_serves_queries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify INV-INDEX-NO-FLAG-OR-PATH-INJECTION and Bearer-authenticated HTTP queries."""
+    monkeypatch.setenv("FACTORY_API_TOKEN", "must-not-leak-to-subprocess")
     fake_bin = _write_fake_eidos(tmp_path)
-    svc = ReadOnlyIndexService(tmp_path, eidos_binary=fake_bin)
+    svc = ReadOnlyIndexService(tmp_path, eidos_binary=fake_bin, max_concurrent_queries=2)
 
     ctx = svc.get_context(files=["./src/app.py"], component="CMP-A", tier="deep")
     assert ctx["argv"] == ["context", "--tier", "deep", "--json", "-f", "src/app.py", "-c", "CMP-A"]
@@ -54,7 +56,7 @@ def test_index_service_blocks_injection_and_serves_queries(tmp_path: Path) -> No
         "CNT-FACTORY-DB",
     ]
 
-    # Leading-dash flags, ./- bypass, comma/brace/newline injection, NUL bytes, absolute paths, and traversal rejected.
+    # Leading-dash flags, ./- bypass, comma/brace/glob/newline injection, NUL bytes, absolute paths, and traversal rejected.
     for bad_file in (
         "--help",
         "./--help",
@@ -71,6 +73,9 @@ def test_index_service_blocks_injection_and_serves_queries(tmp_path: Path) -> No
         "src/a.py,--help",
         "src/a.py,../etc/passwd",
         "src/{a,../b}.py",
+        "src/*.py",
+        "src/?.py",
+        "src/[a-z].py",
     ):
         with pytest.raises(IndexServiceError):
             svc.get_context(files=[bad_file])
@@ -84,6 +89,7 @@ def test_index_service_blocks_injection_and_serves_queries(tmp_path: Path) -> No
         "CMP-A,--help",
         "CMP-A,-x",
         "CMP-A\r",
+        "CMP-*",
     ):
         with pytest.raises(IndexServiceError):
             svc.get_blast_radius(bad_target)
@@ -126,6 +132,8 @@ def test_index_service_blocks_injection_and_serves_queries(tmp_path: Path) -> No
         svc.get_blast_radius("bad-json")
     with pytest.raises(ValueError, match="timeout_seconds"):
         ReadOnlyIndexService(tmp_path, timeout_seconds=0)
+    with pytest.raises(ValueError, match="max_concurrent_queries"):
+        ReadOnlyIndexService(tmp_path, max_concurrent_queries=0)
     with pytest.raises(ValueError, match="max_body_bytes"):
         build_index_http_app(svc, max_body_bytes=0)
 
@@ -143,6 +151,19 @@ def test_index_service_blocks_injection_and_serves_queries(tmp_path: Path) -> No
     app_unset = build_index_http_app(svc, api_token_env="FACTORY_API_TOKEN", host_env={"FACTORY_API_TOKEN": "   "})
 
     async def _http_checks() -> None:
+        # Async timeout kills child subprocess and maps to 504
+        with pytest.raises(IndexServiceError) as async_exc:
+            await slow_svc.aget_blast_radius("CMP-A")
+        assert async_exc.value.status_code == 504
+
+        # Concurrent async queries respect max_concurrent_queries semaphore cleanly
+        r1, r2, r3 = await asyncio.gather(
+            svc.aget_context(component="CMP-A"),
+            svc.aget_blast_radius("CMP-A", depth=1),
+            svc.aget_context(files=["src/a.py"]),
+        )
+        assert r1["ok"] is True and r2["ok"] is True and r3["ok"] is True
+
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             assert (await client.get("/healthz")).status_code == 200
             assert (await client.post("/v1/context", json={"component": "CMP-A"})).status_code == 401

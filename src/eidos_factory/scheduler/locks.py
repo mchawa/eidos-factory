@@ -31,13 +31,16 @@ class WaveCandidate:
 
 
 def _normalize_file_path(raw_path: str) -> str:
-    if "\x00" in raw_path:
-        raise ValueError(f"Unsafe lock file path containing NUL byte: '{raw_path}'")
+    if "\x00" in raw_path or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
+        raise ValueError(f"Unsafe lock file path containing control character: '{raw_path}'")
     cleaned = raw_path.strip().replace("\\", "/")
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
-    if not cleaned or cleaned.startswith("/") or cleaned.endswith("/") or ".." in cleaned.split("/"):
+    if not cleaned or cleaned.startswith("/") or cleaned.endswith("/"):
         raise ValueError(f"Unsafe or empty lock file path: '{raw_path}'")
+    parts = cleaned.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Unsafe or non-canonical lock file path: '{raw_path}'")
     return cleaned
 
 

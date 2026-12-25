@@ -17,7 +17,7 @@ contracts:
 # Container: Ticket & Forge Webhook Intake HTTP Server
 
 ## Architectural Boundary
-Presentation-tier ASGI HTTP server accepting Bearer-authenticated ticket submissions (`POST /v1/tickets`) and bounded, signature/token-verified GitHub and GitLab approval webhooks (`POST /webhooks/github`, `POST /webhooks/gitlab`), dispatching durable workflows into Temporal.
+Presentation-tier ASGI HTTP server accepting Bearer-authenticated ticket submissions (`POST /v1/tickets`, persisted via `upsert_ticket` with cross-repo collision protection and `WorkflowIDReusePolicy.REJECT_DUPLICATE`) and bounded, signature/token-verified GitHub and GitLab approval and PR-closed/merged webhooks (`POST /webhooks/github`, `POST /webhooks/gitlab`), dispatching durable workflows into Temporal and releasing `delta_locks` on PR merge/close.
 
 ## Public Surface
 - `create_intake_app`

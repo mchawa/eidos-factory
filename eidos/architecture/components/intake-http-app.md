@@ -10,7 +10,7 @@ domain: DOM-ORCHESTRATION
 # Component: Starlette Intake & Webhook ASGI App
 
 ## Responsibility
-Implements the ASGI HTTP server (`GET /healthz`, Bearer-authenticated `POST /v1/tickets`, and size-bounded `POST /webhooks/github` + `POST /webhooks/gitlab`) and `TemporalTicketDispatcher` wiring verified requests into `SinglePRTicketWorkflow`.
+Implements the ASGI HTTP server (`GET /healthz`, Bearer-authenticated `POST /v1/tickets`, and size-bounded `POST /webhooks/github` + `POST /webhooks/gitlab` handling both Option 1 approval signals and PR-closed/merged `delta_locks` release) and `TemporalTicketDispatcher` (persisting `tickets` rows via `upsert_ticket` with cross-repo `ticket_id` collision guard, enforcing `WorkflowIDReusePolicy.REJECT_DUPLICATE`, propagating `reviewer_provider`, handling `NOT_FOUND`/`FAILED_PRECONDITION` signals idempotently, and recording approval/audit state in PostgreSQL).
 
 ## Public Surface
 - `DEFAULT_MAX_TICKET_BYTES`
