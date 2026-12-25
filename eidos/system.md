@@ -24,6 +24,15 @@ decisions:
     rejected_alternatives:
       - option: "Deploy LiteLLM or Agent Router proxy"
         reason_rejected: "Explicit non-goal for this project; adds operational components not required for the initial architecture."
+  - id: DEC-SYS-HARNESS-GOOSE
+    title: "Select Goose (aaif-goose/goose, Apache-2.0) as Default Coding Agent Harness"
+    decision: "Adopt Goose under the Linux Foundation Agentic AI Foundation (AAIF) as the default headless coding harness, supporting both goose run JSON mode and goose acp JSON-RPC 2.0 stdio behind HarnessAdapter."
+    rationale: "Apache-2.0 license with neutral Linux Foundation governance alongside MCP, lean Rust binary footprint suited to 1,000+ concurrent gVisor pods, native AGENTS.md and .agents/skills/ SKILL.md discovery, and declarative turn/compaction controls."
+    rejected_alternatives:
+      - option: "OpenCode as default primary harness"
+        reason_rejected: "Strong MIT alternative (potential future secondary reviewer adapter), but heavier TypeScript runtime footprint and hosted Console/share surface outside neutral foundation governance."
+      - option: "Custom raw model API tool loop in control plane"
+        reason_rejected: "Duplicates battle-tested diff patching, context compaction, and skills loading while violating POL-ZERO-LLM-SDKS."
 ---
 # System: Eidos Factory
 

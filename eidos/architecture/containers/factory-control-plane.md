@@ -10,8 +10,6 @@ source_path:
   - "src/eidos_factory/index_service"
   - "src/eidos_factory/scheduler"
   - "src/eidos_factory/workflows"
-  - "src/eidos_factory/runner"
-  - "src/eidos_factory/adapters"
   - "src/eidos_factory/forge_broker"
 domain: DOM-ORCHESTRATION
 tier: service
@@ -23,4 +21,4 @@ contracts:
 # Container: Distributed Execution & Broker Plane (Planned)
 
 ## Architectural Boundary
-Placeholder boundary grouping planned Phase 1–3 runtime packages (`intake`, `index_service`, `scheduler`, `workflows`, `runner`, `adapters`, `forge_broker`). Each subsystem will graduate into its own standalone `CNT-*` specification via SpecDelta once implemented.
+Placeholder boundary grouping planned Phase 2–3 runtime packages (`intake`, `index_service`, `scheduler`, `workflows`, `forge_broker`). Each subsystem graduates into its own standalone `CNT-*` specification via SpecDelta once implemented.

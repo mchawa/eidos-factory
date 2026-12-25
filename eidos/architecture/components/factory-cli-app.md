@@ -19,3 +19,4 @@ Exposes the `eidos-factory` command-line entrypoint with Rich help panels and de
 - `info`
 - `config_validate`
 - `config_show`
+- `run_ticket`

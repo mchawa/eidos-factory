@@ -61,9 +61,11 @@ C4Context
 | Container ID | Tier | Status | Source Path |
 | :--- | :--- | :--- | :--- |
 | `CNT-FACTORY-CLI` | `presentation` | `active` | `src/eidos_factory/cli.py` |
+| `CNT-FACTORY-ADAPTERS` | `extensibility` | `active` | `src/eidos_factory/adapters` |
+| `CNT-FACTORY-RUNNER` | `core` | `active` | `src/eidos_factory/runner` |
 | `CNT-FACTORY-CONFIG` | `core` | `active` | `src/eidos_factory/config` |
 | `CNT-FACTORY-GATEKEEPER` | `core` | `active` | `src/eidos_factory/gatekeeper` |
 | `CNT-FACTORY-DB` | `persistence` | `active` | `src/eidos_factory/db` |
-| `CNT-FACTORY-CONTROL-PLANE` | `service` | `planned` | `src/eidos_factory/{intake,index_service,scheduler,workflows,runner,adapters,forge_broker}` |
+| `CNT-FACTORY-CONTROL-PLANE` | `service` | `planned` | `src/eidos_factory/{intake,index_service,scheduler,workflows,forge_broker}` |
 
 See [`docs/design.md`](../../docs/design.md) for the complete architecture, sequence diagram, PostgreSQL DDL, and scaling roadmap.

@@ -1,15 +1,20 @@
-# Starter sandbox worker image layered with Eidos CLI.
-# In Phase 1+, install your chosen ACP/CLI harness (goose, opencode, codex, gemini)
-# and project-specific toolchains in a derived image.
+# Worker sandbox image preloading uv, eidos-ai, and goose (aaif-goose/goose, Apache-2.0).
+# Pin GOOSE_VERSION explicitly in production builds; note upstream releases may omit checksum files,
+# so audit release artifacts before promoting images to shared clusters.
 FROM python:3.12-slim-bookworm
 
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git ca-certificates curl tar bzip2 libxcb1 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --shell /bin/bash worker
 
 USER worker
 WORKDIR /workspace
 
-ENV PATH="/home/worker/.local/bin:${PATH}"
+ENV PATH="/home/worker/.local/bin:${PATH}" \
+    GOOSE_DISABLE_KEYRING="1"
+
 RUN pip install --no-cache-dir --user uv \
-    && uv tool install eidos-ai
+    && uv tool install eidos-ai \
+    && curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh \
+        | CONFIGURE=false GOOSE_BIN_DIR=/home/worker/.local/bin bash
