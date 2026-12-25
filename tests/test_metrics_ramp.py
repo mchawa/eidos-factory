@@ -84,12 +84,25 @@ def test_readiness_metrics_and_ramp_gate() -> None:
     assert evaluate_ramp_gate(conflict_rb, current_concurrency=100).action == "rollback"
     holdout_fail = [_sample(i, holdout_passed=(i > 2)) for i in range(1, 21)]
     assert evaluate_ramp_gate(holdout_fail, current_concurrency=25).action == "hold"
+    holdout_severe = [_sample(i, holdout_passed=(i > 3)) for i in range(1, 21)]
+    assert evaluate_ramp_gate(holdout_severe, current_concurrency=100).action == "rollback"
+    no_holdout = [_sample(i, holdout_passed=None) for i in range(1, 21)]
+    req_holdout_dec = evaluate_ramp_gate(
+        no_holdout,
+        current_concurrency=25,
+        thresholds=RampThresholds(require_holdout=True),
+    )
+    assert req_holdout_dec.action == "hold" and "holdout_runs:missing" in req_holdout_dec.reasons
     latency_hold = evaluate_ramp_gate(
         healthy,
         current_concurrency=25,
         thresholds=RampThresholds(max_p95_wave_latency_seconds=100.0),
     )
     assert latency_hold.action == "hold" and any("p95_wave_latency_seconds" in r for r in latency_hold.reasons)
+
+    # Duplicate ticket_id samples are rejected instead of distorting metrics
+    with pytest.raises(ValueError, match="Duplicate ticket_id"):
+        compute_readiness_metrics([_sample(1), _sample(1)])
 
     # Validation guards reject invalid rungs and bool/negative values
     with pytest.raises(ValueError, match="current_concurrency"):
@@ -118,13 +131,14 @@ def test_readiness_metrics_and_ramp_gate() -> None:
 
 
 def test_wave_circuit_breaker_transitions() -> None:
-    """Verify INV-CIRCUIT-BREAKER-TRIPS: closed -> open -> single half_open probe -> closed/open transitions."""
+    """Verify INV-CIRCUIT-BREAKER-TRIPS: closed -> open -> single half_open probe -> closed/open, probe timeout, and stale outcomes."""
     now = [0.0]
     breaker = WaveCircuitBreaker(
         window_size=5,
         min_events=4,
         failure_rate_threshold=0.5,
         cooldown_seconds=60.0,
+        probe_timeout_seconds=30.0,
         clock=lambda: now[0],
     )
     assert breaker.state == "closed" and breaker.allow_dispatch() is True
@@ -134,20 +148,43 @@ def test_wave_circuit_breaker_transitions() -> None:
     assert breaker.record_outcome(False) == "open"
     assert breaker.allow_dispatch() is False
 
-    # After cooldown expires, transitions to half_open allowing exactly ONE probe
+    # Stale outcomes arriving while open are ignored without mutating window
+    rate_before = breaker.failure_rate
+    assert breaker.record_outcome(True) == "open"
+    assert breaker.failure_rate == rate_before
+
+    # Reading .state after cooldown is genuinely side-effect-free (does not mutate _state)
     now[0] = 61.0
-    assert breaker.state == "half_open" and breaker.allow_dispatch() is True
+    assert breaker.state == "half_open"
+    assert breaker._state == "open"
+    now[0] = 59.0
+    assert breaker.state == "open"
+    now[0] = 61.0
+    assert breaker.state == "half_open"
+    assert breaker.record_outcome(True) == "half_open"  # no probe dispatched yet -> ignored
+    assert breaker.allow_dispatch() is True
     assert breaker.allow_dispatch() is False
-    assert breaker.record_outcome(False) == "open"
+    assert breaker.record_outcome(True, is_probe=False) == "half_open"  # explicitly non-probe -> ignored
+
+    # Probe timeout automatically releases a wedged half_open probe
+    now[0] = 92.0
+    assert breaker.allow_dispatch() is True
+    assert breaker.allow_dispatch() is False
+    assert breaker.record_outcome(False, is_probe=True) == "open"
     assert breaker.allow_dispatch() is False
 
     # Second cooldown + successful probe recovers to closed and clears rolling window
-    now[0] = 122.0
+    now[0] = 153.0
     assert breaker.state == "half_open" and breaker.allow_dispatch() is True
-    assert breaker.record_outcome(True) == "closed"
+    assert breaker.record_outcome(True, is_probe=True) == "closed"
+    assert breaker.failure_rate == 0.0
+    # Late failure from an earlier timed-out probe arriving after close must not pollute the cleared window
+    assert breaker.record_outcome(False, is_probe=True) == "closed"
     assert breaker.failure_rate == 0.0
 
     with pytest.raises(ValueError, match="min_events"):
         WaveCircuitBreaker(window_size=3, min_events=5)
     with pytest.raises(ValueError, match="failure_rate_threshold"):
         WaveCircuitBreaker(failure_rate_threshold=0.0)
+    with pytest.raises(ValueError, match="probe_timeout_seconds"):
+        WaveCircuitBreaker(probe_timeout_seconds=0.0)

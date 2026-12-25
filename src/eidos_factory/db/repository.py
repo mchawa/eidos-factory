@@ -51,6 +51,20 @@ LockOperation = Literal["add", "modify", "remove", "deprecate", "read_guard"]
 LockState = Literal["declared", "held", "released"]
 
 WRITE_LOCK_OPERATIONS: frozenset[LockOperation] = frozenset({"add", "modify", "remove", "deprecate"})
+_VALID_SPEC_PREFIXES: frozenset[str] = frozenset({"DLT", "EXP"})
+_MAX_SPEC_SEQ: int = 2_147_483_646  # Keep room for subsequent allocate_spec_seq (+1) within PostgreSQL INT4.
+
+
+def _validate_spec_seq_args(prefix: SpecPrefix, year: int, *, min_seq: int | None = None) -> None:
+    """Validate spec sequence arguments against PostgreSQL CHECK and INT4 bounds."""
+    if prefix not in _VALID_SPEC_PREFIXES:
+        raise ValueError(f"prefix must be 'DLT' or 'EXP', got {prefix!r}.")
+    if isinstance(year, bool) or not isinstance(year, int) or year < 2000 or year > 9999:
+        raise ValueError(f"year must be an integer between 2000 and 9999, got {year!r}.")
+    if min_seq is not None and (
+        isinstance(min_seq, bool) or not isinstance(min_seq, int) or min_seq < 1 or min_seq > _MAX_SPEC_SEQ
+    ):
+        raise ValueError(f"min_seq must be an integer between 1 and {_MAX_SPEC_SEQ}, got {min_seq!r}.")
 
 
 def _utc_now() -> datetime:
@@ -320,6 +334,10 @@ class FactoryStateStore(Protocol):
 
     async def allocate_spec_seq(self, repo_id: int, prefix: SpecPrefix, year: int) -> int:
         """Atomically increment and return the next sequence integer for (repo_id, prefix, year)."""
+        ...
+
+    async def advance_spec_seq(self, repo_id: int, prefix: SpecPrefix, year: int, min_seq: int) -> int:
+        """Idempotently advance last_seq to at least min_seq without ever moving backward."""
         ...
 
     async def try_acquire_locks(
@@ -734,11 +752,20 @@ class InMemoryFactoryStateStore:
             )
 
     async def allocate_spec_seq(self, repo_id: int, prefix: SpecPrefix, year: int) -> int:
+        _validate_spec_seq_args(prefix, year)
         async with self._guard:
             key = (repo_id, prefix, year)
             next_seq = self._spec_allocations.get(key, 0) + 1
             self._spec_allocations[key] = next_seq
             return next_seq
+
+    async def advance_spec_seq(self, repo_id: int, prefix: SpecPrefix, year: int, min_seq: int) -> int:
+        _validate_spec_seq_args(prefix, year, min_seq=min_seq)
+        async with self._guard:
+            key = (repo_id, prefix, year)
+            updated = max(self._spec_allocations.get(key, 0), min_seq)
+            self._spec_allocations[key] = updated
+            return updated
 
     async def try_acquire_locks(
         self,
@@ -1309,6 +1336,7 @@ class PostgresFactoryStateStore:
         return row is not None and row.get("review_approved") is True
 
     async def allocate_spec_seq(self, repo_id: int, prefix: SpecPrefix, year: int) -> int:
+        _validate_spec_seq_args(prefix, year)
         stmt = (
             pg_insert(SpecAllocation)
             .values(repo_id=repo_id, prefix=prefix, year=year, last_seq=1)
@@ -1318,6 +1346,18 @@ class PostgresFactoryStateStore:
             )
             .returning(col(SpecAllocation.last_seq))
         )
+        async with self._open_session() as session, session.begin():
+            result = await session.execute(stmt)
+            seq = result.scalar_one()
+        return int(seq)
+
+    async def advance_spec_seq(self, repo_id: int, prefix: SpecPrefix, year: int, min_seq: int) -> int:
+        _validate_spec_seq_args(prefix, year, min_seq=min_seq)
+        base_insert = pg_insert(SpecAllocation).values(repo_id=repo_id, prefix=prefix, year=year, last_seq=min_seq)
+        stmt = base_insert.on_conflict_do_update(
+            index_elements=["repo_id", "prefix", "year"],
+            set_={"last_seq": func.greatest(col(SpecAllocation.last_seq), base_insert.excluded.last_seq)},
+        ).returning(col(SpecAllocation.last_seq))
         async with self._open_session() as session, session.begin():
             result = await session.execute(stmt)
             seq = result.scalar_one()

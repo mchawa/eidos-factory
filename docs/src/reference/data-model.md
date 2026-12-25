@@ -15,20 +15,22 @@ External issue links (`external_forge`, `external_issue_id`, `pr_number`) live i
 The schema is versioned with **Alembic** over **`postgresql+psycopg://` (Psycopg v3)** and mirrored by **SQLModel** definitions:
 
 - SQLModel models: [`src/eidos_factory/db/models.py`](https://github.com/mchawa/eidos-factory/blob/main/src/eidos_factory/db/models.py)
-- Initial schema migration (`001`): [`001_initial_schema.sql`](https://github.com/mchawa/eidos-factory/blob/main/src/eidos_factory/db/migrations/001_initial_schema.sql)
-- Phase 4 approval index & metric columns (`002`): [`002_approval_index_and_metrics.sql`](https://github.com/mchawa/eidos-factory/blob/main/src/eidos_factory/db/migrations/002_approval_index_and_metrics.sql)
+- Initial schema migration (`0001`): [`001_initial_schema.sql`](https://github.com/mchawa/eidos-factory/blob/main/src/eidos_factory/db/migrations/001_initial_schema.sql)
+- Phase 4 approval index & metric columns (`0002`): [`002_approval_index_and_metrics.sql`](https://github.com/mchawa/eidos-factory/blob/main/src/eidos_factory/db/migrations/002_approval_index_and_metrics.sql)
+- Staged artifacts, `draft_head_sha`, & concurrency indexes (`0003`): [`003_staged_artifacts_and_indexes.sql`](https://github.com/mchawa/eidos-factory/blob/main/src/eidos_factory/db/migrations/003_staged_artifacts_and_indexes.sql)
 
 ## Entity Summary
 
 | Table | Purpose | Notable Constraints & Indexes |
 | :--- | :--- | :--- |
 | `repos` | Registered forge repositories (`github`, `gitlab`, `bare_git`). Retains `repo_id` scoping for future multi-repo expansion. | `UNIQUE (slug)` |
-| `spec_allocations` | Atomic sequence allocator preventing `DLT-YYYY-NNN` / `EXP-YYYY-NNN` collisions across parallel sandboxes. | `PRIMARY KEY (repo_id, prefix, year)` |
-| `tickets` | Operational work-queue state, PR/branch links, approved contract hash, and Phase 4 readiness metric columns (`gate_passed_at`, `merged_at`, `missed_conflict`, `reverted`). | `UNIQUE (repo_id, external_forge, external_issue_id)`; partial unique index `uq_tickets_awaiting_approval_pr` on `(repo_id, pr_number) WHERE state = 'awaiting_spec_approval' AND pr_number IS NOT NULL` |
+| `spec_allocations` | Atomic sequence allocator preventing `DLT-YYYY-NNN` / `EXP-YYYY-NNN` collisions across parallel sandboxes (`allocate_spec_seq` & monotonic `advance_spec_seq`). | `PRIMARY KEY (repo_id, prefix, year)` |
+| `tickets` | Operational work-queue state, PR/branch links, pinned `draft_head_sha`, approved contract hash, and Phase 4 readiness metric columns (`gate_passed_at`, `merged_at`, `missed_conflict`, `reverted`). | `UNIQUE (repo_id, external_forge, external_issue_id)`; partial unique index `uq_tickets_awaiting_approval_pr`; `idx_tickets_repo_state`, `idx_tickets_parent_ticket_id`, & `idx_tickets_repo_pr` |
 | `delta_locks` | Cross-PR conflict ledger covering open unmerged `DLT-*` PRs and Direct Mode path scopes (`entity_direct`, `entity_blast_radius`, `file_path`). | `PRIMARY KEY (repo_id, ticket_id, scope_kind, scope_key)`; partial index `idx_delta_locks_active` for `lock_state IN ('declared', 'held')` |
-| `worker_runs` | Sandboxed harness execution receipts (`stage`, `provider`, `model`, `harness`, token counts, `patch_sha256`, `artifact_uri`). | `CHECK (stage IN ('triage', 'explore', 'plan', 'build', 'verify', 'review'))` |
+| `worker_runs` | Sandboxed harness execution receipts (`stage`, `provider`, `model`, `harness`, token counts, `patch_sha256`, `artifact_uri`). | `CHECK (stage IN ('triage', 'explore', 'plan', 'build', 'verify', 'review'))`; `idx_worker_runs_ticket_id` |
 | `wave_batches` | Batched wave merge coordination records (`wave_branch`, `state`, `ticket_ids[]`, `merged_at`). | `CHECK (state IN ('assembling', 'testing', 'bisecting', 'merged', 'aborted'))` |
-| `audit_events` | Append-only operational audit log with `JSONB` payload. | `ticket_id ON DELETE SET NULL` |
+| `staged_artifacts` | Immutable SHA-256 keyed verified patch payloads and independent review verdicts shared across multi-pod worker replicas (`PostgresPatchArtifactStore`). | `PRIMARY KEY (patch_sha256)`; `idx_staged_artifacts_repo_ticket` on `(repo_id, ticket_id)` |
+| `audit_events` | Append-only operational audit log with `JSONB` payload. | `ticket_id ON DELETE SET NULL`; `idx_audit_events_ticket_id` |
 
 ## Emitting Full DDL Offline
 

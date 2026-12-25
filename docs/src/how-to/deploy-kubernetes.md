@@ -9,26 +9,30 @@ kubectl create namespace eidos-factory
 kubectl create configmap eidos-factory-yaml -n eidos-factory --from-file=factory.yaml=./factory.yaml
 ```
 
-- Set `REPO_CLONE_URL` in `deploy/k8s/base/configmap.yaml` for the `index-service` `clone-repo` initContainer.
+- Set `REPO_CLONE_URL` in `deploy/k8s/base/configmap.yaml` for the `index-service` and `worker` `clone-repo` initContainers.
 - Populate and apply `deploy/k8s/base/secret.example.yaml` (never commit real secrets; prefer External Secrets or `sealed-secrets` in production).
 
 ## 2. Apply Manifests
 
 ```bash
-# Base stack
+# Base stack (includes migrate-job.yaml, least-privilege worker.yaml RBAC, and NetworkPolicies)
 kubectl apply -k deploy/k8s/base
 
 # gVisor (runsc) RuntimeClass overlay for worker sandboxes
 kubectl apply -k deploy/k8s/overlays/gvisor
 ```
 
-## 3. Run Alembic PostgreSQL Migrations
+The bundled `eidos-factory-migrate` Job automatically runs `eidos-factory db-upgrade && eidos-factory register-repo --config /config/factory.yaml`, and the `worker` Deployment runs `serve-worker --runner k8s --artifact-backend postgres` with zero `secrets` RBAC access and zero LLM API keys in its Pod environment (kubelet binds only the active provider's `secretKeyRef` inside ephemeral worker sandbox Pods).
 
-Apply schema migrations once on initial deployment and on future upgrades:
+## 3. Run Alembic PostgreSQL Migrations Manually (Optional)
+
+You can also apply schema migrations and register repositories directly from a workstation:
 
 ```bash
 DATABASE_URL="postgresql://eidos:<password>@<host>:5432/eidos_factory" \
   uv run eidos-factory db-upgrade
+DATABASE_URL="postgresql://eidos:<password>@<host>:5432/eidos_factory" \
+  uv run eidos-factory register-repo --config factory.yaml
 ```
 
 Equivalent via Alembic CLI (reads `DATABASE_URL` from the environment):
@@ -42,11 +46,12 @@ uv run alembic upgrade head
 
     ```bash
     DATABASE_URL="postgresql://eidos:<password>@<host>:5432/eidos_factory" \
-      uv run alembic stamp 002  # or 001 if only 001_initial_schema.sql ran
+      uv run alembic stamp 0002  # or 0001 if only 001_initial_schema.sql ran
     ```
 
 ## Notes
 
-- `index-service` uses a writable `emptyDir` at `/repo` populated by its `clone-repo` initContainer for `eidos/.cache/index.db` WAL mode.
-- `docker build`, `docker compose up`, and `kubectl apply -k` require a live Docker/Kubernetes runtime; unit tests validate Python services and YAML manifests locally.
+- `index-service` and `worker` use writable `emptyDir` volumes at `/repo` populated by their `clone-repo` initContainers for `eidos/.cache/index.db` WAL mode.
+- The worker sandbox image (`docker/Dockerfile`) installs `uv`, `eidos-ai==1.2.0`, checksum-verified `goose`, and vendored `.agents/skills` under `/opt/eidos/` so writable `/home/worker` `emptyDir` mounts never shadow installed binaries or skills; the control-plane image (`docker/Dockerfile.control-plane`) installs only Python, `eidos-factory`, and `eidos-ai==1.2.0` (zero coding-agent harness binaries or skills).
+- `docker build`, `docker compose up`, and `kubectl apply -k` require a live Docker/Kubernetes runtime; unit tests validate Python services and YAML manifests locally, and GitHub Actions verifies PostgreSQL 16 migrations and queries live.
 - See [Data Model (PostgreSQL)](../reference/data-model.md) for table and index details.

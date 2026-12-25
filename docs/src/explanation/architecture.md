@@ -52,12 +52,12 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | **Orchestrator** | `temporalio/temporal` | MIT | Massive concurrent workflows, parent/child wave orchestration, human-approval signals, sharded task queues, and replay auditability (`DEC-SYS-ORCHESTRATOR-TEMPORAL`). |
 | **State & Lock Store** | PostgreSQL | Open source | Operational queue, atomic `DLT-*`/`EXP-*` sequences, cross-PR `delta_locks`, contract hash ledger, run receipts, and Phase 4 readiness metrics. |
-| **Sandbox Orchestration** | Local Docker & Kubernetes + `kubernetes-sigs/agent-sandbox` | Apache-2.0 | `LocalDockerRunner` for single-ticket/local development; SIG Apps CRD/controller for singleton agent pods with `RuntimeClass` isolation in Kubernetes. |
+| **Sandbox Orchestration** | Local Docker & Kubernetes ephemeral `batch/v1` Jobs (`KubernetesSandboxRunner`, `agent-sandbox` compatible) | Apache-2.0 | `LocalDockerRunner` for single-ticket/local development; `KubernetesSandboxRunner` (`--runner k8s`) for hardened gVisor sandbox Jobs with per-run nonce patch extraction and single-provider `secretKeyRef`. |
 | **Kernel Isolation** | gVisor (`runsc`) *(upgrade path: Kata Containers / Firecracker)* | Open source | Userspace kernel boundary per worker pod so arbitrary builds, installs, or prompt-injected shell commands cannot exploit a shared host kernel. |
 | **Factory Config Format** | `warpdotdev/open-factory-spec` v0.1 + `x-eidos:` extension | MIT | Repository-native `factory.yaml` + `workers/<role>/worker.md` + `runners/*.yaml`, avoiding a bespoke YAML format. |
 | **Agent Harness** | `aaif-goose/goose` (`goose run` JSON & `goose acp` stdio) behind `HarnessAdapter` | Apache-2.0 | Clean `prompt + context -> patch.diff + exit_code + logs` seam; orchestrator carries zero LLM SDK dependencies (`DEC-SYS-HARNESS-GOOSE`). |
-| **Governance Substrate** | `eidos-ai` (`ghcr.io/mchawa/eidos/eidos:1` + 5 Agent Skills) | MIT | Context slicing, SpecDeltas, AST blast radius, contract parity, invariant bindings, drift detection, and team memory. |
-| **Control-Plane Implementation** | Python 3.14+, `uv`, Typer, Pydantic, SQLModel, `psycopg` v3, Alembic, `orjson`, `fastyaml-rs`, Starlette, Uvicorn, httpx | MIT / Apache-2.0 (`orjson`: MPL-2.0 AND Apache-2.0/MIT; `psycopg`: LGPL-3.0-only) | Aligns with `mchawa/eidos` tooling, SQLAlchemy async + Psycopg v3 default driver, Rust-backed JSON/YAML parsing, and versioned Alembic migrations. |
+| **Governance Substrate** | `eidos-ai==1.2.0` (`ghcr.io/mchawa/eidos-factory/worker:0.1` + vendored Eidos Agent Skills) | MIT | Context slicing, SpecDeltas, AST blast radius, contract parity, invariant bindings, drift detection, and team memory. |
+| **Control-Plane Implementation** | Python 3.14+, `uv`, Typer, Pydantic, SQLModel, `psycopg` v3, Alembic, `orjson`, `fastyaml-rs`, Starlette, Uvicorn, httpx | MIT / Apache-2.0 (`orjson`: MPL-2.0 AND (Apache-2.0 OR MIT); `psycopg`: LGPL-3.0-only) | Aligns with `mchawa/eidos` tooling, SQLAlchemy async + Psycopg v3 default driver, Rust-backed JSON/YAML parsing, and versioned Alembic migrations. |
 | **Forge Broker** | `GitHubForgeBroker` & `GitLabForgeBroker` (this repo) | MIT | Centralizes GitHub REST v3 + GraphQL ready toggle (`X-Hub-Signature-256`) and GitLab REST v4 (`X-Gitlab-Token`) writes, push serialization, rate-limit backoff, and status aggregation. Internal bare Git remote is deferred. |
 
 ## Repository Layout
@@ -65,16 +65,16 @@ flowchart TD
 ```text
 eidos-factory/
 ├── docs/                       # Zensical docs (docs/zensical.toml + docs/src/)
-├── eidos/                      # Living specifications, SpecDeltas, policies & eidos.yaml
+├── eidos/                      # Living specifications, SpecDeltas, policies, team memory & eidos.yaml
 ├── alembic.ini                 # Alembic config pointing to packaged Psycopg v3 migrations
 ├── src/eidos_factory/
-│   ├── cli.py                  # Typer CLI (info, config, run, spec-hash, db-upgrade, serve-*, metrics)
+│   ├── cli.py                  # Typer CLI (info, config, run, spec-hash, register-repo, db-upgrade, serve-*, metrics)
 │   ├── config/                 # Open Factory Spec v0.1 + x-eidos Pydantic schema & fastyaml-rs loader
 │   ├── adapters/               # HarnessAdapter protocol & GooseAdapter (CLI JSON + ACP stdio)
-│   ├── runner/                 # LocalDockerRunner (isolated clones, -e KEY only, patch.diff)
+│   ├── runner/                 # LocalDockerRunner & KubernetesSandboxRunner (isolated clones, single-provider secrets)
 │   ├── gatekeeper/             # Canonical contract hashing, approval evaluator, protected paths & holdout
-│   ├── db/                     # SQLModel tables, Alembic revisions, Psycopg v3 & FactoryStateStore
-│   ├── metrics/                # Phase 4 readiness metrics & concurrency ramp evaluator
+│   ├── db/                     # SQLModel tables, Alembic revisions (0001-0003), Psycopg v3 & FactoryStateStore
+│   ├── metrics/                # Phase 4 readiness metrics, ramp gate & WaveCircuitBreaker
 │   ├── scheduler/              # SpecIdAllocator, LockManager & WaveBisectCoordinator
 │   ├── forge_broker/           # GitHub & GitLab scoped Forge Brokers
 │   ├── workflows/              # Temporal SinglePRTicketWorkflow, DeltaArchiveWorkflow, executor & worker
@@ -82,11 +82,11 @@ eidos-factory/
 │   └── index_service/          # Read-only Eidos context & blast-radius HTTP service
 ├── workers/                    # Role prompts (triage, planner, builder, researcher, reviewer)
 ├── runners/                    # Open Factory Spec runner definitions
-├── docker/                     # Worker Dockerfile (goose) & lean control-plane Dockerfile
+├── docker/                     # Hardened worker Dockerfile (goose + sha256sum) & lean control-plane Dockerfile
 ├── deploy/
 │   ├── compose/                # Local / single-VPS Docker Compose stack + .env.example
-│   └── k8s/                    # Cloud-agnostic Kustomize base + gVisor RuntimeClass overlay
+│   └── k8s/                    # Cloud-agnostic Kustomize base (incl. migrate Job & worker RBAC) + gVisor overlay
 ├── factory.yaml                # Repository-native Open Factory Spec v0.1 + x-eidos config
 ├── prek.toml                   # Pre-commit hook configuration
-└── tests/                      # Unit, contract, and invariant-bound tests (>=90% coverage)
+└── tests/                      # Unit, contract, invariant-bound, and live PostgreSQL 16 integration tests (>=90% coverage)
 ```

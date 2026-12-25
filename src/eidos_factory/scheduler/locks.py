@@ -127,19 +127,39 @@ class LockManager:
         max_batch_size: int = 15,
         held_locks: Sequence[DeltaLockRecord] = (),
     ) -> list[WaveCandidate]:
-        """Greedily pick up to max_batch_size mutually disjoint candidates sorted by priority and FIFO order."""
-        if max_batch_size < 1:
+        """Greedily pick up to max_batch_size mutually disjoint candidates (O(H + N*M) conflict checks; O(H + N log N + N*M) with sorting)."""
+        if isinstance(max_batch_size, bool) or not isinstance(max_batch_size, int) or max_batch_size < 1:
             raise ValueError("max_batch_size must be >= 1.")
-        active_held = [lock for lock in held_locks if lock.lock_state == "held"]
-        selected: list[WaveCandidate] = []
-        reserved: list[LockRequest | DeltaLockRecord] = list(active_held)
+        held_writes: set[str] = set()
+        held_reads: set[str] = set()
+        for lock in held_locks:
+            if lock.lock_state != "held":
+                continue
+            if lock.operation in WRITE_LOCK_OPERATIONS:
+                held_writes.add(lock.scope_key)
+            else:
+                held_reads.add(lock.scope_key)
 
+        selected: list[WaveCandidate] = []
         ordered = sorted(candidates, key=lambda c: (c.priority, c.created_order, c.ticket_id))
         for candidate in ordered:
             if len(selected) >= max_batch_size:
                 break
-            if locks_set_conflicts(candidate.locks, reserved):
+            conflict = False
+            for req in candidate.locks:
+                if req.operation in WRITE_LOCK_OPERATIONS:
+                    if req.scope_key in held_writes or req.scope_key in held_reads:
+                        conflict = True
+                        break
+                elif req.scope_key in held_writes:
+                    conflict = True
+                    break
+            if conflict:
                 continue
             selected.append(candidate)
-            reserved.extend(candidate.locks)
+            for req in candidate.locks:
+                if req.operation in WRITE_LOCK_OPERATIONS:
+                    held_writes.add(req.scope_key)
+                else:
+                    held_reads.add(req.scope_key)
         return selected

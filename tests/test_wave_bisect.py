@@ -85,4 +85,75 @@ def test_wave_bisect_merges_clean_and_isolates_culprits() -> None:
             await WaveBisectCoordinator(_FlakyDriver()).merge_wave(wave_prefix="factory/w", ticket_ids=[1, 2, 3, 4])
         assert exc_info.value.partial_result.merged_ticket_ids == (1, 2)
 
+        # 6. max_wave_calls budget aborts runaway bisection while preserving partial merged progress.
+        with pytest.raises(WaveMergeError, match="max_wave_calls") as budget_exc:
+            await WaveBisectCoordinator(_FakeWaveDriver({6})).merge_wave(
+                wave_prefix="factory/wave-budget",
+                ticket_ids=[1, 2, 3, 4, 5, 6, 7, 8],
+                max_wave_calls=3,
+            )
+        assert budget_exc.value.partial_result.wave_calls == 3
+        assert budget_exc.value.partial_result.merged_ticket_ids == (1, 2, 3, 4)
+
+        # 7. check_baseline detects broken main branch after full-wave failure without falsely blaming all tickets.
+        class _BrokenMainDriver:
+            async def try_merge_wave(self, wave_branch: str, ticket_ids: Sequence[int]) -> bool:
+                _ = (wave_branch, ticket_ids)
+                return False
+
+        with pytest.raises(WaveMergeError, match="Baseline main branch CI is failing") as base_exc:
+            await WaveBisectCoordinator(_BrokenMainDriver()).merge_wave(
+                wave_prefix="factory/wave-base",
+                ticket_ids=[1, 2, 3, 4],
+                check_baseline=True,
+            )
+        assert base_exc.value.partial_result.culprit_ticket_ids == ()
+        assert base_exc.value.partial_result.attempted_branches == ("factory/wave-base-1", "factory/wave-base-baseline")
+
+        # Healthy baseline + 1 culprit proceeds cleanly with bisection.
+        healthy_base_driver = _FakeWaveDriver({2})
+        hb_res = await WaveBisectCoordinator(healthy_base_driver).merge_wave(
+            wave_prefix="factory/wave-okbase",
+            ticket_ids=[1, 2],
+            check_baseline=True,
+        )
+        assert hb_res.merged_ticket_ids == (1,) and hb_res.culprit_ticket_ids == (2,)
+        assert "factory/wave-okbase-baseline" in hb_res.attempted_branches
+
+        # Single-ticket wave with check_baseline=True: broken main aborts without false culprit; healthy main isolates culprit; green short-circuits.
+        with pytest.raises(WaveMergeError, match="Baseline main branch CI is failing") as single_base_exc:
+            await WaveBisectCoordinator(_BrokenMainDriver()).merge_wave(
+                wave_prefix="factory/wave-single-base",
+                ticket_ids=[42],
+                check_baseline=True,
+            )
+        assert single_base_exc.value.partial_result.culprit_ticket_ids == ()
+        assert single_base_exc.value.partial_result.attempted_branches == (
+            "factory/wave-single-base-1",
+            "factory/wave-single-base-baseline",
+        )
+
+        single_culprit_res = await WaveBisectCoordinator(_FakeWaveDriver({42})).merge_wave(
+            wave_prefix="factory/wave-single-culprit",
+            ticket_ids=[42],
+            check_baseline=True,
+        )
+        assert single_culprit_res.merged_ticket_ids == ()
+        assert single_culprit_res.culprit_ticket_ids == (42,)
+        assert single_culprit_res.attempted_branches == (
+            "factory/wave-single-culprit-1",
+            "factory/wave-single-culprit-baseline",
+        )
+
+        single_green_res = await WaveBisectCoordinator(_FakeWaveDriver(set())).merge_wave(
+            wave_prefix="factory/wave-single-green",
+            ticket_ids=[42],
+            check_baseline=True,
+        )
+        assert single_green_res.merged_ticket_ids == (42,)
+        assert single_green_res.wave_calls == 1
+
+        with pytest.raises(ValueError, match="max_wave_calls"):
+            await coord.merge_wave(wave_prefix="factory/w", ticket_ids=[1], max_wave_calls=0)
+
     asyncio.run(_run())

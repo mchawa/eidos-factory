@@ -1375,6 +1375,39 @@ class FactoryStageExecutor:
                 paths.append(change.path)
         return find_protected_path_violations(paths, self._protected_paths)
 
+    def _load_worker_role_prompt(self, role: str) -> str:
+        """Load optional workers/<role>/worker.md body (stripping YAML frontmatter, rejecting symlinks/traversal)."""
+        if not re.fullmatch(r"\A[a-z][a-z0-9_-]{0,31}\Z", role):
+            return ""
+        workers_dir = self._repo_path / "workers"
+        if workers_dir.is_symlink() or not workers_dir.is_dir():
+            return ""
+        repo_root = self._repo_path.resolve()
+        workers_root = workers_dir.resolve()
+        if workers_root != repo_root / "workers":
+            return ""
+        role_dir = workers_dir / role
+        prompt_path = role_dir / "worker.md"
+        if role_dir.is_symlink() or prompt_path.is_symlink() or not prompt_path.is_file():
+            return ""
+        resolved = prompt_path.resolve()
+        if not resolved.is_relative_to(workers_root):
+            return ""
+        try:
+            with resolved.open("rb") as fh:
+                raw_bytes = fh.read(65_536)
+        except OSError:
+            return ""
+        text = raw_bytes.decode("utf-8", errors="replace").lstrip("\ufeff")
+        text = re.sub(r"\A---[ \t]*\r?\n(?:.*?\r?\n)?---[ \t]*(?:\r?\n|\Z)", "", text, count=1, flags=re.DOTALL)
+        return text.strip()[:8192]
+
+    def _compose_stage_prompt(self, role: str, body: str) -> str:
+        template = self._load_worker_role_prompt(role)
+        if not template:
+            return body
+        return f"{template}\n\n{body}"
+
     async def run_exploration_spike(
         self,
         repo_id: int,
@@ -1396,7 +1429,7 @@ class FactoryStageExecutor:
             prompt_parts.append(f"\nTicket details:\n{body.strip()[:_MAX_PROMPT_DELTA_CHARS]}")
         output = await self._sandbox_runner.run_stage(
             role="researcher",
-            prompt="\n".join(prompt_parts),
+            prompt=self._compose_stage_prompt("researcher", "\n".join(prompt_parts)),
             repo_path=self._repo_path,
             base_ref=self._base_ref,
             provider=resolved_provider,
@@ -1447,7 +1480,7 @@ class FactoryStageExecutor:
             prompt_parts.append(f"\nTicket details:\n{body.strip()[:_MAX_PROMPT_DELTA_CHARS]}")
         output = await self._sandbox_runner.run_stage(
             role="planner",
-            prompt="\n".join(prompt_parts),
+            prompt=self._compose_stage_prompt("planner", "\n".join(prompt_parts)),
             repo_path=self._repo_path,
             base_ref=self._base_ref,
             provider=resolved_provider,
@@ -1660,7 +1693,7 @@ class FactoryStageExecutor:
             try:
                 output = await self._sandbox_runner.run_stage(
                     role="builder",
-                    prompt="\n\n".join(prompt_lines),
+                    prompt=self._compose_stage_prompt("builder", "\n\n".join(prompt_lines)),
                     repo_path=stage_repo,
                     base_ref=stage_base_ref,
                     provider=resolved_provider,
@@ -1885,7 +1918,7 @@ class FactoryStageExecutor:
         try:
             output = await self._sandbox_runner.run_stage(
                 role="reviewer",
-                prompt=prompt,
+                prompt=self._compose_stage_prompt("reviewer", prompt),
                 repo_path=stage_repo,
                 base_ref=stage_base_ref,
                 provider=resolved_provider,

@@ -17,10 +17,11 @@
 | `config show [PATH]` | Print canonical parsed JSON using Open Factory Spec field aliases. |
 | `run ...` | Execute one task via `GooseAdapter` inside `LocalDockerRunner` (supports `--dry-run`, `--read-only`, `--mode cli\|acp`). |
 | `spec-hash <DELTA_PATH> [--verify HASH]` | Compute or verify the canonical SHA-256 Option 1 contract hash (`mutations` + `expect`). |
+| `register-repo [--config PATH] [--json]` | Idempotently register configured repositories into PostgreSQL `repos`. |
 | `db-upgrade [--revision REV] [--sql]` | Apply Alembic PostgreSQL migrations (or emit offline DDL with `--sql`). |
-| `serve-intake ...` | Run the Starlette ticket API and GitHub/GitLab webhook HTTP server. |
+| `serve-intake ...` | Run the Starlette ticket API and GitHub/GitLab webhook HTTP server (backed by `PostgresFactoryStateStore`). |
 | `serve-index ...` | Run the read-only Eidos context and blast-radius HTTP index service. |
-| `serve-worker ... [--dry-run]` | Run Temporal control-plane and per-provider workers backed by `FactoryStageExecutor`. |
+| `serve-worker ... [--runner local-docker\|k8s] [--artifact-backend postgres\|filesystem] [--dry-run]` | Run Temporal control-plane and per-provider workers backed by `FactoryStageExecutor` (`LocalDockerSandboxRunner` or `KubernetesStageSandboxRunner`). |
 | `metrics --input PATH [--json]` | Evaluate Phase 4 readiness metrics and concurrency ramp decisions (`5 -> 25 -> 100 -> 500 -> 1,000`). |
 
 ## Intake HTTP API (`serve-intake`)
@@ -29,8 +30,8 @@
 | :--- | :--- | :--- |
 | `GET /healthz` | None | Liveness and configured forge status (`github_enabled`, `gitlab_enabled`). |
 | `POST /v1/tickets` | Bearer (`FACTORY_API_TOKEN`) | Submit a size-bounded `TicketRequest` workflow (`202` accepted, `409` duplicate, `413` too large, `503` orchestrator unavailable). |
-| `POST /webhooks/github` | `X-Hub-Signature-256` | Deliver GitHub Option 1 approval webhook signals (`X-GitHub-Event`). |
-| `POST /webhooks/gitlab` | `X-Gitlab-Token` | Deliver GitLab Option 1 approval webhook signals. |
+| `POST /webhooks/github` | `X-Hub-Signature-256` | Deliver GitHub Option 1 approval signals (`pull_request` labeled, `issue_comment` `/approve-spec`) and release `delta_locks` on `pull_request` `closed`/merged events. |
+| `POST /webhooks/gitlab` | `X-Gitlab-Token` | Deliver GitLab Option 1 approval signals (MR label or note `/approve-spec`) and release `delta_locks` on MR `close`/`merge` events. |
 
 ## Development Quickstart
 

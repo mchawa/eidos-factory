@@ -124,6 +124,13 @@ def test_live_postgres_store_concurrency_locks_and_artifacts() -> None:
             seqs = await asyncio.gather(*[store.allocate_spec_seq(repo_a.id, "DLT", 2026) for _ in range(12)])
             assert sorted(seqs) == list(range(1, 13))
 
+            # advance_spec_seq atomically advances via GREATEST (both existing and fresh rows) and never moves backward.
+            assert await store.advance_spec_seq(repo_a.id, "DLT", 2026, 50) == 50
+            assert await store.advance_spec_seq(repo_a.id, "DLT", 2026, 10) == 50
+            assert await store.allocate_spec_seq(repo_a.id, "DLT", 2026) == 51
+            assert await store.advance_spec_seq(repo_b.id, "EXP", 2026, 15) == 15
+            assert await store.allocate_spec_seq(repo_b.id, "EXP", 2026) == 16
+
             # Cross-repo ticket_id upsert returns the persisted owning repo_id (never silently overwrites).
             t1 = await store.upsert_ticket(
                 101,

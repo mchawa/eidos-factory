@@ -48,10 +48,10 @@ sequenceDiagram
 | **1. Plan (Spec)** | Planner worker | Model API key only | `eidos delta create <ALLOCATED_ID> --title "..." --kind <kind>` (`status: in_review`, `vcs.base_commit: <main_sha>`) |
 | **Approval Gate** | Human maintainer | Forge UI / comment | Reviews Draft PR; applies `spec:approved` or posts `/approve-spec` |
 | **Lock Acquisition** | Orchestrator + Postgres | DB only | Inserts `delta_locks` for `mutations[].target` + 1-hop blast radius; serializes overlapping PRs |
-| **2. Build** | Builder worker | Model API key only (**no forge creds**) | `eidos context --json`, `eidos index affected-tests --uncommitted`, `eidos delta verify`, `eidos delta audit --strict`, `eidos drift --base origin/main --strict --fail-on-warnings --json`, `eidos delta apply` |
-| **3. Verify** | Deterministic Gatekeeper (no LLM) | Read-only repo + artifact store | Re-checks `approved_contract_hash`, protected paths, `eidos validate`, `eidos delta verify`/`audit --strict`, `eidos drift --strict`, full/scoped tests |
-| **4. Review** | Independent Reviewer (alt model/harness) | Read-only repo + model API key | Adversarial diff review against approved `DLT-*` + `eidos/system.md` Operating Envelope & Non-Goals |
-| **5. Publish & Merge** | Forge Broker (no LLM) | Scoped GitHub App / GitLab token | Pushes verified commits to PR branch, updates `eidos/spec-approved` & `eidos/review` statuses, marks Ready for Review, queues single/wave merge |
+| **2. Build** | Builder worker | Model API key only (**no forge creds**) | `eidos context --json`, `eidos index affected-tests --uncommitted`, `eidos delta verify`, `eidos delta audit --strict`, `eidos delta apply`, `eidos drift --uncommitted --strict --fail-on-warnings --json` |
+| **3. Verify** | Deterministic Gatekeeper (no LLM) | Read-only repo + artifact store | Re-checks `approved_contract_hash`, protected paths, `eidos validate`, `eidos delta verify`/`audit --strict`, `eidos drift --uncommitted --strict`, full/scoped tests |
+| **4. Review** | Independent Reviewer (alt model/harness) | Read-only repo + model API key | Adversarial diff review against approved `DLT-*` + `eidos/system.md` Operating Envelope & Non-Goals, returning strict JSON `{"approved": bool, "reason": str}` |
+| **5. Publish & Merge** | Forge Broker (no LLM) | Scoped GitHub App / GitLab token | Pushes verified commits to PR branch, updates `eidos/spec-approved` & `eidos/review` statuses, marks Ready for Review; PR merge/close webhook releases `delta_locks` |
 
 ## Track B: Direct Mode
 
@@ -59,7 +59,7 @@ For localized bugfixes, internal helpers, or doc/test polish that do not alter c
 
 - Skips Stage 1 (no `DLT-*`, no Draft Spec approval gate).
 - Records `file_path` / owning `CMP-*` `delta_locks` in Postgres.
-- Runs **Build → Gatekeeper (`eidos validate` + `eidos drift --base origin/main --strict --json` + tests) → Independent Reviewer → Forge Broker (1 PR)**.
+- Runs **Build → Gatekeeper (`eidos validate` + `eidos drift --uncommitted --strict --json` + tests) → Independent Reviewer → Forge Broker (1 PR)**.
 
 ## Track C: Exploration Track (`EXP-*`)
 

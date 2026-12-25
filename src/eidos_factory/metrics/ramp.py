@@ -97,6 +97,7 @@ class RampThresholds:
     max_revert_rate: float = 0.02
     max_holdout_failure_rate: float = 0.05
     max_p95_wave_latency_seconds: float | None = None
+    require_holdout: bool = False
 
     def __post_init__(self) -> None:
         if not _is_real_int(self.min_sample_size) or self.min_sample_size < 1:
@@ -114,6 +115,8 @@ class RampThresholds:
             not _is_finite_number(self.max_p95_wave_latency_seconds) or self.max_p95_wave_latency_seconds <= 0.0
         ):
             raise ValueError("max_p95_wave_latency_seconds must be > 0 or None.")
+        if not isinstance(self.require_holdout, bool):
+            raise ValueError("require_holdout must be a boolean.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,7 +131,7 @@ class RampDecision:
 
 
 def compute_readiness_metrics(samples: Sequence[TicketMetricSample]) -> ReadinessMetrics:
-    """Compute the 4 core readiness metrics plus revert and holdout failure rates."""
+    """Compute the 4 core readiness metrics plus revert and holdout failure rates (rejecting duplicate ticket_ids)."""
     total = len(samples)
     if total == 0:
         return ReadinessMetrics(
@@ -144,6 +147,12 @@ def compute_readiness_metrics(samples: Sequence[TicketMetricSample]) -> Readines
             tokens_per_merged_pr=None,
             compute_seconds_per_merged_pr=None,
         )
+
+    seen_ids: set[int] = set()
+    for sample in samples:
+        if sample.ticket_id in seen_ids:
+            raise ValueError(f"Duplicate ticket_id in metrics samples: {sample.ticket_id}")
+        seen_ids.add(sample.ticket_id)
 
     merged_count = sum(1 for sample in samples if sample.merged)
     missed_conflicts = sum(1 for sample in samples if sample.missed_conflict)
@@ -226,14 +235,18 @@ def evaluate_ramp_gate(
     if metrics.revert_rate is not None and metrics.revert_rate > cfg.max_revert_rate:
         rollback_reasons.append(f"revert_rate:{metrics.revert_rate:.3f}>{cfg.max_revert_rate:.3f}")
 
-    if (
+    if cfg.require_holdout and metrics.holdout_runs == 0:
+        hold_reasons.append("holdout_runs:missing")
+    elif (
         metrics.holdout_runs > 0
         and metrics.holdout_failure_rate is not None
         and metrics.holdout_failure_rate > cfg.max_holdout_failure_rate
     ):
-        hold_reasons.append(
-            f"holdout_failure_rate:{metrics.holdout_failure_rate:.3f}>{cfg.max_holdout_failure_rate:.3f}"
-        )
+        reason = f"holdout_failure_rate:{metrics.holdout_failure_rate:.3f}>{cfg.max_holdout_failure_rate:.3f}"
+        if metrics.holdout_failure_rate > cfg.max_holdout_failure_rate * 2.0:
+            rollback_reasons.append(reason)
+        else:
+            hold_reasons.append(reason)
 
     if cfg.max_p95_wave_latency_seconds is not None:
         if metrics.p95_wave_latency_seconds is None:
@@ -286,6 +299,7 @@ class WaveCircuitBreaker:
         min_events: int = 10,
         failure_rate_threshold: float = 0.4,
         cooldown_seconds: float = 300.0,
+        probe_timeout_seconds: float = 300.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if not _is_real_int(window_size) or window_size < 1:
@@ -296,26 +310,28 @@ class WaveCircuitBreaker:
             raise ValueError("failure_rate_threshold must be in (0.0, 1.0].")
         if not _is_finite_number(cooldown_seconds) or cooldown_seconds < 0.0:
             raise ValueError("cooldown_seconds must be >= 0.0.")
+        if not _is_finite_number(probe_timeout_seconds) or probe_timeout_seconds <= 0.0:
+            raise ValueError("probe_timeout_seconds must be > 0.0.")
         self._window: deque[bool] = deque(maxlen=window_size)
         self._min_events = min_events
         self._threshold = failure_rate_threshold
         self._cooldown_seconds = cooldown_seconds
+        self._probe_timeout_seconds = probe_timeout_seconds
         self._clock = clock
         self._state: BreakerState = "closed"
         self._opened_at: float | None = None
         self._probe_in_flight: bool = False
+        self._probe_started_at: float | None = None
+
+    def _effective_state(self, now: float) -> BreakerState:
+        if self._state == "open" and self._opened_at is not None and now - self._opened_at >= self._cooldown_seconds:
+            return "half_open"
+        return self._state
 
     @property
     def state(self) -> BreakerState:
-        """Return current breaker state, auto-transitioning open -> half_open after cooldown."""
-        if (
-            self._state == "open"
-            and self._opened_at is not None
-            and self._clock() - self._opened_at >= self._cooldown_seconds
-        ):
-            self._state = "half_open"
-            self._probe_in_flight = False
-        return self._state
+        """Return effective breaker state without mutating internal state."""
+        return self._effective_state(self._clock())
 
     @property
     def failure_rate(self) -> float:
@@ -327,33 +343,68 @@ class WaveCircuitBreaker:
 
     def allow_dispatch(self) -> bool:
         """Return True when new tickets may be dispatched (closed or single half_open probe)."""
-        current = self.state
+        now = self._clock()
+        current = self._effective_state(now)
         if current == "closed":
             return True
-        if current == "half_open" and not self._probe_in_flight:
-            self._probe_in_flight = True
-            return True
+        if current == "half_open":
+            if self._state == "open":
+                self._state = "half_open"
+                self._probe_in_flight = False
+                self._probe_started_at = None
+            if (
+                self._probe_in_flight
+                and self._probe_started_at is not None
+                and now - self._probe_started_at >= self._probe_timeout_seconds
+            ):
+                self._probe_in_flight = False
+                self._probe_started_at = None
+            if not self._probe_in_flight:
+                self._probe_in_flight = True
+                self._probe_started_at = now
+                return True
         return False
 
-    def record_outcome(self, succeeded: bool) -> BreakerState:
-        """Record one ticket/provider outcome and return the resulting breaker state."""
+    def record_outcome(self, succeeded: bool, *, is_probe: bool | None = None) -> BreakerState:
+        """Record one ticket/provider outcome and return the resulting breaker state.
+
+        Stale outcomes arriving while the breaker is ``open`` or non-probe outcomes arriving while
+        ``half_open`` are ignored so pre-open in-flight completions cannot corrupt recovery.
+        """
         if not isinstance(succeeded, bool):
             raise ValueError("succeeded must be a boolean.")
-        current = self.state
+        if is_probe is not None and not isinstance(is_probe, bool):
+            raise ValueError("is_probe must be a boolean or None.")
+
+        now = self._clock()
+        current = self._effective_state(now)
+        if current == "open":
+            return "open"
         if current == "half_open":
+            if self._state == "open":
+                self._state = "half_open"
+                self._probe_in_flight = False
+                self._probe_started_at = None
+            if not self._probe_in_flight or is_probe is False:
+                return "half_open"
             self._probe_in_flight = False
+            self._probe_started_at = None
             if succeeded:
                 self._window.clear()
                 self._opened_at = None
                 self._state = "closed"
             else:
-                self._opened_at = self._clock()
+                self._opened_at = now
                 self._state = "open"
             return self._state
 
+        if is_probe is True:
+            return "closed"
+
         self._window.append(succeeded)
-        if current == "closed" and len(self._window) >= self._min_events and self.failure_rate >= self._threshold:
-            self._opened_at = self._clock()
+        if len(self._window) >= self._min_events and self.failure_rate >= self._threshold:
+            self._opened_at = now
             self._probe_in_flight = False
+            self._probe_started_at = None
             self._state = "open"
         return self._state

@@ -40,9 +40,20 @@ x-eidos:
       - expect
   protectedPaths:
     - "eidos/policies/**"
+    - "eidos/eidos.yaml"
     - ".github/workflows/**"
+    - ".github/actions/**"
+    - ".github/CODEOWNERS"
+    - "docs/CODEOWNERS"
     - ".gitlab-ci.yml"
+    - ".gitlab-ci.yaml"
+    - ".gitattributes"
     - "CODEOWNERS"
+    - "factory.yaml"
+    - "workers/**"
+    - "runners/**"
+    - "docker/**"
+    - "deploy/**"
   mergePolicy:
     mode: human              # human | direct_mode_auto | wave_auto (enable only after calibration)
     waveBatchSize: 15
@@ -63,7 +74,7 @@ x-eidos:
   runners:
     defaultTimeoutSeconds: 1800
     maxTurnsPerStage: 40
-    prebakedImage: ghcr.io/mchawa/eidos/eidos:1
+    prebakedImage: ghcr.io/mchawa/eidos-factory/worker:0.1
 ```
 
 ## Secret References
@@ -84,7 +95,7 @@ uv run eidos-factory config show factory.yaml
 platform:
   os: linux
   linux:
-    dockerImage: ghcr.io/mchawa/eidos/eidos:1
+    dockerImage: ghcr.io/mchawa/eidos-factory/worker:0.1
     runtimeClass: gvisor
 resources:
   cpu: "2"

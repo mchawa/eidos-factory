@@ -2,7 +2,7 @@
 type: product/capability
 id: CAP-CONFIG-VALIDATION
 title: "Strict Factory Configuration Validation"
-domain: DOM-ORCHESTRATION
+domain: DOM-GOVERNANCE
 status: active
 version: "0.1.0"
 

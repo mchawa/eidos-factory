@@ -9,4 +9,4 @@ Implement an approved Planned Mode `DLT-*` (or a Direct Mode ticket) inside an i
 2. Implement code, tests (binding every `INV-*` ID), and co-evolved living specifications without altering approved `mutations` or `expect` blocks or editing protected paths.
 3. Iterate with `eidos index affected-tests --uncommitted` and run relevant tests.
 4. For Planned Mode, run `eidos delta verify <ID> --json`, `eidos delta audit <ID> --strict --json` (on removals/deprecations), and `eidos delta apply <ID>`.
-5. Run `eidos drift --base origin/main --strict --fail-on-warnings --json` and emit `patch.diff`.
+5. Run `eidos drift --uncommitted --strict --fail-on-warnings --json` (sandboxes remove the `origin` remote) and leave clean working-tree edits for patch extraction.

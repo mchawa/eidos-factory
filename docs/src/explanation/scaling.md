@@ -15,7 +15,7 @@ At 1,000 concurrent coding agents, **LLM inference is rarely the bottleneck**—
 
 ## Compute, Git & Index Optimizations
 
-- **Pre-baked sandbox image:** layer dependencies and toolchains on top of `ghcr.io/mchawa/eidos/eidos:1` plus the 5 Eidos Agent Skills (`npx skills add mchawa/eidos --all`).
+- **Pre-baked sandbox image:** layer dependencies and toolchains on top of `ghcr.io/mchawa/eidos-factory/worker:0.1` (preloading `uv==0.13.13`, `eidos-ai==1.2.0`, SHA-256 verified `goose`, and vendored `.agents/skills` under `/opt/eidos/`).
 - **Fast clones:** mount read-only cached Git object stores / `git clone --reference` or CoW volume snapshots so 1,000 pods do not pull 1,000 full histories over the network.
 - **Warm read-only Eidos index:** the Read-Only Eidos Index Service builds `eidos/.cache/index.db` once per `(repo, main_sha)` (requiring a writable mount/`emptyDir` at `/repo` for SQLite WAL mode) and serves:
     - Fast triage/blast-radius queries for the dispatcher.

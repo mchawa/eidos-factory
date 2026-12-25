@@ -113,9 +113,10 @@ def test_100_ticket_mixed_wave_and_ramp_simulation() -> None:
         assert tripped.action == "rollback" and tripped.recommended_concurrency == 5
         assert "circuit_breaker_open" in tripped.reasons
 
-        # With breaker closed, holdout_failure_rate (19/100) still exceeds default 5% cap -> hold
-        holdout_hold = evaluate_ramp_gate(samples, current_concurrency=25, circuit_breaker_open=False)
-        assert holdout_hold.action == "hold" and any("holdout_failure_rate" in r for r in holdout_hold.reasons)
+        # With breaker closed, severe holdout_failure_rate (19/100 > 2x 5% cap) rolls back concurrency (25 -> 5)
+        holdout_rb = evaluate_ramp_gate(samples, current_concurrency=25, circuit_breaker_open=False)
+        assert holdout_rb.action == "rollback" and holdout_rb.recommended_concurrency == 5
+        assert any("holdout_failure_rate" in r for r in holdout_rb.reasons)
 
         # Clean holdout cohort with 81% merge rate promotes 25 -> 100
         clean_holdout_samples = [

@@ -534,6 +534,24 @@ def test_postgres_store_sqlmodel_and_advisory_locking() -> None:
         session.rows = []
         assert await store.find_waiting_ticket_by_pr(1, 999) is None
 
+        session.scalar_one = 77
+        assert await store.advance_spec_seq(1, "DLT", 2026, 77) == 77
+        adv_sql, adv_params = session.statements[-1]
+        assert "INSERT INTO spec_allocations" in adv_sql
+        assert "ON CONFLICT (repo_id, prefix, year) DO UPDATE" in adv_sql
+        assert "greatest(spec_allocations.last_seq, excluded.last_seq)" in adv_sql
+        assert "RETURNING spec_allocations.last_seq" in adv_sql
+        assert adv_params["last_seq"] == 77
+
+        for bad_min_seq in (0, -5, True, 2_147_483_647):
+            with pytest.raises(ValueError, match="min_seq"):
+                await store.advance_spec_seq(1, "DLT", 2026, bad_min_seq)
+        bad_prefix: Any = "BAD"
+        with pytest.raises(ValueError, match="prefix"):
+            await store.advance_spec_seq(1, bad_prefix, 2026, 1)
+        with pytest.raises(ValueError, match="year"):
+            await store.advance_spec_seq(1, "DLT", 1999, 1)
+
         session.rowcount = 0
         with pytest.raises(KeyError):
             await store.update_ticket_state(999, "failed")

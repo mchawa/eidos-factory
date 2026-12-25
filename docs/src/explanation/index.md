@@ -8,7 +8,7 @@ What Eidos intentionally omits—under its own constitutional rule `DEC-SYS-ZERO
 
 ## Primary Goals
 
-1. **100% permissive open source (MIT / Apache-2.0)** — self-hostable end to end with zero dependency on open-core SaaS control planes. *(Note: `orjson` is dual-licensed MPL-2.0 AND Apache-2.0/MIT; `psycopg` v3 is LGPL-3.0-only.)*
+1. **100% permissive open source (MIT / Apache-2.0)** — self-hostable end to end with zero dependency on open-core SaaS control planes. *(Note: `orjson` is licensed `MPL-2.0 AND (Apache-2.0 OR MIT)`; `psycopg` v3 is `LGPL-3.0-only`.)*
 2. **Scale to 1,000+ concurrent issues** — horizontal worker fleet, conflict-aware DAG scheduling, brokered forge writes, and batched wave merging.
 3. **Single-PR Spec Approval (Option 1)** — Planned Mode changes use one PR per change: Draft PR with `DLT-*` spec first → human approval in that PR → code pushed to the same PR → verify, review, and merge.
 4. **Zero-trust sandbox isolation** — coding agents execute arbitrary code inside gVisor-isolated Kubernetes pods with **no Git push/merge tokens**; patches leave the sandbox as artifacts and pass deterministic checks outside the sandbox.
