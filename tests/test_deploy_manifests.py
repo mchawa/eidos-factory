@@ -31,7 +31,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     # verifies Goose release tarball with sha256sum (zero pipe-to-shell), and chowns /workspace + /opt/eidos before USER.
     assert "RUN set -eu;" in worker_df
     assert "sha256sum -c -" in worker_df
-    assert re.search(r"\|\s*(?:ba)?sh\b", worker_df) is None
+    assert re.search(r"\|\s*(?:bash|sh)\b", worker_df) is None
     assert "ARG TARGETARCH" in worker_df
     assert "COPY --chown=1000:1000 .agents/skills /opt/eidos/skills" in worker_df
     assert 'UV_TOOL_BIN_DIR="/opt/eidos/bin"' in worker_df
