@@ -155,9 +155,13 @@ def test_factory_activities_and_provider_worker_queues(monkeypatch: pytest.Monke
     # TaskGroup cancels sibling workers when one worker crashes.
     cancelled: list[str] = []
 
+    seen_control_limits: list[int] = []
+
     class _CrashingWorker:
         def __init__(self, client: Any, **kwargs: Any) -> None:
             self.queue = kwargs["task_queue"]
+            if self.queue == "q":
+                seen_control_limits.append(kwargs["max_concurrent_activities"])
 
         async def run(self) -> None:
             if self.queue == "q":
@@ -184,6 +188,8 @@ def test_factory_activities_and_provider_worker_queues(monkeypatch: pytest.Monke
                 TemporalConfig(address="localhost:7233", namespace="default", taskQueue="q"),
                 providers={"openai": ProviderConfig(apiKeyEnv="OPENAI_API_KEY", maxConcurrentRuns=2)},
                 activities=acts,
+                max_control_activities=7,
             )
         )
+    assert seen_control_limits == [7]
     assert cancelled == [provider_task_queue("openai", base_queue="q")]

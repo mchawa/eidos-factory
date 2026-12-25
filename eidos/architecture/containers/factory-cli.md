@@ -28,3 +28,8 @@ Presentation-tier Typer CLI wrapping configuration validation, metadata inspecti
 - `config_validate`
 - `config_show`
 - `run_ticket`
+- `spec_hash`
+- `serve_intake`
+- `serve_index`
+- `metrics_cmd`
+- `serve_worker`

@@ -76,6 +76,13 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     allowed_components = {peer["podSelector"]["matchLabels"]["app.kubernetes.io/component"] for peer in db_rule["from"]}
     assert allowed_components == {"intake", "orchestrator"}
     assert {"intake-ingress", "intake-egress", "index-service-ingress", "index-service-egress"} <= set(netpol_docs)
+    intake_egress_ports = {p["port"] for rule in netpol_docs["intake-egress"]["spec"]["egress"] for p in rule["ports"]}
+    assert intake_egress_ports == {53, 5432, 7233, 8081}
+    idx_egress = netpol_docs["index-service-egress"]["spec"]["egress"]
+    assert {p["port"] for rule in idx_egress for p in rule["ports"]} == {53, 443}
+    idx_except = idx_egress[1]["to"][0]["ipBlock"]["except"]
+    for cidr in ("10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16"):
+        assert cidr in idx_except
 
     # gVisor overlay enables RuntimeClass runsc on worker sandboxes.
     assert parsed["deploy/k8s/overlays/gvisor/runtimeclass-gvisor.yaml"][0]["handler"] == "runsc"
@@ -84,8 +91,10 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         == "gvisor"
     )
 
-    # Docker Compose keeps least privilege on intake and enforces DATABASE_URL.
+    # Docker Compose keeps least privilege on intake, enforces DATABASE_URL, and mounts migrations 001 + 002.
     compose = parsed["deploy/compose/docker-compose.yml"][0]
+    pg_vols = "\n".join(compose["services"]["postgres"]["volumes"])
+    assert "001_initial_schema.sql" in pg_vols and "002_approval_index_and_metrics.sql" in pg_vols
     assert "GITHUB_TOKEN" not in compose["services"]["intake"]["environment"]
     assert "GITLAB_TOKEN" not in compose["services"]["intake"]["environment"]
     assert ":?" in compose["services"]["intake"]["environment"]["DATABASE_URL"]

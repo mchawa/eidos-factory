@@ -73,5 +73,6 @@ C4Context
 | `CNT-FACTORY-WORKFLOWS` | `service` | `active` | `src/eidos_factory/workflows` |
 | `CNT-FACTORY-INTAKE` | `presentation` | `active` | `src/eidos_factory/intake` |
 | `CNT-FACTORY-INDEX-SERVICE` | `service` | `active` | `src/eidos_factory/index_service` |
+| `CNT-FACTORY-METRICS` | `core` | `active` | `src/eidos_factory/metrics` |
 
 See [`docs/design.md`](../../docs/design.md) for the complete architecture, sequence diagram, PostgreSQL DDL, and scaling roadmap.

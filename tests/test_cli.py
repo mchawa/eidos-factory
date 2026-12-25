@@ -239,3 +239,139 @@ def test_serve_commands_fail_closed(tmp_path: Path, monkeypatch) -> None:
 
     r7 = runner.invoke(app, ["serve-index", "--repo", str(tmp_path / "missing")])
     assert r7.exit_code == 1 and "not found" in r7.output
+
+
+def test_serve_intake_missing_repo_row_fails_closed(monkeypatch) -> None:
+    """Verify serve-intake queries repos table and exits 1 if configured forge/slug is unregistered."""
+    import asyncpg
+
+    repo_root = Path(__file__).resolve().parents[1]
+    factory_yaml = str(repo_root / "factory.yaml")
+    monkeypatch.setenv("FACTORY_API_TOKEN", "tok-ok")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost/db")
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "wh-secret")
+
+    closed = {"pool": False}
+    seen_queries: list[tuple[str, tuple[object, ...]]] = []
+
+    class _FakeConn:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def fetchrow(self, sql: str, *args: object):
+            seen_queries.append((sql, args))
+            return None
+
+    class _FakePool:
+        def acquire(self):
+            return _FakeConn()
+
+        async def close(self):
+            closed["pool"] = True
+
+    async def _fake_create_pool(dsn: str):
+        assert dsn == "postgresql://u:p@localhost/db"
+        return _FakePool()
+
+    monkeypatch.setattr(asyncpg, "create_pool", _fake_create_pool)
+    res = runner.invoke(app, ["serve-intake", "--config", factory_yaml])
+    assert res.exit_code == 1 and "not registered in repos table" in " ".join(res.output.split())
+    assert closed["pool"] is True
+    assert seen_queries and seen_queries[0][1] == ("github", "mchawa/eidos-factory")
+
+
+def test_metrics_and_serve_worker_cli(tmp_path: Path, monkeypatch) -> None:
+    """Verify eidos-factory metrics and serve-worker CLI contracts (CTR-FACTORY-CLI 0.5.0)."""
+    import json
+
+    repo_root = Path(__file__).resolve().parents[1]
+    factory_yaml = str(repo_root / "factory.yaml")
+
+    samples_file = tmp_path / "samples.json"
+    samples = [
+        {"ticket_id": i, "merged": (i <= 18), "wave_latency_seconds": 30.0, "total_tokens": 1000} for i in range(1, 21)
+    ]
+    samples_file.write_text(json.dumps(samples), encoding="utf-8")
+    ok_metrics = runner.invoke(app, ["metrics", "--input", str(samples_file), "--current-concurrency", "5", "--json"])
+    assert ok_metrics.exit_code == 0
+    parsed = json.loads(ok_metrics.output)
+    assert parsed["action"] == "promote" and parsed["recommended_concurrency"] == 25
+
+    bad_samples_file = tmp_path / "bad.json"
+    bad_samples_file.write_text(
+        json.dumps([{"ticket_id": i, "merged": (i <= 5)} for i in range(1, 21)]), encoding="utf-8"
+    )
+    rb_metrics = runner.invoke(
+        app,
+        ["metrics", "--input", str(bad_samples_file), "--current-concurrency", "100", "--fail-on-rollback"],
+    )
+    assert rb_metrics.exit_code == 2 and "rollback" in rb_metrics.output
+
+    assert runner.invoke(app, ["metrics", "--input", str(tmp_path / "missing.json")]).exit_code == 1
+    bad_shape = tmp_path / "obj.json"
+    bad_shape.write_text('{"not": "list"}', encoding="utf-8")
+    assert runner.invoke(app, ["metrics", "--input", str(bad_shape)]).exit_code == 1
+
+    # serve-worker --dry-run prints queue topology without connecting or leaking secret values
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-super-secret-value")
+    dry = runner.invoke(
+        app,
+        [
+            "serve-worker",
+            "--config",
+            factory_yaml,
+            "--max-control-activities",
+            "8",
+            "--reviewer-provider",
+            "openai",
+            "--reviewer-model",
+            "gpt-5",
+            "--dry-run",
+        ],
+    )
+    assert dry.exit_code == 0
+    assert "sk-super-secret-value" not in dry.output
+    topo = json.loads(dry.output)
+    assert topo["control_queue"] == "eidos-factory"
+    assert topo["max_control_activities"] == 8
+    assert topo["reviewer_provider"] == "openai" and topo["reviewer_model"] == "gpt-5"
+    assert {"anthropic", "openai", "google"} <= set(topo["providers"])
+    assert (
+        runner.invoke(app, ["serve-worker", "--config", factory_yaml, "--max-control-activities", "0", "--dry-run"])
+    ).exit_code == 1
+    assert (
+        runner.invoke(app, ["serve-worker", "--config", factory_yaml, "--reviewer-provider", "nope", "--dry-run"])
+    ).exit_code == 1
+
+    # serve-worker rejects provider apiKeyEnv colliding with control-plane secret env vars
+    bad_cfg = tmp_path / "bad_factory.yaml"
+    bad_cfg.write_text(
+        'schemaVersion: "0.1"\nname: t\nrepositories:\n  - owner: o\n    name: r\n'
+        "workerDefaults:\n  harness: goose\n  runner: r\n"
+        "x-eidos:\n  providers:\n    openai:\n      apiKeyEnv: GITHUB_TOKEN\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost/db")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp-secret")
+    coll_res = runner.invoke(app, ["serve-worker", "--config", str(bad_cfg), "--repo", str(tmp_path)])
+    assert coll_res.exit_code == 1 and "control-plane secret" in " ".join(coll_res.output.split())
+
+    # serve-worker fails closed on missing DB/API keys/repo
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    assert (
+        runner.invoke(app, ["serve-worker", "--config", factory_yaml, "--repo", str(tmp_path / "nope")]).exit_code == 1
+    )
+    assert runner.invoke(app, ["serve-worker", "--config", factory_yaml, "--repo", str(tmp_path)]).exit_code == 1
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost/db")
+    r_key = runner.invoke(app, ["serve-worker", "--config", factory_yaml, "--repo", str(tmp_path)])
+    assert r_key.exit_code == 1 and "ANTHROPIC_API_KEY" in r_key.output
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "a")
+    monkeypatch.setenv("OPENAI_API_KEY", "o")
+    monkeypatch.setenv("GEMINI_API_KEY", "g")
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    r_tok = runner.invoke(app, ["serve-worker", "--config", factory_yaml, "--repo", str(tmp_path)])
+    assert r_tok.exit_code == 1 and "GITHUB_TOKEN" in r_tok.output

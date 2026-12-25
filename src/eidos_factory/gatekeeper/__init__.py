@@ -5,6 +5,10 @@ from eidos_factory.gatekeeper.contract_hash import (
     compute_contract_hash,
     verify_contract_hash,
 )
+from eidos_factory.gatekeeper.holdout import (
+    HoldoutSuiteResult,
+    run_holdout_suite,
+)
 from eidos_factory.gatekeeper.protected_paths import (
     extract_patch_paths,
     find_protected_path_violations,
@@ -20,6 +24,7 @@ from eidos_factory.gatekeeper.spec_approval import (
 
 __all__ = [
     "DEFAULT_HASH_SECTIONS",
+    "HoldoutSuiteResult",
     "SpecApprovalCheckResult",
     "SpecApprovalError",
     "compute_contract_hash",
@@ -29,5 +34,6 @@ __all__ = [
     "extract_patch_paths",
     "find_protected_path_violations",
     "parse_spec_delta_frontmatter",
+    "run_holdout_suite",
     "verify_contract_hash",
 ]

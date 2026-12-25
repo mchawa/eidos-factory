@@ -223,6 +223,7 @@ async def run_workers(
     *,
     providers: Mapping[str, ProviderConfig],
     activities: FactoryActivities,
+    max_control_activities: int = 32,
 ) -> None:
     """Connect to Temporal and run all control-plane and per-provider workers until cancelled."""
     client = await Client.connect(temporal_cfg.address, namespace=temporal_cfg.namespace)
@@ -231,6 +232,7 @@ async def run_workers(
         base_queue=temporal_cfg.task_queue,
         providers=providers,
         activities=activities,
+        max_control_activities=max_control_activities,
     )
     async with asyncio.TaskGroup() as tg:
         for worker in workers:

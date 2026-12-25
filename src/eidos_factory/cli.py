@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Never
 
 import typer
 import uvicorn
@@ -420,6 +420,249 @@ def serve_index(
     service = ReadOnlyIndexService(repo, eidos_binary=eidos_binary)
     asgi_app = build_index_http_app(service, api_token_env=api_token_env)
     uvicorn.run(asgi_app, host=host, port=port, log_level="info")
+
+
+@app.command(name="metrics", rich_help_panel="Ramp")
+def metrics_cmd(
+    input_path: Annotated[Path, typer.Option("--input", "-i", help="Path to JSON array of ticket metric samples.")],
+    current_concurrency: Annotated[
+        int, typer.Option("--current-concurrency", help="Current ramp rung (5, 25, 100, 500, or 1000).")
+    ] = 5,
+    min_samples: Annotated[int, typer.Option("--min-samples", help="Minimum sample count required to promote.")] = 20,
+    min_merge_rate: Annotated[
+        float, typer.Option("--min-merge-rate", help="Minimum merge success rate in (0.0, 1.0].")
+    ] = 0.75,
+    fail_on_rollback: Annotated[
+        bool, typer.Option("--fail-on-rollback", help="Exit with code 2 when decision action is rollback.")
+    ] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Evaluate Phase 4 readiness metrics and concurrency ramp gate from a JSON snapshot."""
+    from dataclasses import asdict
+
+    from eidos_factory.metrics import RampThresholds, TicketMetricSample, evaluate_ramp_gate
+
+    if not input_path.is_file():
+        console.print(f"[red]Error:[/red] Metrics input file not found: {input_path}")
+        raise typer.Exit(code=1)
+    try:
+        raw = json.loads(input_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            raise ValueError("Metrics input JSON must be an array of sample objects.")
+        samples = [TicketMetricSample(**item) if isinstance(item, dict) else _invalid_sample() for item in raw]
+        thresholds = RampThresholds(min_sample_size=min_samples, min_merge_success_rate=min_merge_rate)
+        decision = evaluate_ramp_gate(samples, current_concurrency=current_concurrency, thresholds=thresholds)
+    except (OSError, UnicodeDecodeError, TypeError, ValueError) as exc:
+        console.print(f"[red]Error:[/red] Invalid metrics input: {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(asdict(decision), indent=2))
+    else:
+        table = Table(title="Eidos Factory Concurrency Ramp Gate")
+        table.add_column("Field", style="cyan")
+        table.add_column("Value")
+        table.add_row("Action", decision.action)
+        table.add_row("Current Concurrency", str(decision.current_concurrency))
+        table.add_row("Recommended Concurrency", str(decision.recommended_concurrency))
+        table.add_row("Merge Success Rate", str(decision.metrics.merge_success_rate))
+        table.add_row("Missed Conflict Rate", str(decision.metrics.missed_conflict_rate))
+        table.add_row("Revert Rate", str(decision.metrics.revert_rate))
+        table.add_row("Holdout Runs", str(decision.metrics.holdout_runs))
+        table.add_row("Holdout Failure Rate", str(decision.metrics.holdout_failure_rate))
+        table.add_row("p95 Wave Latency (s)", str(decision.metrics.p95_wave_latency_seconds))
+        table.add_row("Tokens / Merged PR", str(decision.metrics.tokens_per_merged_pr))
+        table.add_row("Compute (s) / Merged PR", str(decision.metrics.compute_seconds_per_merged_pr))
+        table.add_row("Reasons", ", ".join(decision.reasons))
+        console.print(table)
+    if fail_on_rollback and decision.action == "rollback":
+        raise typer.Exit(code=2)
+
+
+def _invalid_sample() -> Never:
+    raise ValueError("Each metrics sample entry must be a JSON object.")
+
+
+@app.command(name="serve-worker", rich_help_panel="Hosting")
+def serve_worker(
+    config_path: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yaml.")] = Path("factory.yaml"),
+    repo: Annotated[Path, typer.Option("--repo", help="Target repository checkout path.")] = Path("."),
+    database_url_env: Annotated[
+        str, typer.Option("--database-url-env", help="Env var holding PostgreSQL DSN.")
+    ] = "DATABASE_URL",
+    artifact_dir: Annotated[
+        Path, typer.Option("--artifact-dir", help="Shared directory staging verified patch artifacts.")
+    ] = Path(".eidos-factory-artifacts"),
+    max_control_activities: Annotated[
+        int, typer.Option("--max-control-activities", help="Max concurrent control-plane activities.")
+    ] = 32,
+    reviewer_provider: Annotated[
+        str | None, typer.Option("--reviewer-provider", help="Configured provider name for independent review.")
+    ] = None,
+    reviewer_model: Annotated[
+        str | None, typer.Option("--reviewer-model", help="Model ID for independent read-only review.")
+    ] = None,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Print resolved worker queue topology without connecting.")
+    ] = False,
+) -> None:
+    """Run Temporal control-plane and per-provider workers backed by FactoryStageExecutor."""
+    from eidos_factory.workflows import provider_task_queue
+
+    try:
+        cfg = load_factory_config(config_path)
+    except FactoryConfigError as exc:
+        console.print(f"[red]Invalid configuration:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+    if max_control_activities < 1:
+        console.print("[red]Error:[/red] --max-control-activities must be >= 1.")
+        raise typer.Exit(code=1)
+    if not cfg.x_eidos.providers:
+        console.print("[red]Error:[/red] At least one provider must be configured under x-eidos.providers.")
+        raise typer.Exit(code=1)
+    if reviewer_provider is not None and reviewer_provider not in cfg.x_eidos.providers:
+        console.print(f"[red]Error:[/red] --reviewer-provider '{reviewer_provider}' is not configured.")
+        raise typer.Exit(code=1)
+
+    base_queue = cfg.x_eidos.temporal.task_queue
+    try:
+        providers_topology: dict[str, dict[str, object]] = {}
+        seen_queues: dict[str, str] = {}
+        for name, pcfg in sorted(cfg.x_eidos.providers.items()):
+            q = provider_task_queue(name, base_queue=base_queue)
+            if q in seen_queues:
+                raise ValueError(f"Providers '{seen_queues[q]}' and '{name}' collide on queue '{q}'.")
+            seen_queues[q] = name
+            providers_topology[name] = {
+                "task_queue": q,
+                "max_concurrent_runs": pcfg.max_concurrent_runs,
+                "api_key_env": pcfg.api_key_env,
+            }
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    topology = {
+        "temporal_address": os.environ.get("TEMPORAL_ADDRESS") or cfg.x_eidos.temporal.address,
+        "temporal_namespace": os.environ.get("TEMPORAL_NAMESPACE") or cfg.x_eidos.temporal.namespace,
+        "control_queue": base_queue,
+        "max_control_activities": max_control_activities,
+        "reviewer_provider": reviewer_provider,
+        "reviewer_model": reviewer_model,
+        "providers": providers_topology,
+        "artifact_dir": str(artifact_dir),
+    }
+    if dry_run:
+        typer.echo(json.dumps(topology, indent=2))
+        return
+
+    if not repo.is_dir():
+        console.print(f"[red]Error:[/red] Repository directory not found: {repo}")
+        raise typer.Exit(code=1)
+    database_url = os.environ.get(database_url_env, "").strip()
+    if not database_url:
+        console.print(f"[red]Error:[/red] Required database DSN env var '{database_url_env}' is not set.")
+        raise typer.Exit(code=1)
+
+    primary = cfg.repositories[0]
+    if primary.forge == "github":
+        token_env = primary.token_env or "GITHUB_TOKEN"
+        broker: GitHubForgeBroker | GitLabForgeBroker = GitHubForgeBroker(
+            owner=primary.owner,
+            repo=primary.name,
+            token_env=token_env,
+            webhook_secret_env=primary.webhook_secret_env or "GITHUB_WEBHOOK_SECRET",
+            api_base_url=primary.api_base_url or DEFAULT_GITHUB_API_URL,
+        )
+    elif primary.forge == "gitlab":
+        token_env = primary.token_env or "GITLAB_TOKEN"
+        broker = GitLabForgeBroker(
+            owner=primary.owner,
+            repo=primary.name,
+            token_env=token_env,
+            webhook_secret_env=primary.webhook_secret_env or "GITLAB_WEBHOOK_TOKEN",
+            api_base_url=primary.api_base_url or DEFAULT_GITLAB_API_URL,
+        )
+    else:
+        console.print(f"[red]Error:[/red] Unsupported primary forge for serve-worker: '{primary.forge}'.")
+        raise typer.Exit(code=1)
+
+    forbidden_sandbox_envs = {
+        database_url_env,
+        token_env,
+        "GITHUB_TOKEN",
+        "GITLAB_TOKEN",
+        "GITHUB_WEBHOOK_SECRET",
+        "GITLAB_WEBHOOK_TOKEN",
+        "FACTORY_API_TOKEN",
+    }
+    for name, pcfg in sorted(cfg.x_eidos.providers.items()):
+        if pcfg.api_key_env in forbidden_sandbox_envs:
+            console.print(
+                f"[red]Error:[/red] Provider '{name}' apiKeyEnv '{pcfg.api_key_env}' must not reference a control-plane secret."
+            )
+            raise typer.Exit(code=1)
+        if not os.environ.get(pcfg.api_key_env, "").strip():
+            console.print(f"[red]Error:[/red] Required API key env var '{pcfg.api_key_env}' for '{name}' is not set.")
+            raise typer.Exit(code=1)
+    if not os.environ.get(token_env, "").strip():
+        console.print(f"[red]Error:[/red] Required forge token env var '{token_env}' is not set.")
+        raise typer.Exit(code=1)
+
+    import asyncpg
+
+    from eidos_factory.db import PostgresFactoryStateStore
+    from eidos_factory.runner import DockerRunConfig
+    from eidos_factory.scheduler import LockManager, SpecIdAllocator
+    from eidos_factory.workflows import (
+        FactoryActivities,
+        FactoryStageExecutor,
+        LocalDockerSandboxRunner,
+        PatchArtifactStore,
+        run_workers,
+    )
+
+    temporal_cfg = cfg.x_eidos.temporal.model_copy(
+        update={
+            "address": topology["temporal_address"],
+            "namespace": topology["temporal_namespace"],
+        }
+    )
+
+    async def _run() -> None:
+        pool = await asyncpg.create_pool(database_url)
+        try:
+            store = PostgresFactoryStateStore(pool)
+            executor = FactoryStageExecutor(
+                config=cfg,
+                repo_path=repo,
+                broker=broker,
+                sandbox_runner=LocalDockerSandboxRunner(
+                    docker_config=DockerRunConfig(
+                        image=cfg.x_eidos.runners.prebaked_image,
+                        base_ref=cfg.x_eidos.base_ref,
+                        artifact_dir=artifact_dir / "sandbox-runs",
+                    )
+                ),
+                artifact_store=PatchArtifactStore(artifact_dir),
+                reviewer_provider=reviewer_provider,
+                reviewer_model=reviewer_model,
+            )
+            activities = FactoryActivities(
+                spec_allocator=SpecIdAllocator(store),
+                lock_manager=LockManager(store),
+                stage_executor=executor,
+            )
+            await run_workers(
+                temporal_cfg,
+                providers=cfg.x_eidos.providers,
+                activities=activities,
+                max_control_activities=max_control_activities,
+            )
+        finally:
+            await pool.close()
+
+    asyncio.run(_run())
 
 
 if __name__ == "__main__":  # pragma: no cover

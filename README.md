@@ -86,6 +86,17 @@ kubectl apply -k deploy/k8s/overlays/gvisor
 
 # 3. Initialize PostgreSQL schema once (if using bundled Postgres)
 kubectl exec -i -n eidos-factory postgres-0 -- psql -U eidos -d eidos_factory < src/eidos_factory/db/migrations/001_initial_schema.sql
+kubectl exec -i -n eidos-factory postgres-0 -- psql -U eidos -d eidos_factory < src/eidos_factory/db/migrations/002_approval_index_and_metrics.sql
+```
+
+### Phase 4: Concurrency Ramp & Worker Topology
+
+```bash
+# Inspect worker task-queue topology without connecting to Temporal/Postgres/Docker
+uv run eidos-factory serve-worker --config factory.yaml --dry-run
+
+# Evaluate the 4 core readiness metrics and ramp ladder (5 -> 25 -> 100 -> 500 -> 1000)
+uv run eidos-factory metrics --input samples.json --current-concurrency 5 --json
 ```
 
 *(Note: `index-service` uses a writable `emptyDir` at `/repo` populated by its `clone-repo` initContainer for `eidos/.cache/index.db` WAL mode. `docker build`, `docker compose up`, and `kubectl apply -k` require a live Docker/Kubernetes runtime and are documented for self-hosted deployment; unit tests verify the Python services and YAML manifests locally.)*

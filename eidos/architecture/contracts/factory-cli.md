@@ -3,7 +3,7 @@ type: tech/contract
 id: CTR-FACTORY-CLI
 title: "Eidos Factory CLI Contract"
 status: active
-version: "0.4.0"
+version: "0.5.0"
 container: CNT-FACTORY-CLI
 specification_file: "src/eidos_factory/cli.py"
 protocol: cli_args
@@ -35,3 +35,9 @@ Starts the Starlette ticket submission API (`POST /v1/tickets`) and GitHub/GitLa
 
 ### `eidos-factory serve-index [--repo PATH] [--host HOST] [--port PORT] [--eidos-binary BIN] [--api-token-env ENV]`
 Starts the read-only Eidos context and blast-radius HTTP index service (`GET /healthz`, `POST /v1/context`, `POST /v1/blast-radius`) against a checkout whose `eidos/.cache` directory is writable for SQLite WAL mode, failing closed if the repository directory is missing or the required Bearer token environment variable is unset or whitespace-only.
+
+### `eidos-factory metrics --input PATH [--current-concurrency N] [--min-samples N] [--min-merge-rate FLOAT] [--fail-on-rollback] [--json]`
+Evaluates Phase 4 readiness metrics and the concurrency ramp ladder (`5 -> 25 -> 100 -> 500 -> 1000`) from a JSON array of `TicketMetricSample` objects. Exits `0` on valid evaluation (`2` when `--fail-on-rollback` is set and decision action is `rollback`, `1` on missing or invalid input).
+
+### `eidos-factory serve-worker [--config PATH] [--repo PATH] [--database-url-env ENV] [--artifact-dir PATH] [--max-control-activities N] [--reviewer-provider NAME] [--reviewer-model ID] [--dry-run]`
+Starts Temporal control-plane and per-provider workers backed by `FactoryStageExecutor` and `PatchArtifactStore`. With `--dry-run`, prints the sanitized task-queue topology JSON without connecting to Temporal, PostgreSQL, or Docker; otherwise fails closed on missing repo, empty providers, `apiKeyEnv` collision with control-plane secrets, invalid `--reviewer-provider`, database DSN, provider `apiKeyEnv`, or primary forge token env var.

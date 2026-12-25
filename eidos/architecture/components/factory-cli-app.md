@@ -23,3 +23,5 @@ Exposes the `eidos-factory` command-line entrypoint with Rich help panels and de
 - `spec_hash`
 - `serve_intake`
 - `serve_index`
+- `metrics_cmd`
+- `serve_worker`
