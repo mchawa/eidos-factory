@@ -21,6 +21,10 @@ Core scheduling layer coordinating single-repo blast-radius conflict locking (`d
 ## Public Surface
 - `LockManager`
 - `SpecIdAllocator`
+- `WaveBisectCoordinator`
 - `WaveCandidate`
+- `WaveMergeDriver`
+- `WaveMergeError`
+- `WaveMergeResult`
 - `build_lock_requests`
 - `locks_set_conflicts`

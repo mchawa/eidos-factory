@@ -1,0 +1,51 @@
+# Hardened PodTemplate baseline for ephemeral coding-agent worker sandboxes.
+# Compatible with kubernetes-sigs/agent-sandbox once the CRD controller is installed.
+# Security invariant: NEVER mount eidos-factory-control-secrets or Git push/merge tokens here.
+apiVersion: v1
+kind: PodTemplate
+metadata:
+  name: eidos-worker-sandbox
+template:
+  metadata:
+    labels:
+      app.kubernetes.io/component: worker-sandbox
+  spec:
+    automountServiceAccountToken: false
+    restartPolicy: Never
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 1000
+      runAsGroup: 1000
+    containers:
+      - name: worker
+        image: ghcr.io/mchawa/eidos/eidos:1
+        env:
+          - name: GOOSE_DISABLE_KEYRING
+            value: "1"
+        envFrom:
+          - secretRef:
+              name: eidos-factory-worker-secrets
+        resources:
+          requests:
+            cpu: "1"
+            memory: 2Gi
+          limits:
+            cpu: "2"
+            memory: 4Gi
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+          - name: workspace
+            mountPath: /workspace
+          - name: tmp
+            mountPath: /tmp
+    volumes:
+      - name: workspace
+        emptyDir:
+          sizeLimit: 10Gi
+      - name: tmp
+        emptyDir:
+          sizeLimit: 2Gi

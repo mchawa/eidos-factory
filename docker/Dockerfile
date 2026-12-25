@@ -6,16 +6,16 @@ FROM python:3.12-slim-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends \
         git ca-certificates curl tar bzip2 libxcb1 \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --create-home --shell /bin/bash worker
+    && useradd --uid 1000 --create-home --shell /bin/bash worker
 
-USER worker
+USER 1000:1000
 WORKDIR /workspace
 
 ENV PATH="/home/worker/.local/bin:${PATH}" \
     GOOSE_DISABLE_KEYRING="1"
 
 RUN pip install --no-cache-dir --user uv \
-    && uv tool install eidos-ai \
+    && uv tool install eidos-ai==1.2.0 \
     && uvx npx-skills add mchawa/eidos --skill '*' --agent universal -g -y \
     && curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh \
         | CONFIGURE=false GOOSE_BIN_DIR=/home/worker/.local/bin bash

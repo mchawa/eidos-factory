@@ -178,6 +178,16 @@ class FactoryStateStore(Protocol):
         """Append an immutable event to audit_events."""
         ...
 
+    async def find_waiting_ticket_by_pr(
+        self,
+        repo_id: int,
+        pr_number: int,
+        *,
+        head_sha: str | None = None,
+    ) -> tuple[int, str] | None:
+        """Return (ticket_id, approved_contract_hash) for a ticket awaiting approval on pr_number."""
+        ...
+
 
 class InMemoryFactoryStateStore:
     """Single-loop task-safe in-memory state store mirroring PostgreSQL semantics for tests."""
@@ -361,6 +371,36 @@ class InMemoryFactoryStateStore:
                 )
             )
 
+    async def find_waiting_ticket_by_pr(
+        self,
+        repo_id: int,
+        pr_number: int,
+        *,
+        head_sha: str | None = None,
+    ) -> tuple[int, str] | None:
+        async with self._guard:
+            matches = [
+                ticket
+                for ticket in self._tickets.values()
+                if (
+                    ticket.repo_id == repo_id
+                    and ticket.pr_number == pr_number
+                    and ticket.state == "awaiting_spec_approval"
+                    and ticket.approved_contract_hash
+                )
+            ]
+            if not matches:
+                return None
+            matches.sort(key=lambda t: (t.updated_at, t.id), reverse=True)
+            chosen = matches[0]
+            if (
+                head_sha is not None
+                and chosen.base_commit_sha is not None
+                and chosen.base_commit_sha.strip().lower() != head_sha.strip().lower()
+            ):
+                return None
+            return (chosen.id, str(chosen.approved_contract_hash))
+
 
 class DBConnection(Protocol):
     """Minimal asyncpg-compatible connection interface."""
@@ -370,6 +410,8 @@ class DBConnection(Protocol):
     async def execute(self, query: str, *args: Any) -> str: ...
 
     async def fetch(self, query: str, *args: Any) -> Sequence[Mapping[str, Any]]: ...
+
+    async def fetchrow(self, query: str, *args: Any) -> Mapping[str, Any] | None: ...
 
     async def fetchval(self, query: str, *args: Any) -> Any: ...
 
@@ -548,3 +590,29 @@ class PostgresFactoryStateStore:
         """
         async with self._pool.acquire() as conn:
             await conn.execute(sql, ticket_id, actor, event_type, json.dumps(dict(payload or {})))
+
+    async def find_waiting_ticket_by_pr(
+        self,
+        repo_id: int,
+        pr_number: int,
+        *,
+        head_sha: str | None = None,
+    ) -> tuple[int, str] | None:
+        sql = """
+            SELECT id, approved_contract_hash, base_commit_sha
+            FROM tickets
+            WHERE repo_id = $1
+              AND pr_number = $2
+              AND state = 'awaiting_spec_approval'
+              AND approved_contract_hash IS NOT NULL
+            ORDER BY updated_at DESC, id DESC
+            LIMIT 1
+        """
+        async with self._pool.acquire() as conn:
+            row = await conn.fetchrow(sql, repo_id, pr_number)
+        if row is None or not row["approved_contract_hash"]:
+            return None
+        base_sha = row.get("base_commit_sha")
+        if head_sha is not None and base_sha is not None and str(base_sha).strip().lower() != head_sha.strip().lower():
+            return None
+        return (int(row["id"]), str(row["approved_contract_hash"]))

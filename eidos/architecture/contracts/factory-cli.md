@@ -3,7 +3,7 @@ type: tech/contract
 id: CTR-FACTORY-CLI
 title: "Eidos Factory CLI Contract"
 status: active
-version: "0.3.0"
+version: "0.4.0"
 container: CNT-FACTORY-CLI
 specification_file: "src/eidos_factory/cli.py"
 protocol: cli_args
@@ -29,3 +29,9 @@ Runs one task using `GooseAdapter` inside `LocalDockerRunner` over an isolated d
 
 ### `eidos-factory spec-hash <DELTA_PATH> [--verify HASH] [--config PATH] [--json]`
 Computes or verifies the canonical SHA-256 Option 1 contract hash for a SpecDelta Markdown file using `x-eidos.specApproval.hashSections` (when `--config` is passed) or the default `mutations`/`expect` sections. Exits `0` on success or matching `--verify` hash, and `1` on missing files, malformed frontmatter, invalid config, or hash mismatch.
+
+### `eidos-factory serve-intake [--config PATH] [--host HOST] [--port PORT] [--api-token-env ENV] [--database-url-env ENV]`
+Starts the Starlette ticket submission API (`POST /v1/tickets`) and GitHub/GitLab webhook HTTP server (`POST /webhooks/github`, `POST /webhooks/gitlab`), backed by `PostgresFactoryStateStore` via `StoreApprovalResolver`, failing closed if `factory.yaml` is invalid or required token, database DSN, or enabled forge webhook secret environment variables are unset or whitespace-only.
+
+### `eidos-factory serve-index [--repo PATH] [--host HOST] [--port PORT] [--eidos-binary BIN] [--api-token-env ENV]`
+Starts the read-only Eidos context and blast-radius HTTP index service (`GET /healthz`, `POST /v1/context`, `POST /v1/blast-radius`) against a checkout whose `eidos/.cache` directory is writable for SQLite WAL mode, failing closed if the repository directory is missing or the required Bearer token environment variable is unset or whitespace-only.

@@ -10,7 +10,7 @@ domain: DOM-ORCHESTRATION
 # Component: Forge Broker Protocol & Models
 
 ## Responsibility
-Defines the `ForgeBroker` protocol, strict Pydantic request/response models, safe repo-relative path normalization, URL encoding for nested GitLab groups, env-only secret resolution, and secret redaction helpers.
+Defines the `ForgeBroker` protocol (with covariant read-only `forge` property), strict Pydantic request/response models, safe repo-relative path normalization, URL encoding for nested GitLab groups, env-only secret resolution, and secret redaction helpers.
 
 ## Public Surface
 - `ForgeBroker`

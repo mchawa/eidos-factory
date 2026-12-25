@@ -10,7 +10,7 @@ domain: DOM-ORCHESTRATION
 # Component: Temporal Single-PR Ticket Workflow
 
 ## Responsibility
-Defines the durable Temporal `SinglePRTicketWorkflow` coordinating Option 1 Planned Mode (Draft Spec PR + hash-checked approval signal), Direct Mode, and isolated Exploration (`EXP-*`) spikes, with per-provider task-queue throttling and guaranteed `delta_locks` release in `finally`.
+Defines the durable Temporal `SinglePRTicketWorkflow` coordinating Option 1 Planned Mode (Draft Spec PR + hash-checked approval signal), Direct Mode, and isolated Exploration (`EXP-*`) spikes, with `TicketWorkflowInput` carrying ticket `body` and `priority`, per-provider task-queue throttling, and guaranteed `delta_locks` release in `finally`.
 
 ## Public Surface
 - `SinglePRTicketWorkflow`

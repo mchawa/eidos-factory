@@ -21,3 +21,5 @@ Exposes the `eidos-factory` command-line entrypoint with Rich help panels and de
 - `config_show`
 - `run_ticket`
 - `spec_hash`
+- `serve_intake`
+- `serve_index`

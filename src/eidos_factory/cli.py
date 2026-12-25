@@ -2,17 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 from pathlib import Path
 from typing import Annotated, Literal
 
 import typer
+import uvicorn
 from rich.console import Console
 from rich.table import Table
+from temporalio.client import Client
 
 from eidos_factory import __version__
 from eidos_factory.adapters import AdapterRequest, GooseAdapter
 from eidos_factory.config import FactoryConfigError, load_factory_config
+from eidos_factory.forge_broker import (
+    DEFAULT_GITHUB_API_URL,
+    DEFAULT_GITLAB_API_URL,
+    GitHubForgeBroker,
+    GitLabForgeBroker,
+)
 from eidos_factory.gatekeeper import (
     DEFAULT_HASH_SECTIONS,
     SpecApprovalError,
@@ -21,6 +31,8 @@ from eidos_factory.gatekeeper import (
     extract_patch_paths,
     find_protected_path_violations,
 )
+from eidos_factory.index_service import ReadOnlyIndexService, build_index_http_app
+from eidos_factory.intake import TemporalTicketDispatcher, create_intake_app
 from eidos_factory.runner import DockerRunConfig, LocalDockerRunner
 
 console = Console()
@@ -272,6 +284,142 @@ def spec_hash(
         typer.echo(json.dumps({"path": str(delta_path), "contract_hash": digest, "sections": list(sections)}, indent=2))
         return
     typer.echo(digest)
+
+
+@app.command(name="serve-intake", rich_help_panel="Hosting")
+def serve_intake(
+    config_path: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yaml.")] = Path("factory.yaml"),
+    host: Annotated[str, typer.Option("--host", help="Bind host interface.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", help="Bind TCP port.")] = 8080,
+    api_token_env: Annotated[
+        str, typer.Option("--api-token-env", help="Env var holding Bearer token for POST /v1/tickets.")
+    ] = "FACTORY_API_TOKEN",
+    database_url_env: Annotated[
+        str, typer.Option("--database-url-env", help="Env var holding PostgreSQL DSN for approval lookups.")
+    ] = "DATABASE_URL",
+) -> None:
+    """Start the bearer-authenticated ticket intake and GitHub/GitLab webhook HTTP server."""
+    import asyncpg
+
+    from eidos_factory.db import PostgresFactoryStateStore
+    from eidos_factory.intake import StoreApprovalResolver
+
+    try:
+        cfg = load_factory_config(config_path)
+    except FactoryConfigError as exc:
+        console.print(f"[red]Invalid configuration:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+    if not os.environ.get(api_token_env, "").strip():
+        console.print(f"[red]Error:[/red] Required API token env var '{api_token_env}' is not set.")
+        raise typer.Exit(code=1)
+    database_url = os.environ.get(database_url_env, "").strip()
+    if not database_url:
+        console.print(f"[red]Error:[/red] Required database DSN env var '{database_url_env}' is not set.")
+        raise typer.Exit(code=1)
+
+    github_broker: GitHubForgeBroker | None = None
+    gitlab_broker: GitLabForgeBroker | None = None
+    for repo in cfg.repositories:
+        if repo.forge == "github" and github_broker is None:
+            secret_env = repo.webhook_secret_env or "GITHUB_WEBHOOK_SECRET"
+            if not os.environ.get(secret_env, "").strip():
+                console.print(f"[red]Error:[/red] Required GitHub webhook secret env var '{secret_env}' is not set.")
+                raise typer.Exit(code=1)
+            github_broker = GitHubForgeBroker(
+                owner=repo.owner,
+                repo=repo.name,
+                token_env=repo.token_env or "GITHUB_TOKEN",
+                webhook_secret_env=secret_env,
+                api_base_url=repo.api_base_url or DEFAULT_GITHUB_API_URL,
+            )
+        elif repo.forge == "gitlab" and gitlab_broker is None:
+            secret_env = repo.webhook_secret_env or "GITLAB_WEBHOOK_TOKEN"
+            if not os.environ.get(secret_env, "").strip():
+                console.print(f"[red]Error:[/red] Required GitLab webhook secret env var '{secret_env}' is not set.")
+                raise typer.Exit(code=1)
+            gitlab_broker = GitLabForgeBroker(
+                owner=repo.owner,
+                repo=repo.name,
+                token_env=repo.token_env or "GITLAB_TOKEN",
+                webhook_secret_env=secret_env,
+                api_base_url=repo.api_base_url or DEFAULT_GITLAB_API_URL,
+            )
+
+    temporal_address = os.environ.get("TEMPORAL_ADDRESS") or cfg.x_eidos.temporal.address
+    temporal_namespace = os.environ.get("TEMPORAL_NAMESPACE") or cfg.x_eidos.temporal.namespace
+    allowed_providers = frozenset(cfg.x_eidos.providers)
+    configured_forges: list[tuple[Literal["github", "gitlab"], str]] = []
+    seen_forges: set[str] = set()
+    for repo in cfg.repositories:
+        if repo.forge in ("github", "gitlab") and repo.forge not in seen_forges:
+            seen_forges.add(repo.forge)
+            slug = f"{repo.owner.strip('/').lower()}/{repo.name.strip('/').lower()}"
+            configured_forges.append((repo.forge, slug))
+
+    async def _serve() -> None:
+        pool = await asyncpg.create_pool(database_url)
+        try:
+            repo_ids_by_forge: dict[Literal["github", "gitlab"], int] = {}
+            async with pool.acquire() as conn:
+                for forge_name, slug in configured_forges:
+                    row = await conn.fetchrow(
+                        "SELECT id FROM repos WHERE forge = $1 AND LOWER(slug) = $2 LIMIT 1",
+                        forge_name,
+                        slug,
+                    )
+                    if row is None:
+                        console.print(
+                            f"[red]Error:[/red] Repository '{forge_name}:{slug}' is not registered in repos table."
+                        )
+                        raise typer.Exit(code=1)
+                    repo_ids_by_forge[forge_name] = int(row["id"])
+            store = PostgresFactoryStateStore(pool)
+            resolver = StoreApprovalResolver(store, repo_ids_by_forge=repo_ids_by_forge)
+            client = await Client.connect(temporal_address, namespace=temporal_namespace)
+            dispatcher = TemporalTicketDispatcher(
+                client,
+                base_queue=cfg.x_eidos.temporal.task_queue,
+                approval_resolver=resolver,
+            )
+            asgi_app = create_intake_app(
+                dispatcher=dispatcher,
+                github_broker=github_broker,
+                gitlab_broker=gitlab_broker,
+                api_token_env=api_token_env,
+                approval_label=cfg.x_eidos.spec_approval.label,
+                approval_command=cfg.x_eidos.spec_approval.command,
+                allowed_providers=allowed_providers,
+            )
+            server = uvicorn.Server(uvicorn.Config(asgi_app, host=host, port=port, log_level="info"))
+            await server.serve()
+        finally:
+            await pool.close()
+
+    asyncio.run(_serve())
+
+
+@app.command(name="serve-index", rich_help_panel="Hosting")
+def serve_index(
+    repo: Annotated[Path, typer.Option("--repo", help="Target repository checkout path (writable eidos/.cache).")] = (
+        Path(".")
+    ),
+    host: Annotated[str, typer.Option("--host", help="Bind host interface.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", help="Bind TCP port.")] = 8081,
+    eidos_binary: Annotated[str, typer.Option("--eidos-binary", help="Path to eidos CLI executable.")] = "eidos",
+    api_token_env: Annotated[
+        str, typer.Option("--api-token-env", help="Env var holding Bearer token for index queries.")
+    ] = "FACTORY_API_TOKEN",
+) -> None:
+    """Start the read-only Eidos context and blast-radius HTTP index service."""
+    if not repo.is_dir():
+        console.print(f"[red]Error:[/red] Repository directory not found: {repo}")
+        raise typer.Exit(code=1)
+    if not os.environ.get(api_token_env, "").strip():
+        console.print(f"[red]Error:[/red] Required API token env var '{api_token_env}' is not set.")
+        raise typer.Exit(code=1)
+    service = ReadOnlyIndexService(repo, eidos_binary=eidos_binary)
+    asgi_app = build_index_http_app(service, api_token_env=api_token_env)
+    uvicorn.run(asgi_app, host=host, port=port, log_level="info")
 
 
 if __name__ == "__main__":  # pragma: no cover

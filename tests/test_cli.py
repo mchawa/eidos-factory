@@ -208,3 +208,34 @@ def test_spec_hash_command(tmp_path: Path) -> None:
     binary_delta = tmp_path / "binary.md"
     binary_delta.write_bytes(b"\xff\xfe\x00\x01")
     assert runner.invoke(app, ["spec-hash", str(binary_delta)]).exit_code == 1
+
+
+def test_serve_commands_fail_closed(tmp_path: Path, monkeypatch) -> None:
+    """Verify serve-intake and serve-index fail closed on missing config/repo, whitespace token, missing DB/secret."""
+    repo_root = Path(__file__).resolve().parents[1]
+    factory_yaml = str(repo_root / "factory.yaml")
+    monkeypatch.delenv("FACTORY_API_TOKEN", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("GITHUB_WEBHOOK_SECRET", raising=False)
+
+    r1 = runner.invoke(app, ["serve-intake", "--config", str(tmp_path / "missing.yaml")])
+    assert r1.exit_code == 1 and "Invalid configuration" in r1.output
+    r2 = runner.invoke(app, ["serve-intake", "--config", factory_yaml])
+    assert r2.exit_code == 1 and "FACTORY_API_TOKEN" in r2.output
+
+    monkeypatch.setenv("FACTORY_API_TOKEN", "   ")
+    r3 = runner.invoke(app, ["serve-intake", "--config", factory_yaml])
+    assert r3.exit_code == 1 and "FACTORY_API_TOKEN" in r3.output
+    r4 = runner.invoke(app, ["serve-index", "--repo", str(tmp_path)])
+    assert r4.exit_code == 1 and "FACTORY_API_TOKEN" in r4.output
+
+    monkeypatch.setenv("FACTORY_API_TOKEN", "tok-ok")
+    r5 = runner.invoke(app, ["serve-intake", "--config", factory_yaml])
+    assert r5.exit_code == 1 and "DATABASE_URL" in r5.output
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost/db")
+    r6 = runner.invoke(app, ["serve-intake", "--config", factory_yaml])
+    assert r6.exit_code == 1 and "GITHUB_WEBHOOK_SECRET" in r6.output
+
+    r7 = runner.invoke(app, ["serve-index", "--repo", str(tmp_path / "missing")])
+    assert r7.exit_code == 1 and "not found" in r7.output

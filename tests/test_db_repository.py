@@ -22,6 +22,7 @@ class _FakeConn:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, tuple[Any, ...]]] = []
         self.fetch_rows: list[dict[str, Any]] = []
+        self.fetchrow_result: dict[str, Any] | None = None
         self.fetchval_result: Any = 7
         self.execute_status: str = "UPDATE 2"
 
@@ -38,6 +39,10 @@ class _FakeConn:
     async def fetch(self, query: str, *args: Any) -> Sequence[dict[str, Any]]:
         self.calls.append(("fetch", query, args))
         return self.fetch_rows
+
+    async def fetchrow(self, query: str, *args: Any) -> dict[str, Any] | None:
+        self.calls.append(("fetchrow", query, args))
+        return self.fetchrow_result
 
     async def fetchval(self, query: str, *args: Any) -> Any:
         self.calls.append(("fetchval", query, args))
@@ -98,6 +103,83 @@ def test_in_memory_store_lifecycle_and_audit() -> None:
         assert await store.release_locks(1, 1) == 2
         assert await store.release_locks(1, 2) == 1
         assert await store.list_active_locks(1) == []
+
+        # find_waiting_ticket_by_pr matches only awaiting_spec_approval rows with a stored contract hash
+        assert await store.find_waiting_ticket_by_pr(1, 42) is None
+        store.seed_ticket(
+            TicketRecord(
+                id=2,
+                repo_id=1,
+                title="Waiting",
+                body="Body",
+                mode="planned",
+                state="awaiting_spec_approval",
+                pr_number=42,
+                approved_contract_hash="cd" * 32,
+            )
+        )
+        store.seed_ticket(
+            TicketRecord(
+                id=3,
+                repo_id=1,
+                title="WrongState",
+                body="Body",
+                mode="planned",
+                state="building",
+                pr_number=43,
+                approved_contract_hash="ef" * 32,
+            )
+        )
+        store.seed_ticket(
+            TicketRecord(
+                id=4,
+                repo_id=1,
+                title="MissingHash",
+                body="Body",
+                mode="planned",
+                state="awaiting_spec_approval",
+                pr_number=44,
+                approved_contract_hash=None,
+            )
+        )
+        assert await store.find_waiting_ticket_by_pr(1, 42) == (2, "cd" * 32)
+        assert await store.find_waiting_ticket_by_pr(2, 42) is None
+        assert await store.find_waiting_ticket_by_pr(1, 43) is None
+        assert await store.find_waiting_ticket_by_pr(1, 44) is None
+
+        # Deterministic tie-break by (updated_at, id) descending and head_sha check
+        same_ts = datetime.now(UTC)
+        store.seed_ticket(
+            TicketRecord(
+                id=5,
+                repo_id=1,
+                title="TieOld",
+                body="Body",
+                mode="planned",
+                state="awaiting_spec_approval",
+                pr_number=50,
+                base_commit_sha="aaa111",
+                approved_contract_hash="11" * 32,
+                updated_at=same_ts,
+            )
+        )
+        store.seed_ticket(
+            TicketRecord(
+                id=6,
+                repo_id=1,
+                title="TieNew",
+                body="Body",
+                mode="planned",
+                state="awaiting_spec_approval",
+                pr_number=50,
+                base_commit_sha="bbb222",
+                approved_contract_hash="22" * 32,
+                updated_at=same_ts,
+            )
+        )
+        assert await store.find_waiting_ticket_by_pr(1, 50) == (6, "22" * 32)
+        assert await store.find_waiting_ticket_by_pr(1, 50, head_sha="BBB222") == (6, "22" * 32)
+        assert await store.find_waiting_ticket_by_pr(1, 50, head_sha="aaa111") is None
 
         with pytest.raises(KeyError):
             await store.update_ticket_state(999, "failed")
@@ -169,6 +251,16 @@ def test_postgres_store_sql_and_advisory_locking() -> None:
 
         await store.append_audit_event(ticket_id=10, actor="alice", event_type="approved", payload={"ok": True})
         assert any("audit_events" in q for _, q, _ in conn.calls)
+
+        conn.fetchrow_result = {"id": 10, "approved_contract_hash": "ab" * 32, "base_commit_sha": "deadbeef"}
+        assert await store.find_waiting_ticket_by_pr(1, 42, head_sha="DEADBEEF") == (10, "ab" * 32)
+        assert await store.find_waiting_ticket_by_pr(1, 42, head_sha="cafebabe") is None
+        lookup_call = next(c for c in conn.calls if c[0] == "fetchrow")
+        assert lookup_call[2] == (1, 42)
+        assert "ORDER BY updated_at DESC, id DESC" in lookup_call[1]
+
+        conn.fetchrow_result = None
+        assert await store.find_waiting_ticket_by_pr(1, 999) is None
 
         conn.execute_status = "UPDATE 0"
         with pytest.raises(KeyError):

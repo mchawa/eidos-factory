@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: PodTemplate
+metadata:
+  name: eidos-worker-sandbox
+template:
+  spec:
+    runtimeClassName: gvisor

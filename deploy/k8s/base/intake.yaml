@@ -1,0 +1,105 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: intake
+spec:
+  selector:
+    app: intake
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: intake
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: intake
+  template:
+    metadata:
+      labels:
+        app: intake
+        app.kubernetes.io/component: intake
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+      containers:
+        - name: intake
+          image: ghcr.io/mchawa/eidos-factory/control-plane:0.1
+          args: ["eidos-factory", "serve-intake", "--config", "/config/factory.yaml", "--host", "0.0.0.0", "--port", "8080"]
+          ports:
+            - containerPort: 8080
+          env:
+            - name: TEMPORAL_ADDRESS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: TEMPORAL_ADDRESS
+            - name: TEMPORAL_NAMESPACE
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: TEMPORAL_NAMESPACE
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-control-secrets
+                  key: DATABASE_URL
+            - name: FACTORY_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-control-secrets
+                  key: FACTORY_API_TOKEN
+            - name: GITHUB_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-control-secrets
+                  key: GITHUB_WEBHOOK_SECRET
+            - name: GITLAB_WEBHOOK_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-control-secrets
+                  key: GITLAB_WEBHOOK_TOKEN
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: factory-config
+              mountPath: /config
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: factory-config
+          configMap:
+            name: eidos-factory-yaml

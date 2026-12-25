@@ -20,6 +20,12 @@ from eidos_factory.workflows.single_pr import (
     build_retry_policy,
     provider_task_queue,
 )
+from eidos_factory.workflows.worker import (
+    FactoryActivities,
+    StageExecutor,
+    build_workers,
+    run_workers,
+)
 
 __all__ = [
     "BuildVerifyOutcome",
@@ -27,15 +33,19 @@ __all__ = [
     "DeltaArchiveResult",
     "DeltaArchiveWorkflow",
     "DraftSpecPlan",
+    "FactoryActivities",
     "LockAttemptResult",
     "PublishOutcome",
     "ReviewOutcome",
     "SinglePRTicketWorkflow",
     "SpecApprovalSignal",
+    "StageExecutor",
     "TicketWorkflowInput",
     "TicketWorkflowResult",
     "WorkflowMode",
     "WorkflowStatus",
     "build_retry_policy",
+    "build_workers",
     "provider_task_queue",
+    "run_workers",
 ]

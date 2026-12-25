@@ -61,7 +61,7 @@ def resolve_secret_env(env_var_name: str, host_env: Mapping[str, str] | None = N
     """Look up a required secret from host_env/os.environ without ever logging its value."""
     source = os.environ if host_env is None else host_env
     value = source.get(env_var_name, "")
-    if not value:
+    if not value or not value.strip():
         raise ForgeBrokerError(f"Required forge secret environment variable '{env_var_name}' is not set.")
     return value
 
@@ -164,7 +164,8 @@ class ApprovalEvidence(_StrictModel):
 class ForgeBroker(Protocol):
     """Scoped broker holding forge credentials outside agent sandboxes."""
 
-    forge: Literal["github", "gitlab"]
+    @property
+    def forge(self) -> Literal["github", "gitlab"]: ...
 
     def verify_and_parse_approval(
         self,

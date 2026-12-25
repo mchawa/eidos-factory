@@ -54,6 +54,15 @@ decisions:
     rejected_alternatives:
       - option: "GitHub-only broker in Phase 2"
         reason_rejected: "User requires both GitHub and GitLab support from Phase 2 onward."
+  - id: DEC-SYS-HOSTING-COMPOSE-KUSTOMIZE
+    title: "Dual Docker Compose and Cloud-Agnostic Kustomize Hosting With Bearer Intake Auth"
+    decision: "Ship both Docker Compose (local/single-VPS) and cloud-agnostic Kustomize manifests with a gVisor overlay, bundling self-hosted PostgreSQL and Temporal behind env-var overrides (DATABASE_URL, TEMPORAL_ADDRESS, TEMPORAL_NAMESPACE) and protecting POST /v1/tickets and index endpoints with env-referenced static Bearer auth (FACTORY_API_TOKEN)."
+    rationale: "Enables zero-lock-in local onboarding and portable production Kubernetes scaling across k3s, kubeadm, GKE, EKS, and AKS while keeping webhook HMAC/token auth and worker secret isolation intact."
+    rejected_alternatives:
+      - option: "Kubernetes-only manifests tied to a single cloud provider"
+        reason_rejected: "Raises onboarding friction for single-VPS deployments and couples manifests to vendor-specific controllers."
+      - option: "Unauthenticated cluster-internal ticket API"
+        reason_rejected: "Static Bearer token adds negligible operational overhead while failing closed against lateral pod access."
 ---
 # System: Eidos Factory
 
@@ -63,12 +72,12 @@ decisions:
 
 ## Operating Envelope & Non-Goals
 
-- **Deployment & Trust Boundary**: Self-hosted control plane targeting Kubernetes with gVisor-isolated (`runsc`) singleton worker pods and PostgreSQL operational state. Agent sandboxes never receive Git push/merge tokens.
+- **Deployment & Trust Boundary**: Self-hosted control plane targeting Docker Compose (local/single-VPS) or Kubernetes with gVisor-isolated (`runsc`) singleton worker pods and PostgreSQL operational state. Agent sandboxes never receive Git push/merge tokens.
 - **Scale Target**: Single-repo first (keeping `repo_id` for future multi-repo expansion), designed to ramp from single-ticket validation to 1,000+ parallel issues using blast-radius conflict locks, central ID allocation, and batched wave merge queues.
 - **Explicit Non-Goals**: No AI gateway proxy (`DEC-SYS-NO-AI-GATEWAY`), no LLM SDK dependencies in the control plane (`POL-ZERO-LLM-SDKS`), no mutable queue state inside Eidos YAML schemas, no CI-native workflow orchestration at 1,000+ scale, and no modifications to `eidos-ai` core.
 
 ## Technical Profile
 
-- **Languages & Frameworks**: Python 3.11+ (`uv`, Typer, Rich, Pydantic v2, PyYAML, `httpx`, `temporalio`, `asyncpg`), PostgreSQL DDL migrations, Open Factory Spec v0.1 (`factory.yaml`)
+- **Languages & Frameworks**: Python 3.11+ (`uv`, Typer, Rich, Pydantic v2, PyYAML, `httpx`, `temporalio`, `asyncpg`, `starlette`, `uvicorn`), PostgreSQL DDL migrations, Open Factory Spec v0.1 (`factory.yaml`)
 - **Governance**: Eidos living specifications (`eidos/`), Git-native verification (`eidos validate`, `eidos drift`)
-- **Target Execution Stack**: Temporal (`temporalio`, MIT), Kubernetes + `kubernetes-sigs/agent-sandbox` + gVisor, headless Goose (`aaif-goose/goose`, Apache-2.0) CLI / ACP agents, GitHub & GitLab Forge Brokers
+- **Target Execution Stack**: Temporal (`temporalio`, MIT), Docker Compose & cloud-agnostic Kustomize + `agent-sandbox` / gVisor, headless Goose (`aaif-goose/goose`, Apache-2.0) CLI / ACP agents, GitHub & GitLab Forge Brokers

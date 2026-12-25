@@ -1,0 +1,101 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-eidos}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-eidos_factory}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ../../src/eidos_factory/db/migrations/001_initial_schema.sql:/docker-entrypoint-initdb.d/001_initial_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-eidos} -d ${POSTGRES_DB:-eidos_factory}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  temporal:
+    image: temporalio/auto-setup:1.26
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB: postgres12
+      DB_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-eidos}
+      POSTGRES_PWD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_SEEDS: postgres
+    ports:
+      - "127.0.0.1:7233:7233"
+
+  intake:
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile.control-plane
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      temporal:
+        condition: service_started
+    command:
+      - eidos-factory
+      - serve-intake
+      - --config
+      - /config/factory.yaml
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
+      TEMPORAL_ADDRESS: ${TEMPORAL_ADDRESS:-temporal:7233}
+      TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
+      FACTORY_API_TOKEN: ${FACTORY_API_TOKEN:?Set FACTORY_API_TOKEN in .env}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+      GITLAB_WEBHOOK_TOKEN: ${GITLAB_WEBHOOK_TOKEN:-}
+    volumes:
+      - ../../factory.yaml:/config/factory.yaml:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  index-service:
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile.control-plane
+    restart: unless-stopped
+    command:
+      - eidos-factory
+      - serve-index
+      - --repo
+      - /repo
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8081"
+    environment:
+      FACTORY_API_TOKEN: ${FACTORY_API_TOKEN:?Set FACTORY_API_TOKEN in .env}
+    volumes:
+      # Writable mount required because eidos CLI opens eidos/.cache/index.db with WAL mode.
+      - ${TARGET_REPO_HOST_PATH:-../..}:/repo
+    ports:
+      - "127.0.0.1:8081:8081"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  postgres_data:

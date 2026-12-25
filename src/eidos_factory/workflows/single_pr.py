@@ -62,6 +62,8 @@ class TicketWorkflowInput:
     backoff_max_retries: int = 5
     file_paths: tuple[str, ...] = ()
     year: int | None = None
+    body: str = ""
+    priority: int = 100
 
 
 @dataclass(frozen=True, slots=True)

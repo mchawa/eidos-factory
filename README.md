@@ -4,15 +4,16 @@ Open-source (MIT) high-concurrency software factory control plane built around [
 
 This repository is itself governed by Eidos under [`eidos/`](eidos/) and follows the same Python / `uv` / `ruff` / `ty` / `pytest` / `prek` conventions as `mchawa/eidos`.
 
-> **Status:** Phase 1 local slice complete (`goose` adapter, local Docker runner, protected-path gate) — see [`docs/design.md`](docs/design.md) for the full architecture and rollout roadmap.
+> **Status:** Phase 3 complete (local Docker `goose` runner, Temporal workflows & worker daemon, GitHub + GitLab Forge Brokers, single-repo conflict locks & wave-bisect coordinator, `intake` HTTP server, read-only `index_service`, Docker Compose, and cloud-agnostic Kustomize manifests). See [`docs/design.md`](docs/design.md) for the full architecture and Phase 4 concurrency ramp.
 
 ## Core Principles
 
-- **100% open source (MIT / Apache-2.0)** — no open-core SaaS control planes or vendor lock-in.
+- **100% open source (MIT / Apache-2.0 / BSD-3-Clause)** — no open-core SaaS control planes or vendor lock-in.
 - **Zero modifications to `eidos-ai` core** — Eidos stays a deterministic, zero-AI CLI substrate (`DEC-SYS-ZERO-AI-SUBSTRATE` / `POL-ZERO-AI-CALL-DEPENDENCY`).
 - **Zero LLM SDKs in the control plane** — enforced by `POL-ZERO-LLM-SDKS` (`INV-POL-ZERO-LLM-SDKS`); models run in spawned headless `goose` (`aaif-goose/goose`, Apache-2.0) workers with env-referenced API keys.
-- **Single-PR Spec Approval (Option 1)** — Draft PR with `DLT-*` spec (`status: in_review`) → human approval bound to canonical SHA-256 hash of `mutations` + `expect` → Stage 2 code + `status: applied` pushed to the same PR → verify, review, and merge.
-- **Designed for 1,000+ parallel issues** — durable workflow orchestration, gVisor-isolated Kubernetes sandboxes, central PostgreSQL queue & blast-radius locks, brokered Git writes, and batched wave merge queues.
+- **Single-PR Spec Approval (Option 1)** — Draft PR/MR with `DLT-*` spec (`status: in_review`) → human approval bound to canonical SHA-256 hash of `mutations` + `expect` → Stage 2 code + `status: applied` pushed to the same PR/MR → verify, review, and merge.
+- **Both GitHub & GitLab** — scoped `GitHubForgeBroker` (REST v3 + GraphQL ready toggle + `X-Hub-Signature-256`) and `GitLabForgeBroker` (REST v4 + `X-Gitlab-Token`).
+- **Designed for 1,000+ parallel issues** — Temporal orchestration, gVisor-isolated Kubernetes sandboxes, central PostgreSQL queue & blast-radius locks, brokered Git writes, and wave-bisect merging.
 
 ## Repository Layout
 
@@ -21,47 +22,73 @@ eidos-factory/
 ├── docs/design.md              # Architecture & rollout blueprint
 ├── eidos/                      # Living specifications, SpecDeltas, policies & eidos.yaml
 ├── src/eidos_factory/
-│   ├── cli.py                  # Typer CLI (info, config validate/show, run)
+│   ├── cli.py                  # Typer CLI (info, config, run, spec-hash, serve-intake, serve-index)
 │   ├── config/                 # Open Factory Spec v0.1 + x-eidos Pydantic schema & loader
 │   ├── adapters/               # HarnessAdapter protocol & GooseAdapter (CLI JSON + ACP stdio)
 │   ├── runner/                 # LocalDockerRunner (isolated clones, -e KEY only, patch.diff)
-│   ├── gatekeeper/             # Canonical contract hashing & protected-path verifier
-│   ├── db/migrations/          # Draft PostgreSQL DDL (001_initial_schema.sql)
-│   ├── intake/                 # Planned (Phase 2)
-│   ├── index_service/          # Planned (Phase 3)
-│   ├── scheduler/              # Planned (Phase 2)
-│   ├── workflows/              # Planned (Phase 3)
-│   └── forge_broker/           # Planned (Phase 2)
+│   ├── gatekeeper/             # Canonical contract hashing, approval evaluator & protected paths
+│   ├── db/                     # PostgreSQL DDL (001_initial_schema.sql) & FactoryStateStore
+│   ├── scheduler/              # SpecIdAllocator, LockManager & WaveBisectCoordinator
+│   ├── forge_broker/           # GitHub & GitLab scoped Forge Brokers
+│   ├── workflows/              # Temporal SinglePRTicketWorkflow, DeltaArchiveWorkflow & worker
+│   ├── intake/                 # Starlette ticket API + GitHub/GitLab webhook ASGI server
+│   └── index_service/          # Read-only Eidos context & blast-radius HTTP service
 ├── workers/                    # Role prompts (triage, planner, builder, researcher, reviewer)
 ├── runners/                    # Open Factory Spec runner definitions
-├── docker/                     # Non-root worker Dockerfile with uv, eidos-ai, and goose
-├── deploy/k8s/                 # Planned Kubernetes manifests (Phase 3)
+├── docker/                     # Worker Dockerfile (goose) & lean control-plane Dockerfile
+├── deploy/
+│   ├── compose/                # Local / single-VPS Docker Compose stack + .env.example
+│   └── k8s/                    # Cloud-agnostic Kustomize base + gVisor RuntimeClass overlay
 ├── factory.yaml                # Repository-native Open Factory Spec v0.1 + x-eidos config
 ├── prek.toml                   # Pre-commit hook configuration
-└── tests/                      # Unit, subprocess, and invariant-bound tests (>=90% coverage)
+└── tests/                      # Unit, contract, and invariant-bound tests (>=90% coverage)
 ```
 
-## Quickstart
+## Quickstart (Development)
 
 ```bash
-# Install dependencies and dev tooling
 uv sync
-
-# Validate the repository's factory.yaml and inspect CLI metadata
 uv run eidos-factory info
 uv run eidos-factory config validate factory.yaml
+uv run eidos-factory spec-hash eidos/deltas/dlt-2026-002-add-temporal-9ee1.md
 
-# Run lint, format check, type check, and tests with coverage
+# Lint, format, typecheck, and test
 uv run ruff check src tests
 uv run ruff format --check src tests
 uv run ty check
 uv run pytest --cov --cov-report=term-missing
-
-# Verify Eidos living specs and drift governance
-uvx --from eidos-ai eidos index sync
-uvx --from eidos-ai eidos validate eidos
-uvx --from eidos-ai eidos drift --uncommitted
 ```
+
+## Hosting
+
+### Option A: Docker Compose (Local / Single-VPS)
+
+```bash
+cp deploy/compose/.env.example deploy/compose/.env
+# Edit .env (set POSTGRES_PASSWORD, DATABASE_URL, FACTORY_API_TOKEN, and GitHub/GitLab creds)
+docker compose -f deploy/compose/docker-compose.yml up --build -d
+```
+
+Override `DATABASE_URL`, `TEMPORAL_ADDRESS`, and `TEMPORAL_NAMESPACE` in `.env` to point at existing external PostgreSQL or Temporal instances. `index-service` mounts `TARGET_REPO_HOST_PATH` writable at `/repo` because the `eidos` CLI opens `eidos/.cache/index.db` in WAL mode.
+
+### Option B: Kubernetes (Cloud-Agnostic Kustomize)
+
+```bash
+# 1. Create control-plane and worker secrets (never commit real values)
+kubectl create namespace eidos-factory
+kubectl create configmap eidos-factory-yaml -n eidos-factory --from-file=factory.yaml=./factory.yaml
+# Set REPO_CLONE_URL in deploy/k8s/base/configmap.yaml for the index-service clone-repo initContainer
+# Populate and apply deploy/k8s/base/secret.example.yaml (or use External Secrets / sealed-secrets)
+
+# 2. Apply base manifests (or gVisor overlay for runsc worker sandboxes)
+kubectl apply -k deploy/k8s/base
+kubectl apply -k deploy/k8s/overlays/gvisor
+
+# 3. Initialize PostgreSQL schema once (if using bundled Postgres)
+kubectl exec -i -n eidos-factory postgres-0 -- psql -U eidos -d eidos_factory < src/eidos_factory/db/migrations/001_initial_schema.sql
+```
+
+*(Note: `index-service` uses a writable `emptyDir` at `/repo` populated by its `clone-repo` initContainer for `eidos/.cache/index.db` WAL mode. `docker build`, `docker compose up`, and `kubectl apply -k` require a live Docker/Kubernetes runtime and are documented for self-hosted deployment; unit tests verify the Python services and YAML manifests locally.)*
 
 ## Living Specifications (`eidos/`)
 
@@ -69,8 +96,7 @@ uvx --from eidos-ai eidos drift --uncommitted
 - Architecture blueprint: [`eidos/architecture/system-architecture.md`](eidos/architecture/system-architecture.md) (`ARCH-EIDOS-FACTORY`)
 - Policies: [`POL-ZERO-LLM-SDKS`](eidos/policies/zero-llm-sdks.md)
 - Domains: [`DOM-ORCHESTRATION`](eidos/domains/orchestration/domain.md), [`DOM-GOVERNANCE`](eidos/domains/governance/domain.md)
-- Containers: [`CNT-FACTORY-CLI`](eidos/architecture/containers/factory-cli.md), [`CNT-FACTORY-CONFIG`](eidos/architecture/containers/factory-config.md), [`CNT-FACTORY-GATEKEEPER`](eidos/architecture/containers/factory-gatekeeper.md), [`CNT-FACTORY-DB`](eidos/architecture/containers/factory-db.md), [`CNT-FACTORY-CONTROL-PLANE`](eidos/architecture/containers/factory-control-plane.md)
-- Contracts: [`CTR-FACTORY-CLI`](eidos/architecture/contracts/factory-cli.md)
+- Contracts: [`CTR-FACTORY-CLI`](eidos/architecture/contracts/factory-cli.md), [`CTR-FACTORY-INTAKE-API`](eidos/architecture/contracts/factory-intake-api.md)
 
 ## License
 

@@ -28,3 +28,7 @@ Service-tier orchestration definitions running on Temporal (`temporalio`, MIT). 
 - `DeltaArchiveResult`
 - `provider_task_queue`
 - `build_retry_policy`
+- `FactoryActivities`
+- `StageExecutor`
+- `build_workers`
+- `run_workers`
