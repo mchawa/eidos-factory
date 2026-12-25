@@ -23,10 +23,13 @@ services:
       postgres:
         condition: service_healthy
     command:
-      - eidos-factory
-      - db-upgrade
+      - sh
+      - -c
+      - set -eu; eidos-factory db-upgrade && eidos-factory register-repo --config /config/factory.yaml
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
+    volumes:
+      - ../../factory.yaml:/config/factory.yaml:ro
     read_only: true
     tmpfs:
       - /tmp
@@ -49,6 +52,12 @@ services:
       POSTGRES_SEEDS: postgres
     ports:
       - "127.0.0.1:7233:7233"
+    healthcheck:
+      test: ["CMD-SHELL", "temporal operator cluster health --address 127.0.0.1:7233"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
 
   intake:
     build:
@@ -61,7 +70,7 @@ services:
       migrate:
         condition: service_completed_successfully
       temporal:
-        condition: service_started
+        condition: service_healthy
     command:
       - eidos-factory
       - serve-intake
@@ -85,6 +94,57 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  # Optional worker profile: runs serve-worker targeting a Kubernetes cluster (--runner k8s)
+  # with PostgreSQL staged artifacts and zero LLM keys in the control-plane container.
+  # For local Docker sandboxes (--runner local-docker), run `uv run eidos-factory serve-worker`
+  # directly on the Docker host against this Compose postgres + temporal stack.
+  worker:
+    profiles:
+      - worker
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile.control-plane
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      temporal:
+        condition: service_healthy
+    command:
+      - eidos-factory
+      - serve-worker
+      - --config
+      - /config/factory.yaml
+      - --repo
+      - /repo
+      - --runner
+      - k8s
+      - --artifact-backend
+      - postgres
+      - --reviewer-provider
+      - openai
+      - --reviewer-model
+      - gpt-5
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
+      TEMPORAL_ADDRESS: ${TEMPORAL_ADDRESS:-temporal:7233}
+      TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GITLAB_TOKEN: ${GITLAB_TOKEN:-}
+    volumes:
+      - ../../factory.yaml:/config/factory.yaml:ro
+      - ${TARGET_REPO_HOST_PATH:-../..}:/repo
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /home/factory
     security_opt:
       - no-new-privileges:true
     cap_drop:

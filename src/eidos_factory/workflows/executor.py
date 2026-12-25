@@ -54,6 +54,7 @@ from eidos_factory.runner.docker_runner import (
     LocalDockerRunner,
     _minimal_git_env,
 )
+from eidos_factory.runner.k8s_runner import K8sRunConfig, KubernetesSandboxRunner
 from eidos_factory.workflows.archive import DeltaArchiveResult
 from eidos_factory.workflows.single_pr import (
     BuildVerifyOutcome,
@@ -366,6 +367,25 @@ def _create_seeded_temp_repo(
     clone_dir = _clone_repo_at_ref(repo_path, base_ref, prefix=prefix)
     git_env = _minimal_git_env()
     try:
+        mark_proc = subprocess.run(
+            [
+                "git",
+                *_SAFE_GIT_CONFIG_FLAGS,
+                "-C",
+                str(clone_dir),
+                "update-ref",
+                "refs/eidos-factory/seed-base",
+                "HEAD",
+            ],
+            env=git_env,
+            capture_output=True,
+            text=True,
+            shell=False,
+            timeout=30,
+            check=False,
+        )
+        if mark_proc.returncode != 0:
+            raise RuntimeError(f"git update-ref seed-base failed: {mark_proc.stderr.strip()[:300]}")
         if seed_files:
             _write_file_changes_to_clone(clone_dir, seed_files)
             _git_local_commit(clone_dir, "factory: seed Stage 1 base", git_env=git_env)
@@ -600,6 +620,66 @@ class LocalDockerSandboxRunner:
             repo_path=repo_path,
             base_ref=base_ref,
             read_only=read_only,
+        )
+
+
+class KubernetesStageSandboxRunner:
+    """SandboxRunnerProtocol backed by KubernetesSandboxRunner (ephemeral hardened batch/v1 Jobs)."""
+
+    def __init__(
+        self,
+        *,
+        k8s_config: K8sRunConfig | None = None,
+        adapter: HarnessAdapter | None = None,
+        runner: KubernetesSandboxRunner | None = None,
+    ) -> None:
+        if runner is not None:
+            self._runner = runner
+        else:
+            self._runner = KubernetesSandboxRunner(adapter=adapter or GooseAdapter(), config=k8s_config)
+
+    async def aclose(self) -> None:
+        await self._runner.aclose()
+
+    async def run_stage(
+        self,
+        *,
+        role: str,
+        prompt: str,
+        repo_path: Path,
+        base_ref: str,
+        provider: str,
+        model: str,
+        api_key_env: str,
+        read_only: bool,
+        timeout_seconds: int,
+        max_turns: int,
+    ) -> StageRunOutput:
+        request = AdapterRequest(
+            prompt=f"[role={role}]\n{prompt}",
+            workspace=repo_path,
+            provider=provider,
+            model=model,
+            api_key_env=api_key_env,
+            max_turns=max_turns,
+            timeout_seconds=timeout_seconds,
+            read_only=read_only,
+        )
+        result = await self._runner.run(request, base_ref=base_ref)
+        file_changes: tuple[FileChange, ...] = ()
+        if not read_only and not result.timed_out and result.exit_code == 0 and result.patch_text.strip():
+            clone_dir = await asyncio.to_thread(_apply_patch_to_temp_clone, repo_path, base_ref, result.patch_text)
+            try:
+                file_changes = await asyncio.to_thread(_extract_file_changes_from_clone, clone_dir)
+            finally:
+                await asyncio.to_thread(shutil.rmtree, clone_dir.parent, True)
+        return StageRunOutput(
+            exit_code=result.exit_code,
+            timed_out=result.timed_out,
+            patch_text=result.patch_text,
+            stdout=result.stdout,
+            stderr=result.stderr,
+            file_changes=file_changes,
         )
 
 

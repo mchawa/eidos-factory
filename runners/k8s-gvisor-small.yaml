@@ -1,7 +1,7 @@
 platform:
   os: linux
   linux:
-    dockerImage: ghcr.io/mchawa/eidos/eidos:1
+    dockerImage: ghcr.io/mchawa/eidos-factory/worker:0.1
     runtimeClass: gvisor
 resources:
   cpu: "2"

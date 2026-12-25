@@ -1,0 +1,215 @@
+# Temporal worker control-plane Deployment with least-privilege RBAC for launching
+# ephemeral sandbox Jobs. Security invariant: this ServiceAccount has ZERO `secrets`
+# read permissions and the Pod NEVER mounts eidos-factory-worker-secrets (LLM API keys
+# are bound solely by kubelet via single-provider secretKeyRef inside ephemeral sandbox Pods).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: eidos-factory-worker
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: eidos-factory-worker-sandbox-launcher
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create", "get", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: eidos-factory-worker-sandbox-launcher
+subjects:
+  - kind: ServiceAccount
+    name: eidos-factory-worker
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: eidos-factory-worker-sandbox-launcher
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: worker
+  template:
+    metadata:
+      labels:
+        app: worker
+        app.kubernetes.io/component: worker
+    spec:
+      serviceAccountName: eidos-factory-worker
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: clone-repo
+          image: ghcr.io/mchawa/eidos-factory/control-plane:0.1
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              case "${REPO_CLONE_URL:-}" in
+                https://?*) ;;
+                *) echo "REPO_CLONE_URL must be a non-empty https:// URL" >&2; exit 1 ;;
+              esac
+              ASKPASS=""
+              cleanup() { [ -n "$ASKPASS" ] && rm -f "$ASKPASS"; }
+              trap cleanup EXIT INT TERM
+              if [ -n "${GIT_AUTH_TOKEN:-}" ]; then
+                ASKPASS="/tmp/git-askpass.sh"
+                umask 077
+                printf '#!/bin/sh\ncase "$1" in *Username*) printf "x-access-token\\n" ;; *) printf "%%s\\n" "$GIT_AUTH_TOKEN" ;; esac\n' > "$ASKPASS"
+                chmod 700 "$ASKPASS"
+                export GIT_ASKPASS="$ASKPASS"
+                export GIT_TERMINAL_PROMPT=0
+              fi
+              attempt=1
+              while [ "$attempt" -le 3 ]; do
+                rm -rf /repo/* /repo/.[!.]* /repo/..?* 2>/dev/null || true
+                if git -c protocol.ext.allow=never -c protocol.file.allow=never clone --depth 1 -- "$REPO_CLONE_URL" /repo; then
+                  exit 0
+                fi
+                attempt=$((attempt + 1))
+                sleep 2
+              done
+              echo "clone-repo failed after 3 attempts" >&2
+              exit 1
+          env:
+            - name: REPO_CLONE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: REPO_CLONE_URL
+            - name: GIT_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-control-secrets
+                  key: GITHUB_TOKEN
+                  optional: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: repo-mirror
+              mountPath: /repo
+            - name: tmp
+              mountPath: /tmp
+      containers:
+        - name: worker
+          image: ghcr.io/mchawa/eidos-factory/control-plane:0.1
+          # Override --reviewer-provider / --reviewer-model as needed; defaults fall back to workerDefaults.model.
+          args:
+            - eidos-factory
+            - serve-worker
+            - --config
+            - /config/factory.yaml
+            - --repo
+            - /repo
+            - --runner
+            - k8s
+            - --artifact-backend
+            - postgres
+            - --reviewer-provider
+            - openai
+            - --reviewer-model
+            - gpt-5
+            - --k8s-namespace
+            - eidos-factory
+            - --k8s-runtime-class
+            - gvisor
+            - --k8s-worker-secret
+            - eidos-factory-worker-secrets
+          env:
+            - name: HOME
+              value: /home/factory
+            - name: TMPDIR
+              value: /tmp
+            - name: TEMPORAL_ADDRESS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: TEMPORAL_ADDRESS
+            - name: TEMPORAL_NAMESPACE
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: TEMPORAL_NAMESPACE
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-control-secrets
+                  key: DATABASE_URL
+            - name: GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-control-secrets
+                  key: GITHUB_TOKEN
+                  optional: true
+            - name: GITLAB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-control-secrets
+                  key: GITLAB_TOKEN
+                  optional: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: factory-home
+              mountPath: /home/factory
+            - name: repo-mirror
+              mountPath: /repo
+            - name: factory-config
+              mountPath: /config
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: factory-home
+          emptyDir: {}
+        - name: repo-mirror
+          emptyDir: {}
+        - name: factory-config
+          configMap:
+            name: eidos-factory-yaml

@@ -66,7 +66,7 @@ class _StrictModel(BaseModel):
 class DockerRunConfig(_StrictModel):
     """Resource and hardening settings for a local Docker sandbox run."""
 
-    image: str = Field(default="ghcr.io/mchawa/eidos/eidos:1", min_length=1)
+    image: str = Field(default="ghcr.io/mchawa/eidos-factory/worker:0.1", min_length=1)
     base_ref: str = Field(default="origin/main", min_length=1)
     cpus: str = Field(default="2", min_length=1)
     memory: str = Field(default="4g", min_length=1)

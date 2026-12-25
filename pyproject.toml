@@ -67,6 +67,7 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 markers = [
     "invariant: Architectural invariant verification marker",
+    "postgres: Live PostgreSQL 16 integration tests (requires EIDOS_FACTORY_TEST_DATABASE_URL)",
 ]
 
 [tool.coverage.run]

@@ -54,6 +54,7 @@ Service-tier orchestration definitions running on Temporal (`temporalio`, MIT). 
 - `SandboxRunnerProtocol`
 - `EidosVerifierProtocol`
 - `LocalDockerSandboxRunner`
+- `KubernetesStageSandboxRunner`
 - `CliEidosVerifier`
 - `StagedPatchArtifact`
 - `PatchArtifactStoreProtocol`

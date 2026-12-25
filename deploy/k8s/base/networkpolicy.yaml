@@ -27,6 +27,10 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+        - protocol: UDP
+          port: 5353
+        - protocol: TCP
+          port: 5353
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -41,7 +45,7 @@ spec:
         - protocol: TCP
           port: 443
 ---
-# Restrict PostgreSQL (5432) and Temporal (7233) access to intake and orchestrator pods only.
+# Restrict PostgreSQL (5432) and Temporal (7233) access to intake, orchestrator, worker, and migration pods only.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -62,6 +66,12 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/component: orchestrator
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: worker
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: migration
       ports:
         - protocol: TCP
           port: 5432
@@ -111,6 +121,10 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+        - protocol: UDP
+          port: 5353
+        - protocol: TCP
+          port: 5353
     - to:
         - podSelector:
             matchLabels:
@@ -151,6 +165,9 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/component: orchestrator
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: worker
       ports:
         - protocol: TCP
           port: 8081
@@ -181,6 +198,10 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+        - protocol: UDP
+          port: 5353
+        - protocol: TCP
+          port: 5353
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -194,3 +215,108 @@ spec:
       ports:
         - protocol: TCP
           port: 443
+---
+# Restrict control-plane Temporal worker egress to DNS, PostgreSQL, Temporal, index-service,
+# Kubernetes API server (443/6443; tighten CIDR in production overlay), and external Forge HTTPS APIs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: worker-egress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: worker
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: coredns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+        - protocol: UDP
+          port: 5353
+        - protocol: TCP
+          port: 5353
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: persistence
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: orchestrator
+      ports:
+        - protocol: TCP
+          port: 7233
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: index-service
+      ports:
+        - protocol: TCP
+          port: 8081
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 6443
+---
+# Restrict migration Job egress strictly to DNS and bundled PostgreSQL (5432).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: migration-egress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: migration
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: coredns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+        - protocol: UDP
+          port: 5353
+        - protocol: TCP
+          port: 5353
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: persistence
+      ports:
+        - protocol: TCP
+          port: 5432

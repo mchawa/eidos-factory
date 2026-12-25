@@ -3,7 +3,7 @@ type: tech/contract
 id: CTR-FACTORY-CLI
 title: "Eidos Factory CLI Contract"
 status: active
-version: "0.7.0"
+version: "0.8.0"
 container: CNT-FACTORY-CLI
 specification_file: "src/eidos_factory/cli.py"
 protocol: cli_args
@@ -42,8 +42,8 @@ Starts the read-only Eidos context and blast-radius HTTP index service (`GET /he
 ### `eidos-factory metrics --input PATH [--current-concurrency N] [--min-samples N] [--min-merge-rate FLOAT] [--fail-on-rollback] [--json]`
 Evaluates Phase 4 readiness metrics and the concurrency ramp ladder (`5 -> 25 -> 100 -> 500 -> 1000`) from a JSON array of `TicketMetricSample` objects. Exits `0` on valid evaluation (`2` when `--fail-on-rollback` is set and decision action is `rollback`, `1` on missing or invalid input).
 
-### `eidos-factory serve-worker [--config PATH] [--repo PATH] [--database-url-env ENV] [--artifact-backend postgres|filesystem] [--artifact-dir PATH] [--max-control-activities N] [--reviewer-provider NAME] [--reviewer-model ID] [--dry-run]`
-Starts Temporal control-plane and per-provider workers backed by `FactoryStageExecutor`, `PostgresFactoryStateStore`, `ReadOnlyIndexService`, and `PostgresPatchArtifactStore` (default `--artifact-backend postgres`, or `FilesystemPatchArtifactStore` when `filesystem` is selected). With `--dry-run`, prints the sanitized task-queue topology JSON without connecting to Temporal, PostgreSQL, or Docker; otherwise fails closed on missing repo, empty providers, `apiKeyEnv` collision with control-plane secrets, invalid `--artifact-backend` / `--reviewer-provider`, missing explicit `--reviewer-model` (when `workerDefaults.model` is unset), unregistered repository in PostgreSQL, database DSN, provider `apiKeyEnv`, or primary forge token env var.
+### `eidos-factory serve-worker [--config PATH] [--repo PATH] [--database-url-env ENV] [--artifact-backend postgres|filesystem] [--artifact-dir PATH] [--max-control-activities N] [--reviewer-provider NAME] [--reviewer-model ID] [--runner local-docker|k8s] [--k8s-namespace NS] [--k8s-runtime-class CLASS] [--k8s-worker-secret SECRET] [--k8s-repo-clone-url URL] [--dry-run]`
+Starts Temporal control-plane and per-provider workers backed by `FactoryStageExecutor`, `PostgresFactoryStateStore`, `ReadOnlyIndexService`, `PostgresPatchArtifactStore` (default `--artifact-backend postgres`, or `FilesystemPatchArtifactStore` when `filesystem` is selected), and either `LocalDockerSandboxRunner` (`--runner local-docker`) or `KubernetesStageSandboxRunner` (`--runner k8s`). In `k8s` mode, provider API keys stay isolated inside `--k8s-worker-secret` via single-provider `secretKeyRef` on ephemeral sandbox Pods and are never required in the control-plane worker Pod environment. With `--dry-run`, prints the sanitized task-queue and runner topology JSON without connecting to Temporal, PostgreSQL, Docker, or Kubernetes; otherwise fails closed on missing repo, empty providers, `apiKeyEnv` collision with control-plane secrets, invalid Kubernetes runner settings (such as control-plane Secret names), invalid `--artifact-backend` / `--reviewer-provider`, missing explicit `--reviewer-model` (when `workerDefaults.model` is unset), unregistered repository in PostgreSQL, database DSN, provider `apiKeyEnv` (in `local-docker` mode), or primary forge token env var.
 
 ### `eidos-factory db-upgrade [--revision REV] [--database-url-env ENV] [--sql]`
 Applies Alembic PostgreSQL schema migrations up to `--revision` (default: `head`) over `postgresql+psycopg://` (Psycopg v3) using the DSN stored in `--database-url-env` (default: `DATABASE_URL`), or emits offline PostgreSQL DDL SQL without connecting when `--sql` is passed. Exits `0` on success and `1` on missing DSN or migration error (redacting the raw DSN, normalized DSN, and raw/URL-decoded password from error output).

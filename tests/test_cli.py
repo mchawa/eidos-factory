@@ -535,6 +535,75 @@ def test_serve_worker_runtime_wiring_and_db_upgrade_redaction(tmp_path: Path, mo
         assert captured_executors[-1]._index_service is not None
     assert disposed["count"] == 3
 
+    # serve-worker --runner k8s dry-run, fail-closed validation, and runtime wiring WITHOUT host LLM API keys
+    k8s_dry = runner.invoke(
+        app,
+        [
+            "serve-worker",
+            "--config",
+            factory_yaml,
+            "--runner",
+            "k8s",
+            "--k8s-namespace",
+            "factory-prod",
+            "--k8s-runtime-class",
+            "gvisor",
+            "--k8s-worker-secret",
+            "eidos-factory-worker-secrets",
+            "--k8s-repo-clone-url",
+            "https://github.com/mchawa/eidos-factory.git",
+            "--dry-run",
+        ],
+    )
+    assert k8s_dry.exit_code == 0, k8s_dry.output
+    k8s_topo = json.loads(k8s_dry.output)
+    assert k8s_topo["runner"] == "k8s"
+    assert k8s_topo["k8s"] == {
+        "namespace": "factory-prod",
+        "runtime_class_name": "gvisor",
+        "worker_secret_name": "eidos-factory-worker-secrets",
+        "repo_clone_url": "https://github.com/mchawa/eidos-factory.git",
+    }
+
+    bad_k8s_secret = runner.invoke(
+        app,
+        [
+            "serve-worker",
+            "--config",
+            factory_yaml,
+            "--runner",
+            "k8s",
+            "--k8s-worker-secret",
+            "eidos-factory-control-secrets",
+            "--dry-run",
+        ],
+    )
+    assert bad_k8s_secret.exit_code == 1
+
+    # In k8s mode, serve-worker must NOT require LLM API keys in the control-plane Pod environment.
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    from eidos_factory.workflows import KubernetesStageSandboxRunner
+
+    k8s_run = runner.invoke(
+        app,
+        [
+            "serve-worker",
+            "--config",
+            factory_yaml,
+            "--repo",
+            str(tmp_path),
+            "--runner",
+            "k8s",
+            "--reviewer-model",
+            "gpt-5",
+        ],
+    )
+    assert k8s_run.exit_code == 0, k8s_run.output
+    assert isinstance(captured_executors[-1]._sandbox_runner, KubernetesStageSandboxRunner)
+    assert disposed["count"] == 4
+
     # db-upgrade redacts raw DSN, normalized DSN, encoded password, and URL-decoded password
     monkeypatch.setenv("DATABASE_URL", "postgresql://admin:p%40ss%2Fword@db.internal:5432/factory")
 

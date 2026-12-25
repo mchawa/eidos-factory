@@ -604,11 +604,35 @@ def serve_worker(
     reviewer_model: Annotated[
         str | None, typer.Option("--reviewer-model", help="Model ID for independent read-only review.")
     ] = None,
+    runner: Annotated[
+        Literal["local-docker", "k8s"],
+        typer.Option(
+            "--runner", help="Sandbox runner backend: local-docker (host Docker) or k8s (ephemeral K8s Jobs)."
+        ),
+    ] = "local-docker",
+    k8s_namespace: Annotated[
+        str, typer.Option("--k8s-namespace", help="Kubernetes namespace for ephemeral worker sandbox Jobs.")
+    ] = "eidos-factory",
+    k8s_runtime_class: Annotated[
+        str | None,
+        typer.Option("--k8s-runtime-class", help="Kubernetes runtimeClassName for sandbox Jobs (e.g., gvisor)."),
+    ] = "gvisor",
+    k8s_worker_secret: Annotated[
+        str,
+        typer.Option("--k8s-worker-secret", help="Kubernetes Secret name holding ONLY model provider API keys."),
+    ] = "eidos-factory-worker-secrets",
+    k8s_repo_clone_url: Annotated[
+        str | None,
+        typer.Option("--k8s-repo-clone-url", help="Optional https:// Git clone URL for large repos (>768 KiB bundle)."),
+    ] = None,
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Print resolved worker queue topology without connecting.")
     ] = False,
 ) -> None:
     """Run Temporal control-plane and per-provider workers backed by FactoryStageExecutor."""
+    from pydantic import ValidationError
+
+    from eidos_factory.runner import K8sRunConfig
     from eidos_factory.workflows import provider_task_queue
 
     try:
@@ -627,6 +651,23 @@ def serve_worker(
         raise typer.Exit(code=1)
 
     resolved_reviewer_model = (reviewer_model or cfg.worker_defaults.model or "").strip()
+
+    k8s_cfg: K8sRunConfig | None = None
+    if runner == "k8s":
+        normalized_rc = (k8s_runtime_class or "").strip() or None
+        normalized_clone_url = (k8s_repo_clone_url or "").strip() or None
+        try:
+            k8s_cfg = K8sRunConfig(
+                namespace=k8s_namespace,
+                image=cfg.x_eidos.runners.prebaked_image,
+                base_ref=cfg.x_eidos.base_ref,
+                runtime_class_name=normalized_rc,
+                worker_secret_name=k8s_worker_secret,
+                repo_clone_url=normalized_clone_url,
+            )
+        except ValidationError as exc:
+            console.print(f"[red]Invalid Kubernetes runner configuration:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
 
     base_queue = cfg.x_eidos.temporal.task_queue
     try:
@@ -659,7 +700,7 @@ def serve_worker(
             )
             raise typer.Exit(code=1)
 
-    topology = {
+    topology: dict[str, object] = {
         "temporal_address": os.environ.get("TEMPORAL_ADDRESS") or cfg.x_eidos.temporal.address,
         "temporal_namespace": os.environ.get("TEMPORAL_NAMESPACE") or cfg.x_eidos.temporal.namespace,
         "control_queue": base_queue,
@@ -667,9 +708,17 @@ def serve_worker(
         "reviewer_provider": reviewer_provider,
         "reviewer_model": resolved_reviewer_model or None,
         "providers": providers_topology,
+        "runner": runner,
         "artifact_backend": artifact_backend,
         "artifact_dir": str(artifact_dir),
     }
+    if k8s_cfg is not None:
+        topology["k8s"] = {
+            "namespace": k8s_cfg.namespace,
+            "runtime_class_name": k8s_cfg.runtime_class_name,
+            "worker_secret_name": k8s_cfg.worker_secret_name,
+            "repo_clone_url": k8s_cfg.repo_clone_url,
+        }
     if dry_run:
         typer.echo(orjson.dumps(topology, option=orjson.OPT_INDENT_2).decode("utf-8"))
         return
@@ -712,10 +761,15 @@ def serve_worker(
         console.print(f"[red]Error:[/red] Unsupported primary forge for serve-worker: '{primary.forge}'.")
         raise typer.Exit(code=1)
 
-    for name, pcfg in sorted(cfg.x_eidos.providers.items()):
-        if not os.environ.get(pcfg.api_key_env, "").strip():
-            console.print(f"[red]Error:[/red] Required API key env var '{pcfg.api_key_env}' for '{name}' is not set.")
-            raise typer.Exit(code=1)
+    # In k8s mode, provider API keys live exclusively in worker_secret_name via single-provider secretKeyRef
+    # and must NOT be mounted into the control-plane serve-worker Pod.
+    if runner == "local-docker":
+        for name, pcfg in sorted(cfg.x_eidos.providers.items()):
+            if not os.environ.get(pcfg.api_key_env, "").strip():
+                console.print(
+                    f"[red]Error:[/red] Required API key env var '{pcfg.api_key_env}' for '{name}' is not set."
+                )
+                raise typer.Exit(code=1)
     if not os.environ.get(token_env, "").strip():
         console.print(f"[red]Error:[/red] Required forge token env var '{token_env}' is not set.")
         raise typer.Exit(code=1)
@@ -726,10 +780,12 @@ def serve_worker(
     from eidos_factory.workflows import (
         FactoryActivities,
         FactoryStageExecutor,
+        KubernetesStageSandboxRunner,
         LocalDockerSandboxRunner,
         PatchArtifactStore,
         PatchArtifactStoreProtocol,
         PostgresPatchArtifactStore,
+        SandboxRunnerProtocol,
         run_workers,
     )
 
@@ -743,6 +799,7 @@ def serve_worker(
 
     async def _run() -> None:
         engine = create_postgres_engine(database_url)
+        k8s_stage_runner: KubernetesStageSandboxRunner | None = None
         try:
             store = PostgresFactoryStateStore(engine)
             repo_rec = await store.get_repo_by_forge_slug(primary.forge, primary_slug)
@@ -757,18 +814,25 @@ def serve_worker(
                 if artifact_backend == "postgres"
                 else PatchArtifactStore(artifact_dir)
             )
-            index_svc = ReadOnlyIndexService(repo) if (repo / "eidos").is_dir() else None
-            executor = FactoryStageExecutor(
-                config=cfg,
-                repo_path=repo,
-                broker=broker,
-                sandbox_runner=LocalDockerSandboxRunner(
+            sandbox_runner: SandboxRunnerProtocol
+            if runner == "k8s":
+                assert k8s_cfg is not None
+                k8s_stage_runner = KubernetesStageSandboxRunner(k8s_config=k8s_cfg)
+                sandbox_runner = k8s_stage_runner
+            else:
+                sandbox_runner = LocalDockerSandboxRunner(
                     docker_config=DockerRunConfig(
                         image=cfg.x_eidos.runners.prebaked_image,
                         base_ref=cfg.x_eidos.base_ref,
                         artifact_dir=artifact_dir / "sandbox-runs",
                     )
-                ),
+                )
+            index_svc = ReadOnlyIndexService(repo) if (repo / "eidos").is_dir() else None
+            executor = FactoryStageExecutor(
+                config=cfg,
+                repo_path=repo,
+                broker=broker,
+                sandbox_runner=sandbox_runner,
                 artifact_store=artifact_store,
                 reviewer_provider=reviewer_provider,
                 reviewer_model=resolved_reviewer_model,
@@ -788,8 +852,14 @@ def serve_worker(
                 max_control_activities=max_control_activities,
             )
         finally:
-            await broker.aclose()
-            await engine.dispose()
+            try:
+                if k8s_stage_runner is not None:
+                    await k8s_stage_runner.aclose()
+            finally:
+                try:
+                    await broker.aclose()
+                finally:
+                    await engine.dispose()
 
     asyncio.run(_run())
 

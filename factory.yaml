@@ -67,4 +67,4 @@ x-eidos:
   runners:
     defaultTimeoutSeconds: 1800
     maxTurnsPerStage: 40
-    prebakedImage: ghcr.io/mchawa/eidos/eidos:1
+    prebakedImage: ghcr.io/mchawa/eidos-factory/worker:0.1

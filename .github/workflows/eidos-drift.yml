@@ -1,7 +1,10 @@
 name: Eidos Living Spec Drift Gate
 
 on:
+  push:
+    branches: [main]
   pull_request:
+    branches: [main]
 
 concurrency:
   group: eidos-drift-${{ github.event.pull_request.number || github.ref }}
@@ -9,6 +12,9 @@ concurrency:
 
 permissions:
   contents: read
+
+env:
+  UV_VERSION: "0.13.13"
 
 jobs:
   eidos-drift:
@@ -22,12 +28,32 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          version: ${{ env.UV_VERSION }}
+
+      - name: Set up Python
+        run: uv python install 3.14
 
       - name: Validate living specifications
-        run: uvx --from eidos-ai eidos validate
+        run: uvx --python 3.14 --from eidos-ai==1.2.0 eidos validate eidos --json
 
       - name: Check spec-to-code drift
         env:
-          BASE_REF: ${{ github.base_ref }}
-        run: uvx --from eidos-ai eidos drift --base "origin/${BASE_REF}"
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_REF: ${{ github.base_ref }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -eu
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_REF="origin/${PR_BASE_REF}"
+          elif [ -n "${PUSH_BEFORE:-}" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            BASE_REF="$PUSH_BEFORE"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            BASE_REF="HEAD~1"
+          else
+            echo "Initial commit with no base parent; skipping base diff."
+            exit 0
+          fi
+          uvx --python 3.14 --from eidos-ai==1.2.0 eidos drift --base "$BASE_REF" --strict --fail-on-warnings --json

@@ -23,6 +23,7 @@ technical:
     - "CMP-ADAPTER-PROTOCOL"
     - "CMP-ADAPTER-GOOSE"
     - "CMP-RUNNER-LOCAL-DOCKER"
+    - "CMP-RUNNER-K8S"
     - "CMP-GATEKEEPER-PROTECTED-PATHS"
   contracts:
     - "CTR-FACTORY-CLI"
@@ -36,6 +37,9 @@ technical:
     - id: INV-RUNNER-NO-SECRET-VALUES-IN-ARGV
       rule: "build_docker_command must never embed secret values in docker run argv, forwarding environment variables by key name only (-e KEY)."
       test_binding: "tests/test_docker_runner.py::test_docker_command_never_embeds_secret_values"
+    - id: INV-K8S-SANDBOX-ISOLATION
+      rule: "build_k8s_job_manifest must enforce non-root UID, readOnlyRootFilesystem, RuntimeDefault seccompProfile, dropped capabilities, single-provider secretKeyRef without envFrom, and reject control-plane Secret references."
+      test_binding: "tests/test_k8s_runner.py::test_k8s_job_manifest_hardening_and_single_secret_ref"
     - id: INV-GATEKEEPER-PROTECTED-PATHS
       rule: "find_protected_path_violations must match recursive x-eidos.protected_paths globs against unified diff paths and fail closed on path traversal or absolute paths."
       test_binding: "tests/test_protected_paths.py::test_protected_paths_detects_violations_and_traversal"
@@ -43,4 +47,4 @@ technical:
 # Capability: Sandboxed Harness Execution & Secret Isolation
 
 ## Job To Be Done (JTBD)
-Run headless Goose coding sessions against isolated repository clones with least-privilege credentials, extract `patch.diff` artifacts, and reject unauthorized protected-path modifications outside the sandbox.
+Run headless Goose coding sessions against isolated repository clones with least-privilege credentials (via local Docker or ephemeral Kubernetes Jobs with gVisor), extract verified unified patch artifacts, and reject unauthorized protected-path modifications outside the sandbox.

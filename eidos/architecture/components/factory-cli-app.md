@@ -10,7 +10,7 @@ domain: DOM-ORCHESTRATION
 # Component: Typer CLI Application
 
 ## Responsibility
-Exposes the `eidos-factory` command-line entrypoint with Rich help panels and deterministic `--json` output for CI and automation scripts.
+Exposes the `eidos-factory` command-line entrypoint with Rich help panels, deterministic `--json` output for CI and automation scripts, and `--runner local-docker|k8s` worker wiring (`CTR-FACTORY-CLI` `0.8.0`).
 
 ## Public Surface
 - `app`

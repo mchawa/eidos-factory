@@ -253,7 +253,7 @@ class ProviderConfig(_StrictModel):
 class RunnerLimitsConfig(_StrictModel):
     default_timeout_seconds: int = Field(default=1800, alias="defaultTimeoutSeconds", ge=30, le=86400)
     max_turns_per_stage: int = Field(default=40, alias="maxTurnsPerStage", ge=1, le=500)
-    prebaked_image: str = Field(default="ghcr.io/mchawa/eidos/eidos:1", alias="prebakedImage", min_length=1)
+    prebaked_image: str = Field(default="ghcr.io/mchawa/eidos-factory/worker:0.1", alias="prebakedImage", min_length=1)
 
     @field_validator("prebaked_image")
     @classmethod

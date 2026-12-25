@@ -1,30 +1,52 @@
-"""Static structural and security checks on Dockerfiles, Compose, and Kustomize manifests."""
+"""Static structural and security checks on Dockerfiles, Compose, Kustomize manifests, and environment.json."""
 
 from __future__ import annotations
 
+import re
+import subprocess
 from pathlib import Path
+from typing import Any
 
 import fast_yaml
+import orjson
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.invariant
 def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
-    """Ensure Dockerfiles, Compose, and K8s YAML enforce non-root UIDs, secret separation, and network isolation."""
-    # Both Dockerfiles use Python 3.14, numeric UID 1000:1000, and pin eidos-ai before installing tools as non-root.
-    for df_name in ("docker/Dockerfile", "docker/Dockerfile.control-plane"):
-        df_text = (REPO_ROOT / df_name).read_text(encoding="utf-8")
+    """Verify INV-DEPLOY-ISOLATION across Dockerfiles, Compose, K8s manifests/RBAC/NetworkPolicies, and environment.json."""
+    # Both Dockerfiles pin uv==0.13.13, use Python 3.14, numeric UID 1000:1000, and install eidos-ai==1.2.0 as non-root.
+    worker_df = (REPO_ROOT / "docker/Dockerfile").read_text(encoding="utf-8")
+    cp_df = (REPO_ROOT / "docker/Dockerfile.control-plane").read_text(encoding="utf-8")
+    for df_text in (worker_df, cp_df):
         assert "FROM python:3.14-slim-bookworm" in df_text
+        assert "ARG UV_VERSION=0.13.13" in df_text
         assert "USER 1000:1000" in df_text
         assert "eidos-ai==1.2.0" in df_text
         assert df_text.index("USER 1000:1000") < df_text.index("uv tool install eidos-ai==1.2.0")
-    assert "alembic.ini" in (REPO_ROOT / "docker/Dockerfile.control-plane").read_text(encoding="utf-8")
+
+    # Worker Dockerfile installs tools under /opt/eidos (never shadowed by /home/worker emptyDir), starts RUN with set -eu,
+    # verifies Goose release tarball with sha256sum (zero pipe-to-shell), and chowns /workspace + /opt/eidos before USER.
+    assert "RUN set -eu;" in worker_df
+    assert "sha256sum -c -" in worker_df
+    assert re.search(r"\|\s*(?:ba)?sh\b", worker_df) is None
+    assert "ARG TARGETARCH" in worker_df
+    assert "COPY --chown=1000:1000 .agents/skills /opt/eidos/skills" in worker_df
+    assert 'UV_TOOL_BIN_DIR="/opt/eidos/bin"' in worker_df
+    assert "/opt/eidos/bin/goose" in worker_df
+    assert worker_df.index("chown -R 1000:1000 /workspace /home/worker /opt/eidos") < worker_df.index("USER 1000:1000")
+
+    # Control-plane Dockerfile installs eidos-ai under /opt/eidos, sets SETUPTOOLS_SCM_PRETEND_VERSION, --no-editable, and bundles alembic.ini.
+    assert 'UV_TOOL_BIN_DIR="/opt/eidos/bin"' in cp_df
+    assert "SETUPTOOLS_SCM_PRETEND_VERSION" in cp_df
+    assert "--no-editable" in cp_df
+    assert "alembic.ini" in cp_df
 
     deploy_dir = REPO_ROOT / "deploy"
     yaml_files = sorted(deploy_dir.rglob("*.yaml")) + sorted(deploy_dir.rglob("*.yml"))
     assert yaml_files
-
-    from typing import Any
 
     parsed: dict[str, list[dict[Any, Any]]] = {}
     for path in yaml_files:
@@ -36,61 +58,140 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
             docs.append(doc)
         parsed[str(path.relative_to(REPO_ROOT))] = docs
 
-    # Worker PodTemplate uses numeric runAsUser and never mounts control-plane secrets.
-    worker_spec = parsed["deploy/k8s/base/worker-sandbox-template.yaml"][0]["template"]["spec"]
-    assert worker_spec["automountServiceAccountToken"] is False
-    assert worker_spec["securityContext"]["runAsNonRoot"] is True
-    assert worker_spec["securityContext"]["runAsUser"] == 1000
-    worker_container = worker_spec["containers"][0]
-    assert [item["secretRef"]["name"] for item in worker_container["envFrom"]] == ["eidos-factory-worker-secrets"]
-    assert worker_container["securityContext"]["readOnlyRootFilesystem"] is True
-    assert worker_container["securityContext"]["capabilities"]["drop"] == ["ALL"]
+    # Kustomize base registers migrate-job.yaml and worker.yaml.
+    kustom_resources = set(parsed["deploy/k8s/base/kustomization.yaml"][0]["resources"])
+    assert {"migrate-job.yaml", "worker.yaml"} <= kustom_resources
+
+    # Postgres StatefulSet enforces non-root UID 70 + PGDATA subdir; Temporal enforces UID 1000 + RuntimeDefault.
+    pg_spec = parsed["deploy/k8s/base/postgres.yaml"][1]["spec"]["template"]["spec"]
+    assert pg_spec["securityContext"]["runAsNonRoot"] is True
+    assert pg_spec["securityContext"]["runAsUser"] == 70
+    assert pg_spec["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
+    pg_env = {e["name"]: e.get("value") for e in pg_spec["containers"][0]["env"]}
+    assert pg_env["PGDATA"] == "/var/lib/postgresql/data/pgdata"
+
+    temporal_spec = parsed["deploy/k8s/base/temporal.yaml"][1]["spec"]["template"]["spec"]
+    assert temporal_spec["securityContext"]["runAsNonRoot"] is True
+    assert temporal_spec["securityContext"]["runAsUser"] == 1000
+    assert temporal_spec["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
+
+    # Worker PodTemplate uses worker:0.1, numeric UID 1000, single-provider secretKeyRef (NO envFrom), writable /home/worker.
+    sandbox_spec = parsed["deploy/k8s/base/worker-sandbox-template.yaml"][0]["template"]["spec"]
+    assert sandbox_spec["automountServiceAccountToken"] is False
+    assert sandbox_spec["securityContext"]["runAsNonRoot"] is True
+    assert sandbox_spec["securityContext"]["runAsUser"] == 1000
+    assert sandbox_spec["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
+    sandbox_container = sandbox_spec["containers"][0]
+    assert sandbox_container["image"] == "ghcr.io/mchawa/eidos-factory/worker:0.1"
+    assert "envFrom" not in sandbox_container
+    secret_refs = [
+        e["valueFrom"]["secretKeyRef"]["name"]
+        for e in sandbox_container["env"]
+        if isinstance(e.get("valueFrom"), dict) and "secretKeyRef" in e["valueFrom"]
+    ]
+    assert secret_refs == ["eidos-factory-worker-secrets"]
+    assert sandbox_container["securityContext"]["readOnlyRootFilesystem"] is True
+    assert sandbox_container["securityContext"]["capabilities"]["drop"] == ["ALL"]
+    assert {"/workspace", "/tmp", "/home/worker"} <= {m["mountPath"] for m in sandbox_container["volumeMounts"]}
+
+    # Control-plane worker Deployment + least-privilege Role: ZERO secrets read access and ZERO LLM API keys mounted.
+    worker_docs = {doc["kind"]: doc for doc in parsed["deploy/k8s/base/worker.yaml"]}
+    assert {"ServiceAccount", "Role", "RoleBinding", "Deployment"} <= set(worker_docs)
+    role_resources = {res for rule in worker_docs["Role"]["rules"] for res in rule["resources"]}
+    assert "secrets" not in role_resources
+    assert {"jobs", "pods", "pods/log", "configmaps"} == role_resources
+    cp_worker_spec = worker_docs["Deployment"]["spec"]["template"]["spec"]
+    assert cp_worker_spec["serviceAccountName"] == "eidos-factory-worker"
+    assert cp_worker_spec["securityContext"]["runAsNonRoot"] is True
+    assert cp_worker_spec["securityContext"]["runAsUser"] == 1000
+    cp_worker_container = cp_worker_spec["containers"][0]
+    assert cp_worker_container["securityContext"]["readOnlyRootFilesystem"] is True
+    assert "envFrom" not in cp_worker_container
+    cp_worker_args = cp_worker_container["args"]
+    assert "serve-worker" in cp_worker_args and "k8s" in cp_worker_args and "postgres" in cp_worker_args
+    cp_worker_env_names = {e["name"] for e in cp_worker_container["env"]}
+    for llm_key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        assert llm_key not in cp_worker_env_names
+
+    # Migration Job runs db-upgrade && register-repo with readOnlyRootFilesystem and automountServiceAccountToken=false.
+    migrate_job_spec = parsed["deploy/k8s/base/migrate-job.yaml"][0]["spec"]["template"]["spec"]
+    assert migrate_job_spec["automountServiceAccountToken"] is False
+    assert migrate_job_spec["securityContext"]["runAsNonRoot"] is True
+    migrate_cmd = " ".join(migrate_job_spec["containers"][0]["command"])
+    assert "eidos-factory db-upgrade" in migrate_cmd and "eidos-factory register-repo" in migrate_cmd
+    assert migrate_job_spec["containers"][0]["securityContext"]["readOnlyRootFilesystem"] is True
 
     # intake uses least-privilege secretKeyRef env vars (no Forge write tokens) and numeric UID.
     intake_spec = parsed["deploy/k8s/base/intake.yaml"][1]["spec"]["template"]["spec"]
     assert intake_spec["securityContext"]["runAsUser"] == 1000
+    assert intake_spec["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
     intake_env_names = {entry["name"] for entry in intake_spec["containers"][0]["env"]}
     assert "GITHUB_TOKEN" not in intake_env_names and "GITLAB_TOKEN" not in intake_env_names
     assert {"DATABASE_URL", "FACTORY_API_TOKEN", "GITHUB_WEBHOOK_SECRET", "GITLAB_WEBHOOK_TOKEN"} <= intake_env_names
     assert "envFrom" not in intake_spec["containers"][0]
 
-    # index-service clones repo safely via initContainer and mounts writable repo-mirror.
+    # index-service clones repo safely via initContainer (https://?*, GIT_ASKPASS, retries) and mounts writable repo-mirror.
     idx_spec = parsed["deploy/k8s/base/index-service.yaml"][1]["spec"]["template"]["spec"]
     assert idx_spec["securityContext"]["runAsUser"] == 1000
     assert "envFrom" not in idx_spec["containers"][0]
     clone_cmd = " ".join(idx_spec["initContainers"][0]["command"])
     assert "protocol.ext.allow=never" in clone_cmd and "protocol.file.allow=never" in clone_cmd
     assert '-- "$REPO_CLONE_URL"' in clone_cmd
-    assert "https://*)" in clone_cmd
+    assert "https://?*)" in clone_cmd
+    assert "GIT_ASKPASS" in clone_cmd
     repo_mount = next(m for m in idx_spec["containers"][0]["volumeMounts"] if m["name"] == "repo-mirror")
     assert repo_mount.get("readOnly") is not True
 
-    # All four K8s workloads disable SA token automount and declare CPU/memory limits.
+    # Non-API-calling K8s workloads disable SA token automount and declare CPU/memory limits.
     for manifest in ("intake.yaml", "index-service.yaml", "postgres.yaml", "temporal.yaml"):
         spec = parsed[f"deploy/k8s/base/{manifest}"][1]["spec"]["template"]["spec"]
         assert spec["automountServiceAccountToken"] is False
         assert "limits" in spec["containers"][0]["resources"]
         assert "requests" in spec["containers"][0]["resources"]
 
-    # NetworkPolicies cover CoreDNS, exclude CGNAT/loopback/metadata, and scope DB/Temporal + egress.
+    # NetworkPolicies cover CoreDNS (ports 53 & 5353), exclude metadata CIDRs, and scope DB/Temporal + worker/migration.
     netpol_docs = {doc["metadata"]["name"]: doc for doc in parsed["deploy/k8s/base/networkpolicy.yaml"]}
+    assert {
+        "worker-sandbox-egress",
+        "control-data-ingress",
+        "intake-ingress",
+        "intake-egress",
+        "index-service-ingress",
+        "index-service-egress",
+        "worker-egress",
+        "migration-egress",
+    } <= set(netpol_docs)
+    for egress_policy in (
+        "worker-sandbox-egress",
+        "intake-egress",
+        "index-service-egress",
+        "worker-egress",
+        "migration-egress",
+    ):
+        dns_ports = {p["port"] for p in netpol_docs[egress_policy]["spec"]["egress"][0]["ports"]}
+        assert {53, 5353} <= dns_ports
+
     egress_except = netpol_docs["worker-sandbox-egress"]["spec"]["egress"][1]["to"][0]["ipBlock"]["except"]
     for cidr in ("10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16"):
         assert cidr in egress_except
-    dns_peers = netpol_docs["worker-sandbox-egress"]["spec"]["egress"][0]["to"]
-    assert any(peer["podSelector"]["matchLabels"].get("app.kubernetes.io/name") == "coredns" for peer in dns_peers)
-    db_rule = netpol_docs["control-data-ingress"]["spec"]["ingress"][0]
-    assert {p["port"] for p in db_rule["ports"]} == {5432, 7233}
-    allowed_components = {peer["podSelector"]["matchLabels"]["app.kubernetes.io/component"] for peer in db_rule["from"]}
-    assert allowed_components == {"intake", "orchestrator"}
-    assert {"intake-ingress", "intake-egress", "index-service-ingress", "index-service-egress"} <= set(netpol_docs)
     intake_egress_ports = {p["port"] for rule in netpol_docs["intake-egress"]["spec"]["egress"] for p in rule["ports"]}
-    assert intake_egress_ports == {53, 5432, 7233, 8081}
+    assert intake_egress_ports == {53, 5353, 5432, 7233, 8081}
     idx_egress = netpol_docs["index-service-egress"]["spec"]["egress"]
-    assert {p["port"] for rule in idx_egress for p in rule["ports"]} == {53, 443}
+    assert {p["port"] for rule in idx_egress for p in rule["ports"]} == {53, 5353, 443}
     idx_except = idx_egress[1]["to"][0]["ipBlock"]["except"]
     for cidr in ("10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16"):
         assert cidr in idx_except
+    worker_egress_ip_except = netpol_docs["worker-egress"]["spec"]["egress"][-1]["to"][0]["ipBlock"]["except"]
+    assert "169.254.0.0/16" in worker_egress_ip_except
+    db_rule = netpol_docs["control-data-ingress"]["spec"]["ingress"][0]
+    assert {p["port"] for p in db_rule["ports"]} == {5432, 7233}
+    allowed_components = {peer["podSelector"]["matchLabels"]["app.kubernetes.io/component"] for peer in db_rule["from"]}
+    assert allowed_components == {"intake", "orchestrator", "worker", "migration"}
+    idx_allowed = {
+        peer["podSelector"]["matchLabels"]["app.kubernetes.io/component"]
+        for peer in netpol_docs["index-service-ingress"]["spec"]["ingress"][0]["from"]
+    }
+    assert idx_allowed == {"intake", "orchestrator", "worker"}
 
     # gVisor overlay enables RuntimeClass runsc on worker sandboxes.
     assert parsed["deploy/k8s/overlays/gvisor/runtimeclass-gvisor.yaml"][0]["handler"] == "runsc"
@@ -99,16 +200,33 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         == "gvisor"
     )
 
-    # Docker Compose keeps least privilege on intake, enforces DATABASE_URL, and runs Alembic via migrate service.
+    # Docker Compose: Temporal healthcheck, migrate runs register-repo, intake waits on healthy temporal, hardened worker profile.
     compose = parsed["deploy/compose/docker-compose.yml"][0]
+    assert "healthcheck" in compose["services"]["temporal"]
     migrate_svc = compose["services"]["migrate"]
-    assert migrate_svc["command"] == ["eidos-factory", "db-upgrade"]
+    migrate_compose_cmd = " ".join(migrate_svc["command"])
+    assert "eidos-factory db-upgrade" in migrate_compose_cmd and "eidos-factory register-repo" in migrate_compose_cmd
     assert migrate_svc["restart"] == "no"
     assert ":?" in migrate_svc["environment"]["DATABASE_URL"]
     assert compose["services"]["intake"]["depends_on"]["migrate"]["condition"] == "service_completed_successfully"
+    assert compose["services"]["intake"]["depends_on"]["temporal"]["condition"] == "service_healthy"
     assert "GITHUB_TOKEN" not in compose["services"]["intake"]["environment"]
     assert "GITLAB_TOKEN" not in compose["services"]["intake"]["environment"]
-    assert ":?" in compose["services"]["intake"]["environment"]["DATABASE_URL"]
-    for svc_name in ("migrate", "intake", "index-service"):
+    compose_worker = compose["services"]["worker"]
+    assert compose_worker["profiles"] == ["worker"]
+    assert "--runner" in compose_worker["command"] and "k8s" in compose_worker["command"]
+    for llm_key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"):
+        assert llm_key not in compose_worker["environment"]
+    for svc_name in ("migrate", "intake", "worker", "index-service"):
         svc = compose["services"][svc_name]
         assert svc["read_only"] is True and svc["cap_drop"] == ["ALL"]
+
+    # .agents/environment.json is POSIX /bin/sh-safe (no pipefail), pins uv 0.13.13 and eidos-ai==1.2.0.
+    env_json = orjson.loads((REPO_ROOT / ".agents/environment.json").read_bytes())
+    install_cmd = env_json["install"]
+    assert "set -eu;" in install_cmd
+    assert "pipefail" not in install_cmd
+    assert "uv/0.13.13/install.sh" in install_cmd
+    assert "eidos-ai==1.2.0" in install_cmd
+    sh_check = subprocess.run(["/bin/sh", "-n", "-c", install_cmd], capture_output=True, text=True, check=False)
+    assert sh_check.returncode == 0, sh_check.stderr

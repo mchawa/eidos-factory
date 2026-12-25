@@ -42,8 +42,11 @@ technical:
     - id: INV-WORKER-PROVIDER-SEMAPHORE
       rule: "build_workers must create one control-plane worker on base_queue plus one worker per configured provider capped by max_concurrent_runs."
       test_binding: "tests/test_worker.py::test_factory_activities_and_provider_worker_queues"
+    - id: INV-DEPLOY-ISOLATION
+      rule: "Dockerfiles, Docker Compose, Kubernetes manifests/RBAC/NetworkPolicies, and .agents/environment.json must enforce non-root UIDs, pinned SHA-256 verified tool installs, zero secrets RBAC on the worker launcher, single-provider secretKeyRef on sandboxes, CoreDNS 53/5353 egress isolation, and POSIX-safe setup."
+      test_binding: "tests/test_deploy_manifests.py::test_compose_and_kustomize_manifests_valid_and_isolated"
 ---
 # Capability: Hosted Factory Runtime, Intake & Wave Merging
 
 ## Job To Be Done (JTBD)
-Run `eidos-factory` as a self-hosted control plane (Docker Compose for local/single-VPS or cloud-agnostic Kustomize + gVisor on Kubernetes) with Bearer-authenticated ticket intake, GitHub/GitLab webhook dispatch, read-only Eidos context/blast-radius serving, per-provider Temporal workers, and single-repo wave-bisect merging.
+Run `eidos-factory` as a self-hosted control plane (Docker Compose for local/single-VPS or cloud-agnostic Kustomize + gVisor on Kubernetes with dedicated migration Job and least-privilege `serve-worker --runner k8s` Deployment) with Bearer-authenticated ticket intake, GitHub/GitLab webhook dispatch, read-only Eidos context/blast-radius serving, per-provider Temporal workers, and single-repo wave-bisect merging.

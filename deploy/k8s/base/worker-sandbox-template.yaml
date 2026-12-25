@@ -1,6 +1,8 @@
 # Hardened PodTemplate baseline for ephemeral coding-agent worker sandboxes.
 # Compatible with kubernetes-sigs/agent-sandbox once the CRD controller is installed.
-# Security invariant: NEVER mount eidos-factory-control-secrets or Git push/merge tokens here.
+# Security invariant: NEVER mount eidos-factory-control-secrets, Git push/merge tokens,
+# or multi-provider envFrom here. KubernetesSandboxRunner dynamically binds ONLY the
+# single active provider's secretKeyRef per Job.
 apiVersion: v1
 kind: PodTemplate
 metadata:
@@ -16,15 +18,29 @@ template:
       runAsNonRoot: true
       runAsUser: 1000
       runAsGroup: 1000
+      fsGroup: 1000
+      seccompProfile:
+        type: RuntimeDefault
     containers:
       - name: worker
-        image: ghcr.io/mchawa/eidos/eidos:1
+        image: ghcr.io/mchawa/eidos-factory/worker:0.1
         env:
+          - name: HOME
+            value: /home/worker
+          - name: XDG_CONFIG_HOME
+            value: /home/worker/.config
+          - name: XDG_CACHE_HOME
+            value: /home/worker/.cache
+          - name: TMPDIR
+            value: /tmp
           - name: GOOSE_DISABLE_KEYRING
             value: "1"
-        envFrom:
-          - secretRef:
-              name: eidos-factory-worker-secrets
+          # Single-provider least-privilege key injection (never envFrom).
+          - name: ANTHROPIC_API_KEY
+            valueFrom:
+              secretKeyRef:
+                name: eidos-factory-worker-secrets
+                key: ANTHROPIC_API_KEY
         resources:
           requests:
             cpu: "1"
@@ -32,6 +48,7 @@ template:
           limits:
             cpu: "2"
             memory: 4Gi
+            ephemeral-storage: 10Gi
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
@@ -42,6 +59,8 @@ template:
             mountPath: /workspace
           - name: tmp
             mountPath: /tmp
+          - name: worker-home
+            mountPath: /home/worker
     volumes:
       - name: workspace
         emptyDir:
@@ -49,3 +68,6 @@ template:
       - name: tmp
         emptyDir:
           sizeLimit: 2Gi
+      - name: worker-home
+        emptyDir:
+          sizeLimit: 1Gi

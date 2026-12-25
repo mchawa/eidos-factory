@@ -5,8 +5,10 @@ resources:
   - namespace.yaml
   - configmap.yaml
   - postgres.yaml
+  - migrate-job.yaml
   - temporal.yaml
   - intake.yaml
+  - worker.yaml
   - index-service.yaml
   - worker-sandbox-template.yaml
   - networkpolicy.yaml
