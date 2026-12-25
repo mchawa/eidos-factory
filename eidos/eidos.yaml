@@ -1,0 +1,72 @@
+# Optional project-scoped Eidos engine and workflow configuration.
+# Living specifications under eidos/*.md remain the single source of architectural truth.
+# Precedence: CLI flags > EIDOS_* env vars > eidos/eidos.yaml > built-in defaults.
+# Run `eidos config schema` to inspect all supported keys, constraints, and EIDOS_* env vars.
+version: 1
+
+# workspace:
+#   exclude:                       # completely ignored from indexing, source ownership, tests, and drift
+#     - "generated/**"
+#   tests:
+#     include: []                  # extra globs classified as automated tests
+#     exclude: []                  # reclassified from test -> production source (use workspace.exclude to ignore helper scripts)
+#   subprojects_exclude:
+#     - "examples/**"
+
+# drift:
+#   base_ref: null
+#   strict: false
+#   warn_only: false
+#   fail_on_warnings: false
+#   ignore_paths: []
+#   structural_globs: []           # opt-in IaC/YAML globs for structural drift (e.g. charts/**/values*.yaml, .gitlab/ci/*.yml)
+#   checks:
+#     mermaid: error               # error | warn | off
+#     markdown_dialect: error      # error | warn | off
+#     import_boundaries: error     # error | warn | off
+#     public_surface: error        # error | warn | off
+#     contract_parity: error       # error | warn | off
+#     deprecated_references: warn  # error | warn | off
+
+# context:
+#   default_tier: guardrails       # anchor | guardrails | deep
+#   budgets:
+#     anchor: 300
+#     guardrails: 1000
+#     deep: 2500
+#   repo_map_max_tokens: 1500
+#   semantic:
+#     enabled: true
+#     variant: quantized           # quantized | fp32 | fp16
+#     model_mirror_url: null       # optional https:// or http:// mirror base URL
+#     max_inline_refresh: 10       # max stale/missing specs refreshed inline on semantic queries (0 disables)
+#   cochange:
+#     enabled: true
+#     window_commits: 500
+#     max_files_per_commit: 30
+#     half_life_days: 90
+
+# memory:
+#   commit_drift_threshold: 20
+#   tier_caps:
+#     anchor: [2, 0]
+#     guardrails: [3, 2]
+#     deep: [5, 3]
+#   default_expiry_days: null
+
+# lifecycle:
+#   archive:
+#     keep_recent: 15
+#     include_explorations: true
+
+# doctor:
+#   updates_check: true
+
+# portal:
+#   serve:
+#     host: "127.0.0.1"
+#     port: 3000
+#     open_browser: false
+#   build:
+#     out_dir: "site"
+#     single_file: false

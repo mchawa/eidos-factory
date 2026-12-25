@@ -1,0 +1,12 @@
+platform:
+  os: linux
+  linux:
+    dockerImage: ghcr.io/mchawa/eidos/eidos:1
+    runtimeClass: gvisor
+resources:
+  cpu: "2"
+  memory: 4Gi
+  ephemeralStorage: 10Gi
+security:
+  runAsNonRoot: true
+  allowForgeCredentials: false

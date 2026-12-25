@@ -1,0 +1,29 @@
+---
+type: tech/container
+id: CNT-FACTORY-CLI
+title: "Eidos Factory Command-Line Interface"
+status: active
+container_type: cli_app
+runtime: "Python 3.11+ / Typer / Rich"
+source_path:
+  - "src/eidos_factory/__init__.py"
+  - "src/eidos_factory/cli.py"
+domain: DOM-ORCHESTRATION
+tier: presentation
+
+contracts:
+  provides:
+    - "CTR-FACTORY-CLI"
+  consumes: []
+---
+# Container: Eidos Factory Command-Line Interface
+
+## Architectural Boundary
+Presentation-tier Typer CLI wrapping configuration validation, metadata inspection, and (in later phases) local runs, broker commands, and wave status checks.
+
+## Public Surface
+- `app`
+- `config_app`
+- `info`
+- `config_validate`
+- `config_show`

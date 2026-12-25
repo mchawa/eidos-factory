@@ -1,0 +1,69 @@
+---
+type: tech/architecture
+id: ARCH-EIDOS-FACTORY
+title: "Eidos Factory Global System Architecture"
+status: active
+
+c4_context:
+  actors:
+    - "eidos/personas/factory-operator.md"
+    - "eidos/personas/autonomous-worker.md"
+  external_systems:
+    - name: "Eidos CLI (eidos-ai)"
+      role: "Deterministic spec validation, AST graph indexing, conflict checking, and drift detection substrate"
+      protocol: "CLI Subprocess / JSON"
+    - name: "Git Forge (GitHub / GitLab / Bare Git)"
+      role: "Source repository hosting, PR/MR spec approval surface, and final merge target"
+      protocol: "HTTPS / SSH / API"
+    - name: "Model Provider APIs"
+      role: "Inference endpoints called directly by isolated worker harnesses using env-referenced API keys"
+      protocol: "HTTPS"
+
+import_boundaries:
+  tier_rules:
+    core:
+      deny: ["presentation"]
+    persistence:
+      deny: ["presentation", "extensibility"]
+
+decisions:
+  - id: DEC-ARCH-SINGLE-PR-HASH-GATE
+    title: "Option 1 Single-PR Flow With Canonical SpecDelta Contract Hashing"
+    decision: "Planned Mode tickets open one Draft PR containing only the DLT-* spec (`status: in_review`); maintainer approval binds a SHA-256 hash of canonical `mutations` + `expect` blocks to `eidos/spec-approved`, allowing Stage 2 to push code and flip `status: applied` onto the same PR without losing approval."
+    rationale: "Keeps `main` history clean (one PR per delivered change), keeps human spec review inside the PR, and fails closed if implementation tampers with the approved contract."
+    rejected_alternatives:
+      - option: "Two-phase PRs (Spec PR merged to main before Code PR)"
+        reason_rejected: "Creates extra metadata-only commits and CI runs per ticket."
+      - option: "Draft SpecDeltas stored only in PostgreSQL until code PR"
+        reason_rejected: "Moves spec review out of the native PR/MR interface."
+---
+# Architecture: Eidos Factory Global System Architecture
+
+## 1. Context & Scope
+
+```mermaid
+C4Context
+  title System Context for Eidos Factory (C4 Level 1)
+  Person(operator, "Factory Operator", "Approves Draft PR SpecDeltas and configures factory.yaml")
+  Person_Ext(worker, "Autonomous Worker", "Headless ACP/CLI agent executing in isolated gVisor sandbox")
+  System(factory, "Eidos Factory", "High-concurrency control plane, conflict locks, and gatekeeper")
+  System_Ext(eidos, "Eidos CLI", "Deterministic living spec, AST index, and drift engine")
+  System_Ext(forge, "Git Forge", "GitHub, GitLab, or internal bare Git remote")
+
+  Rel(operator, factory, "Configures policies, approves specs")
+  Rel(factory, worker, "Dispatches sandboxed tasks with patch-only output")
+  Rel(factory, eidos, "Invokes CLI (--json) inside sandboxes and gatekeeper")
+  Rel(factory, forge, "Publishes verified PRs and status checks via Forge Broker")
+```
+
+## 2. Container Overview (C4 Level 2)
+
+| Container ID | Tier | Status | Source Path |
+| :--- | :--- | :--- | :--- |
+| `CNT-FACTORY-CLI` | `presentation` | `active` | `src/eidos_factory/cli.py` |
+| `CNT-FACTORY-CONFIG` | `core` | `active` | `src/eidos_factory/config` |
+| `CNT-FACTORY-GATEKEEPER` | `core` | `active` | `src/eidos_factory/gatekeeper` |
+| `CNT-FACTORY-DB` | `persistence` | `active` | `src/eidos_factory/db` |
+| `CNT-FACTORY-CONTROL-PLANE` | `service` | `planned` | `src/eidos_factory/{intake,index_service,scheduler,workflows,runner,adapters,forge_broker}` |
+
+See [`docs/design.md`](../../docs/design.md) for the complete architecture, sequence diagram, PostgreSQL DDL, and scaling roadmap.

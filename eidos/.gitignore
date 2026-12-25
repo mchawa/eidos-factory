@@ -1,0 +1,6 @@
+# Eidos local index cache
+.cache/
+
+# OS artifacts
+.DS_Store
+Thumbs.db

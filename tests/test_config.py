@@ -1,0 +1,95 @@
+"""Tests for Open Factory Spec v0.1 and x-eidos configuration loading."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from eidos_factory.config import FactoryConfigError, load_factory_config, parse_factory_yaml
+
+MINIMAL_YAML = """
+schemaVersion: "0.1"
+name: test-factory
+repositories:
+  - owner: mchawa
+    name: eidos-factory
+workerDefaults:
+  harness: goose
+  runner: k8s-gvisor-small
+secrets:
+  - OPENAI_API_KEY
+x-eidos:
+  providers:
+    openai:
+      apiKeyEnv: OPENAI_API_KEY
+      maxConcurrentRuns: 10
+      backoffMaxRetries: 3
+"""
+
+
+def test_repo_factory_yaml_loads_cleanly() -> None:
+    """Validate the repository root factory.yaml parses without errors."""
+    repo_root = Path(__file__).resolve().parents[1]
+    cfg = load_factory_config(repo_root / "factory.yaml")
+    assert cfg.schema_version == "0.1"
+    assert cfg.name == "eidos-factory"
+    assert cfg.x_eidos.spec_approval.status_context == "eidos/spec-approved"
+    assert cfg.x_eidos.merge_policy.mode == "human"
+
+
+def test_duplicate_yaml_keys_rejected() -> None:
+    """Verify INV-CONFIG-DUPLICATE-KEY-REJECTION: duplicate YAML mapping keys fail closed."""
+    bad_yaml = """
+schemaVersion: "0.1"
+name: first
+name: second
+repositories:
+  - owner: mchawa
+    name: eidos-factory
+workerDefaults:
+  harness: goose
+  runner: k8s-gvisor-small
+"""
+    with pytest.raises(FactoryConfigError, match="Duplicate YAML key 'name'"):
+        parse_factory_yaml(bad_yaml)
+
+
+@pytest.mark.parametrize(
+    "bad_secret",
+    [
+        "sk-1234567890abcdef1234",
+        "ghp_1234567890abcdef1234",
+        "glpat-1234567890abcdef",
+        "lowercase_key",
+    ],
+)
+def test_literal_secrets_rejected(bad_secret: str) -> None:
+    """Verify INV-CONFIG-NO-LITERAL-SECRETS: literal secrets and invalid env names are rejected."""
+    yaml_text = MINIMAL_YAML.replace("OPENAI_API_KEY", bad_secret, 1)
+    with pytest.raises(FactoryConfigError):
+        parse_factory_yaml(yaml_text)
+
+
+def test_invalid_provider_secret_and_runner_and_root(tmp_path: Path) -> None:
+    """Reject literal keys in provider apiKeyEnv, path-like runner names, bad YAML, and non-dict roots."""
+    with pytest.raises(FactoryConfigError):
+        parse_factory_yaml(MINIMAL_YAML.replace("apiKeyEnv: OPENAI_API_KEY", "apiKeyEnv: sk-1234567890abcdef1234"))
+
+    with pytest.raises(FactoryConfigError, match="simple identifier"):
+        parse_factory_yaml(MINIMAL_YAML.replace("runner: k8s-gvisor-small", "runner: ../escape"))
+
+    with pytest.raises(FactoryConfigError, match="Invalid YAML syntax"):
+        parse_factory_yaml("schemaVersion: [unclosed")
+
+    with pytest.raises(FactoryConfigError, match="YAML mapping"):
+        parse_factory_yaml("- just\n- a\n- list\n")
+
+    with pytest.raises(FactoryConfigError, match="non-scalar YAML key"):
+        parse_factory_yaml("[a, b]: value\n")
+
+    with pytest.raises(FactoryConfigError, match="not found"):
+        load_factory_config(tmp_path / "missing.yaml")
+
+    with pytest.raises(FactoryConfigError):
+        parse_factory_yaml(MINIMAL_YAML + "\nunknownTopLevelKey: true\n")

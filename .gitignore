@@ -8,6 +8,9 @@ build/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+.coverage
+htmlcov/
+src/eidos_factory/_version.py
 
 # Eidos local cache
 eidos/.cache/
