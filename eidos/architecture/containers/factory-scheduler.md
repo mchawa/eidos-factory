@@ -4,7 +4,7 @@ id: CNT-FACTORY-SCHEDULER
 title: "Single-Repo Lock & ID Allocation Scheduler"
 status: active
 container_type: library
-runtime: "Python 3.11+"
+runtime: "Python 3.14"
 source_path: "src/eidos_factory/scheduler"
 domain: DOM-ORCHESTRATION
 tier: core

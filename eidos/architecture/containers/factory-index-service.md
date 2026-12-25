@@ -4,7 +4,7 @@ id: CNT-FACTORY-INDEX-SERVICE
 title: "Read-Only Eidos Context & Blast-Radius Index Service"
 status: active
 container_type: service
-runtime: "Python 3.11+ / Starlette / Eidos CLI"
+runtime: "Python 3.14 / Starlette / Eidos CLI"
 source_path: "src/eidos_factory/index_service"
 domain: DOM-ORCHESTRATION
 tier: service

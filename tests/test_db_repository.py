@@ -27,7 +27,7 @@ class _FakeConn:
         self.execute_status: str = "UPDATE 2"
 
     @asynccontextmanager
-    async def transaction(self) -> AsyncGenerator[None, None]:
+    async def transaction(self) -> AsyncGenerator[None]:
         self.calls.append(("tx", "BEGIN", ()))
         yield
         self.calls.append(("tx", "COMMIT", ()))
@@ -54,7 +54,7 @@ class _FakePool:
         self.conn = conn
 
     @asynccontextmanager
-    async def acquire(self) -> AsyncGenerator[_FakeConn, None]:
+    async def acquire(self) -> AsyncGenerator[_FakeConn]:
         yield self.conn
 
 

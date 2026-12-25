@@ -4,7 +4,7 @@ id: CNT-FACTORY-RUNNER
 title: "Isolated Sandbox Execution Runner"
 status: active
 container_type: library
-runtime: "Python 3.11+ / Git / Docker"
+runtime: "Python 3.14 / Git / Docker"
 source_path: "src/eidos_factory/runner"
 domain: DOM-ORCHESTRATION
 tier: core

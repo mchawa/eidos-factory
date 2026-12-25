@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import hmac
-import json
 import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
+import orjson
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -249,8 +249,8 @@ def create_intake_app(
         if raw_body is None:
             return JSONResponse({"error": "Ticket payload exceeds maximum size."}, status_code=413)
         try:
-            payload = json.loads(raw_body.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+            payload = orjson.loads(raw_body)
+        except (UnicodeDecodeError, orjson.JSONDecodeError):
             return JSONResponse({"error": "Request body must be valid JSON."}, status_code=400)
         if not isinstance(payload, dict):
             return JSONResponse({"error": "Request body must be a JSON object."}, status_code=400)

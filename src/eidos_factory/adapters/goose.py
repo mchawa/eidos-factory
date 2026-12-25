@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 import select
 import subprocess
 import time
 from collections.abc import Mapping
 from typing import Any
+
+import orjson
 
 from eidos_factory.adapters.base import AdapterRequest, AdapterResult, AdapterUsage
 
@@ -38,17 +39,17 @@ def parse_goose_usage(stdout: str) -> AdapterUsage:
         return AdapterUsage()
 
     try:
-        parsed = json.loads(stripped)
+        parsed = orjson.loads(stripped)
         if isinstance(parsed, dict):
             candidates.append(parsed)
-    except json.JSONDecodeError:
+    except orjson.JSONDecodeError:
         for line in stripped.splitlines():
             line = line.strip()
             if not line.startswith("{"):
                 continue
             try:
-                item = json.loads(line)
-            except json.JSONDecodeError:
+                item = orjson.loads(line)
+            except orjson.JSONDecodeError:
                 continue
             if isinstance(item, dict):
                 candidates.append(item)
@@ -220,7 +221,7 @@ class GooseAdapter:
         pending = bytearray()
 
         def _send(payload: dict[str, Any]) -> None:
-            raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+            raw = orjson.dumps(payload) + b"\n"
             stdin.write(raw)
             stdin.flush()
 
@@ -253,8 +254,8 @@ class GooseAdapter:
                     return None
                 transcript.append(line.rstrip("\r\n"))
                 try:
-                    msg = json.loads(line)
-                except json.JSONDecodeError:
+                    msg = orjson.loads(line)
+                except orjson.JSONDecodeError:
                     continue
                 if not isinstance(msg, dict):
                     continue

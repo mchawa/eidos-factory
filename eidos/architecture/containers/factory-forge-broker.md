@@ -4,7 +4,7 @@ id: CNT-FACTORY-FORGE-BROKER
 title: "GitHub & GitLab Forge Broker"
 status: active
 container_type: library
-runtime: "Python 3.11+ / httpx"
+runtime: "Python 3.14 / httpx"
 source_path: "src/eidos_factory/forge_broker"
 domain: DOM-ORCHESTRATION
 tier: extensibility

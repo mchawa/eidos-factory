@@ -4,7 +4,7 @@ id: CNT-FACTORY-ADAPTERS
 title: "Coding Agent Harness Adapters"
 status: active
 container_type: library
-runtime: "Python 3.11+ / subprocess / JSON-RPC 2.0 stdio"
+runtime: "Python 3.14 / subprocess / JSON-RPC 2.0 stdio"
 source_path: "src/eidos_factory/adapters"
 domain: DOM-ORCHESTRATION
 tier: extensibility

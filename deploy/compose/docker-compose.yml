@@ -8,13 +8,32 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-eidos_factory}
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ../../src/eidos_factory/db/migrations/001_initial_schema.sql:/docker-entrypoint-initdb.d/001_initial_schema.sql:ro
-      - ../../src/eidos_factory/db/migrations/002_approval_index_and_metrics.sql:/docker-entrypoint-initdb.d/002_approval_index_and_metrics.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-eidos} -d ${POSTGRES_DB:-eidos_factory}"]
       interval: 5s
       timeout: 3s
       retries: 10
+
+  migrate:
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile.control-plane
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command:
+      - eidos-factory
+      - db-upgrade
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
 
   temporal:
     image: temporalio/auto-setup:1.26
@@ -39,6 +58,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       temporal:
         condition: service_started
     command:

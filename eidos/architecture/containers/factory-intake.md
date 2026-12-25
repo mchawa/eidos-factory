@@ -4,7 +4,7 @@ id: CNT-FACTORY-INTAKE
 title: "Ticket & Forge Webhook Intake HTTP Server"
 status: active
 container_type: service
-runtime: "Python 3.11+ / Starlette / Uvicorn"
+runtime: "Python 3.14 / Starlette / Uvicorn"
 source_path: "src/eidos_factory/intake"
 domain: DOM-ORCHESTRATION
 tier: presentation

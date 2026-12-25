@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
+
+import orjson
 
 ForgeKind = Literal["github", "gitlab", "bare_git"]
 SpecPrefix = Literal["DLT", "EXP"]
@@ -429,7 +430,7 @@ class PostgresFactoryStateStore:
         self._pool = pool
 
     @asynccontextmanager
-    async def _transaction(self) -> AsyncGenerator[DBConnection, None]:
+    async def _transaction(self) -> AsyncGenerator[DBConnection]:
         async with self._pool.acquire() as conn, conn.transaction():
             yield conn
 
@@ -589,7 +590,7 @@ class PostgresFactoryStateStore:
             VALUES ($1, $2, $3, $4::jsonb)
         """
         async with self._pool.acquire() as conn:
-            await conn.execute(sql, ticket_id, actor, event_type, json.dumps(dict(payload or {})))
+            await conn.execute(sql, ticket_id, actor, event_type, orjson.dumps(dict(payload or {})).decode("utf-8"))
 
     async def find_waiting_ticket_by_pr(
         self,

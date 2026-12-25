@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import shutil
 import subprocess
@@ -13,6 +12,7 @@ import uuid
 from collections.abc import Mapping
 from pathlib import Path
 
+import orjson
 from pydantic import BaseModel, ConfigDict, Field
 
 from eidos_factory.adapters.base import AdapterRequest, AdapterUsage, HarnessAdapter
@@ -338,5 +338,5 @@ class LocalDockerRunner:
             forwarded_env_keys=forwarded_keys,
             usage=parse_goose_usage(stdout),
         )
-        receipt_path.write_text(json.dumps(result.model_dump(mode="json"), indent=2), encoding="utf-8")
+        receipt_path.write_bytes(orjson.dumps(result.model_dump(mode="json"), option=orjson.OPT_INDENT_2))
         return result

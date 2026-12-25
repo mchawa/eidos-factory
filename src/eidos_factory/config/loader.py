@@ -1,11 +1,11 @@
-"""Duplicate-key-rejecting YAML loader for factory.yaml."""
+"""Duplicate-key-rejecting YAML 1.2.2 loader backed by fastyaml-rs."""
 
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
 
-import yaml
+import fast_yaml
 
 from eidos_factory.config.schema import FactoryConfig
 
@@ -14,41 +14,37 @@ class FactoryConfigError(ValueError):
     """Raised when factory.yaml cannot be parsed or fails validation."""
 
 
-class _UniqueKeySafeLoader(yaml.SafeLoader):
-    """YAML SafeLoader subclass that fails closed on duplicate mapping keys."""
-
-
-def _construct_unique_mapping(
-    loader: _UniqueKeySafeLoader,
-    node: yaml.MappingNode,
-    deep: bool = False,
-) -> dict[Any, Any]:
-    mapping: dict[Any, Any] = {}
-    for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        if not isinstance(key, (str, int, float, bool, type(None))):
-            raise FactoryConfigError(f"Unsupported non-scalar YAML key at line {key_node.start_mark.line + 1}.")
-        if key in mapping:
-            raise FactoryConfigError(f"Duplicate YAML key '{key}' at line {key_node.start_mark.line + 1}.")
-        mapping[key] = loader.construct_object(value_node, deep=deep)
-    return mapping
-
-
-_UniqueKeySafeLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
-    _construct_unique_mapping,
-)
-
-
 def load_unique_yaml_mapping(text: str, *, root_label: str = "YAML document") -> dict[str, Any]:
-    """Parse raw YAML text strictly, rejecting duplicate mapping keys and non-mapping roots."""
+    """Parse raw YAML text strictly (YAML 1.2.2), rejecting duplicate keys and non-mapping roots."""
     try:
-        raw = yaml.load(text, Loader=_UniqueKeySafeLoader)  # noqa: S506
-    except yaml.YAMLError as exc:
+        diagnostics = fast_yaml.lint.lint(text)
+    except (fast_yaml.YAMLError, ValueError) as exc:
         raise FactoryConfigError(f"Invalid YAML syntax: {exc}") from exc
+
+    for diag in diagnostics:
+        if diag.code == "duplicate-key":
+            detail = diag.message.removeprefix("duplicate key ")
+            raise FactoryConfigError(f"Duplicate YAML key {detail}")
+
+    try:
+        docs = [doc for doc in fast_yaml.safe_load_all(text) if doc is not None]
+    except (fast_yaml.YAMLError, ValueError) as exc:
+        message = str(exc)
+        if "complex keys" in message.lower():
+            raise FactoryConfigError(f"Unsupported non-scalar YAML key: {message}") from exc
+        raise FactoryConfigError(f"Invalid YAML syntax: {message}") from exc
+
+    if len(docs) > 1:
+        raise FactoryConfigError(f"{root_label} must contain a single YAML document.")
+    raw = docs[0] if docs else None
     if not isinstance(raw, dict):
         raise FactoryConfigError(f"{root_label} root must be a YAML mapping.")
-    return raw
+    result: dict[str, Any] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str):
+            raise FactoryConfigError(f"{root_label} top-level keys must be strings, got {type(key).__name__}.")
+        result[key] = value
+    return result
 
 
 def parse_factory_yaml(text: str) -> FactoryConfig:

@@ -25,3 +25,4 @@ Exposes the `eidos-factory` command-line entrypoint with Rich help panels and de
 - `serve_index`
 - `metrics_cmd`
 - `serve_worker`
+- `db_upgrade`

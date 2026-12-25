@@ -88,6 +88,13 @@ def test_invalid_provider_secret_and_runner_and_root(tmp_path: Path) -> None:
     with pytest.raises(FactoryConfigError, match="non-scalar YAML key"):
         parse_factory_yaml("[a, b]: value\n")
 
+    with pytest.raises(FactoryConfigError, match="single YAML document"):
+        parse_factory_yaml(MINIMAL_YAML + "\n---\nname: second\n")
+
+    # YAML 1.2.2 (fastyaml-rs): yes/no/on/off are strings rather than booleans
+    yes_cfg = parse_factory_yaml(MINIMAL_YAML.replace("name: test-factory", "name: yes"))
+    assert yes_cfg.name == "yes"
+
     with pytest.raises(FactoryConfigError, match="not found"):
         load_factory_config(tmp_path / "missing.yaml")
 

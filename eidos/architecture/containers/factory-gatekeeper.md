@@ -4,7 +4,7 @@ id: CNT-FACTORY-GATEKEEPER
 title: "Deterministic Verification Gatekeeper"
 status: active
 container_type: library
-runtime: "Python 3.11+"
+runtime: "Python 3.14"
 source_path: "src/eidos_factory/gatekeeper"
 domain: DOM-GOVERNANCE
 tier: core

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 from pathlib import Path
 from typing import Annotated, Literal, Never
 
+import orjson
 import typer
 import uvicorn
 from rich.console import Console
@@ -79,7 +79,7 @@ def info(
         "spec_approval_mode": "single_pr_hash_verified",
     }
     if as_json:
-        typer.echo(json.dumps(payload, indent=2))
+        typer.echo(orjson.dumps(payload, option=orjson.OPT_INDENT_2).decode("utf-8"))
         return
     table = Table(title="eidos-factory")
     table.add_column("Field", style="cyan")
@@ -99,14 +99,16 @@ def config_validate(
         cfg = load_factory_config(path)
     except FactoryConfigError as exc:
         if as_json:
-            typer.echo(json.dumps({"valid": False, "path": str(path), "error": str(exc)}))
+            typer.echo(orjson.dumps({"valid": False, "path": str(path), "error": str(exc)}).decode("utf-8"))
         else:
             console.print(f"[red]Invalid configuration:[/red] {exc}")
         raise typer.Exit(code=1) from exc
 
     if as_json:
         typer.echo(
-            json.dumps({"valid": True, "path": str(path), "name": cfg.name, "repositories": len(cfg.repositories)})
+            orjson.dumps(
+                {"valid": True, "path": str(path), "name": cfg.name, "repositories": len(cfg.repositories)}
+            ).decode("utf-8")
         )
         return
     console.print(f"[green]Valid[/green] factory configuration: {cfg.name} ({len(cfg.repositories)} repo(s))")
@@ -122,7 +124,7 @@ def config_show(
     except FactoryConfigError as exc:
         console.print(f"[red]Invalid configuration:[/red] {exc}")
         raise typer.Exit(code=1) from exc
-    typer.echo(json.dumps(cfg.model_dump(by_alias=True, mode="json"), indent=2))
+    typer.echo(orjson.dumps(cfg.model_dump(by_alias=True, mode="json"), option=orjson.OPT_INDENT_2).decode("utf-8"))
 
 
 @app.command(name="run", rich_help_panel="Execution")
@@ -193,7 +195,7 @@ def run_ticket(
     if dry_run:
         plan = runner.plan_run(request)
         if as_json:
-            typer.echo(json.dumps(plan.model_dump(mode="json"), indent=2))
+            typer.echo(orjson.dumps(plan.model_dump(mode="json"), option=orjson.OPT_INDENT_2).decode("utf-8"))
             return
         console.print(f"[cyan]Dry-run plan[/cyan] run_id={plan.run_id} image={plan.image} base_ref={plan.base_ref}")
         console.print(f"Forwarded env keys: {', '.join(plan.forwarded_env_keys)}")
@@ -211,7 +213,7 @@ def run_ticket(
         "ok": ok,
     }
     if as_json:
-        typer.echo(json.dumps(payload, indent=2))
+        typer.echo(orjson.dumps(payload, option=orjson.OPT_INDENT_2).decode("utf-8"))
     else:
         status_label = "[green]OK[/green]" if ok else "[red]FAILED[/red]"
         console.print(
@@ -266,7 +268,7 @@ def spec_hash(
             "reason": result.reason,
         }
         if as_json:
-            typer.echo(json.dumps(payload, indent=2))
+            typer.echo(orjson.dumps(payload, option=orjson.OPT_INDENT_2).decode("utf-8"))
         else:
             label = "[green]APPROVED[/green]" if result.approved else "[red]REJECTED[/red]"
             console.print(f"{label} {result.reason}")
@@ -281,7 +283,12 @@ def spec_hash(
         raise typer.Exit(code=1) from exc
 
     if as_json:
-        typer.echo(json.dumps({"path": str(delta_path), "contract_hash": digest, "sections": list(sections)}, indent=2))
+        typer.echo(
+            orjson.dumps(
+                {"path": str(delta_path), "contract_hash": digest, "sections": list(sections)},
+                option=orjson.OPT_INDENT_2,
+            ).decode("utf-8")
+        )
         return
     typer.echo(digest)
 
@@ -446,7 +453,7 @@ def metrics_cmd(
         console.print(f"[red]Error:[/red] Metrics input file not found: {input_path}")
         raise typer.Exit(code=1)
     try:
-        raw = json.loads(input_path.read_text(encoding="utf-8"))
+        raw = orjson.loads(input_path.read_bytes())
         if not isinstance(raw, list):
             raise ValueError("Metrics input JSON must be an array of sample objects.")
         samples = [TicketMetricSample(**item) if isinstance(item, dict) else _invalid_sample() for item in raw]
@@ -457,7 +464,7 @@ def metrics_cmd(
         raise typer.Exit(code=1) from exc
 
     if as_json:
-        typer.echo(json.dumps(asdict(decision), indent=2))
+        typer.echo(orjson.dumps(asdict(decision), option=orjson.OPT_INDENT_2).decode("utf-8"))
     else:
         table = Table(title="Eidos Factory Concurrency Ramp Gate")
         table.add_column("Field", style="cyan")
@@ -553,7 +560,7 @@ def serve_worker(
         "artifact_dir": str(artifact_dir),
     }
     if dry_run:
-        typer.echo(json.dumps(topology, indent=2))
+        typer.echo(orjson.dumps(topology, option=orjson.OPT_INDENT_2).decode("utf-8"))
         return
 
     if not repo.is_dir():
@@ -663,6 +670,40 @@ def serve_worker(
             await pool.close()
 
     asyncio.run(_run())
+
+
+@app.command(name="db-upgrade", rich_help_panel="Hosting")
+def db_upgrade(
+    revision: Annotated[str, typer.Option("--revision", help="Target Alembic revision.")] = "head",
+    database_url_env: Annotated[
+        str, typer.Option("--database-url-env", help="Env var holding PostgreSQL DSN.")
+    ] = "DATABASE_URL",
+    sql: Annotated[bool, typer.Option("--sql", help="Emit offline PostgreSQL DDL SQL without connecting.")] = False,
+) -> None:
+    """Apply Alembic PostgreSQL schema migrations (or emit offline SQL with --sql)."""
+    from eidos_factory.db import normalize_asyncpg_url, run_upgrade
+
+    database_url: str | None = None
+    if not sql:
+        database_url = os.environ.get(database_url_env, "").strip()
+        if not database_url:
+            console.print(f"[red]Error:[/red] Required database DSN env var '{database_url_env}' is not set.")
+            raise typer.Exit(code=1)
+    try:
+        run_upgrade(revision, database_url=database_url, sql=sql)
+    except Exception as exc:
+        detail = str(exc)
+        candidate = database_url or os.environ.get(database_url_env, "").strip()
+        if candidate:
+            detail = detail.replace(candidate, "[REDACTED]")
+            try:
+                normalized = normalize_asyncpg_url(candidate)
+            except ValueError:
+                normalized = ""
+            if normalized:
+                detail = detail.replace(normalized, "[REDACTED]")
+        console.print(f"[red]Error:[/red] Migration failed: {detail}")
+        raise typer.Exit(code=1) from exc
 
 
 if __name__ == "__main__":  # pragma: no cover

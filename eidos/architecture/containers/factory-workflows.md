@@ -4,7 +4,7 @@ id: CNT-FACTORY-WORKFLOWS
 title: "Temporal Durable Orchestration Workflows"
 status: active
 container_type: background_worker
-runtime: "Python 3.11+ / Temporal SDK (MIT)"
+runtime: "Python 3.14 / Temporal SDK (MIT)"
 source_path: "src/eidos_factory/workflows"
 domain: DOM-ORCHESTRATION
 tier: service

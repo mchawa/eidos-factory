@@ -1,7 +1,7 @@
 # Worker sandbox image preloading uv, eidos-ai, and goose (aaif-goose/goose, Apache-2.0).
 # Pin GOOSE_VERSION explicitly in production builds; note upstream releases may omit checksum files,
 # so audit release artifacts before promoting images to shared clusters.
-FROM python:3.12-slim-bookworm
+FROM python:3.14-slim-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         git ca-certificates curl tar bzip2 libxcb1 \

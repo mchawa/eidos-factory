@@ -4,11 +4,11 @@ Open-source (MIT) high-concurrency software factory control plane built around [
 
 This repository is itself governed by Eidos under [`eidos/`](eidos/) and follows the same Python / `uv` / `ruff` / `ty` / `pytest` / `prek` conventions as `mchawa/eidos`.
 
-> **Status:** Phase 3 complete (local Docker `goose` runner, Temporal workflows & worker daemon, GitHub + GitLab Forge Brokers, single-repo conflict locks & wave-bisect coordinator, `intake` HTTP server, read-only `index_service`, Docker Compose, and cloud-agnostic Kustomize manifests). See [`docs/design.md`](docs/design.md) for the full architecture and Phase 4 concurrency ramp.
+> **Status:** Phase 4 complete on Python 3.14 (`fastyaml-rs`, `orjson`, `Alembic` + `SQLAlchemy[asyncio]` + `asyncpg`). Includes local Docker `goose` runner, Temporal workflows & worker daemon, concrete `FactoryStageExecutor` + holdout gate + readiness metrics/ramp, GitHub + GitLab Forge Brokers, single-repo conflict locks & wave-bisect coordinator, `intake` HTTP server, read-only `index_service`, Docker Compose, and cloud-agnostic Kustomize manifests. See [`docs/design.md`](docs/design.md) for the full architecture.
 
 ## Core Principles
 
-- **100% open source (MIT / Apache-2.0 / BSD-3-Clause)** — no open-core SaaS control planes or vendor lock-in.
+- **Open-source stack (MIT / Apache-2.0 / BSD-3-Clause; `orjson` includes MPL-2.0 alongside Apache-2.0/MIT)** — no open-core SaaS control planes or vendor lock-in.
 - **Zero modifications to `eidos-ai` core** — Eidos stays a deterministic, zero-AI CLI substrate (`DEC-SYS-ZERO-AI-SUBSTRATE` / `POL-ZERO-AI-CALL-DEPENDENCY`).
 - **Zero LLM SDKs in the control plane** — enforced by `POL-ZERO-LLM-SDKS` (`INV-POL-ZERO-LLM-SDKS`); models run in spawned headless `goose` (`aaif-goose/goose`, Apache-2.0) workers with env-referenced API keys.
 - **Single-PR Spec Approval (Option 1)** — Draft PR/MR with `DLT-*` spec (`status: in_review`) → human approval bound to canonical SHA-256 hash of `mutations` + `expect` → Stage 2 code + `status: applied` pushed to the same PR/MR → verify, review, and merge.
@@ -21,13 +21,14 @@ This repository is itself governed by Eidos under [`eidos/`](eidos/) and follows
 eidos-factory/
 ├── docs/design.md              # Architecture & rollout blueprint
 ├── eidos/                      # Living specifications, SpecDeltas, policies & eidos.yaml
+├── alembic.ini                 # Alembic config pointing to packaged asyncpg migrations
 ├── src/eidos_factory/
-│   ├── cli.py                  # Typer CLI (info, config, run, spec-hash, serve-intake, serve-index)
-│   ├── config/                 # Open Factory Spec v0.1 + x-eidos Pydantic schema & loader
+│   ├── cli.py                  # Typer CLI (info, config, run, spec-hash, db-upgrade, serve-*, metrics)
+│   ├── config/                 # Open Factory Spec v0.1 + x-eidos Pydantic schema & fastyaml-rs loader
 │   ├── adapters/               # HarnessAdapter protocol & GooseAdapter (CLI JSON + ACP stdio)
 │   ├── runner/                 # LocalDockerRunner (isolated clones, -e KEY only, patch.diff)
 │   ├── gatekeeper/             # Canonical contract hashing, approval evaluator & protected paths
-│   ├── db/                     # PostgreSQL DDL (001_initial_schema.sql) & FactoryStateStore
+│   ├── db/                     # Alembic revisions over SQL DDL, asyncpg & FactoryStateStore
 │   ├── scheduler/              # SpecIdAllocator, LockManager & WaveBisectCoordinator
 │   ├── forge_broker/           # GitHub & GitLab scoped Forge Brokers
 │   ├── workflows/              # Temporal SinglePRTicketWorkflow, DeltaArchiveWorkflow & worker
@@ -84,9 +85,12 @@ kubectl create configmap eidos-factory-yaml -n eidos-factory --from-file=factory
 kubectl apply -k deploy/k8s/base
 kubectl apply -k deploy/k8s/overlays/gvisor
 
-# 3. Initialize PostgreSQL schema once (if using bundled Postgres)
-kubectl exec -i -n eidos-factory postgres-0 -- psql -U eidos -d eidos_factory < src/eidos_factory/db/migrations/001_initial_schema.sql
-kubectl exec -i -n eidos-factory postgres-0 -- psql -U eidos -d eidos_factory < src/eidos_factory/db/migrations/002_approval_index_and_metrics.sql
+# 3. Apply Alembic PostgreSQL migrations once (and on future upgrades)
+DATABASE_URL="postgresql://eidos:<password>@<host>:5432/eidos_factory" uv run eidos-factory db-upgrade
+# Equivalent via Alembic CLI (reads DATABASE_URL from env):
+# uv run alembic upgrade head
+# Upgrading an existing pre-Alembic initdb.d/psql database? Stamp once first:
+# DATABASE_URL="postgresql://eidos:<password>@<host>:5432/eidos_factory" uv run alembic stamp 0002  # or 0001 if only 001 ran
 ```
 
 ### Phase 4: Concurrency Ramp & Worker Topology

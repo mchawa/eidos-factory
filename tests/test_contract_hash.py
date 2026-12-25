@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from eidos_factory.gatekeeper import compute_contract_hash, verify_contract_hash
 
 
@@ -52,3 +54,8 @@ def test_contract_hash_ignores_status_and_vcs_and_detects_tampering() -> None:
     without_expect = {"mutations": []}
     with_expect = {"mutations": [], "expect": {"body": {"contains": "x"}}}
     assert compute_contract_hash(without_expect) != compute_contract_hash(with_expect)
+
+    # Non-finite floats must fail closed instead of colliding with null under orjson
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="Non-finite"):
+            compute_contract_hash({"expect": {"value": bad_float}})

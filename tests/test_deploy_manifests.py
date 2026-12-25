@@ -4,28 +4,36 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import yaml
+import fast_yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     """Ensure Dockerfiles, Compose, and K8s YAML enforce non-root UIDs, secret separation, and network isolation."""
-    # Both Dockerfiles use numeric UID 1000:1000 and pin eidos-ai before installing tools as non-root.
+    # Both Dockerfiles use Python 3.14, numeric UID 1000:1000, and pin eidos-ai before installing tools as non-root.
     for df_name in ("docker/Dockerfile", "docker/Dockerfile.control-plane"):
         df_text = (REPO_ROOT / df_name).read_text(encoding="utf-8")
+        assert "FROM python:3.14-slim-bookworm" in df_text
         assert "USER 1000:1000" in df_text
         assert "eidos-ai==1.2.0" in df_text
         assert df_text.index("USER 1000:1000") < df_text.index("uv tool install eidos-ai==1.2.0")
+    assert "alembic.ini" in (REPO_ROOT / "docker/Dockerfile.control-plane").read_text(encoding="utf-8")
 
     deploy_dir = REPO_ROOT / "deploy"
     yaml_files = sorted(deploy_dir.rglob("*.yaml")) + sorted(deploy_dir.rglob("*.yml"))
     assert yaml_files
 
-    parsed: dict[str, list[dict]] = {}
+    from typing import Any
+
+    parsed: dict[str, list[dict[Any, Any]]] = {}
     for path in yaml_files:
-        docs = [doc for doc in yaml.safe_load_all(path.read_text(encoding="utf-8")) if doc is not None]
-        assert docs, f"Empty YAML manifest: {path}"
+        raw_docs = [doc for doc in fast_yaml.safe_load_all(path.read_text(encoding="utf-8")) if doc is not None]
+        assert raw_docs, f"Empty YAML manifest: {path}"
+        docs: list[dict[Any, Any]] = []
+        for doc in raw_docs:
+            assert isinstance(doc, dict), f"Non-mapping YAML document in {path}"
+            docs.append(doc)
         parsed[str(path.relative_to(REPO_ROOT))] = docs
 
     # Worker PodTemplate uses numeric runAsUser and never mounts control-plane secrets.
@@ -91,13 +99,16 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         == "gvisor"
     )
 
-    # Docker Compose keeps least privilege on intake, enforces DATABASE_URL, and mounts migrations 001 + 002.
+    # Docker Compose keeps least privilege on intake, enforces DATABASE_URL, and runs Alembic via migrate service.
     compose = parsed["deploy/compose/docker-compose.yml"][0]
-    pg_vols = "\n".join(compose["services"]["postgres"]["volumes"])
-    assert "001_initial_schema.sql" in pg_vols and "002_approval_index_and_metrics.sql" in pg_vols
+    migrate_svc = compose["services"]["migrate"]
+    assert migrate_svc["command"] == ["eidos-factory", "db-upgrade"]
+    assert migrate_svc["restart"] == "no"
+    assert ":?" in migrate_svc["environment"]["DATABASE_URL"]
+    assert compose["services"]["intake"]["depends_on"]["migrate"]["condition"] == "service_completed_successfully"
     assert "GITHUB_TOKEN" not in compose["services"]["intake"]["environment"]
     assert "GITLAB_TOKEN" not in compose["services"]["intake"]["environment"]
     assert ":?" in compose["services"]["intake"]["environment"]["DATABASE_URL"]
-    for svc_name in ("intake", "index-service"):
+    for svc_name in ("migrate", "intake", "index-service"):
         svc = compose["services"][svc_name]
         assert svc["read_only"] is True and svc["cap_drop"] == ["ALL"]

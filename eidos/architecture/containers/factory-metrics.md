@@ -4,7 +4,7 @@ id: CNT-FACTORY-METRICS
 title: "Readiness Metrics, Ramp Gate & Circuit Breaker"
 status: active
 container_type: library
-runtime: "Python 3.11+"
+runtime: "Python 3.14"
 source_path: "src/eidos_factory/metrics"
 domain: DOM-ORCHESTRATION
 tier: core

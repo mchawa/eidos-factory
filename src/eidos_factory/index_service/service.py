@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hmac
-import json
 import os
 import subprocess
 from collections.abc import Mapping, Sequence
@@ -11,6 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import anyio
+import orjson
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -87,8 +87,8 @@ async def _read_bounded_json(request: Request, *, max_bytes: int) -> dict[str, A
             return JSONResponse({"error": "Request body exceeds maximum size."}, status_code=413)
         chunks.append(chunk)
     try:
-        payload = json.loads(b"".join(chunks).decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+        payload = orjson.loads(b"".join(chunks))
+    except (UnicodeDecodeError, orjson.JSONDecodeError):
         return JSONResponse({"error": "Request body must be valid JSON."}, status_code=400)
     if not isinstance(payload, dict):
         return JSONResponse({"error": "Request body must be a JSON object."}, status_code=400)
@@ -144,8 +144,8 @@ class ReadOnlyIndexService:
                 public_message="Index query failed.",
             )
         try:
-            data = json.loads(proc.stdout)
-        except json.JSONDecodeError as exc:
+            data = orjson.loads(proc.stdout)
+        except orjson.JSONDecodeError as exc:
             raise IndexServiceError(
                 "Eidos CLI returned invalid JSON.",
                 status_code=502,

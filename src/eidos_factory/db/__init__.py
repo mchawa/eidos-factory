@@ -1,5 +1,12 @@
 """PostgreSQL operational state, spec ID allocation, and lock persistence."""
 
+from eidos_factory.db.migrate import (
+    build_alembic_config,
+    normalize_asyncpg_url,
+    run_downgrade,
+    run_upgrade,
+    split_sql_statements,
+)
 from eidos_factory.db.repository import (
     WRITE_LOCK_OPERATIONS,
     AuditEventRecord,
@@ -39,5 +46,10 @@ __all__ = [
     "TicketMode",
     "TicketRecord",
     "TicketState",
+    "build_alembic_config",
     "locks_conflict",
+    "normalize_asyncpg_url",
+    "run_downgrade",
+    "run_upgrade",
+    "split_sql_statements",
 ]

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import os
 import re
 import shutil
@@ -15,6 +14,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
+
+import orjson
 
 from eidos_factory.adapters.base import AdapterRequest, HarnessAdapter
 from eidos_factory.adapters.goose import GooseAdapter
@@ -61,10 +62,6 @@ def _minimal_env() -> dict[str, str]:
     return {key: os.environ[key] for key in _ALLOWLISTED_ENV_KEYS if key in os.environ}
 
 
-def _sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
 def _extract_assistant_text_from_goose(parsed: object) -> str | None:
     """Extract final assistant text from a Goose CLI JSON envelope if present."""
     if not isinstance(parsed, dict):
@@ -97,8 +94,8 @@ def _parse_review_verdict(stdout: str) -> ReviewOutcome:
     if not text:
         return ReviewOutcome(approved=False, reason="Reviewer produced empty output.")
     try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
+        parsed = orjson.loads(text)
+    except orjson.JSONDecodeError:
         return ReviewOutcome(approved=False, reason="Reviewer output was not valid JSON.")
     if isinstance(parsed, dict) and isinstance(parsed.get("approved"), bool):
         reason = parsed.get("reason", "")
@@ -106,8 +103,8 @@ def _parse_review_verdict(stdout: str) -> ReviewOutcome:
     nested_text = _extract_assistant_text_from_goose(parsed)
     if nested_text is not None:
         try:
-            nested = json.loads(nested_text.strip())
-        except json.JSONDecodeError:
+            nested = orjson.loads(nested_text.strip())
+        except orjson.JSONDecodeError:
             return ReviewOutcome(approved=False, reason="Reviewer assistant message was not valid JSON.")
         if isinstance(nested, dict) and isinstance(nested.get("approved"), bool):
             reason = nested.get("reason", "")
@@ -441,8 +438,8 @@ class CliEidosVerifier:
         if rc != 0:
             raise RuntimeError(f"eidos delta archive exited {rc}: {(stderr.strip() or stdout.strip())[:300]}")
         try:
-            payload = json.loads(stdout)
-        except json.JSONDecodeError as exc:
+            payload = orjson.loads(stdout)
+        except orjson.JSONDecodeError as exc:
             raise RuntimeError("eidos delta archive returned invalid JSON.") from exc
         if not isinstance(payload, dict) or not isinstance(payload.get("deltas"), dict):
             raise RuntimeError("eidos delta archive returned unexpected JSON shape.")
@@ -465,8 +462,8 @@ def compute_artifact_digest(
     delta_path: str | None,
     spec_verified: bool,
 ) -> str:
-    """Hash canonical JSON over every immutable patch, file-change, and routing field."""
-    canonical = json.dumps(
+    """Hash canonical UTF-8 JSON over every immutable patch, file-change, and routing field."""
+    canonical = orjson.dumps(
         {
             "base_head_sha": base_head_sha,
             "branch": branch,
@@ -479,11 +476,9 @@ def compute_artifact_digest(
             "spec_verified": spec_verified,
             "ticket_id": ticket_id,
         },
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
+        option=orjson.OPT_SORT_KEYS,
     )
-    return _sha256_text(canonical)
+    return hashlib.sha256(canonical).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -517,10 +512,10 @@ class PatchArtifactStore:
         return self._root / f"{digest}{suffix}"
 
     def _atomic_write_json(self, target: Path, payload: dict[str, object]) -> None:
-        encoded = json.dumps(payload, sort_keys=True)
+        encoded = orjson.dumps(payload, option=orjson.OPT_SORT_KEYS)
         fd, tmp_name = tempfile.mkstemp(prefix=".patch-", suffix=".tmp", dir=self._root)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            with os.fdopen(fd, "wb") as handle:
                 handle.write(encoded)
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -572,7 +567,7 @@ class PatchArtifactStore:
         target = self._artifact_path(patch_sha256)
         if target.is_symlink() or not target.is_file():
             raise FileNotFoundError(f"Verified patch artifact not found for digest '{patch_sha256}'.")
-        data = json.loads(target.read_text(encoding="utf-8"))
+        data = orjson.loads(target.read_bytes())
         if not isinstance(data, dict):
             raise ValueError("Patch artifact payload must be a JSON object.")
         if not isinstance(data.get("spec_verified"), bool):
@@ -655,7 +650,7 @@ class PatchArtifactStore:
         target = self._artifact_path(patch_sha256, suffix=".review.json")
         if target.is_symlink() or not target.is_file():
             return False
-        data = json.loads(target.read_text(encoding="utf-8"))
+        data = orjson.loads(target.read_bytes())
         if not isinstance(data, dict) or not isinstance(data.get("approved"), bool):
             return False
         return (
@@ -682,7 +677,7 @@ class PatchArtifactStore:
         target = self._root / f"draft-{repo_id}-{ticket_id}-{slug}.json"
         if target.is_symlink() or not target.is_file():
             return None
-        data = json.loads(target.read_text(encoding="utf-8"))
+        data = orjson.loads(target.read_bytes())
         if isinstance(data, dict) and isinstance(data.get("delta_path"), str):
             delta_path = data["delta_path"]
             if _delta_path_matches_spec_id(delta_path, spec_id):

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import os
 from collections.abc import Mapping
 from typing import Any, Literal, Protocol
 from urllib.parse import quote
 
+import orjson
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 ForgeStatusState = Literal["pending", "success", "failure", "error"]
@@ -81,8 +81,8 @@ def encode_project_path(owner: str, repo: str) -> str:
 def parse_webhook_json(raw_body: bytes) -> dict[str, Any]:
     """Decode webhook payload JSON into a dict, failing closed on invalid JSON."""
     try:
-        parsed = json.loads(raw_body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        parsed = orjson.loads(raw_body)
+    except (UnicodeDecodeError, orjson.JSONDecodeError) as exc:
         raise ForgeBrokerError("Webhook body is not valid UTF-8 JSON.") from exc
     if not isinstance(parsed, dict):
         raise ForgeBrokerError("Webhook JSON payload must be an object.")
