@@ -98,7 +98,7 @@ flowchart TD
 | **Factory Config Format** | `warpdotdev/open-factory-spec` v0.1 + `x-eidos:` extension | MIT | Repository-native `factory.yaml` + `workers/<role>/worker.md` + `runners/*.yaml`, avoiding a bespoke YAML format. |
 | **Agent Harness** | Agent Client Protocol (`ACP`) & headless CLI subprocesses (`goose acp`, `opencode`, Codex CLI, Gemini CLI, optional BYO CLIs) | Apache-2.0 / MIT | Clean `prompt + context -> patch.diff + exit_code + logs` seam; orchestrator carries zero LLM SDK dependencies. |
 | **Governance Substrate** | `eidos-ai` (`ghcr.io/mchawa/eidos/eidos:1` + 5 Agent Skills) | MIT | Context slicing, SpecDeltas, AST blast radius, contract parity, invariant bindings, drift detection, and team memory. |
-| **Control-Plane Implementation** | Python 3.14+, `uv`, Typer, Pydantic, `asyncpg`, Alembic, `orjson`, `fastyaml-rs` | MIT / Apache-2.0 (`orjson`: MPL-2.0 AND Apache-2.0/MIT) | Aligns with `mchawa/eidos` tooling, Rust-backed JSON/YAML parsing, and versioned async migrations. |
+| **Control-Plane Implementation** | Python 3.14+, `uv`, Typer, Pydantic, SQLModel, `psycopg` v3, Alembic, `orjson`, `fastyaml-rs` | MIT / Apache-2.0 (`orjson`: MPL-2.0 AND Apache-2.0/MIT; `psycopg`: LGPL-3.0-only) | Aligns with `mchawa/eidos` tooling, SQLAlchemy 2.1's default Postgres driver, Rust-backed JSON/YAML parsing, and versioned async migrations. |
 | **Forge Broker** | Custom thin service (this repo) | MIT | Centralizes GitHub App / GitLab API writes, push serialization, rate-limit backoff, and status aggregation. Optional internal bare Git remote for zero external API contention. |
 
 ---

@@ -1,21 +1,26 @@
-"""Tests for Alembic PostgreSQL migrations, asyncpg URL normalization, and Python 3.14/orjson/fastyaml-rs stack."""
+"""Tests for Alembic PostgreSQL migrations, SQLModel parity, Psycopg v3 URL normalization, and stack policy."""
 
 from __future__ import annotations
 
 import ast
 import io
+import re
 import sys
 from contextlib import redirect_stdout
 from pathlib import Path
+from typing import Any
 
 import pytest
 from alembic.script import ScriptDirectory
+from sqlmodel import SQLModel
 from typer.testing import CliRunner
 
+import eidos_factory.db.models  # noqa: F401
 from eidos_factory.cli import app
 from eidos_factory.db import (
     build_alembic_config,
-    normalize_asyncpg_url,
+    create_postgres_engine,
+    normalize_psycopg_url,
     run_downgrade,
     run_upgrade,
     split_sql_statements,
@@ -26,26 +31,34 @@ runner = CliRunner()
 
 
 def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify INV-DB-ALEMBIC-MIGRATIONS: linear Alembic head, offline DDL emission, URL/SQL helpers, and stack policy."""
-    # 1. Runtime and repo pins match Python 3.14
+    """Verify INV-DB-ALEMBIC-MIGRATIONS: linear Alembic head, SQLModel parity, Psycopg v3 URLs, and stack policy."""
+    # 1. Runtime and repo pins match Python 3.14, SQLModel, Psycopg v3, Alembic, orjson, and fastyaml-rs
     assert sys.version_info >= (3, 14)
     assert (REPO_ROOT / ".python-version").read_text(encoding="utf-8").strip() == "3.14"
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert 'requires-python = ">=3.14"' in pyproject_text
-    for dep in ('"fastyaml-rs>=', '"orjson>=', '"alembic>=', '"sqlalchemy[asyncio]>='):
+    for dep in (
+        '"fastyaml-rs>=',
+        '"orjson>=',
+        '"alembic>=',
+        '"sqlalchemy[asyncio]>=',
+        '"sqlmodel>=',
+        '"psycopg[binary]>=',
+    ):
         assert dep in pyproject_text
     assert "pyyaml" not in pyproject_text.lower()
+    assert "asyncpg" not in pyproject_text.lower()
     assert "uv python install 3.14" in (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 
-    # 2. Zero stdlib json or PyYAML imports anywhere under src/eidos_factory/
+    # 2. Zero stdlib json, PyYAML, or asyncpg imports anywhere under src/eidos_factory/
     for py_file in sorted((REPO_ROOT / "src/eidos_factory").rglob("*.py")):
         tree = ast.parse(py_file.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    assert alias.name.split(".")[0] not in {"json", "yaml"}, py_file
+                    assert alias.name.split(".")[0] not in {"json", "yaml", "asyncpg"}, py_file
             elif isinstance(node, ast.ImportFrom) and node.module:
-                assert node.module.split(".")[0] not in {"json", "yaml"}, py_file
+                assert node.module.split(".")[0] not in {"json", "yaml", "asyncpg"}, py_file
 
     # 3. Single linear Alembic head covering 0001 -> 0002
     cfg = build_alembic_config()
@@ -58,12 +71,41 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
     with redirect_stdout(upgrade_buf):
         run_upgrade("head", sql=True)
     upgrade_sql = upgrade_buf.getvalue()
-    for table in ("repos", "spec_allocations", "tickets", "delta_locks", "worker_runs", "wave_batches", "audit_events"):
+    expected_tables = (
+        "repos",
+        "spec_allocations",
+        "tickets",
+        "delta_locks",
+        "worker_runs",
+        "wave_batches",
+        "audit_events",
+    )
+    for table in expected_tables:
         assert f"CREATE TABLE {table}" in upgrade_sql
     assert "uq_tickets_awaiting_approval_pr" in upgrade_sql
-    for col in ("gate_passed_at", "merged_at", "missed_conflict", "reverted"):
-        assert f"ADD COLUMN IF NOT EXISTS {col}" in upgrade_sql
+    for col_name in ("gate_passed_at", "merged_at", "missed_conflict", "reverted"):
+        assert f"ADD COLUMN IF NOT EXISTS {col_name}" in upgrade_sql
     assert ";;" not in upgrade_sql
+
+    # 5. SQLModel metadata tables, columns, and partial indexes stay in parity with SQL DDL migrations
+    assert set(SQLModel.metadata.tables) == set(expected_tables)
+    for table_name in expected_tables:
+        match = re.search(rf"CREATE TABLE {table_name}\s*\((.*?)\n\);", upgrade_sql, re.DOTALL)
+        assert match is not None, table_name
+        sql_cols: set[str] = set()
+        for raw_line in match.group(1).splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith(("PRIMARY KEY", "UNIQUE", "CHECK", "FOREIGN KEY", "'", ")")):
+                continue
+            sql_cols.add(line.split()[0])
+        if table_name == "tickets":
+            sql_cols.update(("gate_passed_at", "merged_at", "missed_conflict", "reverted"))
+        model_cols = set(SQLModel.metadata.tables[table_name].columns.keys())
+        assert model_cols == sql_cols, f"Column drift on {table_name}: model={model_cols} sql={sql_cols}"
+    ticket_indexes = {idx.name for idx in SQLModel.metadata.tables["tickets"].indexes}
+    lock_indexes = {idx.name for idx in SQLModel.metadata.tables["delta_locks"].indexes}
+    assert "uq_tickets_awaiting_approval_pr" in ticket_indexes
+    assert "idx_delta_locks_active" in lock_indexes
 
     downgrade_buf = io.StringIO()
     with redirect_stdout(downgrade_buf):
@@ -73,17 +115,23 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
     assert "DROP COLUMN IF EXISTS reverted" in downgrade_sql
     assert "DROP TABLE IF EXISTS repos" in downgrade_sql
 
-    # 5. normalize_asyncpg_url accepts postgres schemes and handles % characters without configparser interpolation
-    assert normalize_asyncpg_url("postgres://u:p%40ss@db:5432/f") == "postgresql+asyncpg://u:p%40ss@db:5432/f"
-    assert normalize_asyncpg_url("postgresql://u:p@db:5432/f") == "postgresql+asyncpg://u:p@db:5432/f"
-    assert normalize_asyncpg_url("postgresql+asyncpg://u:p@db:5432/f") == "postgresql+asyncpg://u:p@db:5432/f"
+    # 6. normalize_psycopg_url accepts postgres schemes, rejects asyncpg/sqlite/mysql, handles % safely
+    assert normalize_psycopg_url("postgres://u:p%40ss@db:5432/f") == "postgresql+psycopg://u:p%40ss@db:5432/f"
+    assert normalize_psycopg_url("postgresql://u:p@db:5432/f") == "postgresql+psycopg://u:p@db:5432/f"
+    assert normalize_psycopg_url("postgresql+psycopg://u:p@db:5432/f") == "postgresql+psycopg://u:p@db:5432/f"
     cfg_with_pct = build_alembic_config(database_url="postgres://u:p%40ss@db:5432/f")
-    assert cfg_with_pct.attributes["database_url"] == "postgresql+asyncpg://u:p%40ss@db:5432/f"
-    for bad_url in ("", "   ", "sqlite:///tmp.db", "mysql://db/f"):
+    assert cfg_with_pct.attributes["database_url"] == "postgresql+psycopg://u:p%40ss@db:5432/f"
+    for bad_url in ("", "   ", "sqlite:///tmp.db", "mysql://db/f", "postgresql+asyncpg://u:p@db/f"):
         with pytest.raises(ValueError, match="DATABASE_URL"):
-            normalize_asyncpg_url(bad_url)
+            normalize_psycopg_url(bad_url)
 
-    # 6. split_sql_statements strips comments and preserves semicolons inside single quotes
+    engine = create_postgres_engine("postgresql://u:p@localhost:5432/eidos")
+    assert engine.url.drivername == "postgresql+psycopg"
+    dialect: Any = engine.sync_engine.dialect
+    assert dialect._json_serializer({"a": 1}) == '{"a":1}'
+    assert dialect._json_deserializer('{"a":1}') == {"a": 1}
+
+    # 7. split_sql_statements strips comments and preserves semicolons inside single quotes
     stmts = split_sql_statements(
         "-- leading comment\n"
         "/* block; comment */ CREATE TABLE t (v TEXT DEFAULT 'a;b''c');\n"
@@ -95,7 +143,7 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
     assert "VALUES ('x;y')" in stmts[1]
     assert stmts[2] == "SELECT 1"
 
-    # 7. CLI db-upgrade --sql emits DDL offline; missing DATABASE_URL fails closed without --sql
+    # 8. CLI db-upgrade --sql emits DDL offline; missing/invalid/failing DSNs fail closed and redact secrets
     cli_sql = runner.invoke(app, ["db-upgrade", "--sql"])
     assert cli_sql.exit_code == 0 and "CREATE TABLE repos" in cli_sql.output
     monkeypatch.delenv("DATABASE_URL", raising=False)
@@ -105,7 +153,7 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
     cli_bad = runner.invoke(app, ["db-upgrade"])
     assert cli_bad.exit_code == 1 and "sqlite:///nope.db" not in cli_bad.output
     raw_dsn = "postgres://factory:s3cr3t@db.internal:5432/eidos"
-    norm_dsn = "postgresql+asyncpg://factory:s3cr3t@db.internal:5432/eidos"
+    norm_dsn = "postgresql+psycopg://factory:s3cr3t@db.internal:5432/eidos"
     monkeypatch.setenv("DATABASE_URL", raw_dsn)
 
     def _boom(*args: object, **kwargs: object) -> None:

@@ -1,4 +1,4 @@
-"""Alembic environment supporting offline PostgreSQL DDL emission and online asyncpg execution."""
+"""Alembic environment supporting offline PostgreSQL DDL emission and online Psycopg v3 execution."""
 
 from __future__ import annotations
 
@@ -8,11 +8,13 @@ import os
 from alembic import context
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlmodel import SQLModel
 
-from eidos_factory.db.migrate import normalize_asyncpg_url
+import eidos_factory.db.models  # noqa: F401
+from eidos_factory.db.migrate import create_postgres_engine, normalize_psycopg_url
 
 config = context.config
+target_metadata = SQLModel.metadata
 
 
 def _resolve_database_url() -> str:
@@ -22,14 +24,15 @@ def _resolve_database_url() -> str:
         or config.get_main_option("sqlalchemy.url")
         or ""
     )
-    return normalize_asyncpg_url(raw)
+    return normalize_psycopg_url(raw)
 
 
 def run_migrations_offline() -> None:
     """Emit PostgreSQL SQL DDL without opening a database connection."""
     url = config.attributes.get("database_url") or os.environ.get("DATABASE_URL")
     context.configure(
-        url=normalize_asyncpg_url(url) if url else None,
+        url=normalize_psycopg_url(url) if url else None,
+        target_metadata=target_metadata,
         dialect_name="postgresql",
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
@@ -39,13 +42,13 @@ def run_migrations_offline() -> None:
 
 
 def _do_run_migrations(connection: Connection) -> None:
-    context.configure(connection=connection, target_metadata=None)
+    context.configure(connection=connection, target_metadata=target_metadata)
     with context.begin_transaction():
         context.run_migrations()
 
 
 async def _run_async_migrations() -> None:
-    connectable = create_async_engine(_resolve_database_url(), poolclass=pool.NullPool)
+    connectable = create_postgres_engine(_resolve_database_url(), poolclass=pool.NullPool)
     try:
         async with connectable.connect() as connection:
             await connection.run_sync(_do_run_migrations)
@@ -54,7 +57,7 @@ async def _run_async_migrations() -> None:
 
 
 def run_migrations_online() -> None:
-    """Run migrations against a live PostgreSQL instance via asyncpg."""
+    """Run migrations against a live PostgreSQL instance via Psycopg v3."""
     asyncio.run(_run_async_migrations())
 
 

@@ -1,61 +1,110 @@
-"""Tests for FactoryStateStore implementations (in-memory and Postgres SQL adapter)."""
+"""Tests for FactoryStateStore implementations (in-memory and SQLModel/Psycopg v3 Postgres store)."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+from sqlalchemy.dialects import postgresql
 
 from eidos_factory.db import (
+    AuditEvent,
+    DeltaLock,
     InMemoryFactoryStateStore,
     LockRequest,
     PostgresFactoryStateStore,
     TicketRecord,
 )
 
+PG_DIALECT = postgresql.dialect()
 
-class _FakeConn:
+
+class _FakeMappingResult:
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self._rows = rows
+
+    def all(self) -> list[dict[str, Any]]:
+        return self._rows
+
+    def first(self) -> dict[str, Any] | None:
+        return self._rows[0] if self._rows else None
+
+
+class _FakeScalarResult:
+    def __init__(self, items: list[Any]) -> None:
+        self._items = items
+
+    def all(self) -> list[Any]:
+        return self._items
+
+
+class _FakeExecuteResult:
+    def __init__(
+        self,
+        *,
+        rows: list[dict[str, Any]] | None = None,
+        scalars: list[Any] | None = None,
+        scalar_one: Any = None,
+        rowcount: int = 2,
+    ) -> None:
+        self._rows = rows or []
+        self._scalars = scalars or []
+        self._scalar_one = scalar_one
+        self.rowcount = rowcount
+
+    def mappings(self) -> _FakeMappingResult:
+        return _FakeMappingResult(self._rows)
+
+    def scalars(self) -> _FakeScalarResult:
+        return _FakeScalarResult(self._scalars)
+
+    def scalar_one(self) -> Any:
+        return self._scalar_one
+
+
+class _FakeSession:
     def __init__(self) -> None:
-        self.calls: list[tuple[str, str, tuple[Any, ...]]] = []
-        self.fetch_rows: list[dict[str, Any]] = []
-        self.fetchrow_result: dict[str, Any] | None = None
-        self.fetchval_result: Any = 7
-        self.execute_status: str = "UPDATE 2"
+        self.statements: list[tuple[str, dict[str, Any]]] = []
+        self.added: list[Any] = []
+        self.rows: list[dict[str, Any]] = []
+        self.scalars: list[Any] = []
+        self.scalar_one: Any = 7
+        self.rowcount: int = 2
+        self.tx_events: list[str] = []
 
     @asynccontextmanager
-    async def transaction(self) -> AsyncGenerator[None]:
-        self.calls.append(("tx", "BEGIN", ()))
+    async def begin(self) -> AsyncGenerator[None]:
+        self.tx_events.append("BEGIN")
         yield
-        self.calls.append(("tx", "COMMIT", ()))
+        self.tx_events.append("COMMIT")
 
-    async def execute(self, query: str, *args: Any) -> str:
-        self.calls.append(("execute", query, args))
-        return self.execute_status
+    async def execute(self, stmt: Any, params: dict[str, Any] | None = None) -> _FakeExecuteResult:
+        compiled = stmt.compile(dialect=PG_DIALECT)
+        bound = dict(compiled.params or {})
+        if params:
+            bound.update(params)
+        self.statements.append((str(compiled), bound))
+        return _FakeExecuteResult(
+            rows=self.rows,
+            scalars=self.scalars,
+            scalar_one=self.scalar_one,
+            rowcount=self.rowcount,
+        )
 
-    async def fetch(self, query: str, *args: Any) -> Sequence[dict[str, Any]]:
-        self.calls.append(("fetch", query, args))
-        return self.fetch_rows
-
-    async def fetchrow(self, query: str, *args: Any) -> dict[str, Any] | None:
-        self.calls.append(("fetchrow", query, args))
-        return self.fetchrow_result
-
-    async def fetchval(self, query: str, *args: Any) -> Any:
-        self.calls.append(("fetchval", query, args))
-        return self.fetchval_result
+    def add(self, instance: Any) -> None:
+        self.added.append(instance)
 
 
-class _FakePool:
-    def __init__(self, conn: _FakeConn) -> None:
-        self.conn = conn
-
+def _session_factory(session: _FakeSession):
     @asynccontextmanager
-    async def acquire(self) -> AsyncGenerator[_FakeConn]:
-        yield self.conn
+    async def _open() -> AsyncGenerator[_FakeSession]:
+        yield session
+
+    return _open
 
 
 def test_in_memory_store_lifecycle_and_audit() -> None:
@@ -189,22 +238,28 @@ def test_in_memory_store_lifecycle_and_audit() -> None:
     asyncio.run(_run())
 
 
-def test_postgres_store_sql_and_advisory_locking() -> None:
-    """Verify PostgresFactoryStateStore issues UNNEST-batched SQL, domain advisory locks, and KeyError on UPDATE 0."""
+def test_postgres_store_sqlmodel_and_advisory_locking() -> None:
+    """Verify PostgresFactoryStateStore compiles PostgreSQL SQLModel statements, advisory locks, and KeyError on 0 rows."""
+    with pytest.raises(ValueError, match="engine or session_factory"):
+        PostgresFactoryStateStore()
 
     async def _run() -> None:
-        conn = _FakeConn()
-        store = PostgresFactoryStateStore(_FakePool(conn))
+        session = _FakeSession()
+        store = PostgresFactoryStateStore(session_factory=_session_factory(session))
 
         seq = await store.allocate_spec_seq(1, "DLT", 2026)
         assert seq == 7
-        assert any("spec_allocations" in q and args == (1, "DLT", 2026) for _, q, args in conn.calls)
+        alloc_sql, alloc_params = session.statements[-1]
+        assert "INSERT INTO spec_allocations" in alloc_sql
+        assert "ON CONFLICT (repo_id, prefix, year) DO UPDATE" in alloc_sql
+        assert "RETURNING spec_allocations.last_seq" in alloc_sql
+        assert alloc_params["prefix"] == "DLT" and alloc_params["year"] == 2026
 
         # Empty locks short-circuit
         assert (await store.try_acquire_locks(1, 10, [])).acquired is True
 
-        # Overlapping write vs read_guard conflicts and uses UNNEST + hashtextextended advisory lock
-        conn.fetch_rows = [{"ticket_id": 2, "scope_key": "CMP-A", "operation": "read_guard"}]
+        # Overlapping write vs read_guard conflicts and uses domain advisory lock + ON CONFLICT WHERE guard
+        session.rows = [{"ticket_id": 2, "scope_key": "CMP-A", "operation": "read_guard"}]
         conflict = await store.try_acquire_locks(
             1,
             10,
@@ -213,56 +268,73 @@ def test_postgres_store_sql_and_advisory_locking() -> None:
         assert conflict.acquired is False
         assert conflict.conflicting_ticket_ids == (2,)
         assert conflict.conflicting_scope_keys == ("CMP-A",)
-        assert any("hashtextextended" in q and args == ("eidos-factory:delta_locks:1",) for _, q, args in conn.calls)
-        upsert_call = next(c for c in conn.calls if "UNNEST" in c[1])
-        assert upsert_call[2][4] == ["modify"]
-        assert upsert_call[2][5] == "declared"
-        assert "WHERE NOT (delta_locks.lock_state = 'held' AND EXCLUDED.lock_state = 'declared')" in upsert_call[1]
+        assert any(
+            "hashtextextended" in sql and params.get("lock_key") == "eidos-factory:delta_locks:1"
+            for sql, params in session.statements
+        )
+        upsert_sql, upsert_params = next(s for s in session.statements if s[0].startswith("INSERT INTO delta_locks"))
+        assert "ON CONFLICT (repo_id, ticket_id, scope_kind, scope_key) DO UPDATE" in upsert_sql
+        assert "WHERE NOT (delta_locks.lock_state = " in upsert_sql
+        assert "excluded.lock_state = " in upsert_sql
+        assert upsert_params["operation_m0"] == "modify"
+        assert upsert_params["lock_state_m0"] == "declared"
+        assert upsert_params["lock_state_1"] == "held"
+        assert upsert_params["lock_state_2"] == "declared"
+        assert session.tx_events[-2:] == ["BEGIN", "COMMIT"]
 
         # Disjoint read_guard acquires held
-        conn.fetch_rows = [{"ticket_id": 2, "scope_key": "CMP-B", "operation": "read_guard"}]
+        session.rows = [{"ticket_id": 2, "scope_key": "CMP-B", "operation": "read_guard"}]
         ok = await store.try_acquire_locks(1, 11, [LockRequest("entity_blast_radius", "CMP-B", "read_guard")])
         assert ok.acquired is True
+        disjoint_sql, disjoint_params = session.statements[-1]
+        assert disjoint_sql.startswith("INSERT INTO delta_locks")
+        assert disjoint_params["lock_state_m0"] == "held"
 
         assert await store.release_locks(1, 11) == 2
 
         now = datetime.now(UTC)
-        conn.fetch_rows = [
-            {
-                "repo_id": 1,
-                "ticket_id": 2,
-                "scope_kind": "entity_direct",
-                "scope_key": "CMP-A",
-                "operation": "modify",
-                "lock_state": "held",
-                "updated_at": now,
-            }
+        session.scalars = [
+            DeltaLock(
+                repo_id=1,
+                ticket_id=2,
+                scope_kind="entity_direct",
+                scope_key="CMP-A",
+                operation="modify",
+                lock_state="held",
+                updated_at=now,
+            )
         ]
         active = await store.list_active_locks(1)
         assert len(active) == 1 and active[0].scope_key == "CMP-A"
 
         await store.record_ticket_approval(10, approved_contract_hash="FF" * 32, approved_by="alice", approved_at=now)
-        approval_call = next(c for c in conn.calls if "approved_contract_hash" in c[1])
-        assert approval_call[2] == (10, "ff" * 32, "alice", now)
+        approval_sql, approval_params = next(s for s in session.statements if "approved_contract_hash=" in s[0])
+        assert "UPDATE tickets" in approval_sql
+        assert approval_params["approved_contract_hash"] == "ff" * 32
+        assert approval_params["approved_by"] == "alice"
 
         await store.update_ticket_state(10, "building")
-        state_call = next(c for c in conn.calls if "SET state =" in c[1])
-        assert state_call[2] == (10, "building")
+        state_sql, state_params = next(s for s in session.statements if "SET state=" in s[0])
+        assert "UPDATE tickets" in state_sql and state_params["state"] == "building"
 
         await store.append_audit_event(ticket_id=10, actor="alice", event_type="approved", payload={"ok": True})
-        assert any("audit_events" in q for _, q, _ in conn.calls)
+        assert len(session.added) == 1
+        assert isinstance(session.added[0], AuditEvent)
+        assert session.added[0].payload == {"ok": True}
 
-        conn.fetchrow_result = {"id": 10, "approved_contract_hash": "ab" * 32, "base_commit_sha": "deadbeef"}
+        session.rows = [{"id": 10, "approved_contract_hash": "ab" * 32, "base_commit_sha": "deadbeef"}]
         assert await store.find_waiting_ticket_by_pr(1, 42, head_sha="DEADBEEF") == (10, "ab" * 32)
         assert await store.find_waiting_ticket_by_pr(1, 42, head_sha="cafebabe") is None
-        lookup_call = next(c for c in conn.calls if c[0] == "fetchrow")
-        assert lookup_call[2] == (1, 42)
-        assert "ORDER BY updated_at DESC, id DESC" in lookup_call[1]
+        lookup_sql, lookup_params = next(s for s in session.statements if "ORDER BY tickets.updated_at DESC" in s[0])
+        assert "tickets.id DESC" in lookup_sql
+        assert lookup_params["repo_id_1"] == 1
+        assert lookup_params["pr_number_1"] == 42
+        assert lookup_params["state_1"] == "awaiting_spec_approval"
 
-        conn.fetchrow_result = None
+        session.rows = []
         assert await store.find_waiting_ticket_by_pr(1, 999) is None
 
-        conn.execute_status = "UPDATE 0"
+        session.rowcount = 0
         with pytest.raises(KeyError):
             await store.update_ticket_state(999, "failed")
         with pytest.raises(KeyError):

@@ -78,6 +78,6 @@ decisions:
 
 ## Technical Profile
 
-- **Languages & Frameworks**: Python 3.14 (`uv`, Typer, Rich, Pydantic v2, `fastyaml-rs`, `orjson`, `alembic`, `sqlalchemy[asyncio]`, `httpx`, `temporalio`, `asyncpg`, `starlette`, `uvicorn`), Alembic PostgreSQL migrations over single-source SQL DDL, Open Factory Spec v0.1 (`factory.yaml`)
+- **Languages & Frameworks**: Python 3.14 (`uv`, Typer, Rich, Pydantic v2, `fastyaml-rs`, `orjson`, `alembic`, `sqlalchemy[asyncio]`, `sqlmodel`, `psycopg[binary]`, `httpx`, `temporalio`, `starlette`, `uvicorn`), Alembic PostgreSQL migrations over single-source SQL DDL in parity with SQLModel, Open Factory Spec v0.1 (`factory.yaml`)
 - **Governance**: Eidos living specifications (`eidos/`), Git-native verification (`eidos validate`, `eidos drift`)
 - **Target Execution Stack**: Temporal (`temporalio`, MIT), Docker Compose & cloud-agnostic Kustomize + `agent-sandbox` / gVisor, headless Goose (`aaif-goose/goose`, Apache-2.0) CLI / ACP agents, GitHub & GitLab Forge Brokers

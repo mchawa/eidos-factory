@@ -1,0 +1,235 @@
+"""SQLModel table definitions mirroring the PostgreSQL schema (migrations 001 + 002)."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    PrimaryKeyConstraint,
+    Text,
+    UniqueConstraint,
+    func,
+    text,
+)
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+from sqlmodel import Field, SQLModel
+
+
+class Repo(SQLModel, table=True):
+    """Registered forge repository row."""
+
+    __tablename__ = "repos"  # type: ignore[assignment]
+    __table_args__ = (CheckConstraint("forge IN ('github', 'gitlab', 'bare_git')", name="ck_repos_forge"),)
+
+    id: int | None = Field(default=None, sa_column=Column(BigInteger(), primary_key=True, autoincrement=True))
+    slug: str = Field(sa_column=Column(Text(), nullable=False, unique=True))
+    forge: str = Field(sa_column=Column(Text(), nullable=False))
+    default_branch: str = Field(default="main", sa_column=Column(Text(), nullable=False, server_default=text("'main'")))
+    internal_remote_url: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    indexed_main_sha: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    created_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
+
+
+class SpecAllocation(SQLModel, table=True):
+    """Atomic sequence allocator preventing DLT-YYYY-NNN / EXP-YYYY-NNN collisions."""
+
+    __tablename__ = "spec_allocations"  # type: ignore[assignment]
+    __table_args__ = (
+        PrimaryKeyConstraint("repo_id", "prefix", "year"),
+        CheckConstraint("prefix IN ('DLT', 'EXP')", name="ck_spec_allocations_prefix"),
+    )
+
+    repo_id: int = Field(sa_column=Column(BigInteger(), ForeignKey("repos.id"), nullable=False))
+    prefix: str = Field(sa_column=Column(Text(), nullable=False))
+    year: int = Field(sa_column=Column(Integer(), nullable=False))
+    last_seq: int = Field(default=0, sa_column=Column(Integer(), nullable=False, server_default=text("0")))
+
+
+class Ticket(SQLModel, table=True):
+    """Mutable operational work-queue ticket state (including Phase 4 metric columns)."""
+
+    __tablename__ = "tickets"  # type: ignore[assignment]
+    __table_args__ = (
+        UniqueConstraint("repo_id", "external_forge", "external_issue_id"),
+        CheckConstraint("mode IN ('direct', 'planned', 'exploration')", name="ck_tickets_mode"),
+        CheckConstraint(
+            "state IN ("
+            "'queued', 'triaging', 'planning', 'awaiting_spec_approval', "
+            "'waiting_lock', 'building', 'verifying', 'reviewing', "
+            "'awaiting_merge', 'merging', 'merged', 'blocked', 'failed', 'cancelled'"
+            ")",
+            name="ck_tickets_state",
+        ),
+        Index(
+            "uq_tickets_awaiting_approval_pr",
+            "repo_id",
+            "pr_number",
+            unique=True,
+            postgresql_where=text("state = 'awaiting_spec_approval' AND pr_number IS NOT NULL"),
+        ),
+    )
+
+    id: int | None = Field(default=None, sa_column=Column(BigInteger(), primary_key=True, autoincrement=True))
+    repo_id: int = Field(sa_column=Column(BigInteger(), ForeignKey("repos.id"), nullable=False))
+    parent_ticket_id: int | None = Field(
+        default=None,
+        sa_column=Column(BigInteger(), ForeignKey("tickets.id"), nullable=True),
+    )
+    external_forge: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    external_issue_id: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    title: str = Field(sa_column=Column(Text(), nullable=False))
+    body: str = Field(sa_column=Column(Text(), nullable=False))
+    mode: str = Field(sa_column=Column(Text(), nullable=False))
+    state: str = Field(sa_column=Column(Text(), nullable=False))
+    branch_name: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    pr_number: int | None = Field(default=None, sa_column=Column(Integer(), nullable=True))
+    exp_id: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    dlt_id: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    base_commit_sha: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    approved_contract_hash: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    approved_by: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    approved_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+    priority: int = Field(default=100, sa_column=Column(Integer(), nullable=False, server_default=text("100")))
+    attempts: int = Field(default=0, sa_column=Column(Integer(), nullable=False, server_default=text("0")))
+    max_attempts: int = Field(default=3, sa_column=Column(Integer(), nullable=False, server_default=text("3")))
+    created_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
+    updated_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
+    gate_passed_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+    merged_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+    missed_conflict: bool = Field(
+        default=False,
+        sa_column=Column(Boolean(), nullable=False, server_default=text("false")),
+    )
+    reverted: bool = Field(
+        default=False,
+        sa_column=Column(Boolean(), nullable=False, server_default=text("false")),
+    )
+
+
+class DeltaLock(SQLModel, table=True):
+    """Cross-PR conflict ledger entry for DLT-* and Direct Mode scopes."""
+
+    __tablename__ = "delta_locks"  # type: ignore[assignment]
+    __table_args__ = (
+        PrimaryKeyConstraint("repo_id", "ticket_id", "scope_kind", "scope_key"),
+        CheckConstraint(
+            "scope_kind IN ('entity_direct', 'entity_blast_radius', 'file_path')",
+            name="ck_delta_locks_scope_kind",
+        ),
+        CheckConstraint(
+            "operation IN ('add', 'modify', 'remove', 'deprecate', 'read_guard')",
+            name="ck_delta_locks_operation",
+        ),
+        CheckConstraint("lock_state IN ('declared', 'held', 'released')", name="ck_delta_locks_lock_state"),
+        Index(
+            "idx_delta_locks_active",
+            "repo_id",
+            "scope_key",
+            "lock_state",
+            postgresql_where=text("lock_state IN ('declared', 'held')"),
+        ),
+    )
+
+    repo_id: int = Field(sa_column=Column(BigInteger(), ForeignKey("repos.id"), nullable=False))
+    ticket_id: int = Field(sa_column=Column(BigInteger(), ForeignKey("tickets.id", ondelete="CASCADE"), nullable=False))
+    scope_kind: str = Field(sa_column=Column(Text(), nullable=False))
+    scope_key: str = Field(sa_column=Column(Text(), nullable=False))
+    operation: str = Field(sa_column=Column(Text(), nullable=False))
+    lock_state: str = Field(sa_column=Column(Text(), nullable=False))
+    updated_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
+
+
+class WorkerRun(SQLModel, table=True):
+    """Sandboxed harness execution receipt row."""
+
+    __tablename__ = "worker_runs"  # type: ignore[assignment]
+    __table_args__ = (
+        CheckConstraint(
+            "stage IN ('triage', 'explore', 'plan', 'build', 'verify', 'review')",
+            name="ck_worker_runs_stage",
+        ),
+    )
+
+    id: int | None = Field(default=None, sa_column=Column(BigInteger(), primary_key=True, autoincrement=True))
+    ticket_id: int = Field(sa_column=Column(BigInteger(), ForeignKey("tickets.id", ondelete="CASCADE"), nullable=False))
+    stage: str = Field(sa_column=Column(Text(), nullable=False))
+    provider: str = Field(sa_column=Column(Text(), nullable=False))
+    model: str = Field(sa_column=Column(Text(), nullable=False))
+    harness: str = Field(sa_column=Column(Text(), nullable=False))
+    sandbox_name: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    exit_code: int | None = Field(default=None, sa_column=Column(Integer(), nullable=True))
+    input_tokens: int | None = Field(default=None, sa_column=Column(BigInteger(), nullable=True))
+    output_tokens: int | None = Field(default=None, sa_column=Column(BigInteger(), nullable=True))
+    patch_sha256: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    artifact_uri: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    started_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
+    finished_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+
+
+class WaveBatch(SQLModel, table=True):
+    """Batched wave merge coordination record."""
+
+    __tablename__ = "wave_batches"  # type: ignore[assignment]
+    __table_args__ = (
+        CheckConstraint(
+            "state IN ('assembling', 'testing', 'bisecting', 'merged', 'aborted')",
+            name="ck_wave_batches_state",
+        ),
+    )
+
+    id: int | None = Field(default=None, sa_column=Column(BigInteger(), primary_key=True, autoincrement=True))
+    repo_id: int = Field(sa_column=Column(BigInteger(), ForeignKey("repos.id"), nullable=False))
+    wave_branch: str = Field(sa_column=Column(Text(), nullable=False))
+    state: str = Field(sa_column=Column(Text(), nullable=False))
+    ticket_ids: list[int] = Field(sa_column=Column(ARRAY(BigInteger()), nullable=False))
+    created_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
+    merged_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+
+
+class AuditEvent(SQLModel, table=True):
+    """Append-only operational audit event with JSONB payload."""
+
+    __tablename__ = "audit_events"  # type: ignore[assignment]
+
+    id: int | None = Field(default=None, sa_column=Column(BigInteger(), primary_key=True, autoincrement=True))
+    ticket_id: int | None = Field(
+        default=None,
+        sa_column=Column(BigInteger(), ForeignKey("tickets.id", ondelete="SET NULL"), nullable=True),
+    )
+    actor: str = Field(sa_column=Column(Text(), nullable=False))
+    event_type: str = Field(sa_column=Column(Text(), nullable=False))
+    payload: dict[str, Any] = Field(
+        default_factory=dict,
+        sa_column=Column(JSONB(), nullable=False, server_default=text("'{}'::jsonb")),
+    )
+    created_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )

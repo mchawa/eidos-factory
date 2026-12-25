@@ -306,9 +306,11 @@ def serve_intake(
     ] = "DATABASE_URL",
 ) -> None:
     """Start the bearer-authenticated ticket intake and GitHub/GitLab webhook HTTP server."""
-    import asyncpg
+    from sqlalchemy import func
+    from sqlmodel import col, select
+    from sqlmodel.ext.asyncio.session import AsyncSession
 
-    from eidos_factory.db import PostgresFactoryStateStore
+    from eidos_factory.db import PostgresFactoryStateStore, Repo, create_postgres_engine
     from eidos_factory.intake import StoreApprovalResolver
 
     try:
@@ -364,23 +366,20 @@ def serve_intake(
             configured_forges.append((repo.forge, slug))
 
     async def _serve() -> None:
-        pool = await asyncpg.create_pool(database_url)
+        engine = create_postgres_engine(database_url)
         try:
             repo_ids_by_forge: dict[Literal["github", "gitlab"], int] = {}
-            async with pool.acquire() as conn:
+            async with AsyncSession(engine, expire_on_commit=False) as session:
                 for forge_name, slug in configured_forges:
-                    row = await conn.fetchrow(
-                        "SELECT id FROM repos WHERE forge = $1 AND LOWER(slug) = $2 LIMIT 1",
-                        forge_name,
-                        slug,
-                    )
-                    if row is None:
+                    stmt = select(Repo.id).where(Repo.forge == forge_name, func.lower(col(Repo.slug)) == slug).limit(1)
+                    repo_id = (await session.exec(stmt)).first()
+                    if repo_id is None:
                         console.print(
                             f"[red]Error:[/red] Repository '{forge_name}:{slug}' is not registered in repos table."
                         )
                         raise typer.Exit(code=1)
-                    repo_ids_by_forge[forge_name] = int(row["id"])
-            store = PostgresFactoryStateStore(pool)
+                    repo_ids_by_forge[forge_name] = int(repo_id)
+            store = PostgresFactoryStateStore(engine)
             resolver = StoreApprovalResolver(store, repo_ids_by_forge=repo_ids_by_forge)
             client = await Client.connect(temporal_address, namespace=temporal_namespace)
             dispatcher = TemporalTicketDispatcher(
@@ -400,7 +399,7 @@ def serve_intake(
             server = uvicorn.Server(uvicorn.Config(asgi_app, host=host, port=port, log_level="info"))
             await server.serve()
         finally:
-            await pool.close()
+            await engine.dispose()
 
     asyncio.run(_serve())
 
@@ -616,9 +615,7 @@ def serve_worker(
         console.print(f"[red]Error:[/red] Required forge token env var '{token_env}' is not set.")
         raise typer.Exit(code=1)
 
-    import asyncpg
-
-    from eidos_factory.db import PostgresFactoryStateStore
+    from eidos_factory.db import PostgresFactoryStateStore, create_postgres_engine
     from eidos_factory.runner import DockerRunConfig
     from eidos_factory.scheduler import LockManager, SpecIdAllocator
     from eidos_factory.workflows import (
@@ -637,9 +634,9 @@ def serve_worker(
     )
 
     async def _run() -> None:
-        pool = await asyncpg.create_pool(database_url)
+        engine = create_postgres_engine(database_url)
         try:
-            store = PostgresFactoryStateStore(pool)
+            store = PostgresFactoryStateStore(engine)
             executor = FactoryStageExecutor(
                 config=cfg,
                 repo_path=repo,
@@ -667,7 +664,7 @@ def serve_worker(
                 max_control_activities=max_control_activities,
             )
         finally:
-            await pool.close()
+            await engine.dispose()
 
     asyncio.run(_run())
 
@@ -681,7 +678,7 @@ def db_upgrade(
     sql: Annotated[bool, typer.Option("--sql", help="Emit offline PostgreSQL DDL SQL without connecting.")] = False,
 ) -> None:
     """Apply Alembic PostgreSQL schema migrations (or emit offline SQL with --sql)."""
-    from eidos_factory.db import normalize_asyncpg_url, run_upgrade
+    from eidos_factory.db import normalize_psycopg_url, run_upgrade
 
     database_url: str | None = None
     if not sql:
@@ -697,7 +694,7 @@ def db_upgrade(
         if candidate:
             detail = detail.replace(candidate, "[REDACTED]")
             try:
-                normalized = normalize_asyncpg_url(candidate)
+                normalized = normalize_psycopg_url(candidate)
             except ValueError:
                 normalized = ""
             if normalized:

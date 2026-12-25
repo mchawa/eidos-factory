@@ -1,29 +1,46 @@
-"""Alembic migration helpers backed by asyncpg and single-source SQL DDL files."""
+"""Alembic migration helpers and Psycopg v3 async engine factory."""
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
+import orjson
 from alembic import command
 from alembic.config import Config
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 DB_DIR = Path(__file__).resolve().parent
 ALEMBIC_DIR = DB_DIR / "alembic"
 MIGRATIONS_DIR = DB_DIR / "migrations"
 
 
-def normalize_asyncpg_url(url: str) -> str:
-    """Normalize a PostgreSQL DSN to SQLAlchemy's postgresql+asyncpg:// driver scheme."""
+def normalize_psycopg_url(url: str) -> str:
+    """Normalize a PostgreSQL DSN to SQLAlchemy's postgresql+psycopg:// (Psycopg v3) driver scheme."""
     cleaned = url.strip()
     if not cleaned:
         raise ValueError("DATABASE_URL must not be empty.")
-    if cleaned.startswith("postgresql+asyncpg://"):
+    if cleaned.startswith("postgresql+psycopg://"):
         return cleaned
     if cleaned.startswith("postgresql://"):
-        return "postgresql+asyncpg://" + cleaned.removeprefix("postgresql://")
+        return "postgresql+psycopg://" + cleaned.removeprefix("postgresql://")
     if cleaned.startswith("postgres://"):
-        return "postgresql+asyncpg://" + cleaned.removeprefix("postgres://")
-    raise ValueError("DATABASE_URL must use a postgres://, postgresql://, or postgresql+asyncpg:// scheme.")
+        return "postgresql+psycopg://" + cleaned.removeprefix("postgres://")
+    raise ValueError("DATABASE_URL must use a postgres://, postgresql://, or postgresql+psycopg:// scheme.")
+
+
+def _orjson_dumps(value: Any) -> str:
+    return orjson.dumps(value).decode("utf-8")
+
+
+def create_postgres_engine(database_url: str, **kwargs: Any) -> AsyncEngine:
+    """Create a SQLAlchemy AsyncEngine backed by Psycopg v3 and orjson JSONB serialization."""
+    return create_async_engine(
+        normalize_psycopg_url(database_url),
+        json_serializer=_orjson_dumps,
+        json_deserializer=orjson.loads,
+        **kwargs,
+    )
 
 
 def split_sql_statements(sql_text: str) -> list[str]:
@@ -110,7 +127,7 @@ def build_alembic_config(database_url: str | None = None) -> Config:
     cfg.set_main_option("path_separator", "os")
     cfg.set_main_option("version_locations", str(ALEMBIC_DIR / "versions"))
     if database_url is not None:
-        cfg.attributes["database_url"] = normalize_asyncpg_url(database_url)
+        cfg.attributes["database_url"] = normalize_psycopg_url(database_url)
     return cfg
 
 

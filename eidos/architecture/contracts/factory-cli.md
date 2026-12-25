@@ -3,7 +3,7 @@ type: tech/contract
 id: CTR-FACTORY-CLI
 title: "Eidos Factory CLI Contract"
 status: active
-version: "0.6.0"
+version: "0.6.1"
 container: CNT-FACTORY-CLI
 specification_file: "src/eidos_factory/cli.py"
 protocol: cli_args
@@ -43,4 +43,4 @@ Evaluates Phase 4 readiness metrics and the concurrency ramp ladder (`5 -> 25 ->
 Starts Temporal control-plane and per-provider workers backed by `FactoryStageExecutor` and `PatchArtifactStore`. With `--dry-run`, prints the sanitized task-queue topology JSON without connecting to Temporal, PostgreSQL, or Docker; otherwise fails closed on missing repo, empty providers, `apiKeyEnv` collision with control-plane secrets, invalid `--reviewer-provider`, database DSN, provider `apiKeyEnv`, or primary forge token env var.
 
 ### `eidos-factory db-upgrade [--revision REV] [--database-url-env ENV] [--sql]`
-Applies Alembic PostgreSQL schema migrations up to `--revision` (default: `head`) over `postgresql+asyncpg://` using the DSN stored in `--database-url-env` (default: `DATABASE_URL`), or emits offline PostgreSQL DDL SQL without connecting when `--sql` is passed. Exits `0` on success and `1` on missing DSN or migration error (redacting the raw DSN from error output).
+Applies Alembic PostgreSQL schema migrations up to `--revision` (default: `head`) over `postgresql+psycopg://` (Psycopg v3) using the DSN stored in `--database-url-env` (default: `DATABASE_URL`), or emits offline PostgreSQL DDL SQL without connecting when `--sql` is passed. Exits `0` on success and `1` on missing DSN or migration error (redacting the raw and normalized DSNs from error output).

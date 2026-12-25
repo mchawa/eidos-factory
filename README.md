@@ -4,11 +4,11 @@ Open-source (MIT) high-concurrency software factory control plane built around [
 
 This repository is itself governed by Eidos under [`eidos/`](eidos/) and follows the same Python / `uv` / `ruff` / `ty` / `pytest` / `prek` conventions as `mchawa/eidos`.
 
-> **Status:** Phase 4 complete on Python 3.14 (`fastyaml-rs`, `orjson`, `Alembic` + `SQLAlchemy[asyncio]` + `asyncpg`). Includes local Docker `goose` runner, Temporal workflows & worker daemon, concrete `FactoryStageExecutor` + holdout gate + readiness metrics/ramp, GitHub + GitLab Forge Brokers, single-repo conflict locks & wave-bisect coordinator, `intake` HTTP server, read-only `index_service`, Docker Compose, and cloud-agnostic Kustomize manifests. See [`docs/design.md`](docs/design.md) for the full architecture.
+> **Status:** Phase 4 complete on Python 3.14 (`fastyaml-rs`, `orjson`, `SQLModel`, `Alembic` + `SQLAlchemy[asyncio]` + `Psycopg v3`). Includes local Docker `goose` runner, Temporal workflows & worker daemon, concrete `FactoryStageExecutor` + holdout gate + readiness metrics/ramp, GitHub + GitLab Forge Brokers, single-repo conflict locks & wave-bisect coordinator, `intake` HTTP server, read-only `index_service`, Docker Compose, and cloud-agnostic Kustomize manifests. See [`docs/design.md`](docs/design.md) for the full architecture.
 
 ## Core Principles
 
-- **Open-source stack (MIT / Apache-2.0 / BSD-3-Clause; `orjson` includes MPL-2.0 alongside Apache-2.0/MIT)** — no open-core SaaS control planes or vendor lock-in.
+- **Open-source stack (MIT / Apache-2.0 / BSD-3-Clause; `orjson` includes MPL-2.0, `psycopg` v3 is LGPL-3.0-only)** — no open-core SaaS control planes or vendor lock-in.
 - **Zero modifications to `eidos-ai` core** — Eidos stays a deterministic, zero-AI CLI substrate (`DEC-SYS-ZERO-AI-SUBSTRATE` / `POL-ZERO-AI-CALL-DEPENDENCY`).
 - **Zero LLM SDKs in the control plane** — enforced by `POL-ZERO-LLM-SDKS` (`INV-POL-ZERO-LLM-SDKS`); models run in spawned headless `goose` (`aaif-goose/goose`, Apache-2.0) workers with env-referenced API keys.
 - **Single-PR Spec Approval (Option 1)** — Draft PR/MR with `DLT-*` spec (`status: in_review`) → human approval bound to canonical SHA-256 hash of `mutations` + `expect` → Stage 2 code + `status: applied` pushed to the same PR/MR → verify, review, and merge.
@@ -21,14 +21,14 @@ This repository is itself governed by Eidos under [`eidos/`](eidos/) and follows
 eidos-factory/
 ├── docs/design.md              # Architecture & rollout blueprint
 ├── eidos/                      # Living specifications, SpecDeltas, policies & eidos.yaml
-├── alembic.ini                 # Alembic config pointing to packaged asyncpg migrations
+├── alembic.ini                 # Alembic config pointing to packaged Psycopg v3 migrations
 ├── src/eidos_factory/
 │   ├── cli.py                  # Typer CLI (info, config, run, spec-hash, db-upgrade, serve-*, metrics)
 │   ├── config/                 # Open Factory Spec v0.1 + x-eidos Pydantic schema & fastyaml-rs loader
 │   ├── adapters/               # HarnessAdapter protocol & GooseAdapter (CLI JSON + ACP stdio)
 │   ├── runner/                 # LocalDockerRunner (isolated clones, -e KEY only, patch.diff)
 │   ├── gatekeeper/             # Canonical contract hashing, approval evaluator & protected paths
-│   ├── db/                     # Alembic revisions over SQL DDL, asyncpg & FactoryStateStore
+│   ├── db/                     # SQLModel tables, Alembic revisions, Psycopg v3 & FactoryStateStore
 │   ├── scheduler/              # SpecIdAllocator, LockManager & WaveBisectCoordinator
 │   ├── forge_broker/           # GitHub & GitLab scoped Forge Brokers
 │   ├── workflows/              # Temporal SinglePRTicketWorkflow, DeltaArchiveWorkflow & worker

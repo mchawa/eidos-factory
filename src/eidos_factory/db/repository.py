@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, cast
 
-import orjson
+from sqlalchemy import and_, func, not_, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from sqlmodel import col
+
+from eidos_factory.db.models import AuditEvent, DeltaLock, SpecAllocation, Ticket
 
 ForgeKind = Literal["github", "gitlab", "bare_git"]
 SpecPrefix = Literal["DLT", "EXP"]
@@ -55,11 +61,6 @@ def _deduplicate_lock_requests(locks: Sequence[LockRequest]) -> list[LockRequest
         if existing is None or (existing.operation == "read_guard" and req.operation in WRITE_LOCK_OPERATIONS):
             merged[key] = req
     return list(merged.values())
-
-
-def _parse_update_count(status: str) -> int:
-    parts = status.split()
-    return int(parts[-1]) if parts and parts[-1].isdigit() else 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -403,47 +404,39 @@ class InMemoryFactoryStateStore:
             return (chosen.id, str(chosen.approved_contract_hash))
 
 
-class DBConnection(Protocol):
-    """Minimal asyncpg-compatible connection interface."""
-
-    def transaction(self) -> AbstractAsyncContextManager[Any]: ...
-
-    async def execute(self, query: str, *args: Any) -> str: ...
-
-    async def fetch(self, query: str, *args: Any) -> Sequence[Mapping[str, Any]]: ...
-
-    async def fetchrow(self, query: str, *args: Any) -> Mapping[str, Any] | None: ...
-
-    async def fetchval(self, query: str, *args: Any) -> Any: ...
-
-
-class DBPool(Protocol):
-    """Minimal asyncpg-compatible connection pool interface."""
-
-    def acquire(self) -> AbstractAsyncContextManager[DBConnection]: ...
-
-
 class PostgresFactoryStateStore:
-    """PostgreSQL implementation backed by an asyncpg-compatible pool."""
+    """PostgreSQL implementation backed by SQLModel models, SQLAlchemy async, and Psycopg v3."""
 
-    def __init__(self, pool: DBPool) -> None:
-        self._pool = pool
+    def __init__(
+        self,
+        engine: AsyncEngine | None = None,
+        *,
+        session_factory: Callable[[], AbstractAsyncContextManager[Any]] | None = None,
+    ) -> None:
+        if engine is None and session_factory is None:
+            raise ValueError("Provide either engine or session_factory.")
+        self._engine = engine
+        self._session_factory = session_factory
 
-    @asynccontextmanager
-    async def _transaction(self) -> AsyncGenerator[DBConnection]:
-        async with self._pool.acquire() as conn, conn.transaction():
-            yield conn
+    def _open_session(self) -> AbstractAsyncContextManager[Any]:
+        if self._session_factory is not None:
+            return self._session_factory()
+        assert self._engine is not None
+        return AsyncSession(self._engine, expire_on_commit=False)
 
     async def allocate_spec_seq(self, repo_id: int, prefix: SpecPrefix, year: int) -> int:
-        sql = """
-            INSERT INTO spec_allocations (repo_id, prefix, year, last_seq)
-            VALUES ($1, $2, $3, 1)
-            ON CONFLICT (repo_id, prefix, year)
-            DO UPDATE SET last_seq = spec_allocations.last_seq + 1
-            RETURNING last_seq
-        """
-        async with self._pool.acquire() as conn:
-            seq = await conn.fetchval(sql, repo_id, prefix, year)
+        stmt = (
+            pg_insert(SpecAllocation)
+            .values(repo_id=repo_id, prefix=prefix, year=year, last_seq=1)
+            .on_conflict_do_update(
+                index_elements=["repo_id", "prefix", "year"],
+                set_={"last_seq": col(SpecAllocation.last_seq) + 1},
+            )
+            .returning(col(SpecAllocation.last_seq))
+        )
+        async with self._open_session() as session, session.begin():
+            result = await session.execute(stmt)
+            seq = result.scalar_one()
         return int(seq)
 
     async def try_acquire_locks(
@@ -457,25 +450,23 @@ class PostgresFactoryStateStore:
             return LockAcquireResult(acquired=True)
         write_keys = {req.scope_key for req in deduped if req.operation in WRITE_LOCK_OPERATIONS}
         all_keys = sorted({req.scope_key for req in deduped})
-        async with self._transaction() as conn:
+        async with self._open_session() as session, session.begin():
             # Domain-separated advisory lock per repository prevents deadlocks on overlapping lock sets.
-            await conn.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-                f"eidos-factory:delta_locks:{repo_id}",
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+                {"lock_key": f"eidos-factory:delta_locks:{repo_id}"},
             )
-            rows = await conn.fetch(
-                """
-                SELECT ticket_id, scope_key, operation
-                FROM delta_locks
-                WHERE repo_id = $1
-                  AND ticket_id <> $2
-                  AND lock_state = 'held'
-                  AND scope_key = ANY($3::text[])
-                """,
-                repo_id,
-                ticket_id,
-                all_keys,
+            existing_stmt = select(
+                col(DeltaLock.ticket_id),
+                col(DeltaLock.scope_key),
+                col(DeltaLock.operation),
+            ).where(
+                col(DeltaLock.repo_id) == repo_id,
+                col(DeltaLock.ticket_id) != ticket_id,
+                col(DeltaLock.lock_state) == "held",
+                col(DeltaLock.scope_key).in_(all_keys),
             )
+            rows = (await session.execute(existing_stmt)).mappings().all()
             conflicting_tickets: set[int] = set()
             conflicting_scopes: set[str] = set()
             for row in rows:
@@ -486,26 +477,34 @@ class PostgresFactoryStateStore:
                     conflicting_scopes.add(scope_key)
 
             target_state: LockState = "declared" if conflicting_tickets else "held"
-            upsert_sql = """
-                INSERT INTO delta_locks (repo_id, ticket_id, scope_kind, scope_key, operation, lock_state, updated_at)
-                SELECT $1, $2, u.scope_kind, u.scope_key, u.operation, $6, now()
-                FROM UNNEST($3::text[], $4::text[], $5::text[]) AS u(scope_kind, scope_key, operation)
-                ON CONFLICT (repo_id, ticket_id, scope_kind, scope_key)
-                DO UPDATE SET
-                    operation = EXCLUDED.operation,
-                    lock_state = EXCLUDED.lock_state,
-                    updated_at = now()
-                WHERE NOT (delta_locks.lock_state = 'held' AND EXCLUDED.lock_state = 'declared')
-            """
-            await conn.execute(
-                upsert_sql,
-                repo_id,
-                ticket_id,
-                [req.scope_kind for req in deduped],
-                [req.scope_key for req in deduped],
-                [req.operation for req in deduped],
-                target_state,
+            upsert_stmt = pg_insert(DeltaLock).values(
+                [
+                    {
+                        "repo_id": repo_id,
+                        "ticket_id": ticket_id,
+                        "scope_kind": req.scope_kind,
+                        "scope_key": req.scope_key,
+                        "operation": req.operation,
+                        "lock_state": target_state,
+                    }
+                    for req in deduped
+                ]
             )
+            upsert_stmt = upsert_stmt.on_conflict_do_update(
+                index_elements=["repo_id", "ticket_id", "scope_kind", "scope_key"],
+                set_={
+                    "operation": upsert_stmt.excluded.operation,
+                    "lock_state": upsert_stmt.excluded.lock_state,
+                    "updated_at": func.now(),
+                },
+                where=not_(
+                    and_(
+                        col(DeltaLock.lock_state) == "held",
+                        upsert_stmt.excluded.lock_state == "declared",
+                    )
+                ),
+            )
+            await session.execute(upsert_stmt)
 
             return LockAcquireResult(
                 acquired=not conflicting_tickets,
@@ -514,36 +513,39 @@ class PostgresFactoryStateStore:
             )
 
     async def release_locks(self, repo_id: int, ticket_id: int) -> int:
-        sql = """
-            UPDATE delta_locks
-            SET lock_state = 'released', updated_at = now()
-            WHERE repo_id = $1
-              AND ticket_id = $2
-              AND lock_state IN ('declared', 'held')
-        """
-        async with self._pool.acquire() as conn:
-            status = await conn.execute(sql, repo_id, ticket_id)
-        return _parse_update_count(status)
+        stmt = (
+            update(DeltaLock)
+            .where(
+                col(DeltaLock.repo_id) == repo_id,
+                col(DeltaLock.ticket_id) == ticket_id,
+                col(DeltaLock.lock_state).in_(("declared", "held")),
+            )
+            .values(lock_state="released", updated_at=func.now())
+        )
+        async with self._open_session() as session, session.begin():
+            result = cast(CursorResult[Any], await session.execute(stmt))
+        return int(result.rowcount or 0)
 
     async def list_active_locks(self, repo_id: int) -> list[DeltaLockRecord]:
-        sql = """
-            SELECT repo_id, ticket_id, scope_kind, scope_key, operation, lock_state, updated_at
-            FROM delta_locks
-            WHERE repo_id = $1
-              AND lock_state IN ('declared', 'held')
-            ORDER BY ticket_id, scope_kind, scope_key
-        """
-        async with self._pool.acquire() as conn:
-            rows = await conn.fetch(sql, repo_id)
+        stmt = (
+            select(DeltaLock)
+            .where(
+                col(DeltaLock.repo_id) == repo_id,
+                col(DeltaLock.lock_state).in_(("declared", "held")),
+            )
+            .order_by(col(DeltaLock.ticket_id), col(DeltaLock.scope_kind), col(DeltaLock.scope_key))
+        )
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
         return [
             DeltaLockRecord(
-                repo_id=int(row["repo_id"]),
-                ticket_id=int(row["ticket_id"]),
-                scope_kind=row["scope_kind"],
-                scope_key=str(row["scope_key"]),
-                operation=row["operation"],
-                lock_state=row["lock_state"],
-                updated_at=row["updated_at"],
+                repo_id=int(row.repo_id),
+                ticket_id=int(row.ticket_id),
+                scope_kind=cast(LockScopeKind, row.scope_kind),
+                scope_key=str(row.scope_key),
+                operation=cast(LockOperation, row.operation),
+                lock_state=cast(LockState, row.lock_state),
+                updated_at=row.updated_at or _utc_now(),
             )
             for row in rows
         ]
@@ -557,24 +559,26 @@ class PostgresFactoryStateStore:
         approved_at: datetime | None = None,
     ) -> None:
         stamp = approved_at or _utc_now()
-        sql = """
-            UPDATE tickets
-            SET approved_contract_hash = $2,
-                approved_by = $3,
-                approved_at = $4,
-                updated_at = now()
-            WHERE id = $1
-        """
-        async with self._pool.acquire() as conn:
-            status = await conn.execute(sql, ticket_id, approved_contract_hash.strip().lower(), approved_by, stamp)
-        if _parse_update_count(status) == 0:
+        stmt = (
+            update(Ticket)
+            .where(col(Ticket.id) == ticket_id)
+            .values(
+                approved_contract_hash=approved_contract_hash.strip().lower(),
+                approved_by=approved_by,
+                approved_at=stamp,
+                updated_at=func.now(),
+            )
+        )
+        async with self._open_session() as session, session.begin():
+            result = cast(CursorResult[Any], await session.execute(stmt))
+        if int(result.rowcount or 0) == 0:
             raise KeyError(f"Ticket {ticket_id} not found.")
 
     async def update_ticket_state(self, ticket_id: int, state: TicketState) -> None:
-        sql = "UPDATE tickets SET state = $2, updated_at = now() WHERE id = $1"
-        async with self._pool.acquire() as conn:
-            status = await conn.execute(sql, ticket_id, state)
-        if _parse_update_count(status) == 0:
+        stmt = update(Ticket).where(col(Ticket.id) == ticket_id).values(state=state, updated_at=func.now())
+        async with self._open_session() as session, session.begin():
+            result = cast(CursorResult[Any], await session.execute(stmt))
+        if int(result.rowcount or 0) == 0:
             raise KeyError(f"Ticket {ticket_id} not found.")
 
     async def append_audit_event(
@@ -585,12 +589,14 @@ class PostgresFactoryStateStore:
         event_type: str,
         payload: Mapping[str, Any] | None = None,
     ) -> None:
-        sql = """
-            INSERT INTO audit_events (ticket_id, actor, event_type, payload)
-            VALUES ($1, $2, $3, $4::jsonb)
-        """
-        async with self._pool.acquire() as conn:
-            await conn.execute(sql, ticket_id, actor, event_type, orjson.dumps(dict(payload or {})).decode("utf-8"))
+        event = AuditEvent(
+            ticket_id=ticket_id,
+            actor=actor,
+            event_type=event_type,
+            payload=dict(payload or {}),
+        )
+        async with self._open_session() as session, session.begin():
+            session.add(event)
 
     async def find_waiting_ticket_by_pr(
         self,
@@ -599,18 +605,23 @@ class PostgresFactoryStateStore:
         *,
         head_sha: str | None = None,
     ) -> tuple[int, str] | None:
-        sql = """
-            SELECT id, approved_contract_hash, base_commit_sha
-            FROM tickets
-            WHERE repo_id = $1
-              AND pr_number = $2
-              AND state = 'awaiting_spec_approval'
-              AND approved_contract_hash IS NOT NULL
-            ORDER BY updated_at DESC, id DESC
-            LIMIT 1
-        """
-        async with self._pool.acquire() as conn:
-            row = await conn.fetchrow(sql, repo_id, pr_number)
+        stmt = (
+            select(
+                col(Ticket.id),
+                col(Ticket.approved_contract_hash),
+                col(Ticket.base_commit_sha),
+            )
+            .where(
+                col(Ticket.repo_id) == repo_id,
+                col(Ticket.pr_number) == pr_number,
+                col(Ticket.state) == "awaiting_spec_approval",
+                col(Ticket.approved_contract_hash).is_not(None),
+            )
+            .order_by(col(Ticket.updated_at).desc(), col(Ticket.id).desc())
+            .limit(1)
+        )
+        async with self._open_session() as session:
+            row = (await session.execute(stmt)).mappings().first()
         if row is None or not row["approved_contract_hash"]:
             return None
         base_sha = row.get("base_commit_sha")

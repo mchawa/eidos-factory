@@ -1,17 +1,25 @@
-"""PostgreSQL operational state, spec ID allocation, and lock persistence."""
+"""PostgreSQL operational state, SQLModel tables, Alembic migrations, and lock persistence."""
 
 from eidos_factory.db.migrate import (
     build_alembic_config,
-    normalize_asyncpg_url,
+    create_postgres_engine,
+    normalize_psycopg_url,
     run_downgrade,
     run_upgrade,
     split_sql_statements,
 )
+from eidos_factory.db.models import (
+    AuditEvent,
+    DeltaLock,
+    Repo,
+    SpecAllocation,
+    Ticket,
+    WaveBatch,
+    WorkerRun,
+)
 from eidos_factory.db.repository import (
     WRITE_LOCK_OPERATIONS,
     AuditEventRecord,
-    DBConnection,
-    DBPool,
     DeltaLockRecord,
     FactoryStateStore,
     InMemoryFactoryStateStore,
@@ -30,9 +38,9 @@ from eidos_factory.db.repository import (
 
 __all__ = [
     "WRITE_LOCK_OPERATIONS",
+    "AuditEvent",
     "AuditEventRecord",
-    "DBConnection",
-    "DBPool",
+    "DeltaLock",
     "DeltaLockRecord",
     "FactoryStateStore",
     "InMemoryFactoryStateStore",
@@ -42,13 +50,19 @@ __all__ = [
     "LockScopeKind",
     "LockState",
     "PostgresFactoryStateStore",
+    "Repo",
+    "SpecAllocation",
     "SpecPrefix",
+    "Ticket",
     "TicketMode",
     "TicketRecord",
     "TicketState",
+    "WaveBatch",
+    "WorkerRun",
     "build_alembic_config",
+    "create_postgres_engine",
     "locks_conflict",
-    "normalize_asyncpg_url",
+    "normalize_psycopg_url",
     "run_downgrade",
     "run_upgrade",
     "split_sql_statements",

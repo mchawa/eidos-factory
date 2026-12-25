@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 from typer.testing import CliRunner
 
@@ -242,8 +243,10 @@ def test_serve_commands_fail_closed(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_serve_intake_missing_repo_row_fails_closed(monkeypatch) -> None:
-    """Verify serve-intake queries repos table and exits 1 if configured forge/slug is unregistered."""
-    import asyncpg
+    """Verify serve-intake queries repos table via SQLModel and exits 1 if configured forge/slug is unregistered."""
+    import sqlmodel.ext.asyncio.session as sm_async
+
+    import eidos_factory.db as factory_db
 
     repo_root = Path(__file__).resolve().parents[1]
     factory_yaml = str(repo_root / "factory.yaml")
@@ -251,40 +254,51 @@ def test_serve_intake_missing_repo_row_fails_closed(monkeypatch) -> None:
     monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost/db")
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "wh-secret")
 
-    closed = {"pool": False}
-    seen_queries: list[tuple[str, tuple[object, ...]]] = []
+    from sqlalchemy.dialects import postgresql
 
-    class _FakeConn:
-        async def __aenter__(self):
+    closed = {"engine": False}
+    seen_queries: list[tuple[str, dict[str, object]]] = []
+
+    class _FakeEngine:
+        async def dispose(self) -> None:
+            closed["engine"] = True
+
+    class _FakeResult:
+        def first(self) -> None:
+            return None
+
+    class _FakeSession:
+        def __init__(self, engine: object, *, expire_on_commit: bool = False) -> None:
+            assert isinstance(engine, _FakeEngine)
+
+        async def __aenter__(self) -> _FakeSession:
             return self
 
-        async def __aexit__(self, *args):
+        async def __aexit__(self, *args: object) -> None:
             return None
 
-        async def fetchrow(self, sql: str, *args: object):
-            seen_queries.append((sql, args))
-            return None
+        async def exec(self, stmt: Any) -> _FakeResult:
+            compiled = stmt.compile(dialect=postgresql.dialect())
+            seen_queries.append((str(compiled), dict(compiled.params or {})))
+            return _FakeResult()
 
-    class _FakePool:
-        def acquire(self):
-            return _FakeConn()
-
-        async def close(self):
-            closed["pool"] = True
-
-    async def _fake_create_pool(dsn: str):
+    def _fake_create_engine(dsn: str, **kwargs: object) -> _FakeEngine:
         assert dsn == "postgresql://u:p@localhost/db"
-        return _FakePool()
+        return _FakeEngine()
 
-    monkeypatch.setattr(asyncpg, "create_pool", _fake_create_pool)
+    monkeypatch.setattr(factory_db, "create_postgres_engine", _fake_create_engine)
+    monkeypatch.setattr(sm_async, "AsyncSession", _FakeSession)
     res = runner.invoke(app, ["serve-intake", "--config", factory_yaml])
     assert res.exit_code == 1 and "not registered in repos table" in " ".join(res.output.split())
-    assert closed["pool"] is True
-    assert seen_queries and seen_queries[0][1] == ("github", "mchawa/eidos-factory")
+    assert closed["engine"] is True
+    assert seen_queries
+    sql_text, sql_params = seen_queries[0]
+    assert "FROM repos" in sql_text and "lower(repos.slug)" in sql_text
+    assert sql_params["forge_1"] == "github" and sql_params["lower_1"] == "mchawa/eidos-factory"
 
 
 def test_metrics_and_serve_worker_cli(tmp_path: Path, monkeypatch) -> None:
-    """Verify eidos-factory metrics and serve-worker CLI contracts (CTR-FACTORY-CLI 0.5.0)."""
+    """Verify eidos-factory metrics and serve-worker CLI contracts (CTR-FACTORY-CLI 0.6.1)."""
     import json
 
     repo_root = Path(__file__).resolve().parents[1]
