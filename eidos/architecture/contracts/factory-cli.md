@@ -3,7 +3,7 @@ type: tech/contract
 id: CTR-FACTORY-CLI
 title: "Eidos Factory CLI Contract"
 status: active
-version: "0.2.0"
+version: "0.3.0"
 container: CNT-FACTORY-CLI
 specification_file: "src/eidos_factory/cli.py"
 protocol: cli_args
@@ -26,3 +26,6 @@ Parses `factory.yaml` (default: `./factory.yaml`) and prints canonical JSON usin
 
 ### `eidos-factory run [--prompt TEXT] [--prompt-file PATH] [--repo PATH] [--config PATH] [--provider NAME] [--model ID] [--mode cli|acp] [--base-ref REF] [--image IMAGE] [--artifact-dir PATH] [--read-only] [--dry-run] [--json]`
 Runs one task using `GooseAdapter` inside `LocalDockerRunner` over an isolated detached clone, checks emitted `patch.diff` paths against `x-eidos.protected_paths`, and writes `patch.diff`, `stdout.log`, `stderr.log`, and `receipt.json`. With `--dry-run`, prints the sanitized Docker argv and forwarded environment variable names without invoking Docker or cloning. Exits `0` when clean and `1` on invalid input/config, non-zero harness exit, timeout, or protected-path violations.
+
+### `eidos-factory spec-hash <DELTA_PATH> [--verify HASH] [--config PATH] [--json]`
+Computes or verifies the canonical SHA-256 Option 1 contract hash for a SpecDelta Markdown file using `x-eidos.specApproval.hashSections` (when `--config` is passed) or the default `mutations`/`expect` sections. Exits `0` on success or matching `--verify` hash, and `1` on missing files, malformed frontmatter, invalid config, or hash mismatch.

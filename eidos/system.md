@@ -33,6 +33,27 @@ decisions:
         reason_rejected: "Strong MIT alternative (potential future secondary reviewer adapter), but heavier TypeScript runtime footprint and hosted Console/share surface outside neutral foundation governance."
       - option: "Custom raw model API tool loop in control plane"
         reason_rejected: "Duplicates battle-tested diff patching, context compaction, and skills loading while violating POL-ZERO-LLM-SDKS."
+  - id: DEC-SYS-ORCHESTRATOR-TEMPORAL
+    title: "Select Temporal (MIT) as Durable Workflow Orchestrator"
+    decision: "Standardize on temporalio/temporal (MIT) for durable ticket workflows, Option 1 PR approval signals, per-provider task-queue semaphores, exponential backoff retries, and scheduled delta archival."
+    rationale: "Battle-tested replay semantics and strong support for 1,000+ concurrent long-lived workflows awaiting human PR approvals and lock acquisition."
+    rejected_alternatives:
+      - option: "Hatchet as primary orchestrator"
+        reason_rejected: "Simpler Postgres-only deployment, but Temporal provides stronger durability and parent/child wave orchestration for the 1,000+ issue target."
+  - id: DEC-SYS-TOPOLOGY-SINGLE-REPO
+    title: "Target Single-Repo Topology First While Keeping repo_id Scoping"
+    decision: "Optimize Phase 2 scheduling and delta_locks around a single target repository while retaining repo_id across all PostgreSQL tables, allocators, and lock APIs."
+    rationale: "Keeps initial delivery focused on single-repo conflict serialization and wave selection without blocking future multi-repo expansion."
+    rejected_alternatives:
+      - option: "Build full multi-repo federation and cross-repo contract DAGs in Phase 2"
+        reason_rejected: "Premature complexity before proving single-repo Option 1 throughput."
+  - id: DEC-SYS-FORGE-GITHUB-GITLAB
+    title: "Support Both GitHub and GitLab Behind ForgeBroker"
+    decision: "Ship GitHubForgeBroker (REST v3 + GraphQL ready toggle + X-Hub-Signature-256) and GitLabForgeBroker (REST v4 + X-Gitlab-Token) together under a shared ForgeBroker protocol, deferring internal bare Git."
+    rationale: "Covers both major self-hosted and cloud Git forges immediately using permissive httpx REST clients with zero shell git credentials."
+    rejected_alternatives:
+      - option: "GitHub-only broker in Phase 2"
+        reason_rejected: "User requires both GitHub and GitLab support from Phase 2 onward."
 ---
 # System: Eidos Factory
 
@@ -43,11 +64,11 @@ decisions:
 ## Operating Envelope & Non-Goals
 
 - **Deployment & Trust Boundary**: Self-hosted control plane targeting Kubernetes with gVisor-isolated (`runsc`) singleton worker pods and PostgreSQL operational state. Agent sandboxes never receive Git push/merge tokens.
-- **Scale Target**: Designed to ramp from single-ticket local validation to 1,000+ parallel issues using blast-radius conflict locks, central ID allocation, and batched wave merge queues.
+- **Scale Target**: Single-repo first (keeping `repo_id` for future multi-repo expansion), designed to ramp from single-ticket validation to 1,000+ parallel issues using blast-radius conflict locks, central ID allocation, and batched wave merge queues.
 - **Explicit Non-Goals**: No AI gateway proxy (`DEC-SYS-NO-AI-GATEWAY`), no LLM SDK dependencies in the control plane (`POL-ZERO-LLM-SDKS`), no mutable queue state inside Eidos YAML schemas, no CI-native workflow orchestration at 1,000+ scale, and no modifications to `eidos-ai` core.
 
 ## Technical Profile
 
-- **Languages & Frameworks**: Python 3.11+ (`uv`, Typer, Rich, Pydantic v2, PyYAML), PostgreSQL DDL migrations, Open Factory Spec v0.1 (`factory.yaml`)
+- **Languages & Frameworks**: Python 3.11+ (`uv`, Typer, Rich, Pydantic v2, PyYAML, `httpx`, `temporalio`, `asyncpg`), PostgreSQL DDL migrations, Open Factory Spec v0.1 (`factory.yaml`)
 - **Governance**: Eidos living specifications (`eidos/`), Git-native verification (`eidos validate`, `eidos drift`)
-- **Target Execution Stack**: Temporal (or Hatchet), Kubernetes + `kubernetes-sigs/agent-sandbox` + gVisor, headless ACP / CLI coding agents
+- **Target Execution Stack**: Temporal (`temporalio`, MIT), Kubernetes + `kubernetes-sigs/agent-sandbox` + gVisor, headless Goose (`aaif-goose/goose`, Apache-2.0) CLI / ACP agents, GitHub & GitLab Forge Brokers

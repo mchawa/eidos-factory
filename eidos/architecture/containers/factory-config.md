@@ -21,5 +21,7 @@ Core library validating repository-native `factory.yaml` files against Open Fact
 ## Public Surface
 - `FactoryConfig`
 - `FactoryConfigError`
+- `TemporalConfig`
 - `load_factory_config`
+- `load_unique_yaml_mapping`
 - `parse_factory_yaml`

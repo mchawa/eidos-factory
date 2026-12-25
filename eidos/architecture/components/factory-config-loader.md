@@ -14,5 +14,6 @@ Parses `factory.yaml` using a custom `yaml.SafeLoader` subclass that rejects dup
 
 ## Public Surface
 - `FactoryConfigError`
+- `load_unique_yaml_mapping`
 - `parse_factory_yaml`
 - `load_factory_config`

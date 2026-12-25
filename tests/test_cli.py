@@ -99,6 +99,10 @@ def test_run_dry_run_and_validation_errors(tmp_path: Path) -> None:
     assert res_dry_text.exit_code == 0
     assert "Dry-run plan" in res_dry_text.output
 
+    bad_prompt = tmp_path / "bad_prompt.txt"
+    bad_prompt.write_bytes(b"\xff\xfe\x00\x01")
+    assert runner.invoke(app, ["run", "--prompt-file", str(bad_prompt), "--config", factory_yaml]).exit_code == 1
+
 
 def test_run_end_to_end_protected_path_rejection(tmp_path: Path, monkeypatch) -> None:
     """Verify real CLI -> LocalDockerRunner -> protected-path violation returns exit 1."""
@@ -147,3 +151,60 @@ def test_run_end_to_end_protected_path_rejection(tmp_path: Path, monkeypatch) ->
     out = json.loads(res.output)
     assert out["ok"] is False
     assert out["protected_path_violations"] == ["eidos/policies/rule.md"]
+
+
+def test_spec_hash_command(tmp_path: Path) -> None:
+    """Exercise eidos-factory spec-hash computation, --verify match/mismatch, and error paths."""
+    repo_root = Path(__file__).resolve().parents[1]
+    factory_yaml = str(repo_root / "factory.yaml")
+    delta_file = tmp_path / "dlt.md"
+    delta_file.write_text(
+        "---\ntype: delta/mutation\nid: DLT-2026-001\nstatus: in_review\n"
+        "mutations:\n  - operation: add\n    target: CMP-A\n---\n# Delta\n",
+        encoding="utf-8",
+    )
+
+    res_hash = runner.invoke(app, ["spec-hash", str(delta_file), "--config", factory_yaml])
+    assert res_hash.exit_code == 0
+    digest = res_hash.output.strip()
+    assert len(digest) == 64
+
+    res_json = runner.invoke(app, ["spec-hash", str(delta_file), "--json"])
+    assert res_json.exit_code == 0
+    assert json.loads(res_json.output)["contract_hash"] == digest
+
+    res_ok = runner.invoke(app, ["spec-hash", str(delta_file), "--verify", digest, "--json"])
+    assert res_ok.exit_code == 0
+    assert json.loads(res_ok.output)["approved"] is True
+
+    res_bad = runner.invoke(app, ["spec-hash", str(delta_file), "--verify", "0" * 64])
+    assert res_bad.exit_code == 1
+    assert "REJECTED" in res_bad.output
+
+    assert runner.invoke(app, ["spec-hash", str(tmp_path / "missing.md")]).exit_code == 1
+    assert runner.invoke(app, ["spec-hash", str(delta_file), "--config", str(tmp_path / "no.yaml")]).exit_code == 1
+
+    bad_delta = tmp_path / "bad.md"
+    bad_delta.write_text("# missing delimiters\n", encoding="utf-8")
+    assert runner.invoke(app, ["spec-hash", str(bad_delta)]).exit_code == 1
+
+    custom_cfg = tmp_path / "factory.yaml"
+    custom_cfg.write_text(
+        'schemaVersion: "0.1"\nname: test\nrepositories:\n  - owner: o\n    name: r\n'
+        "workerDefaults:\n  harness: goose\n  runner: r\n"
+        "x-eidos:\n  specApproval:\n    hashSections:\n      - mutations\n      - intent\n",
+        encoding="utf-8",
+    )
+    delta_with_intent = tmp_path / "dlt_intent.md"
+    delta_with_intent.write_text(
+        "---\ntype: delta/mutation\nid: DLT-2026-001\nstatus: in_review\n"
+        "intent:\n  motivation: custom\nmutations:\n  - operation: add\n    target: CMP-A\n---\n# Delta\n",
+        encoding="utf-8",
+    )
+    res_custom = runner.invoke(app, ["spec-hash", str(delta_with_intent), "--config", str(custom_cfg)])
+    assert res_custom.exit_code == 0
+    assert res_custom.output.strip() != digest
+
+    binary_delta = tmp_path / "binary.md"
+    binary_delta.write_bytes(b"\xff\xfe\x00\x01")
+    assert runner.invoke(app, ["spec-hash", str(binary_delta)]).exit_code == 1

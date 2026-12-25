@@ -482,8 +482,8 @@ eidos-factory/
 
 ---
 
-## 13. Open Decisions Before Phase 1
+## 13. Locked Architectural Decisions
 
-1. **Orchestrator final pick:** `temporalio/temporal` (MIT — strongest for 1,000+ concurrent durable workflows, parent/child waves, replay) vs. `hatchet-dev/hatchet` (MIT — simpler Postgres-only ops, built-in dynamic concurrency keys & fair queueing).
-2. **Primary repo topology:** multi-repo fleet (50–200 repos) vs. single large monorepo (determines whether wave bisect merging is needed immediately in Phase 3).
-3. **First Forge Broker adapter & default worker harness:** GitHub vs. GitLab vs. internal bare Git first, and primary CLI harness (`goose`, `opencode`, Codex CLI, or Gemini CLI) plus secondary model/harness for the independent reviewer.
+1. **Orchestrator:** `temporalio/temporal` (MIT) — durable workflows, Option 1 PR approval signals, per-provider task queues for rate-limit semaphores, and periodic `DeltaArchiveWorkflow`.
+2. **Primary repo topology:** Single-repo first (keeping `repo_id` across PostgreSQL tables and store contracts so multi-repo expansion remains non-breaking).
+3. **Forge Brokers & default worker harness:** Both **GitHub** (REST v3 Git Data API + GraphQL ready toggle + `X-Hub-Signature-256`) and **GitLab** (REST v4 + `X-Gitlab-Token`) behind a shared `ForgeBroker` protocol (internal bare Git deferred). Default harness: `goose` (`aaif-goose/goose`, Apache-2.0).

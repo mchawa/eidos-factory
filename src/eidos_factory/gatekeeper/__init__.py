@@ -9,11 +9,25 @@ from eidos_factory.gatekeeper.protected_paths import (
     extract_patch_paths,
     find_protected_path_violations,
 )
+from eidos_factory.gatekeeper.spec_approval import (
+    SpecApprovalCheckResult,
+    SpecApprovalError,
+    compute_delta_contract_hash,
+    evaluate_spec_approval,
+    extract_delta_mutations,
+    parse_spec_delta_frontmatter,
+)
 
 __all__ = [
     "DEFAULT_HASH_SECTIONS",
+    "SpecApprovalCheckResult",
+    "SpecApprovalError",
     "compute_contract_hash",
+    "compute_delta_contract_hash",
+    "evaluate_spec_approval",
+    "extract_delta_mutations",
     "extract_patch_paths",
     "find_protected_path_violations",
+    "parse_spec_delta_frontmatter",
     "verify_contract_hash",
 ]

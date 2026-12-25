@@ -24,3 +24,9 @@ Core verification layer executed outside agent sandboxes. Provides canonical SHA
 - `verify_contract_hash`
 - `extract_patch_paths`
 - `find_protected_path_violations`
+- `SpecApprovalError`
+- `SpecApprovalCheckResult`
+- `parse_spec_delta_frontmatter`
+- `compute_delta_contract_hash`
+- `evaluate_spec_approval`
+- `extract_delta_mutations`

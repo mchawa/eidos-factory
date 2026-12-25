@@ -1,1 +1,43 @@
 """PostgreSQL operational state, spec ID allocation, and lock persistence."""
+
+from eidos_factory.db.repository import (
+    WRITE_LOCK_OPERATIONS,
+    AuditEventRecord,
+    DBConnection,
+    DBPool,
+    DeltaLockRecord,
+    FactoryStateStore,
+    InMemoryFactoryStateStore,
+    LockAcquireResult,
+    LockOperation,
+    LockRequest,
+    LockScopeKind,
+    LockState,
+    PostgresFactoryStateStore,
+    SpecPrefix,
+    TicketMode,
+    TicketRecord,
+    TicketState,
+    locks_conflict,
+)
+
+__all__ = [
+    "WRITE_LOCK_OPERATIONS",
+    "AuditEventRecord",
+    "DBConnection",
+    "DBPool",
+    "DeltaLockRecord",
+    "FactoryStateStore",
+    "InMemoryFactoryStateStore",
+    "LockAcquireResult",
+    "LockOperation",
+    "LockRequest",
+    "LockScopeKind",
+    "LockState",
+    "PostgresFactoryStateStore",
+    "SpecPrefix",
+    "TicketMode",
+    "TicketRecord",
+    "TicketState",
+    "locks_conflict",
+]

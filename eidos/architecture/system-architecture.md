@@ -23,6 +23,8 @@ import_boundaries:
   tier_rules:
     core:
       deny: ["presentation"]
+    service:
+      deny: ["presentation"]
     persistence:
       deny: ["presentation", "extensibility"]
 
@@ -66,6 +68,9 @@ C4Context
 | `CNT-FACTORY-CONFIG` | `core` | `active` | `src/eidos_factory/config` |
 | `CNT-FACTORY-GATEKEEPER` | `core` | `active` | `src/eidos_factory/gatekeeper` |
 | `CNT-FACTORY-DB` | `persistence` | `active` | `src/eidos_factory/db` |
-| `CNT-FACTORY-CONTROL-PLANE` | `service` | `planned` | `src/eidos_factory/{intake,index_service,scheduler,workflows,forge_broker}` |
+| `CNT-FACTORY-SCHEDULER` | `core` | `active` | `src/eidos_factory/scheduler` |
+| `CNT-FACTORY-FORGE-BROKER` | `extensibility` | `active` | `src/eidos_factory/forge_broker` |
+| `CNT-FACTORY-WORKFLOWS` | `service` | `active` | `src/eidos_factory/workflows` |
+| `CNT-FACTORY-CONTROL-PLANE` | `service` | `planned` | `src/eidos_factory/{intake,index_service}` |
 
 See [`docs/design.md`](../../docs/design.md) for the complete architecture, sequence diagram, PostgreSQL DDL, and scaling roadmap.

@@ -93,3 +93,56 @@ def test_invalid_provider_secret_and_runner_and_root(tmp_path: Path) -> None:
 
     with pytest.raises(FactoryConfigError):
         parse_factory_yaml(MINIMAL_YAML + "\nunknownTopLevelKey: true\n")
+
+
+def test_forge_and_temporal_config_validation() -> None:
+    """Validate GitHub/GitLab repository config, Temporal settings, and secret/URL checks."""
+    extended = """
+schemaVersion: "0.1"
+name: test-factory
+repositories:
+  - owner: mchawa
+    name: demo
+    forge: gitlab
+    tokenEnv: GITLAB_TOKEN
+    webhookSecretEnv: GITLAB_WEBHOOK_TOKEN
+    apiBaseUrl: https://gitlab.example/api/v4/
+workerDefaults:
+  harness: goose
+  runner: k8s-gvisor-small
+x-eidos:
+  temporal:
+    address: temporal.internal:7233
+    namespace: factory
+    taskQueue: eidos-prod
+"""
+    cfg = parse_factory_yaml(extended)
+    repo = cfg.repositories[0]
+    assert repo.forge == "gitlab"
+    assert repo.token_env == "GITLAB_TOKEN"
+    assert repo.webhook_secret_env == "GITLAB_WEBHOOK_TOKEN"
+    assert repo.api_base_url == "https://gitlab.example/api/v4"
+    assert cfg.x_eidos.temporal.namespace == "factory"
+    assert cfg.x_eidos.temporal.task_queue == "eidos-prod"
+
+    with pytest.raises(FactoryConfigError):
+        parse_factory_yaml(extended.replace("tokenEnv: GITLAB_TOKEN", "tokenEnv: glpat-1234567890abcdef"))
+    with pytest.raises(FactoryConfigError):
+        parse_factory_yaml(extended.replace("tokenEnv: GITLAB_TOKEN", 'tokenEnv: "GITLAB_TOKEN\\n"'))
+    for bad_url in (
+        "ftp://gitlab.example",
+        "https://",
+        "https://:8080/api/v4",
+        "https://oauth2:glpat-1234567890abcdef@gitlab.example/api/v4",
+        "https://gitlab.example/api/v4?token=1",
+    ):
+        with pytest.raises(FactoryConfigError, match="apiBaseUrl"):
+            parse_factory_yaml(extended.replace("https://gitlab.example/api/v4/", bad_url))
+
+
+def test_binary_config_file_raises_config_error(tmp_path: Path) -> None:
+    """Ensure unreadable/non-UTF-8 config files raise FactoryConfigError."""
+    bad = tmp_path / "factory.yaml"
+    bad.write_bytes(b"\xff\xfe\x00\x01")
+    with pytest.raises(FactoryConfigError, match="Could not read"):
+        load_factory_config(bad)

@@ -22,3 +22,4 @@ Defines strict (`extra="forbid"`) Pydantic v2 models covering Open Factory Spec 
 - `MergePolicyConfig`
 - `ProviderConfig`
 - `RunnerLimitsConfig`
+- `TemporalConfig`

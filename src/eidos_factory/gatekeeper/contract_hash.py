@@ -15,7 +15,13 @@ def _normalize_value(value: Any) -> Any:
     if isinstance(value, str):
         return " ".join(value.split())
     if isinstance(value, Mapping):
-        return {str(k): _normalize_value(v) for k, v in sorted(value.items(), key=lambda item: str(item[0]))}
+        normalized: dict[str, Any] = {}
+        for k, v in sorted(value.items(), key=lambda item: (str(item[0]), type(item[0]).__qualname__)):
+            key_str = str(k)
+            if key_str in normalized:
+                raise ValueError(f"Colliding mapping key '{key_str}' after string normalization.")
+            normalized[key_str] = _normalize_value(v)
+        return normalized
     if isinstance(value, list):
         return [_normalize_value(item) for item in value]
     return value

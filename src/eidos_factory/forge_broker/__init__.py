@@ -1,1 +1,51 @@
-"""Scoped GitHub App, GitLab, and bare-Git write broker (planned: Phase 2)."""
+"""Scoped GitHub and GitLab Forge Brokers isolating repository write credentials."""
+
+from eidos_factory.forge_broker.base import (
+    ApprovalEvidence,
+    CodePushRequest,
+    CommitStatusReport,
+    DraftSpecPRRequest,
+    FileAction,
+    FileChange,
+    ForgeBroker,
+    ForgeBrokerError,
+    ForgeStatusState,
+    ForgeWebhookAuthError,
+    MergeMethod,
+    PullRequestRef,
+    encode_project_path,
+    encode_ref_segment,
+    normalize_repo_file_path,
+    parse_webhook_json,
+    redact_secret,
+    resolve_secret_env,
+    verify_matching_pr,
+)
+from eidos_factory.forge_broker.github import DEFAULT_GITHUB_API_URL, GitHubForgeBroker
+from eidos_factory.forge_broker.gitlab import DEFAULT_GITLAB_API_URL, GitLabForgeBroker
+
+__all__ = [
+    "DEFAULT_GITHUB_API_URL",
+    "DEFAULT_GITLAB_API_URL",
+    "ApprovalEvidence",
+    "CodePushRequest",
+    "CommitStatusReport",
+    "DraftSpecPRRequest",
+    "FileAction",
+    "FileChange",
+    "ForgeBroker",
+    "ForgeBrokerError",
+    "ForgeStatusState",
+    "ForgeWebhookAuthError",
+    "GitHubForgeBroker",
+    "GitLabForgeBroker",
+    "MergeMethod",
+    "PullRequestRef",
+    "encode_project_path",
+    "encode_ref_segment",
+    "normalize_repo_file_path",
+    "parse_webhook_json",
+    "redact_secret",
+    "resolve_secret_env",
+    "verify_matching_pr",
+]

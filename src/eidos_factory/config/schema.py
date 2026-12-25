@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import re
 from typing import Literal
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-_ENV_VAR_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_ENV_VAR_NAME_RE = re.compile(r"\A[A-Z][A-Z0-9_]*\Z")
 _LITERAL_SECRET_PATTERNS = (
-    re.compile(r"^sk-[A-Za-z0-9_-]{12,}$"),
-    re.compile(r"^gh[pousr]_[A-Za-z0-9]{12,}$"),
-    re.compile(r"^glpat-[A-Za-z0-9_-]{12,}$"),
-    re.compile(r"^AIza[A-Za-z0-9_-]{20,}$"),
+    re.compile(r"\Ask-[A-Za-z0-9_-]{12,}\Z"),
+    re.compile(r"\Agh[pousr]_[A-Za-z0-9]{12,}\Z"),
+    re.compile(r"\Aglpat-[A-Za-z0-9_-]{12,}\Z"),
+    re.compile(r"\AAIza[A-Za-z0-9_-]{20,}\Z"),
 )
 
 
@@ -34,6 +35,42 @@ class _StrictModel(BaseModel):
 class RepositoryRef(_StrictModel):
     owner: str = Field(min_length=1)
     name: str = Field(min_length=1)
+    forge: Literal["github", "gitlab", "bare_git"] = "github"
+    token_env: str | None = Field(default=None, alias="tokenEnv")
+    webhook_secret_env: str | None = Field(default=None, alias="webhookSecretEnv")
+    api_base_url: str | None = Field(default=None, alias="apiBaseUrl", min_length=1)
+
+    @field_validator("token_env", "webhook_secret_env")
+    @classmethod
+    def _validate_optional_secret_env(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_env_var_reference(value)
+
+    @field_validator("api_base_url")
+    @classmethod
+    def _validate_api_base_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parsed = urlparse(value)
+        if (
+            parsed.scheme not in ("https", "http")
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError(
+                "apiBaseUrl must be a valid https:// or http:// base URL with a hostname, no credentials, and no query/fragment."
+            )
+        return value.rstrip("/")
+
+
+class TemporalConfig(_StrictModel):
+    address: str = Field(default="localhost:7233", min_length=1)
+    namespace: str = Field(default="default", min_length=1)
+    task_queue: str = Field(default="eidos-factory", alias="taskQueue", min_length=1)
 
 
 class WorkerDefaults(_StrictModel):
@@ -94,6 +131,7 @@ class EidosFactoryExtension(_StrictModel):
     merge_policy: MergePolicyConfig = Field(default_factory=MergePolicyConfig, alias="mergePolicy")
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
     runners: RunnerLimitsConfig = Field(default_factory=RunnerLimitsConfig)
+    temporal: TemporalConfig = Field(default_factory=TemporalConfig)
 
 
 class FactoryConfig(_StrictModel):

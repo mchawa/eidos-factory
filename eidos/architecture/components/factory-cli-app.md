@@ -20,3 +20,4 @@ Exposes the `eidos-factory` command-line entrypoint with Rich help panels and de
 - `config_validate`
 - `config_show`
 - `run_ticket`
+- `spec_hash`

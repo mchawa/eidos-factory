@@ -13,7 +13,14 @@ from rich.table import Table
 from eidos_factory import __version__
 from eidos_factory.adapters import AdapterRequest, GooseAdapter
 from eidos_factory.config import FactoryConfigError, load_factory_config
-from eidos_factory.gatekeeper import extract_patch_paths, find_protected_path_violations
+from eidos_factory.gatekeeper import (
+    DEFAULT_HASH_SECTIONS,
+    SpecApprovalError,
+    compute_delta_contract_hash,
+    evaluate_spec_approval,
+    extract_patch_paths,
+    find_protected_path_violations,
+)
 from eidos_factory.runner import DockerRunConfig, LocalDockerRunner
 
 console = Console()
@@ -127,7 +134,14 @@ def run_ticket(
     as_json: Annotated[bool, typer.Option("--json", help="Emit machine-readable JSON output.")] = False,
 ) -> None:
     """Execute one task in an isolated local Docker sandbox using Goose and check protected paths."""
-    resolved_prompt = prompt_file.read_text(encoding="utf-8") if prompt_file is not None else (prompt or "")
+    if prompt_file is not None:
+        try:
+            resolved_prompt = prompt_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            console.print(f"[red]Error:[/red] Could not read prompt file '{prompt_file}': {exc}")
+            raise typer.Exit(code=1) from exc
+    else:
+        resolved_prompt = prompt or ""
     if not resolved_prompt.strip():
         console.print("[red]Error:[/red] Provide a non-empty --prompt or --prompt-file.")
         raise typer.Exit(code=1)
@@ -196,6 +210,68 @@ def run_ticket(
             console.print(f"[red]Protected path violations:[/red] {', '.join(violations)}")
     if not ok:
         raise typer.Exit(code=1)
+
+
+@app.command(name="spec-hash", rich_help_panel="Governance")
+def spec_hash(
+    delta_path: Annotated[Path, typer.Argument(help="Path to SpecDelta markdown file (e.g. eidos/deltas/dlt-*.md).")],
+    verify: Annotated[
+        str | None,
+        typer.Option("--verify", help="Expected 64-char SHA-256 approved_contract_hash to check against."),
+    ] = None,
+    config_path: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional factory.yaml to load x-eidos.specApproval.hashSections."),
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit machine-readable JSON output.")] = False,
+) -> None:
+    """Compute or verify the canonical Option 1 contract hash for a SpecDelta."""
+    if not delta_path.is_file():
+        console.print(f"[red]Error:[/red] SpecDelta file not found: {delta_path}")
+        raise typer.Exit(code=1)
+
+    sections: tuple[str, ...] = DEFAULT_HASH_SECTIONS
+    if config_path is not None:
+        try:
+            cfg = load_factory_config(config_path)
+            sections = tuple(cfg.x_eidos.spec_approval.hash_sections)
+        except FactoryConfigError as exc:
+            console.print(f"[red]Invalid configuration:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+    try:
+        markdown = delta_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        console.print(f"[red]Error:[/red] Could not read SpecDelta file '{delta_path}': {exc}")
+        raise typer.Exit(code=1) from exc
+    if verify is not None:
+        result = evaluate_spec_approval(markdown, verify, sections=sections)
+        payload = {
+            "path": str(delta_path),
+            "approved": result.approved,
+            "expected_hash": result.expected_hash,
+            "actual_hash": result.actual_hash,
+            "reason": result.reason,
+        }
+        if as_json:
+            typer.echo(json.dumps(payload, indent=2))
+        else:
+            label = "[green]APPROVED[/green]" if result.approved else "[red]REJECTED[/red]"
+            console.print(f"{label} {result.reason}")
+        if not result.approved:
+            raise typer.Exit(code=1)
+        return
+
+    try:
+        digest = compute_delta_contract_hash(markdown, sections=sections)
+    except SpecApprovalError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        typer.echo(json.dumps({"path": str(delta_path), "contract_hash": digest, "sections": list(sections)}, indent=2))
+        return
+    typer.echo(digest)
 
 
 if __name__ == "__main__":  # pragma: no cover

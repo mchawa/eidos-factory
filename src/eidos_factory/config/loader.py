@@ -40,14 +40,20 @@ _UniqueKeySafeLoader.add_constructor(
 )
 
 
-def parse_factory_yaml(text: str) -> FactoryConfig:
-    """Parse raw YAML text strictly (rejecting duplicate keys) into a FactoryConfig."""
+def load_unique_yaml_mapping(text: str, *, root_label: str = "YAML document") -> dict[str, Any]:
+    """Parse raw YAML text strictly, rejecting duplicate mapping keys and non-mapping roots."""
     try:
         raw = yaml.load(text, Loader=_UniqueKeySafeLoader)  # noqa: S506
     except yaml.YAMLError as exc:
         raise FactoryConfigError(f"Invalid YAML syntax: {exc}") from exc
     if not isinstance(raw, dict):
-        raise FactoryConfigError("factory.yaml root must be a YAML mapping.")
+        raise FactoryConfigError(f"{root_label} root must be a YAML mapping.")
+    return raw
+
+
+def parse_factory_yaml(text: str) -> FactoryConfig:
+    """Parse raw YAML text strictly (rejecting duplicate keys) into a FactoryConfig."""
+    raw = load_unique_yaml_mapping(text, root_label="factory.yaml")
     try:
         return FactoryConfig.model_validate(raw)
     except Exception as exc:
@@ -59,4 +65,8 @@ def load_factory_config(path: str | Path = "factory.yaml") -> FactoryConfig:
     config_path = Path(path)
     if not config_path.is_file():
         raise FactoryConfigError(f"Configuration file not found: {config_path}")
-    return parse_factory_yaml(config_path.read_text(encoding="utf-8"))
+    try:
+        text = config_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise FactoryConfigError(f"Could not read configuration file '{config_path}': {exc}") from exc
+    return parse_factory_yaml(text)
