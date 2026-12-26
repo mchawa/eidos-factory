@@ -149,6 +149,8 @@ spec:
             - gvisor
             - --k8s-worker-secret
             - eidos-factory-worker-secrets
+            - --index-service-url
+            - http://index-service:8081
           env:
             - name: HOME
               value: /home/factory
@@ -169,6 +171,11 @@ spec:
                 secretKeyRef:
                   name: eidos-factory-control-secrets
                   key: DATABASE_URL
+            - name: FACTORY_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-control-secrets
+                  key: FACTORY_API_TOKEN
             - name: GITHUB_TOKEN
               valueFrom:
                 secretKeyRef:

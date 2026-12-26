@@ -5,7 +5,7 @@ title: "Isolated Sandbox Execution Runner"
 status: active
 container_type: library
 runtime: "Python 3.14 / Git / Docker / Kubernetes"
-source_path: "packages/factory-core/src/eidos_factory/runner"
+source_path: "packages/factory-core/src/factory_core/runner"
 domain: DOM-ORCHESTRATION
 tier: core
 

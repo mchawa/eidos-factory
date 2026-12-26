@@ -4,7 +4,7 @@ id: CMP-FACTORY-CONFIG-SCHEMA
 title: "Open Factory Spec v0.1 Schema Models"
 container: CNT-FACTORY-CONFIG
 status: active
-source_path: "packages/factory-core/src/eidos_factory/config/schema.py"
+source_path: "packages/factory-core/src/factory_core/config/schema.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: Open Factory Spec v0.1 Schema Models

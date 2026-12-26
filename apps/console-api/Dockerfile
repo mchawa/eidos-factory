@@ -19,8 +19,6 @@ COPY apps/index-service/pyproject.toml apps/index-service/pyproject.toml
 COPY apps/console-api/pyproject.toml apps/console-api/pyproject.toml
 COPY apps/worker/pyproject.toml apps/worker/pyproject.toml
 COPY packages/factory-core/src packages/factory-core/src
-COPY apps/index-service/src apps/index-service/src
-COPY apps/worker/src apps/worker/src
 COPY apps/console-api/src apps/console-api/src
 
 ENV UV_NO_CACHE=1

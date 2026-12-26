@@ -10,12 +10,12 @@ archetypes:
 
 decisions:
   - id: DEC-SYS-MONOREPO-APPS-PACKAGES
-    title: "Full Service-Split Polyglot Monorepo Under apps/ and packages/ With Unified Root Specs"
-    decision: "Organize eidos-factory as a polyglot monorepo with a root uv workspace coordinating packages/factory-core (eidos-factory-core, PEP 420 implicit eidos_factory namespace) and deployable apps under apps/{intake,index-service,console-api,worker,console}, co-locating each app's Dockerfile inside apps/<app>/ while keeping unified eidos/, docs/, and deploy/ at repo root."
-    rationale: "Isolates each deployable service's Python/Node dependencies and container build recipe while keeping a single cross-container Eidos living-spec graph, single uv.lock, and backwards-compatible eidos_factory.* imports and eidos-factory CLI."
+    title: "Full Service-Split Polyglot Monorepo With Distinct Top-Level Packages and Zero Cross-Service Imports"
+    decision: "Organize eidos-factory as a polyglot monorepo with a root uv workspace coordinating packages/factory-core (eidos-factory-core -> factory_core) and deployable apps under apps/{intake,index-service,console-api,worker,console} with distinct top-level Python packages (intake, index_service, console_api, worker), layered src/ structures, zero cross-service imports via factory_core.contracts, colocated per-member tests/ and Diátaxis docs/, and PostgreSQL 18."
+    rationale: "Removes PEP 420 eidos_factory namespace indirection, isolates each deployable service's dependencies and container build recipe so peer services never import one another, places tests and Diátaxis docs beside the code they cover, and keeps unified eidos/, docs/, and deploy/ at repo root."
     rejected_alternatives:
-      - option: "Keep a single top-level packages/factory-core/src/eidos_factory/ package with a shared docker/Dockerfile.control-plane"
-        reason_rejected: "Couples all service dependencies together and obscures clear per-app ownership and build recipes."
+      - option: "Keep PEP 420 eidos_factory.* namespace packages and peer service dependencies"
+        reason_rejected: "Adds redundant directory nesting under src/ and couples intake, console-api, worker, and index-service build closures together."
       - option: "Split eidos/ into per-app eidos/ directories"
         reason_rejected: "Fragments cross-container contracts, shared invariants, and architectural blast-radius queries across apps that operate on one factory domain."
   - id: DEC-SYS-CONSOLE-REACT-ROUTER-BFF
@@ -97,7 +97,7 @@ decisions:
 
 ## Technical Profile
 
-- **Monorepo Layout**: Root `uv` workspace coordinating `packages/factory-core/` (`eidos-factory-core`) and deployable services under `apps/{intake,index-service,console-api,worker,console}/`, with co-located `apps/<app>/Dockerfile` recipes and unified `eidos/`, `docs/`, and `deploy/` at repo root.
-- **Languages & Frameworks**: Python 3.14 (`uv`, Typer, Rich, Pydantic v2, `fastyaml-rs`, `orjson`, `alembic`, `sqlalchemy[asyncio]`, `sqlmodel`, `psycopg[binary]`, `httpx`, `temporalio`, `starlette`, `uvicorn`), Node 22 / TypeScript / React Router v8 SSR (`apps/console/`), Alembic PostgreSQL migrations over single-source SQL DDL in parity with SQLModel, Open Factory Spec v0.1 (`factory.yaml`)
+- **Monorepo Layout**: Root `uv` workspace coordinating `packages/factory-core/` (`eidos-factory-core` -> `factory_core`) and deployable services under `apps/{intake,index-service,console-api,worker,console}/` (`intake`, `index_service`, `console_api`, `worker`, `@eidos-factory/console`) with zero cross-service imports, localized per-member `tests/` and Diátaxis `docs/`, co-located `apps/<app>/Dockerfile` recipes, and unified `eidos/`, `docs/`, and `deploy/` at repo root.
+- **Languages & Frameworks**: Python 3.14 (`uv`, Typer, Rich, Pydantic v2, `fastyaml-rs`, `orjson`, `alembic`, `sqlalchemy[asyncio]`, `sqlmodel`, `psycopg[binary]`, `httpx`, `temporalio`, `starlette`, `uvicorn`), Node 22 / TypeScript / React Router v8 SSR (`apps/console/`), PostgreSQL 18 with Alembic migrations over single-source SQL DDL in parity with SQLModel, Open Factory Spec v0.1 (`factory.yaml`)
 - **Governance**: Eidos living specifications (`eidos/`), Git-native verification (`eidos validate`, `eidos drift`)
 - **Target Execution Stack**: Temporal (`temporalio`, MIT), Docker Compose & cloud-agnostic Kustomize + `agent-sandbox` / gVisor, headless Goose (`aaif-goose/goose`, Apache-2.0) CLI / ACP agents, GitHub & GitLab Forge Brokers

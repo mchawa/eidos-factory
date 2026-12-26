@@ -244,7 +244,7 @@ export function SubmitTicketDrawer({
                       id="ticket-file-paths"
                       name="file_paths"
                       className="min-h-[62px] font-mono text-xs"
-                      placeholder="apps/intake/src/eidos_factory/intake/app.py…"
+                      placeholder="apps/intake/src/intake/api/app.py…"
                       spellCheck={false}
                       autoComplete="off"
                       value={filePathsText}

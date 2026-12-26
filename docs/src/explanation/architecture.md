@@ -66,13 +66,12 @@ flowchart TD
 ```text
 eidos-factory/
 ├── .devcontainer/              # VS Code / Codespaces Dev Container (Ubuntu 26.04, Python 3.14, uv, Node 22/pnpm, prek, DinD)
-├── pyproject.toml              # Root uv workspace coordinating packages/* and apps/* (PEP 420 eidos_factory namespace)
+├── pyproject.toml              # Root uv workspace coordinating packages/* and apps/* (standalone package roots)
 ├── docs/                       # Zensical docs (docs/zensical.toml + docs/src/)
 ├── eidos/                      # Living specifications, SpecDeltas, design tokens, policies, team memory & eidos.yaml
-├── alembic.ini                 # Alembic config pointing to packaged Psycopg v3 migrations
 ├── packages/
 │   └── factory-core/           # Shared Python core package (eidos-factory-core): cli, config, adapters,
-│                               # local/K8s runners, gatekeeper, db (0001-0004), metrics, scheduler & forge_broker
+│                               # local/K8s runners, gatekeeper, db (0001-0004, alembic.ini), metrics, scheduler & forge_broker
 ├── apps/
 │   ├── intake/                 # Starlette ticket API + GitHub/GitLab webhook ASGI server (:8080) + Dockerfile
 │   ├── index-service/          # Read-only Eidos context & blast-radius HTTP service (:8081) + Dockerfile
@@ -86,5 +85,5 @@ eidos-factory/
 │   └── k8s/                    # Cloud-agnostic Kustomize base (incl. migrate Job & worker RBAC) + gVisor overlay
 ├── factory.yaml                # Repository-native Open Factory Spec v0.1 + x-eidos config
 ├── prek.toml                   # Pre-commit hook configuration
-└── tests/                      # Unit, contract, invariant-bound, and live PostgreSQL 16 integration tests (>=90% coverage)
+└── tests/                      # Cross-service boundary, policy, manifest, and shared-breaker tests (unit tests live per member)
 ```

@@ -5,7 +5,7 @@ title: "Temporal Durable Orchestration Workflows"
 status: active
 container_type: background_worker
 runtime: "Python 3.14 / Temporal SDK (MIT)"
-source_path: "apps/worker/src/eidos_factory/workflows"
+source_path: "apps/worker/src/worker"
 domain: DOM-ORCHESTRATION
 tier: service
 
@@ -25,7 +25,7 @@ decisions:
         reason_rejected: "Introduces a TOCTOU race if the branch advances after approval."
   - id: DEC-WORKFLOWS-POSTGRES-STAGED-ARTIFACTS
     title: "Shared PostgreSQL Patch Artifact Staging and PEP 562 Lazy Workflow Package Exports"
-    decision: "Default multi-pod worker deployments to PostgresPatchArtifactStore (backed by the staged_artifacts table) implementing PatchArtifactStoreProtocol alongside FilesystemPatchArtifactStore for single-node local use, and expose activity/executor symbols from workflows/__init__.py via PEP 562 lazy __getattr__ so Temporal SandboxedWorkflowRunner imports workflow modules without pulling subprocess or httpx into the sandbox."
+    decision: "Default multi-pod worker deployments to PostgresPatchArtifactStore (backed by the staged_artifacts table) implementing PatchArtifactStoreProtocol alongside FilesystemPatchArtifactStore for single-node local use, and expose activity/executor symbols from worker/__init__.py via PEP 562 lazy __getattr__ so Temporal SandboxedWorkflowRunner imports workflow modules without pulling subprocess or httpx into the sandbox."
     rationale: "Allows builder, reviewer, and publisher activities to execute on different Kubernetes worker pods without shared PVC filesystem mounts while keeping Temporal workflow replay strictly deterministic inside SandboxedWorkflowRunner."
     rejected_alternatives:
       - option: "Require ReadWriteMany PVC mounts across all worker pods"
@@ -36,7 +36,9 @@ decisions:
 # Container: Temporal Durable Orchestration Workflows
 
 ## Architectural Boundary
-Service-tier orchestration definitions running on Temporal (`temporalio`, MIT). Coordinates Option 1 Single-PR Draft Spec approval signals, Direct Mode execution, isolated Exploration (`EXP-*`) spikes, per-provider task-queue throttling (including routing independent reviews to the configured reviewer provider queue) with exponential backoff retries and activity heartbeats, deterministic lock release on exit (preserving locks after PR publish for PR-closed/merged webhook release), concrete zero-LLM-SDK `FactoryStageExecutor` execution, end-to-end disjoint wave merging and binary bisection (`WaveMergeWorkflow` + `GitWaveMergeDriver`), and periodic `eidos delta archive` maintenance. Package-level `__init__.py` eagerly imports only sandbox-safe workflow modules (`archive.py`, `single_pr.py`, `wave_merge.py`) and lazily loads I/O executor/driver/worker modules via PEP 562 `__getattr__` so Temporal's `SandboxedWorkflowRunner` imports `SinglePRTicketWorkflow`, `DeltaArchiveWorkflow`, and `WaveMergeWorkflow` cleanly.
+Service-tier orchestration definitions running on Temporal (`temporalio`, MIT). Coordinates Option 1 Single-PR Draft Spec approval signals, Direct Mode execution, isolated Exploration (`EXP-*`) spikes, per-provider task-queue throttling (including routing independent reviews to the configured reviewer provider queue) with exponential backoff retries and activity heartbeats, deterministic lock release on exit (preserving locks after PR publish for PR-closed/merged webhook release), concrete zero-LLM-SDK `FactoryStageExecutor` execution, end-to-end disjoint wave merging and binary bisection (`WaveMergeWorkflow` + `GitWaveMergeDriver`), and periodic `eidos delta archive` maintenance. Package-level `__init__.py` eagerly imports only sandbox-safe workflow modules (`workflows/archive.py`, `workflows/single_pr.py`, `workflows/wave_merge.py`) and lazily loads I/O executor/driver/worker modules under `activities/` and `services/` via PEP 562 `__getattr__` so Temporal's `SandboxedWorkflowRunner` imports `SinglePRTicketWorkflow`, `DeltaArchiveWorkflow`, and `WaveMergeWorkflow` cleanly.
+
+To maintain strict zero peer-service coupling (`INV-ARCH-NO-CROSS-SERVICE-IMPORTS`), the `worker` image omits `eidos-factory-index-service` and queries `index-service` over HTTP via `HttpIndexBlastRadiusClient` when `--index-service-url` / `INDEX_SERVICE_URL` is configured (falling back to local `ReadOnlyIndexService` when installed, or emitting a warning and locking direct targets only when neither is configured).
 
 ## Public Surface
 - `SinglePRTicketWorkflow`
@@ -45,6 +47,13 @@ Service-tier orchestration definitions running on Temporal (`temporalio`, MIT). 
 - `TicketWorkflowInput`
 - `TicketWorkflowResult`
 - `SpecApprovalSignal`
+- `DraftSpecPlan`
+- `LockAttemptResult`
+- `BuildVerifyOutcome`
+- `ReviewOutcome`
+- `PublishOutcome`
+- `WorkflowMode`
+- `WorkflowStatus`
 - `DeltaArchiveInput`
 - `DeltaArchiveResult`
 - `WaveMergeInput`
@@ -68,6 +77,7 @@ Service-tier orchestration definitions running on Temporal (`temporalio`, MIT). 
 - `PostgresPatchArtifactStore`
 - `compute_artifact_digest`
 - `HoldoutConfig`
+- `HttpIndexBlastRadiusClient`
 - `IndexBlastRadiusProtocol`
 - `FactoryStageExecutor`
 - `GitWaveMergeDriver`

@@ -16,6 +16,17 @@ These docs follow [Diátaxis](https://diataxis.fr/), scaled to the sections that
 
 *A **Tutorials** quadrant will be added once an end-to-end local ticket walkthrough is authored.*
 
+## Services & Packages (Local Diátaxis Docs)
+
+Each workspace member maintains its own Diátaxis docs under `<member>/docs/`, mirrored into this site at build time via `python3 docs/sync_service_docs.py`:
+
+- [`factory-core`](services/factory-core/index.md) (`packages/factory-core/docs/`)
+- [`intake`](services/intake/index.md) (`apps/intake/docs/`)
+- [`index-service`](services/index-service/index.md) (`apps/index-service/docs/`)
+- [`console-api`](services/console-api/index.md) (`apps/console-api/docs/`)
+- [`worker`](services/worker/index.md) (`apps/worker/docs/`)
+- [`console`](services/console/index.md) (`apps/console/docs/`)
+
 ## Relationship to Eidos Living Specs (`eidos/`)
 
 This site is for **human-facing documentation**. Architectural truth, C4 topology, interface contracts, policies, invariants, and SpecDeltas remain strictly inside [`eidos/`](https://github.com/mchawa/eidos-factory/tree/main/eidos) to avoid duplicate sources of truth:

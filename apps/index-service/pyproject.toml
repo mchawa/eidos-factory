@@ -18,4 +18,4 @@ dependencies = [
 eidos-factory-core = { workspace = true }
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/eidos_factory"]
+packages = ["src/index_service"]

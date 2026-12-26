@@ -4,7 +4,7 @@ id: CMP-GATEKEEPER-HOLDOUT
 title: "Out-of-Repo Holdout Verification Gate"
 container: CNT-FACTORY-GATEKEEPER
 status: active
-source_path: "packages/factory-core/src/eidos_factory/gatekeeper/holdout.py"
+source_path: "packages/factory-core/src/factory_core/gatekeeper/holdout.py"
 domain: DOM-GOVERNANCE
 ---
 # Component: Out-of-Repo Holdout Verification Gate

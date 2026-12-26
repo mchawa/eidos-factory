@@ -34,25 +34,25 @@ technical:
   invariants:
     - id: INV-SPEC-ALLOC-UNIQUE
       rule: "Concurrent SpecIdAllocator calls for the same (repo_id, prefix, year) must never emit duplicate IDs and must isolate sequences per repo_id and prefix."
-      test_binding: "tests/test_scheduler.py::test_spec_allocator_produces_unique_repo_scoped_ids"
+      test_binding: "packages/factory-core/tests/test_scheduler.py::test_spec_allocator_produces_unique_repo_scoped_ids"
     - id: INV-LOCK-DISJOINT-WRITE
       rule: "LockManager must serialize overlapping write locks (add/modify/remove/deprecate) on the same (repo_id, scope_key) while allowing concurrent read_guard locks and releasing locks deterministically."
-      test_binding: "tests/test_scheduler.py::test_lock_manager_disjoint_writes_and_wave_selection"
+      test_binding: "packages/factory-core/tests/test_scheduler.py::test_lock_manager_disjoint_writes_and_wave_selection"
     - id: INV-APPROVAL-HASH-FAIL-CLOSED
       rule: "evaluate_spec_approval must fail closed on missing delimiters, duplicate YAML keys, malformed hashes, or mutation/expect edits while permitting status and vcs updates."
-      test_binding: "tests/test_spec_approval.py::test_spec_approval_allows_status_rebase_and_fails_closed"
+      test_binding: "packages/factory-core/tests/test_spec_approval.py::test_spec_approval_allows_status_rebase_and_fails_closed"
     - id: INV-FORGE-WEBHOOK-AUTH
       rule: "Both GitHubForgeBroker and GitLabForgeBroker must reject webhook payloads with missing or invalid signatures/tokens using constant-time comparison."
-      test_binding: "tests/test_forge_brokers.py::test_forge_webhook_auth_and_secret_redaction"
+      test_binding: "packages/factory-core/tests/test_forge_brokers.py::test_forge_webhook_auth_and_secret_redaction"
     - id: INV-FORGE-NO-SECRET-LEAK
       rule: "GitHubForgeBroker and GitLabForgeBroker must never embed credential values in URLs, __repr__ output, or raised error messages."
-      test_binding: "tests/test_forge_brokers.py::test_forge_webhook_auth_and_secret_redaction"
+      test_binding: "packages/factory-core/tests/test_forge_brokers.py::test_forge_webhook_auth_and_secret_redaction"
     - id: INV-FORGE-MERGE-SHA-GUARD
       rule: "merge_pr must require a non-empty expected_sha and pass it to the forge merge API so moved PR/MR heads cannot be merged blindly."
-      test_binding: "tests/test_forge_brokers.py::test_github_and_gitlab_single_pr_lifecycle_and_sha_guard"
+      test_binding: "packages/factory-core/tests/test_forge_brokers.py::test_github_and_gitlab_single_pr_lifecycle_and_sha_guard"
     - id: INV-WORKFLOW-RELEASES-LOCKS
       rule: "SinglePRTicketWorkflow must release declared/held delta_locks in a finally block on failure, rejection, lock timeout, or cancellation, while retaining held locks when returning ready_for_merge until merge/close; exploration mode must never invoke publish_and_mark_ready."
-      test_binding: "tests/test_workflows.py::test_planned_single_pr_workflow_and_lock_release_invariant"
+      test_binding: "apps/worker/tests/test_workflows.py::test_planned_single_pr_workflow_and_lock_release_invariant"
 ---
 # Capability: Temporal Single-PR Orchestration & Forge Brokering
 

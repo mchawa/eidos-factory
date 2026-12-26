@@ -4,7 +4,7 @@ id: CMP-GATEKEEPER-CONTRACT-HASH
 title: "Canonical SpecDelta Contract Hasher"
 container: CNT-FACTORY-GATEKEEPER
 status: active
-source_path: "packages/factory-core/src/eidos_factory/gatekeeper/contract_hash.py"
+source_path: "packages/factory-core/src/factory_core/gatekeeper/contract_hash.py"
 domain: DOM-GOVERNANCE
 ---
 # Component: Canonical SpecDelta Contract Hasher

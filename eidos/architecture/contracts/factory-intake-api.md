@@ -3,9 +3,9 @@ type: tech/contract
 id: CTR-FACTORY-INTAKE-API
 title: "Eidos Factory Intake HTTP API Contract"
 status: active
-version: "0.4.0"
+version: "0.4.1"
 container: CNT-FACTORY-INTAKE
-specification_file: "apps/intake/src/eidos_factory/intake/openapi.yaml"
+specification_file: "apps/intake/src/intake/api/openapi.yaml"
 protocol: openapi
 ---
 # Contract: Eidos Factory Intake HTTP API Contract

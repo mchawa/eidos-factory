@@ -25,10 +25,10 @@ technical:
   invariants:
     - id: INV-CONFIG-DUPLICATE-KEY-REJECTION
       rule: "parse_factory_yaml must reject duplicate YAML mapping keys instead of silently overwriting earlier entries."
-      test_binding: "tests/test_config.py::test_duplicate_yaml_keys_rejected"
+      test_binding: "packages/factory-core/tests/test_config.py::test_duplicate_yaml_keys_rejected"
     - id: INV-CONFIG-NO-LITERAL-SECRETS
       rule: "FactoryConfig secrets and provider apiKeyEnv fields must accept only uppercase POSIX environment variable names and reject literal API keys or tokens."
-      test_binding: "tests/test_config.py::test_literal_secrets_rejected"
+      test_binding: "packages/factory-core/tests/test_config.py::test_literal_secrets_rejected"
 ---
 # Capability: Strict Factory Configuration Validation
 

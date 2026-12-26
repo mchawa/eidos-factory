@@ -4,7 +4,7 @@ id: CMP-GATEKEEPER-SPEC-APPROVAL
 title: "SpecDelta Approval Gate Evaluator"
 container: CNT-FACTORY-GATEKEEPER
 status: active
-source_path: "packages/factory-core/src/eidos_factory/gatekeeper/spec_approval.py"
+source_path: "packages/factory-core/src/factory_core/gatekeeper/spec_approval.py"
 domain: DOM-GOVERNANCE
 ---
 # Component: SpecDelta Approval Gate Evaluator

@@ -5,7 +5,7 @@ title: "Readiness Metrics, Ramp Gate & Circuit Breaker"
 status: active
 container_type: library
 runtime: "Python 3.14"
-source_path: "packages/factory-core/src/eidos_factory/metrics"
+source_path: "packages/factory-core/src/factory_core/metrics"
 domain: DOM-ORCHESTRATION
 tier: core
 

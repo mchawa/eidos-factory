@@ -5,7 +5,7 @@ title: "Control-Plane Operator Console API"
 status: active
 container_type: service
 runtime: "Python 3.14 / Starlette / Uvicorn / orjson"
-source_path: "apps/console-api/src/eidos_factory/console_api"
+source_path: "apps/console-api/src/console_api"
 domain: DOM-ORCHESTRATION
 tier: presentation
 

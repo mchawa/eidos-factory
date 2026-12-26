@@ -1,0 +1,118 @@
+openapi: 3.1.0
+info:
+  title: Eidos Factory Intake API
+  version: 0.4.1
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    TicketRequest:
+      type: object
+      required: [ticket_id, title, provider, model]
+      properties:
+        repo_id: { type: integer, minimum: 1, maximum: 9223372036854775807, default: 1 }
+        ticket_id: { type: integer, minimum: 1, maximum: 9223372036854775807 }
+        title: { type: string, minLength: 1, maxLength: 300 }
+        body: { type: string, maxLength: 65536, default: "", description: "Up to 65536 UTF-8 bytes" }
+        mode: { type: string, enum: [planned, direct, exploration], default: planned }
+        provider: { type: string, minLength: 1 }
+        model: { type: string, minLength: 1, maxLength: 200 }
+        priority: { type: integer, minimum: -2147483648, maximum: 2147483647, default: 100 }
+        file_paths:
+          type: array
+          maxItems: 200
+          items: { type: string }
+    TicketReceipt:
+      type: object
+      required: [ticket_id, workflow_id, mode]
+      properties:
+        ticket_id: { type: integer }
+        workflow_id: { type: string }
+        mode: { type: string, enum: [planned, direct, exploration] }
+paths:
+  /healthz:
+    get:
+      summary: Liveness and configured-forge health check
+      responses:
+        "200":
+          description: Healthy
+  /v1/tickets:
+    post:
+      summary: Submit a ticket workflow (requires Bearer FACTORY_API_TOKEN)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TicketRequest"
+      responses:
+        "202":
+          description: Ticket workflow started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TicketReceipt"
+        "400":
+          description: Invalid ticket payload
+        "401":
+          description: Missing or invalid Bearer token
+        "409":
+          description: Ticket workflow already started or ticket_id belongs to another repository
+        "413":
+          description: Payload exceeds size limit
+        "503":
+          description: Wave circuit breaker is open or orchestrator temporarily unavailable
+  /webhooks/github:
+    post:
+      summary: Receive HMAC-SHA256 verified GitHub Option 1 approval and PR-closed/merged webhooks
+      parameters:
+        - in: header
+          name: X-GitHub-Event
+          required: true
+          schema: { type: string }
+        - in: header
+          name: X-Hub-Signature-256
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Event ignored, PR-closed/merged locks released, or no matching waiting workflow
+        "202":
+          description: Approval signal delivered
+        "400":
+          description: Malformed webhook payload
+        "401":
+          description: Invalid X-Hub-Signature-256
+        "404":
+          description: GitHub broker not configured
+        "413":
+          description: Payload exceeds size limit
+        "503":
+          description: Webhook secret not configured or orchestrator unavailable
+  /webhooks/gitlab:
+    post:
+      summary: Receive X-Gitlab-Token verified GitLab Option 1 approval and MR-closed/merged webhooks
+      parameters:
+        - in: header
+          name: X-Gitlab-Token
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Event ignored, MR-closed/merged locks released, or no matching waiting workflow
+        "202":
+          description: Approval signal delivered
+        "400":
+          description: Malformed webhook payload
+        "401":
+          description: Invalid X-Gitlab-Token
+        "404":
+          description: GitLab broker not configured
+        "413":
+          description: Payload exceeds size limit
+        "503":
+          description: Webhook secret not configured or orchestrator unavailable

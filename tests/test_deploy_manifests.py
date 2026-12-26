@@ -54,12 +54,12 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         assert df_text.index("chown -R 1000:1000 /app /home/factory /opt/eidos") < df_text.index("USER 1000:1000"), (
             df_name
         )
-    assert "alembic.ini" in all_python_dfs["apps/intake/Dockerfile"]
-    assert "alembic.ini" in all_python_dfs["apps/worker/Dockerfile"]
+    assert "alembic.ini" not in all_python_dfs["apps/intake/Dockerfile"]
+    assert "alembic.ini" not in all_python_dfs["apps/worker/Dockerfile"]
 
     # factory.yaml x-eidos.protectedPaths must protect all six relocated Dockerfiles and .dockerignore.
-    from eidos_factory.config import load_factory_config
-    from eidos_factory.gatekeeper import find_protected_path_violations
+    from factory_core.config import load_factory_config
+    from factory_core.gatekeeper import find_protected_path_violations
 
     factory_cfg = load_factory_config(REPO_ROOT / "factory.yaml")
     guarded_docker_files = [
@@ -89,13 +89,16 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     kustom_resources = set(parsed["deploy/k8s/base/kustomization.yaml"][0]["resources"])
     assert {"migrate-job.yaml", "worker.yaml"} <= kustom_resources
 
-    # Postgres StatefulSet enforces non-root UID 70 + PGDATA subdir; Temporal enforces UID 1000 + RuntimeDefault.
+    # Postgres StatefulSet enforces non-root UID 70 + PG 18 image/PGDATA/mountPath; Temporal enforces UID 1000 + RuntimeDefault.
     pg_spec = parsed["deploy/k8s/base/postgres.yaml"][1]["spec"]["template"]["spec"]
     assert pg_spec["securityContext"]["runAsNonRoot"] is True
     assert pg_spec["securityContext"]["runAsUser"] == 70
     assert pg_spec["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
-    pg_env = {e["name"]: e.get("value") for e in pg_spec["containers"][0]["env"]}
-    assert pg_env["PGDATA"] == "/var/lib/postgresql/data/pgdata"
+    pg_container = pg_spec["containers"][0]
+    assert pg_container["image"] == "postgres:18-alpine"
+    pg_env = {e["name"]: e.get("value") for e in pg_container["env"]}
+    assert pg_env["PGDATA"] == "/var/lib/postgresql/18/docker"
+    assert pg_container["volumeMounts"][0]["mountPath"] == "/var/lib/postgresql"
 
     temporal_spec = parsed["deploy/k8s/base/temporal.yaml"][1]["spec"]["template"]["spec"]
     assert temporal_spec["securityContext"]["runAsNonRoot"] is True
@@ -136,9 +139,14 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert "envFrom" not in cp_worker_container
     cp_worker_args = cp_worker_container["args"]
     assert "serve-worker" in cp_worker_args and "k8s" in cp_worker_args and "postgres" in cp_worker_args
-    cp_worker_env_names = {e["name"] for e in cp_worker_container["env"]}
+    assert "--index-service-url" in cp_worker_args and "http://index-service:8081" in cp_worker_args
+    cp_worker_env = {e["name"]: e for e in cp_worker_container["env"]}
+    assert cp_worker_env["FACTORY_API_TOKEN"]["valueFrom"]["secretKeyRef"] == {
+        "name": "eidos-factory-control-secrets",
+        "key": "FACTORY_API_TOKEN",
+    }
     for llm_key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
-        assert llm_key not in cp_worker_env_names
+        assert llm_key not in cp_worker_env
 
     # Migration Job runs db-upgrade && register-repo with readOnlyRootFilesystem and automountServiceAccountToken=false.
     migrate_job_spec = parsed["deploy/k8s/base/migrate-job.yaml"][0]["spec"]["template"]["spec"]
@@ -299,6 +307,8 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     }
     for svc_name, expected_df in expected_compose_dockerfiles.items():
         assert compose["services"][svc_name]["build"]["dockerfile"] == expected_df
+    assert compose["services"]["postgres"]["image"] == "postgres:18-alpine"
+    assert "postgres_data:/var/lib/postgresql" in compose["services"]["postgres"]["volumes"]
     assert "healthcheck" in compose["services"]["temporal"]
     migrate_svc = compose["services"]["migrate"]
     migrate_compose_cmd = " ".join(migrate_svc["command"])
@@ -316,6 +326,10 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     compose_worker = compose["services"]["worker"]
     assert compose_worker["profiles"] == ["worker"]
     assert "--runner" in compose_worker["command"] and "k8s" in compose_worker["command"]
+    assert (
+        "--index-service-url" in compose_worker["command"] and "http://index-service:8081" in compose_worker["command"]
+    )
+    assert ":?" in compose_worker["environment"]["FACTORY_API_TOKEN"]
     for llm_key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"):
         assert llm_key not in compose_worker["environment"]
     for svc_name in ("migrate", "intake", "worker", "index-service", "console-api", "console"):
@@ -406,7 +420,7 @@ def test_devcontainer_config_and_post_create_valid() -> None:
     assert bash_check.returncode == 0, bash_check.stderr
 
     # Autonomous workers must not be able to tamper with .devcontainer bootstrap scripts.
-    from eidos_factory.config import load_factory_config
+    from factory_core.config import load_factory_config
 
     factory_cfg = load_factory_config(REPO_ROOT / "factory.yaml")
     assert ".devcontainer/**" in factory_cfg.x_eidos.protected_paths

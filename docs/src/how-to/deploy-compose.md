@@ -30,6 +30,14 @@ Use Docker Compose for local development or single-VPS self-hosting (`deploy/com
 
 ## Notes
 
+!!! warning "Upgrading PostgreSQL 16 volumes to PostgreSQL 18"
+    `postgres:18-alpine` changes the default `PGDATA` layout from `/var/lib/postgresql/data` to `/var/lib/postgresql/18/docker` and mounts the volume at `/var/lib/postgresql`. Existing PostgreSQL 16 volumes cannot be booted in-place by PostgreSQL 18:
+
+    1. Dump from the running PostgreSQL 16 stack: `docker compose -f deploy/compose/docker-compose.yml exec postgres pg_dumpall -U "${POSTGRES_USER:-eidos}" > pg16-backup.sql`
+    2. Stop the stack and move or recreate the `postgres_data` volume (keep the backup until verified).
+    3. Start PostgreSQL 18 (`up -d postgres`), wait until healthy, then restore: `docker compose -f deploy/compose/docker-compose.yml exec -T postgres psql -U "${POSTGRES_USER:-eidos}" -d postgres < pg16-backup.sql`
+    4. Bring up the rest of the stack and confirm `eidos-factory db-upgrade` reports `head` cleanly.
+
 - The `migrate` service runs `eidos-factory db-upgrade && eidos-factory register-repo --config /config/factory.yaml`, and `intake` waits until both `migrate` completes and `temporal` passes its healthcheck.
 - For local Docker sandboxes (`--runner local-docker`), run `uv run eidos-factory serve-worker --config factory.yaml --repo . --reviewer-provider openai --reviewer-model gpt-5` directly on the Docker host against this Compose stack. Use `--profile worker` when connecting a Compose worker container to a Kubernetes cluster via `--runner k8s`.
 - `index-service` mounts `TARGET_REPO_HOST_PATH` **writable** at `/repo` because the `eidos` CLI opens `eidos/.cache/index.db` in SQLite WAL mode.

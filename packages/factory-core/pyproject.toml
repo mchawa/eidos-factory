@@ -22,7 +22,7 @@ dependencies = [
 ]
 
 [project.scripts]
-eidos-factory = "eidos_factory.cli:app"
+eidos-factory = "factory_core.cli:app"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/eidos_factory"]
+packages = ["src/factory_core"]

@@ -11,10 +11,10 @@ targets:
     - CMP-RUNNER-LOCAL-DOCKER
     - CNT-FACTORY-RUNNER
   paths:
-    - packages/factory-core/src/eidos_factory/runner/k8s_runner.py
-    - packages/factory-core/src/eidos_factory/runner/docker_runner.py
-verified_at: "2026-12-25"
-verified_commit: 21790ce26b9fb1450b34fa45ddc12bacdb07ed23
+    - packages/factory-core/src/factory_core/runner/k8s_runner.py
+    - packages/factory-core/src/factory_core/runner/docker_runner.py
+verified_at: "2026-12-26"
+verified_commit: 1d53bf6d1ea20c01b69d340abf03c49fc8477188
 ---
 # Memory: Pass --no-ext-diff when combining git diff with _SAFE_GIT_CONFIG_FLAGS
 

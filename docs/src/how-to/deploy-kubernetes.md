@@ -38,21 +38,23 @@ DATABASE_URL="postgresql://eidos:<password>@<host>:5432/eidos_factory" \
 Equivalent via Alembic CLI (reads `DATABASE_URL` from the environment):
 
 ```bash
-uv run alembic upgrade head
+uv run alembic -c packages/factory-core/alembic.ini upgrade head
 ```
 
-!!! warning "Upgrading a pre-Alembic database"
+!!! warning "Upgrading a pre-Alembic or PostgreSQL 16 database"
     If the database was previously initialized with raw `initdb.d`/`psql` SQL files, stamp the current revision once before running `upgrade head`:
 
     ```bash
     DATABASE_URL="postgresql://eidos:<password>@<host>:5432/eidos_factory" \
-      uv run alembic stamp 0002  # or 0001 if only 001_initial_schema.sql ran
+      uv run alembic -c packages/factory-core/alembic.ini stamp 0002  # or 0001 if only 001_initial_schema.sql ran
     ```
+
+    When upgrading an existing PostgreSQL 16 PVC to `postgres:18-alpine` (which moves `PGDATA` to `/var/lib/postgresql/18/docker` and mounts the PVC at `/var/lib/postgresql`), dump with `pg_dumpall` from PostgreSQL 16, provision a fresh PVC (or clean volume) for PostgreSQL 18, and restore the dump before running `eidos-factory db-upgrade`.
 
 ## Notes
 
 - `index-service` and `worker` use writable `emptyDir` volumes at `/repo` populated by their `clone-repo` initContainers for `eidos/.cache/index.db` WAL mode.
 - The worker sandbox image (`apps/worker/Dockerfile.sandbox`) installs `uv`, `eidos-ai==1.2.0`, checksum-verified `goose`, and vendored `.agents/skills` under `/opt/eidos/` so writable `/home/worker` `emptyDir` mounts never shadow installed binaries or skills; each control-plane service image (`apps/{intake,index-service,console-api,worker}/Dockerfile`) installs only Python, its workspace package closure, and `eidos-ai==1.2.0` (zero coding-agent harness binaries or skills).
 - The base Kustomize stack includes separate multi-replica `console-api` (`:8082`, `replicas: 2` with `RollingUpdate`, PostgreSQL circuit-breaker persistence, and `LISTEN/NOTIFY` SSE fan-out) and `console` React Router SSR (`:3000`) deployments with least-privilege `NetworkPolicy` isolation (`console-api` accepts ingress only from `console`; `console` never mounts `DATABASE_URL` or forge tokens). Expose `console` behind your ingress controller or OAuth2 Proxy (`CONSOLE_TRUSTED_USER_HEADER` + `CONSOLE_TRUSTED_PROXY_SECRET`).
-- `docker build`, `docker compose up`, and `kubectl apply -k` require a live Docker/Kubernetes runtime; unit tests validate Python services and YAML manifests locally, and GitHub Actions verifies PostgreSQL 16 migrations and queries live.
+- `docker build`, `docker compose up`, and `kubectl apply -k` require a live Docker/Kubernetes runtime; unit tests validate Python services and YAML manifests locally, and GitHub Actions verifies PostgreSQL 18 migrations and queries live.
 - See [Operate the Factory Console](operator-console.md) and [Data Model (PostgreSQL)](../reference/data-model.md) for console controls and table details.

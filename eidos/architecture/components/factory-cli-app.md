@@ -4,7 +4,7 @@ id: CMP-FACTORY-CLI-APP
 title: "Typer CLI Application"
 container: CNT-FACTORY-CLI
 status: active
-source_path: "packages/factory-core/src/eidos_factory/cli.py"
+source_path: "packages/factory-core/src/factory_core/cli.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: Typer CLI Application

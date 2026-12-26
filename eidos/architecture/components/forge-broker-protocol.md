@@ -4,7 +4,7 @@ id: CMP-FORGE-BROKER-PROTOCOL
 title: "Forge Broker Protocol & Models"
 container: CNT-FACTORY-FORGE-BROKER
 status: active
-source_path: "packages/factory-core/src/eidos_factory/forge_broker/base.py"
+source_path: "packages/factory-core/src/factory_core/forge_broker/base.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: Forge Broker Protocol & Models

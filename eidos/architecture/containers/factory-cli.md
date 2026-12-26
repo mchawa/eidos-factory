@@ -6,8 +6,8 @@ status: active
 container_type: cli_app
 runtime: "Python 3.14 / Typer / Rich / orjson"
 source_path:
-  - "packages/factory-core/src/eidos_factory/version.py"
-  - "packages/factory-core/src/eidos_factory/cli.py"
+  - "packages/factory-core/src/factory_core/version.py"
+  - "packages/factory-core/src/factory_core/cli.py"
 domain: DOM-ORCHESTRATION
 tier: presentation
 

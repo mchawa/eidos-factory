@@ -5,7 +5,7 @@ title: "Coding Agent Harness Adapters"
 status: active
 container_type: library
 runtime: "Python 3.14 / subprocess / JSON-RPC 2.0 stdio"
-source_path: "packages/factory-core/src/eidos_factory/adapters"
+source_path: "packages/factory-core/src/factory_core/adapters"
 domain: DOM-ORCHESTRATION
 tier: extensibility
 

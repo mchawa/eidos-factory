@@ -5,10 +5,10 @@ title: "Console Ops Starlette HTTP & SSE Application"
 container: CNT-FACTORY-CONSOLE-API
 status: active
 source_path:
-  - "apps/console-api/src/eidos_factory/console_api/clients.py"
-  - "apps/console-api/src/eidos_factory/console_api/events.py"
-  - "apps/console-api/src/eidos_factory/console_api/serializers.py"
-  - "apps/console-api/src/eidos_factory/console_api/app.py"
+  - "apps/console-api/src/console_api/services/clients.py"
+  - "apps/console-api/src/console_api/services/events.py"
+  - "apps/console-api/src/console_api/api/serializers.py"
+  - "apps/console-api/src/console_api/api/app.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: Console Ops Starlette HTTP & SSE Application

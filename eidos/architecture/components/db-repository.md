@@ -5,10 +5,10 @@ title: "Factory State Store & PostgreSQL Repository"
 container: CNT-FACTORY-DB
 status: active
 source_path:
-  - "packages/factory-core/src/eidos_factory/db/types.py"
-  - "packages/factory-core/src/eidos_factory/db/memory_store.py"
-  - "packages/factory-core/src/eidos_factory/db/postgres_store.py"
-  - "packages/factory-core/src/eidos_factory/db/repository.py"
+  - "packages/factory-core/src/factory_core/db/types.py"
+  - "packages/factory-core/src/factory_core/db/memory_store.py"
+  - "packages/factory-core/src/factory_core/db/postgres_store.py"
+  - "packages/factory-core/src/factory_core/db/repository.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: Factory State Store & PostgreSQL Repository

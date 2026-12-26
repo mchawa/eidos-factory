@@ -111,4 +111,4 @@ security:
   allowForgeCredentials: false
 ```
 
-For schema validation details, see [`packages/factory-core/src/eidos_factory/config/schema.py`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/eidos_factory/config/schema.py).
+For schema validation details, see [`packages/factory-core/src/factory_core/config/schema.py`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/factory_core/config/schema.py).

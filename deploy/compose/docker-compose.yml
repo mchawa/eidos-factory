@@ -1,13 +1,13 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:18-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-eidos}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:-eidos_factory}
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - postgres_data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-eidos} -d ${POSTGRES_DB:-eidos_factory}"]
       interval: 5s
@@ -117,6 +117,8 @@ services:
         condition: service_completed_successfully
       temporal:
         condition: service_healthy
+      index-service:
+        condition: service_started
     command:
       - eidos-factory
       - serve-worker
@@ -132,10 +134,13 @@ services:
       - openai
       - --reviewer-model
       - gpt-5
+      - --index-service-url
+      - http://index-service:8081
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
       TEMPORAL_ADDRESS: ${TEMPORAL_ADDRESS:-temporal:7233}
       TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
+      FACTORY_API_TOKEN: ${FACTORY_API_TOKEN:?Set FACTORY_API_TOKEN in .env}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       GITLAB_TOKEN: ${GITLAB_TOKEN:-}
     volumes:

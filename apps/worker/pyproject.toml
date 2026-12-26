@@ -10,13 +10,11 @@ requires-python = ">=3.14"
 license = { text = "MIT" }
 dependencies = [
     "eidos-factory-core",
-    "eidos-factory-index-service",
     "temporalio>=1.7.0",
 ]
 
 [tool.uv.sources]
 eidos-factory-core = { workspace = true }
-eidos-factory-index-service = { workspace = true }
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/eidos_factory"]
+packages = ["src/worker"]

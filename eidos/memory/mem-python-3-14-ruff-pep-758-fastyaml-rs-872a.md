@@ -11,10 +11,10 @@ targets:
     - CMP-GATEKEEPER-CONTRACT-HASH
   paths:
     - pyproject.toml
-    - packages/factory-core/src/eidos_factory/config/loader.py
-    - packages/factory-core/src/eidos_factory/gatekeeper/contract_hash.py
-verified_at: "2026-12-25"
-verified_commit: 21790ce26b9fb1450b34fa45ddc12bacdb07ed23
+    - packages/factory-core/src/factory_core/config/loader.py
+    - packages/factory-core/src/factory_core/gatekeeper/contract_hash.py
+verified_at: "2026-12-26"
+verified_commit: 1d53bf6d1ea20c01b69d340abf03c49fc8477188
 ---
 # Memory: Python 3.14 ruff PEP 758, fastyaml-rs, and orjson gotchas
 

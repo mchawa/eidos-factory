@@ -1,10 +1,10 @@
 ---
 type: agent/memory
 id: MEM-MONOREPO-UV-WORKSPACE-PEP-420-81B6
-title: "Monorepo uv workspace, PEP 420 namespace, and per-app Dockerfile gotchas"
+title: "Monorepo uv workspace, standalone packages, and per-app Dockerfile gotchas"
 category: project
 status: active
-summary: "Never add eidos_factory/__init__.py in workspace members, list all 5 src roots in [tool.ruff].src, copy all 5 member pyproject.toml files in per-app Dockerfiles, and guard **/Dockerfile* in factory.yaml."
+summary: "Distinct package roots, 5 src roots in ruff.src, own-service Dockerfile copies, and **/Dockerfile* in protectedPaths."
 targets:
   entities:
     - SYS-EIDOS-FACTORY
@@ -13,16 +13,16 @@ targets:
   paths:
     - pyproject.toml
     - factory.yaml
-    - packages/factory-core/src/eidos_factory/cli.py
     - apps/intake/Dockerfile
+    - packages/factory-core/src/factory_core/cli.py
 verified_at: "2026-12-26"
-verified_commit: 74c6c072bcc4250a8cdc2bafa902a09dd91d6d71
+verified_commit: 1d53bf6d1ea20c01b69d340abf03c49fc8477188
 ---
-# Memory: Monorepo uv workspace, PEP 420 namespace, and per-app Dockerfile gotchas
+# Memory: Monorepo uv workspace, standalone packages, and per-app Dockerfile gotchas
 
 ## Guidance
 
-1. Keep eidos_factory as a PEP 420 implicit namespace package (zero __init__.py directly under packages/*/src/eidos_factory/ or apps/*/src/eidos_factory/; import __version__ from eidos_factory.version). 2. List all 5 member src directories under [tool.ruff] src in root pyproject.toml so ruff isort keeps eidos_factory first-party. 3. In per-app Dockerfiles running uv sync --frozen --no-dev --package \<pkg>, copy root pyproject.toml, uv.lock, README.md, and ALL workspace member pyproject.toml files even when copying only that app's transitive src/ directories. 4. Keep cli.py lazy-importing uvicorn, temporalio, and apps/* modules so isolated app containers stay lean. 5. Guard **/Dockerfile, **/Dockerfile.*, and .dockerignore under x-eidos.protectedPaths in factory.yaml.
+Keep distinct package roots (factory_core, intake, index_service, console_api, worker) with zero cross-service imports, list all 5 src roots in [tool.ruff].src, copy only factory-core plus the owning service src in each per-app Dockerfile (keeping all 5 member pyproject.toml files for uv sync --frozen), and guard **/Dockerfile* in factory.yaml.
 
 ## Why
 

@@ -6,7 +6,6 @@ copyright = "MIT License &copy; Eidos Contributors"
 
 repo_url = "https://github.com/mchawa/eidos-factory"
 repo_name = "mchawa/eidos-factory"
-edit_uri = "edit/main/docs/src/"
 
 # Paths are relative to this config file (docs/zensical.toml).
 docs_dir = "src"
@@ -37,14 +36,50 @@ nav = [
     { "Scaling & Rollout" = "explanation/scaling.md" },
     { "Design Decisions" = "explanation/decisions.md" },
   ] },
+  { "Services & Packages" = [
+    { "factory-core" = [
+      "services/factory-core/index.md",
+      { "How-to" = "services/factory-core/how-to/index.md" },
+      { "Reference" = "services/factory-core/reference/index.md" },
+      { "Explanation" = "services/factory-core/explanation/index.md" },
+    ] },
+    { "intake" = [
+      "services/intake/index.md",
+      { "How-to" = "services/intake/how-to/index.md" },
+      { "Reference" = "services/intake/reference/index.md" },
+      { "Explanation" = "services/intake/explanation/index.md" },
+    ] },
+    { "index-service" = [
+      "services/index-service/index.md",
+      { "How-to" = "services/index-service/how-to/index.md" },
+      { "Reference" = "services/index-service/reference/index.md" },
+      { "Explanation" = "services/index-service/explanation/index.md" },
+    ] },
+    { "console-api" = [
+      "services/console-api/index.md",
+      { "How-to" = "services/console-api/how-to/index.md" },
+      { "Reference" = "services/console-api/reference/index.md" },
+      { "Explanation" = "services/console-api/explanation/index.md" },
+    ] },
+    { "worker" = [
+      "services/worker/index.md",
+      { "How-to" = "services/worker/how-to/index.md" },
+      { "Reference" = "services/worker/reference/index.md" },
+      { "Explanation" = "services/worker/explanation/index.md" },
+    ] },
+    { "console" = [
+      "services/console/index.md",
+      { "How-to" = "services/console/how-to/index.md" },
+      { "Reference" = "services/console/reference/index.md" },
+      { "Explanation" = "services/console/explanation/index.md" },
+    ] },
+  ] },
   { "Living Specs (eidos/)" = "https://github.com/mchawa/eidos-factory/tree/main/eidos" },
 ]
 
 [project.theme]
 language = "en"
 features = [
-  "content.action.edit",
-  "content.action.view",
   "content.code.copy",
   "content.tabs.link",
   "navigation.footer",

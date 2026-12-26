@@ -5,7 +5,7 @@ title: "PostgreSQL Operational State & Migrations"
 status: active
 container_type: database
 runtime: "Python 3.14 / PostgreSQL / SQLModel / Alembic / SQLAlchemy asyncio / Psycopg v3 / orjson"
-source_path: "packages/factory-core/src/eidos_factory/db"
+source_path: "packages/factory-core/src/factory_core/db"
 domain: DOM-ORCHESTRATION
 tier: persistence
 
@@ -42,20 +42,32 @@ decisions:
 
 invariants:
   - id: INV-DB-ALEMBIC-MIGRATIONS
-    rule: "Alembic revisions must form a single linear head over migrations/*.sql in parity with SQLModel.metadata, supporting offline PostgreSQL upgrade/downgrade SQL emission, Psycopg v3 URL normalization, statement splitting, and zero stdlib json/PyYAML/asyncpg imports in packages/*/src/eidos_factory/ and apps/*/src/eidos_factory/."
-    test_binding: "tests/test_migrations.py::test_alembic_migrations_offline_sql_and_stack_policy"
+    rule: "Alembic revisions must form a single linear head over migrations/*.sql in parity with SQLModel.metadata, supporting offline PostgreSQL upgrade/downgrade SQL emission, Psycopg v3 URL normalization, statement splitting, and zero stdlib json/PyYAML/asyncpg imports in packages/*/src/ and apps/*/src/."
+    test_binding: "packages/factory-core/tests/test_migrations.py::test_alembic_migrations_offline_sql_and_stack_policy"
 ---
 # Container: PostgreSQL Operational State & Migrations
 
 ## Architectural Boundary
 Persistence tier storing mutable operational work-queue state (`tickets`), atomic `DLT-*` / `EXP-*` sequence allocators (`spec_allocations`), cross-PR blast-radius locks (`delta_locks`), execution receipts (`worker_runs`), wave batches (`wave_batches`), shared staged patch/review artifacts (`staged_artifacts`), shared circuit-breaker state (`circuit_breaker_state`), and audit logs (`audit_events`). Never stores Git living specifications.
 
-Schema migrations are managed by Alembic (`alembic.ini` and `packages/factory-core/src/eidos_factory/db/alembic/env.py`) with `target_metadata = SQLModel.metadata`, running over `postgresql+psycopg://` (Psycopg v3) via `create_postgres_engine` or emitting offline PostgreSQL DDL with `--sql`. Revisions `0001` (`001_initial_schema.sql`), `0002` (`002_approval_index_and_metrics.sql`), `0003` (`003_staged_artifacts_and_indexes.sql`), and `0004` (`004_circuit_breaker_state.sql`) execute statement-by-statement via `split_sql_statements` and maintain `alembic_version`. Migration `002` adds the idempotent partial unique index `uq_tickets_awaiting_approval_pr` on `tickets (repo_id, pr_number) WHERE state = 'awaiting_spec_approval' AND pr_number IS NOT NULL` plus readiness metric columns (`gate_passed_at`, `merged_at`, `missed_conflict`, `reverted`). Migration `003` adds `tickets.draft_head_sha`, the `staged_artifacts` table for multi-replica worker patch/review staging, and six FK/concurrency indexes (`idx_staged_artifacts_repo_ticket`, `idx_worker_runs_ticket_id`, `idx_audit_events_ticket_id`, `idx_tickets_parent_ticket_id`, `idx_tickets_repo_state`, `idx_tickets_repo_pr`). Migration `004` adds `circuit_breaker_state` for cross-service breaker persistence across `console-api`, `intake`, and `worker`. The persistence store (`packages/factory-core/src/eidos_factory/db/{types,memory_store,postgres_store,repository}.py`) uses SQLModel models (`packages/factory-core/src/eidos_factory/db/models.py`), `AsyncSession`, PostgreSQL `INSERT ... ON CONFLICT` upserts, per-repository `pg_advisory_xact_lock` on lock acquire and release, transactional `pg_notify` event emission, `listen_factory_events` Psycopg v3 `LISTEN` streaming, and `orjson` JSONB serialization via `create_postgres_engine`.
+Schema migrations are managed by Alembic (`packages/factory-core/alembic.ini` and `packages/factory-core/src/factory_core/db/alembic/env.py`) with `target_metadata = SQLModel.metadata`, running over `postgresql+psycopg://` (Psycopg v3) via `create_postgres_engine` or emitting offline PostgreSQL DDL with `--sql`. Revisions `0001` (`001_initial_schema.sql`), `0002` (`002_approval_index_and_metrics.sql`), `0003` (`003_staged_artifacts_and_indexes.sql`), and `0004` (`004_circuit_breaker_state.sql`) execute statement-by-statement via `split_sql_statements` and maintain `alembic_version`. Migration `002` adds the idempotent partial unique index `uq_tickets_awaiting_approval_pr` on `tickets (repo_id, pr_number) WHERE state = 'awaiting_spec_approval' AND pr_number IS NOT NULL` plus readiness metric columns (`gate_passed_at`, `merged_at`, `missed_conflict`, `reverted`). Migration `003` adds `tickets.draft_head_sha`, the `staged_artifacts` table for multi-replica worker patch/review staging, and six FK/concurrency indexes (`idx_staged_artifacts_repo_ticket`, `idx_worker_runs_ticket_id`, `idx_audit_events_ticket_id`, `idx_tickets_parent_ticket_id`, `idx_tickets_repo_state`, `idx_tickets_repo_pr`). Migration `004` adds `circuit_breaker_state` for cross-service breaker persistence across `console-api`, `intake`, and `worker`. The persistence store (`packages/factory-core/src/factory_core/db/{types,memory_store,postgres_store,repository}.py`) uses SQLModel models (`packages/factory-core/src/factory_core/db/models.py`), `AsyncSession`, PostgreSQL `INSERT ... ON CONFLICT` upserts, per-repository `pg_advisory_xact_lock` on lock acquire and release, transactional `pg_notify` event emission, `listen_factory_events` Psycopg v3 `LISTEN` streaming, and `orjson` JSONB serialization via `create_postgres_engine`.
 
 ## Public Surface
+- `ALL_TICKET_STATES`
 - `CircuitBreakerRecord`
 - `CircuitBreakerState`
 - `FACTORY_EVENTS_CHANNEL`
+- `ForgeKind`
+- `LockOperation`
+- `LockScopeKind`
+- `LockState`
+- `RETRYABLE_TICKET_STATES`
+- `SpecPrefix`
+- `TicketMode`
+- `TicketState`
+- `WRITE_LOCK_OPERATIONS`
+- `WaveBatchState`
+- `WorkerStage`
 - `build_alembic_config`
 - `create_postgres_engine`
 - `encode_factory_event`

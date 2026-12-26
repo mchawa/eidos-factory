@@ -140,10 +140,15 @@ def test_pyproject_contains_zero_llm_sdk_dependencies() -> None:
     lock_violations = sorted(locked_names & FORBIDDEN_LLM_PACKAGES)
     assert lock_violations == [], f"Forbidden transitive LLM SDK packages in uv.lock: {lock_violations}"
 
-    # Verify every Python module under packages/*/src/eidos_factory and apps/*/src/eidos_factory has zero AST imports of LLM SDKs.
+    # Verify every Python module under packages/*/src and apps/*/src has zero AST imports of LLM SDKs.
     source_roots = [
-        *sorted((REPO_ROOT / "packages").glob("*/src/eidos_factory")),
-        *sorted((REPO_ROOT / "apps").glob("*/src/eidos_factory")),
+        *sorted((REPO_ROOT / "packages").glob("*/src/*")),
+        *sorted((REPO_ROOT / "apps").glob("*/src/*")),
+    ]
+    source_roots = [
+        p
+        for p in source_roots
+        if p.is_dir() and not p.name.endswith(".egg-info") and p.name != "__pycache__" and not p.name.startswith(".")
     ]
     assert len(source_roots) == 5, f"Expected 5 Python workspace source roots, got {source_roots}"
     py_files = [py_file for src_root in source_roots for py_file in sorted(src_root.rglob("*.py"))]

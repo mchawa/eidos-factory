@@ -4,7 +4,7 @@ id: CMP-RUNNER-K8S
 title: "Kubernetes Ephemeral Job Sandbox Runner"
 container: CNT-FACTORY-RUNNER
 status: active
-source_path: "packages/factory-core/src/eidos_factory/runner/k8s_runner.py"
+source_path: "packages/factory-core/src/factory_core/runner/k8s_runner.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: Kubernetes Ephemeral Job Sandbox Runner

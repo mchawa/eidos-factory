@@ -14,11 +14,11 @@ External issue links (`external_forge`, `external_issue_id`, `pr_number`) live i
 
 The schema is versioned with **Alembic** over **`postgresql+psycopg://` (Psycopg v3)** and mirrored by **SQLModel** definitions:
 
-- SQLModel models: [`packages/factory-core/src/eidos_factory/db/models.py`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/eidos_factory/db/models.py)
-- Initial schema migration (`0001`): [`001_initial_schema.sql`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/eidos_factory/db/migrations/001_initial_schema.sql)
-- Phase 4 approval index & metric columns (`0002`): [`002_approval_index_and_metrics.sql`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/eidos_factory/db/migrations/002_approval_index_and_metrics.sql)
-- Staged artifacts, `draft_head_sha`, & concurrency indexes (`0003`): [`003_staged_artifacts_and_indexes.sql`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/eidos_factory/db/migrations/003_staged_artifacts_and_indexes.sql)
-- Shared circuit-breaker persistence (`0004`): [`004_circuit_breaker_state.sql`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/eidos_factory/db/migrations/004_circuit_breaker_state.sql)
+- SQLModel models: [`packages/factory-core/src/factory_core/db/models.py`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/factory_core/db/models.py)
+- Initial schema migration (`0001`): [`001_initial_schema.sql`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/factory_core/db/migrations/001_initial_schema.sql)
+- Phase 4 approval index & metric columns (`0002`): [`002_approval_index_and_metrics.sql`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/factory_core/db/migrations/002_approval_index_and_metrics.sql)
+- Staged artifacts, `draft_head_sha`, & concurrency indexes (`0003`): [`003_staged_artifacts_and_indexes.sql`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/factory_core/db/migrations/003_staged_artifacts_and_indexes.sql)
+- Shared circuit-breaker persistence (`0004`): [`004_circuit_breaker_state.sql`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/factory_core/db/migrations/004_circuit_breaker_state.sql)
 
 ## Entity Summary
 

@@ -4,7 +4,9 @@ id: CMP-INTAKE-HTTP-APP
 title: "Starlette Intake & Webhook ASGI App"
 container: CNT-FACTORY-INTAKE
 status: active
-source_path: "apps/intake/src/eidos_factory/intake/app.py"
+source_path:
+  - "apps/intake/src/intake/api/app.py"
+  - "apps/intake/src/intake/services/dispatcher.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: Starlette Intake & Webhook ASGI App

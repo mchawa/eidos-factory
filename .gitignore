@@ -14,9 +14,10 @@ htmlcov/
 # Eidos local cache
 eidos/.cache/
 
-# Zensical built site and cache
+# Zensical built site, cache, and synced per-service docs
 docs/.cache/
 docs/site/
+docs/src/services/
 
 # Node / React Router console
 apps/console/node_modules/

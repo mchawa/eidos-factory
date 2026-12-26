@@ -5,7 +5,7 @@ title: "GitHub & GitLab Forge Broker"
 status: active
 container_type: library
 runtime: "Python 3.14 / httpx"
-source_path: "packages/factory-core/src/eidos_factory/forge_broker"
+source_path: "packages/factory-core/src/factory_core/forge_broker"
 domain: DOM-ORCHESTRATION
 tier: extensibility
 

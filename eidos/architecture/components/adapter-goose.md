@@ -4,7 +4,7 @@ id: CMP-ADAPTER-GOOSE
 title: "Goose CLI & ACP Harness Adapter"
 container: CNT-FACTORY-ADAPTERS
 status: active
-source_path: "packages/factory-core/src/eidos_factory/adapters/goose.py"
+source_path: "packages/factory-core/src/factory_core/adapters/goose.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: Goose CLI & ACP Harness Adapter

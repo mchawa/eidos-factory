@@ -5,8 +5,8 @@ title: "Wave Merge Workflow and Git Wave Driver"
 container: CNT-FACTORY-WORKFLOWS
 status: active
 source_path:
-  - "apps/worker/src/eidos_factory/workflows/wave_merge.py"
-  - "apps/worker/src/eidos_factory/workflows/wave_driver.py"
+  - "apps/worker/src/worker/workflows/wave_merge.py"
+  - "apps/worker/src/worker/services/wave_driver.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: Wave Merge Workflow and Git Wave Driver
@@ -15,7 +15,7 @@ domain: DOM-ORCHESTRATION
 Wires `LockManager.select_ready_wave` and `WaveBisectCoordinator` end-to-end across a Temporal sandbox-safe workflow module (`wave_merge.py`) and an I/O-performing Git wave merge driver module (`wave_driver.py`). `WaveMergeWorkflow` checks the shared PostgreSQL circuit breaker via `select_wave_candidates`, picks mutually disjoint `awaiting_merge` tickets (`select_disjoint_wave_tickets`), runs `run_wave_merge_batch` using `GitWaveMergeDriver` (isolated clone, `refs/eidos-factory/wave-base` deterministic merge-tree verification, Eidos + optional CI checks, and binary bisection on batch failure), transitions merged tickets to `merged` and isolated culprits to `blocked` (with `missed_conflict=True`), releases ticket locks, updates `wave_batches`, and persists rolling circuit-breaker trips to `circuit_breaker_state`.
 
 ## Key Responsibilities & Collaborators
-- **Sandbox Split (`MEM-KEEP-WORKFLOWS-INIT-PY-LAZY-FOR-975F`)**: `wave_merge.py` imports only `temporalio.workflow` and stdlib dataclasses/typing so Temporal's `SandboxedWorkflowRunner` loads `WaveMergeWorkflow` deterministically, while `wave_driver.py` performs Git subprocess and store I/O and is lazily exported from `workflows/__init__.py`.
+- **Sandbox Split (`MEM-KEEP-WORKFLOWS-INIT-PY-LAZY-FOR-975F`)**: `workflows/wave_merge.py` imports only `datetime.timedelta`, `temporalio.workflow`, `temporalio.common.RetryPolicy`, and stdlib-only `factory_core.contracts.workflows` so Temporal's `SandboxedWorkflowRunner` loads `WaveMergeWorkflow` deterministically, while `services/wave_driver.py` performs Git subprocess and store I/O and is lazily exported from `worker/__init__.py`.
 - **Collaborators**: Invokes `LockManager.select_ready_wave`, `WaveBisectCoordinator`, `WaveCircuitBreaker`, `FactoryStateStore`, and `CliEidosVerifier`; registered as activities/workflow in `CMP-WORKFLOW-WORKER` and triggered by `POST /v1/waves/run` in `CMP-CONSOLE-API-APP`.
 
 ## Public Surface

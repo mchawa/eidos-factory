@@ -53,19 +53,26 @@ eidos-factory-console-api = { workspace = true }
 eidos-factory-worker = { workspace = true }
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = [
+    "tests",
+    "packages/factory-core/tests",
+    "apps/intake/tests",
+    "apps/index-service/tests",
+    "apps/console-api/tests",
+    "apps/worker/tests",
+]
 markers = [
     "invariant: Architectural invariant verification marker",
-    "postgres: Live PostgreSQL 16 integration tests (requires EIDOS_FACTORY_TEST_DATABASE_URL)",
+    "postgres: Live PostgreSQL 18 integration tests (requires EIDOS_FACTORY_TEST_DATABASE_URL)",
 ]
 
 [tool.coverage.run]
 source = [
-    "packages/factory-core/src/eidos_factory",
-    "apps/intake/src/eidos_factory",
-    "apps/index-service/src/eidos_factory",
-    "apps/console-api/src/eidos_factory",
-    "apps/worker/src/eidos_factory",
+    "packages/factory-core/src/factory_core",
+    "apps/intake/src/intake",
+    "apps/index-service/src/index_service",
+    "apps/console-api/src/console_api",
+    "apps/worker/src/worker",
 ]
 
 [tool.coverage.report]
@@ -111,6 +118,8 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S"]
+"packages/*/tests/*" = ["S"]
+"apps/*/tests/*" = ["S"]
 
 [tool.ty.environment]
 python-version = "3.14"

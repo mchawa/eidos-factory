@@ -22,7 +22,7 @@ technical:
   invariants:
     - id: INV-CONTRACT-HASH-STABLE-ACROSS-STATUS
       rule: "compute_contract_hash must remain invariant across status, vcs, key ordering, and whitespace normalization while failing verify_contract_hash whenever approved mutations or expect clauses change."
-      test_binding: "tests/test_contract_hash.py::test_contract_hash_ignores_status_and_vcs_and_detects_tampering"
+      test_binding: "packages/factory-core/tests/test_contract_hash.py::test_contract_hash_ignores_status_and_vcs_and_detects_tampering"
 ---
 # Capability: Single-PR SpecDelta Approval Hashing
 

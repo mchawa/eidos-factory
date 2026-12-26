@@ -68,7 +68,7 @@
       "onAutoForward": "silent"
     },
     "5432": {
-      "label": "PostgreSQL 16",
+      "label": "PostgreSQL 18",
       "onAutoForward": "silent"
     }
   },

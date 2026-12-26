@@ -12,15 +12,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && mkdir -p /opt/eidos/bin /opt/eidos/uv-tools
 
 WORKDIR /app
-COPY pyproject.toml uv.lock README.md alembic.ini ./
+COPY pyproject.toml uv.lock README.md ./
 COPY packages/factory-core/pyproject.toml packages/factory-core/pyproject.toml
 COPY apps/intake/pyproject.toml apps/intake/pyproject.toml
 COPY apps/index-service/pyproject.toml apps/index-service/pyproject.toml
 COPY apps/console-api/pyproject.toml apps/console-api/pyproject.toml
 COPY apps/worker/pyproject.toml apps/worker/pyproject.toml
 COPY packages/factory-core/src packages/factory-core/src
-COPY apps/index-service/src apps/index-service/src
-COPY apps/worker/src apps/worker/src
 COPY apps/intake/src apps/intake/src
 
 ENV UV_NO_CACHE=1

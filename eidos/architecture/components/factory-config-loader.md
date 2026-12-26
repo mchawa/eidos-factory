@@ -4,7 +4,7 @@ id: CMP-FACTORY-CONFIG-LOADER
 title: "Unique-Key YAML Config Loader"
 container: CNT-FACTORY-CONFIG
 status: active
-source_path: "packages/factory-core/src/eidos_factory/config/loader.py"
+source_path: "packages/factory-core/src/factory_core/config/loader.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: Unique-Key YAML Config Loader

@@ -12,9 +12,9 @@ targets:
   paths:
     - apps/console/app/routes/login.tsx
     - apps/console/app/routes/console-layout.tsx
-    - apps/console-api/src/eidos_factory/console_api/app.py
+    - apps/console-api/src/console_api/api/app.py
 verified_at: "2026-12-26"
-verified_commit: 74c6c072bcc4250a8cdc2bafa902a09dd91d6d71
+verified_commit: 1d53bf6d1ea20c01b69d340abf03c49fc8477188
 ---
 # Memory: React Router v8 Operator Console SSR, SSE, and /healthz gotchas
 
