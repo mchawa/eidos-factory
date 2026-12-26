@@ -1,0 +1,120 @@
+{
+  "name": "Eidos Factory Devcontainer",
+  "image": "ubuntu:26.04",
+  "features": {
+    "ghcr.io/devcontainers/features/common-utils:latest": {
+      "installZsh": true,
+      "configureZshAsDefaultShell": true,
+      "installOhMyZsh": true,
+      "installOhMyZshConfig": true,
+      "upgradePackages": true,
+      "nonFreePackages": true,
+      "username": "automatic",
+      "userUid": "automatic",
+      "userGid": "automatic"
+    },
+    "ghcr.io/devcontainers/features/git:latest": {},
+    "ghcr.io/devcontainers/features/git-lfs:latest": {},
+    "ghcr.io/devcontainers/features/github-cli:latest": {},
+    "ghcr.io/devcontainer-community/devcontainer-features/astral.sh-uv:latest": {
+      "shellautocompletion": true
+    },
+    "ghcr.io/devcontainers-extra/features/prek:latest": {},
+    "ghcr.io/devcontainers/features/docker-in-docker:latest": {
+      "moby": false
+    },
+    "ghcr.io/devcontainers/features/node:latest": {
+      "version": "22",
+      "pnpmVersion": "12.21.0"
+    }
+  },
+  "forwardPorts": [
+    3000,
+    5173,
+    8000,
+    8080,
+    8081,
+    8082,
+    7233,
+    5432
+  ],
+  "portsAttributes": {
+    "3000": {
+      "label": "Operator Console (SSR) / Eidos Portal",
+      "onAutoForward": "notify"
+    },
+    "5173": {
+      "label": "Operator Console (Vite Dev)",
+      "onAutoForward": "notify"
+    },
+    "8000": {
+      "label": "Eidos Factory Documentation (Zensical)",
+      "onAutoForward": "notify"
+    },
+    "8080": {
+      "label": "Eidos Factory Intake API",
+      "onAutoForward": "notify"
+    },
+    "8081": {
+      "label": "Eidos Factory Index Service",
+      "onAutoForward": "notify"
+    },
+    "8082": {
+      "label": "Eidos Factory Console Ops API",
+      "onAutoForward": "notify"
+    },
+    "7233": {
+      "label": "Temporal Server (gRPC)",
+      "onAutoForward": "silent"
+    },
+    "5432": {
+      "label": "PostgreSQL 16",
+      "onAutoForward": "silent"
+    }
+  },
+  "containerEnv": {
+    // uv cannot use hardlinks across the /tmp -> workspace boundary in Codespaces;
+    // copy mode avoids "Invalid cross-device link" errors.
+    "UV_LINK_MODE": "copy"
+  },
+  "mounts": [
+    "source=eidos-factory-gemini-config,target=/home/ubuntu/.gemini,type=volume"
+  ],
+  "remoteUser": "ubuntu",
+  "updateRemoteUserUID": true,
+  "postCreateCommand": "bash .devcontainer/post-create.sh",
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "python.defaultInterpreterPath": "${workspaceFolder}/.venv/bin/python",
+        "python.languageServer": "None",
+        "python.testing.pytestEnabled": true
+      },
+      "extensions": [
+        // --- Python & Astral Toolchain ---
+        "ms-python.python",
+        "ms-python.debugpy",
+        "ms-python.vscode-python-envs",
+        "charliermarsh.ruff",
+        "astral-sh.ty",
+        // --- Containers & Kubernetes ---
+        "ms-azuretools.vscode-containers",
+        "ms-kubernetes-tools.vscode-kubernetes-tools",
+        // --- Operator Console Frontend (React Router / Vite) ---
+        "dbaeumer.vscode-eslint",
+        // --- Living Architecture & Specifications ---
+        "bierner.markdown-mermaid",
+        // --- Configuration & Schemas ---
+        "tamasfe.even-better-toml",
+        "redhat.vscode-yaml",
+        // --- Productivity & Spell Checking ---
+        "streetsidesoftware.code-spell-checker",
+        // --- Git & Source Control ---
+        "mhutchie.git-graph",
+        "donjayamanne.githistory",
+        // --- AI Agents & Harness ---
+        "google.google-antigravity"
+      ]
+    }
+  }
+}

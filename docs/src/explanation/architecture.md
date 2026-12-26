@@ -65,6 +65,7 @@ flowchart TD
 
 ```text
 eidos-factory/
+├── .devcontainer/              # VS Code / Codespaces Dev Container (Ubuntu 26.04, Python 3.14, uv, Node 22/pnpm, prek, DinD)
 ├── pyproject.toml              # Root uv workspace coordinating packages/* and apps/* (PEP 420 eidos_factory namespace)
 ├── docs/                       # Zensical docs (docs/zensical.toml + docs/src/)
 ├── eidos/                      # Living specifications, SpecDeltas, design tokens, policies, team memory & eidos.yaml

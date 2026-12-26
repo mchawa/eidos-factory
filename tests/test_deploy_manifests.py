@@ -1,4 +1,4 @@
-"""Static structural and security checks on Dockerfiles, Compose, Kustomize manifests, and environment.json."""
+"""Static structural and security checks on Dockerfiles, Compose, Kustomize manifests, environment.json, and .devcontainer."""
 
 from __future__ import annotations
 
@@ -331,3 +331,82 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert "eidos-ai==1.2.0" in install_cmd
     sh_check = subprocess.run(["/bin/sh", "-n", "-c", install_cmd], capture_output=True, text=True, check=False)
     assert sh_check.returncode == 0, sh_check.stderr
+
+
+def _strip_jsonc_line_comments(text: str) -> str:
+    """Strip // line comments outside double-quoted JSON strings."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def test_devcontainer_config_and_post_create_valid() -> None:
+    """Validate .devcontainer JSONC, 1:1 SHA-256 feature lock parity, executable post-create.sh, and protectedPaths."""
+    dc_dir = REPO_ROOT / ".devcontainer"
+    dc_json_raw = (dc_dir / "devcontainer.json").read_text(encoding="utf-8")
+    dc_cfg = orjson.loads(_strip_jsonc_line_comments(dc_json_raw))
+    lock_cfg = orjson.loads((dc_dir / "devcontainer-lock.json").read_bytes())
+
+    assert dc_cfg["image"] == "ubuntu:26.04"
+    assert dc_cfg["remoteUser"] == "ubuntu"
+    assert dc_cfg["updateRemoteUserUID"] is True
+    assert dc_cfg["containerEnv"]["UV_LINK_MODE"] == "copy"
+    assert dc_cfg["postCreateCommand"] == "bash .devcontainer/post-create.sh"
+    assert set(dc_cfg["forwardPorts"]) == {3000, 5173, 8000, 8080, 8081, 8082, 7233, 5432}
+    assert set(dc_cfg["portsAttributes"]) == {str(p) for p in dc_cfg["forwardPorts"]}
+    assert any("source=eidos-factory-gemini-config," in m for m in dc_cfg["mounts"])
+    assert dc_cfg["features"]["ghcr.io/devcontainers/features/node:latest"] == {
+        "version": "22",
+        "pnpmVersion": "12.21.0",
+    }
+
+    # Exact 1:1 SHA-256 lockfile parity for every declared feature.
+    declared_features = set(dc_cfg["features"])
+    locked_features = set(lock_cfg["features"])
+    assert declared_features and declared_features == locked_features
+    for feature, meta in lock_cfg["features"].items():
+        assert re.fullmatch(r"sha256:[0-9a-f]{64}", meta["integrity"]), f"Invalid sha256 integrity on {feature}"
+        assert f"@{meta['integrity']}" in meta["resolved"], f"Resolved digest mismatch on {feature}"
+
+    post_create = dc_dir / "post-create.sh"
+    assert post_create.is_file()
+    assert (post_create.stat().st_mode & 0o111) != 0, ".devcontainer/post-create.sh must be executable"
+    post_text = post_create.read_text(encoding="utf-8")
+    assert post_text.startswith("#!/usr/bin/env bash\nset -euo pipefail\n")
+    assert "uv python install --default 3.14" in post_text
+    assert "uv sync --locked --all-groups" in post_text
+    assert "eidos-ai==1.2.0" in post_text
+    assert "(cd apps/console && pnpm install --frozen-lockfile)" in post_text
+    bash_check = subprocess.run(["bash", "-n", str(post_create)], capture_output=True, text=True, check=False)
+    assert bash_check.returncode == 0, bash_check.stderr
+
+    # Autonomous workers must not be able to tamper with .devcontainer bootstrap scripts.
+    from eidos_factory.config import load_factory_config
+
+    factory_cfg = load_factory_config(REPO_ROOT / "factory.yaml")
+    assert ".devcontainer/**" in factory_cfg.x_eidos.protected_paths

@@ -52,8 +52,11 @@ x-eidos:
     - "factory.yaml"
     - "workers/**"
     - "runners/**"
-    - "docker/**"
+    - "**/Dockerfile"
+    - "**/Dockerfile.*"
+    - ".dockerignore"
     - "deploy/**"
+    - ".devcontainer/**"
   mergePolicy:
     mode: human              # human | direct_mode_auto | wave_auto (enable only after calibration)
     waveBatchSize: 15

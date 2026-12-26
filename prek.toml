@@ -19,7 +19,8 @@ hooks = [
   { id = "check-added-large-files" },
   { id = "check-yaml", args = ["--allow-multiple-documents"] },
   { id = "check-toml" },
-  { id = "check-json" },
+  { id = "check-json", exclude = '^(\.vscode/|\.devcontainer/)' },
+  { id = "check-jsonc", files = '^(\.vscode/|\.devcontainer/).*\.json$|\.jsonc$', types = ["file"] },
   { id = "check-merge-conflict" },
 ]
 
@@ -58,6 +59,13 @@ repo = "https://github.com/crate-ci/typos"
 rev = "530a344fe896d73d3051f14d9985d10463c95fba" # v1.53.0
 hooks = [
   { id = "typos", args = ["--force-exclude"] },
+]
+
+[[repos]]
+repo = "https://github.com/shellcheck-py/shellcheck-py"
+rev = "745eface02aef23e168a8afb6b5737818efbea95" # v0.11.0.1
+hooks = [
+  { id = "shellcheck", args = ["--severity=error"] },
 ]
 
 [[repos]]

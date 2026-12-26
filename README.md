@@ -19,6 +19,7 @@ This repository is itself governed by Eidos under [`eidos/`](eidos/) and follows
 
 ```text
 eidos-factory/
+├── .devcontainer/              # VS Code / Codespaces Dev Container (Ubuntu 26.04, Python 3.14, uv, Node 22/pnpm, prek, DinD)
 ├── pyproject.toml              # Root uv workspace coordinating packages/* and apps/* (PEP 420 eidos_factory namespace)
 ├── docs/                       # Zensical documentation site (docs/zensical.toml + docs/src/)
 ├── eidos/                      # Living specifications, SpecDeltas, design tokens, policies, team memory & eidos.yaml
@@ -43,6 +44,8 @@ eidos-factory/
 ```
 
 ## Quickstart (Development)
+
+Open the repository in a **Dev Container** / **GitHub Codespace** (`.devcontainer/devcontainer.json` installs Python 3.14 via `uv`, locked Python workspace + dev/docs groups, pinned `eidos-ai==1.2.0`, Node 22 / `pnpm 12.21.0` for `apps/console/`, `prek`, and Docker-in-Docker), or run locally:
 
 ```bash
 uv sync

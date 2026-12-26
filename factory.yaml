@@ -49,6 +49,7 @@ x-eidos:
     - "**/Dockerfile.*"
     - ".dockerignore"
     - "deploy/**"
+    - ".devcontainer/**"
   mergePolicy:
     mode: human
     waveBatchSize: 15
