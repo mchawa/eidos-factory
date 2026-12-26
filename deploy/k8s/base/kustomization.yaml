@@ -9,6 +9,8 @@ resources:
   - temporal.yaml
   - intake.yaml
   - worker.yaml
+  - console-api.yaml
+  - console.yaml
   - index-service.yaml
   - worker-sandbox-template.yaml
   - networkpolicy.yaml

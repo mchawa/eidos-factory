@@ -1,0 +1,14 @@
+.git
+.venv
+.pytest_cache
+.ruff_cache
+.mypy_cache
+**/__pycache__
+*.pyc
+web/node_modules
+web/build
+web/.react-router
+web/coverage
+docs/site
+eidos/.cache
+deploy/compose/.env

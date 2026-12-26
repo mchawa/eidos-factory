@@ -14,7 +14,7 @@ from temporalio.common import WorkflowIDReusePolicy
 from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError, RPCStatusCode
 
-from eidos_factory.db import InMemoryFactoryStateStore, LockRequest
+from eidos_factory.db import InMemoryFactoryStateStore, LockRequest, TicketRecord
 from eidos_factory.forge_broker import ApprovalEvidence, GitHubForgeBroker, GitLabForgeBroker, PRClosedEvent
 from eidos_factory.intake import (
     DispatchReceipt,
@@ -395,6 +395,27 @@ def test_intake_bearer_auth_and_webhook_routing() -> None:
         # Unmapped forge returns None
         unmapped_resolver = StoreApprovalResolver(store, repo_ids_by_forge={"github": 1})
         assert await unmapped_resolver.resolve(ev_cross_forge) is None
+
+        # Retried ticket (attempts > 0) resolves to ticket-{repo_id}-{ticket_id}-attempt-{attempts}
+        store.seed_ticket(
+            TicketRecord(
+                id=102,
+                repo_id=1,
+                title="Retried ticket",
+                body="Body",
+                mode="planned",
+                state="awaiting_spec_approval",
+                pr_number=6,
+                attempts=2,
+                base_commit_sha="11223344",
+                approved_contract_hash="cd" * 32,
+            )
+        )
+        ev_retried = ApprovalEvidence(
+            forge="github", pr_number=6, approver="alice", trigger="comment_command", head_sha="11223344"
+        )
+        resolved_retried = await unmapped_resolver.resolve(ev_retried)
+        assert resolved_retried == ("ticket-1-102-attempt-2", "cd" * 32)
 
         dup_disp = TemporalTicketDispatcher(_FakeTemporalClient(duplicate=True))
         with pytest.raises(DuplicateTicketError):

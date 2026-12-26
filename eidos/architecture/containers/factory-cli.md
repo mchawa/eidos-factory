@@ -31,6 +31,7 @@ Presentation-tier Typer CLI wrapping configuration validation, metadata inspecti
 - `spec_hash`
 - `register_repo`
 - `serve_intake`
+- `serve_console_api`
 - `serve_index`
 - `metrics_cmd`
 - `serve_worker`

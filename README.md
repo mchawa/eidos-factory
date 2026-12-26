@@ -4,7 +4,7 @@ Open-source (MIT) high-concurrency software factory control plane built around [
 
 This repository is itself governed by Eidos under [`eidos/`](eidos/) and follows the same Python / `uv` / `ruff` / `ty` / `pytest` / `prek` conventions as `mchawa/eidos`.
 
-> **Status:** Phase 4 complete on Python 3.14 (`fastyaml-rs`, `orjson`, `SQLModel`, `Alembic` + `SQLAlchemy[asyncio]` + `Psycopg v3`). Includes local Docker and Kubernetes ephemeral Job (`gVisor`) `goose` runners, Temporal workflows & worker daemon, concrete `FactoryStageExecutor` + holdout gate + readiness metrics/ramp, GitHub + GitLab Forge Brokers, single-repo conflict locks & wave-bisect coordinator, `intake` HTTP server, read-only `index_service`, Docker Compose, and cloud-agnostic Kustomize manifests. See [`docs/src/`](docs/src/index.md) for the full documentation (Zensical + scaled Diátaxis).
+> **Status:** Phase 4 + Operator Console complete on Python 3.14 (`fastyaml-rs`, `orjson`, `SQLModel`, `Alembic` + `SQLAlchemy[asyncio]` + `Psycopg v3`) and full-stack React Router SSR (`web/`). Includes local Docker and Kubernetes ephemeral Job (`gVisor`) `goose` runners, Temporal workflows & worker daemon, concrete `FactoryStageExecutor` + holdout gate + readiness metrics/ramp, GitHub + GitLab Forge Brokers, single-repo conflict locks & wave-bisect coordinator, `intake` HTTP server, dedicated `console-api` + React Router `console` web app with mutating controls, read-only `index_service`, Docker Compose, and cloud-agnostic Kustomize manifests. See [`docs/src/`](docs/src/index.md) for the full documentation (Zensical + scaled Diátaxis).
 
 ## Core Principles
 
@@ -13,14 +13,15 @@ This repository is itself governed by Eidos under [`eidos/`](eidos/) and follows
 - **Zero LLM SDKs in the control plane** — enforced by `POL-ZERO-LLM-SDKS` (`INV-POL-ZERO-LLM-SDKS`); models run in spawned headless `goose` (`aaif-goose/goose`, Apache-2.0) workers with env-referenced API keys.
 - **Single-PR Spec Approval (Option 1)** — Draft PR/MR with `DLT-*` spec (`status: in_review`) → human approval bound to canonical SHA-256 hash of `mutations` + `expect` → Stage 2 code + `status: applied` pushed to the same PR/MR → verify, review, and merge.
 - **Both GitHub & GitLab** — scoped `GitHubForgeBroker` (REST v3 + GraphQL ready toggle + `X-Hub-Signature-256`) and `GitLabForgeBroker` (REST v4 + `X-Gitlab-Token`).
-- **Designed for 1,000+ parallel issues** — Temporal orchestration, gVisor-isolated Kubernetes sandboxes, central PostgreSQL queue & blast-radius locks, brokered Git writes, and wave-bisect merging.
+- **Designed for 1,000+ parallel issues** — Temporal orchestration, gVisor-isolated Kubernetes sandboxes, central PostgreSQL queue & blast-radius locks, brokered Git writes, wave-bisect merging, and a standalone React Router Operator Console.
 
 ## Repository Layout
 
 ```text
 eidos-factory/
 ├── docs/                       # Zensical documentation site (docs/zensical.toml + docs/src/)
-├── eidos/                      # Living specifications, SpecDeltas, policies, team memory & eidos.yaml
+├── eidos/                      # Living specifications, SpecDeltas, design tokens, policies, team memory & eidos.yaml
+├── web/                        # Standalone full-stack React Router SSR Operator Console (TypeScript + Vitest)
 ├── alembic.ini                 # Alembic config pointing to packaged Psycopg v3 migrations
 ├── src/eidos_factory/
 │   ├── cli.py                  # Typer CLI (info, config, run, spec-hash, register-repo, db-upgrade, serve-*, metrics)
@@ -32,11 +33,12 @@ eidos-factory/
 │   ├── scheduler/              # SpecIdAllocator, LockManager & WaveBisectCoordinator
 │   ├── forge_broker/           # GitHub & GitLab scoped Forge Brokers
 │   ├── workflows/              # Temporal SinglePRTicketWorkflow, DeltaArchiveWorkflow, executor & worker
-│   ├── intake/                 # Starlette ticket API + GitHub/GitLab webhook ASGI server
-│   └── index_service/          # Read-only Eidos context & blast-radius HTTP service
+│   ├── intake/                 # Starlette ticket API + GitHub/GitLab webhook ASGI server (:8080)
+│   ├── console_api/            # Dedicated Console Ops API: reads, SSE, blast-radius & mutations (:8082)
+│   └── index_service/          # Read-only Eidos context & blast-radius HTTP service (:8081)
 ├── workers/                    # Role prompts (triage, planner, builder, researcher, reviewer)
 ├── runners/                    # Open Factory Spec runner definitions
-├── docker/                     # Hardened worker Dockerfile (goose + sha256sum) & lean control-plane Dockerfile
+├── docker/                     # Hardened worker Dockerfile (goose + sha256sum), control-plane Dockerfile & console SSR Dockerfile
 ├── deploy/
 │   ├── compose/                # Local / single-VPS Docker Compose stack + .env.example
 │   └── k8s/                    # Cloud-agnostic Kustomize base (incl. migrate Job & worker RBAC) + gVisor overlay

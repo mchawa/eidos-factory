@@ -72,6 +72,8 @@ C4Context
 | `CNT-FACTORY-FORGE-BROKER` | `extensibility` | `active` | `src/eidos_factory/forge_broker` |
 | `CNT-FACTORY-WORKFLOWS` | `service` | `active` | `src/eidos_factory/workflows` |
 | `CNT-FACTORY-INTAKE` | `presentation` | `active` | `src/eidos_factory/intake` |
+| `CNT-FACTORY-CONSOLE-API` | `presentation` | `active` | `src/eidos_factory/console_api` |
+| `CNT-FACTORY-CONSOLE-WEB` | `presentation` | `active` | `web/app` |
 | `CNT-FACTORY-INDEX-SERVICE` | `service` | `active` | `src/eidos_factory/index_service` |
 | `CNT-FACTORY-METRICS` | `core` | `active` | `src/eidos_factory/metrics` |
 

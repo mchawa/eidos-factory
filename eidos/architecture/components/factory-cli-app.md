@@ -23,6 +23,7 @@ Exposes the `eidos-factory` command-line entrypoint with Rich help panels, deter
 - `spec_hash`
 - `register_repo`
 - `serve_intake`
+- `serve_console_api`
 - `serve_index`
 - `metrics_cmd`
 - `serve_worker`

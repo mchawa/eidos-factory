@@ -127,6 +127,7 @@ error-on-warning = true
 extend-exclude = [
     "eidos/deltas/archive/**",
     "uv.lock",
+    "web/pnpm-lock.yaml",
 ]
 
 [tool.typos.default.extend-words]

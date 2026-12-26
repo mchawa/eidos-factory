@@ -20,6 +20,7 @@ nav = [
     "how-to/index.md",
     { "Deploy with Docker Compose" = "how-to/deploy-compose.md" },
     { "Deploy on Kubernetes" = "how-to/deploy-kubernetes.md" },
+    { "Operate the Factory Console" = "how-to/operator-console.md" },
     { "Evaluate Readiness & Ramp Concurrency" = "how-to/ramp-concurrency.md" },
   ] },
   { "Reference" = [

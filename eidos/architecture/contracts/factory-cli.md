@@ -3,7 +3,7 @@ type: tech/contract
 id: CTR-FACTORY-CLI
 title: "Eidos Factory CLI Contract"
 status: active
-version: "0.8.0"
+version: "0.9.0"
 container: CNT-FACTORY-CLI
 specification_file: "src/eidos_factory/cli.py"
 protocol: cli_args
@@ -35,6 +35,9 @@ Idempotently registers all repositories configured in `factory.yaml` into the Po
 
 ### `eidos-factory serve-intake [--config PATH] [--host HOST] [--port PORT] [--api-token-env ENV] [--database-url-env ENV] [--reviewer-provider NAME]`
 Starts the Starlette ticket submission API (`POST /v1/tickets`) and GitHub/GitLab webhook HTTP server (`POST /webhooks/github`, `POST /webhooks/gitlab`), backed by `PostgresFactoryStateStore` via `StoreApprovalResolver` and registered `repos` lookups (routing PR-closed/merged webhooks to release `delta_locks`), failing closed if `factory.yaml` is invalid, repositories are unregistered in PostgreSQL, `--reviewer-provider` is invalid, or required token, database DSN, or enabled forge webhook secret environment variables are unset or whitespace-only.
+
+### `eidos-factory serve-console-api [--config PATH] [--host HOST] [--port PORT] [--api-token-env ENV] [--database-url-env ENV] [--index-service-url URL] [--repo PATH]`
+Starts the dedicated Bearer-authenticated Control-Plane Operator Console API (`CNT-FACTORY-CONSOLE-API`, default port `8082`) serving PostgreSQL read aggregations, Server-Sent Events (`/v1/events/stream`), blast-radius previews, and audited mutating lifecycle controls (`approve-spec`, `cancel`, `retry`, `release-locks`, `flags`, circuit breaker `trip`/`reset`, `maintenance/archive`). Fails closed if `factory.yaml` is invalid or required token or database DSN environment variables are unset or whitespace-only.
 
 ### `eidos-factory serve-index [--repo PATH] [--host HOST] [--port PORT] [--eidos-binary BIN] [--api-token-env ENV]`
 Starts the read-only Eidos context and blast-radius HTTP index service (`GET /healthz`, `POST /v1/context`, `POST /v1/blast-radius`) against a checkout whose `eidos/.cache` directory is writable for SQLite WAL mode, failing closed if the repository directory is missing or the required Bearer token environment variable is unset or whitespace-only.

@@ -179,5 +179,74 @@ services:
     cap_drop:
       - ALL
 
+  console-api:
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile.control-plane
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      temporal:
+        condition: service_healthy
+    command:
+      - eidos-factory
+      - serve-console-api
+      - --config
+      - /config/factory.yaml
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8082"
+      - --index-service-url
+      - http://index-service:8081
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
+      TEMPORAL_ADDRESS: ${TEMPORAL_ADDRESS:-temporal:7233}
+      TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
+      FACTORY_API_TOKEN: ${FACTORY_API_TOKEN:?Set FACTORY_API_TOKEN in .env}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GITLAB_TOKEN: ${GITLAB_TOKEN:-}
+    volumes:
+      - ../../factory.yaml:/config/factory.yaml:ro
+    ports:
+      - "127.0.0.1:8082:8082"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  console:
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile.console
+    restart: unless-stopped
+    depends_on:
+      console-api:
+        condition: service_started
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      CONSOLE_API_URL: http://console-api:8082
+      FACTORY_API_TOKEN: ${FACTORY_API_TOKEN:?Set FACTORY_API_TOKEN in .env}
+      CONSOLE_SESSION_SECRET: ${CONSOLE_SESSION_SECRET:?Set CONSOLE_SESSION_SECRET in .env}
+      CONSOLE_COOKIE_SECURE: ${CONSOLE_COOKIE_SECURE:-false}
+      TEMPORAL_UI_URL: ${TEMPORAL_UI_URL:-}
+      EIDOS_PORTAL_URL: ${EIDOS_PORTAL_URL:-}
+    ports:
+      - "127.0.0.1:3000:3000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
 volumes:
   postgres_data:

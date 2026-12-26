@@ -6,8 +6,18 @@ status: active
 archetypes:
   - service
   - cli_tool
+  - web_app
 
 decisions:
+  - id: DEC-SYS-CONSOLE-REACT-ROUTER-BFF
+    title: "Separate Full-Stack React Router v8 Operator Console Backed by Dedicated Console Ops API"
+    decision: "Deliver the operator UI as a standalone React Router v8 SSR application (web/, CNT-FACTORY-CONSOLE-WEB) talking over the internal network to a dedicated Python Starlette Console Ops API (CNT-FACTORY-CONSOLE-API, serve-console-api on port 8082) rather than embedding a UI into CNT-FACTORY-INTAKE."
+    rationale: "Keeps external forge webhook ingress isolated from operator lifecycle mutations, keeps FACTORY_API_TOKEN strictly server-side behind HttpOnly SameSite=Strict session cookies, and reuses Python SQLModel, Ramp Gate, and Temporal orchestration logic without duplication."
+    rejected_alternatives:
+      - option: "Serve a static SPA from CNT-FACTORY-INTAKE on port 8080"
+        reason_rejected: "Couples operator UI deployments to external webhook ingestion and forces Bearer token handling into browser JavaScript."
+      - option: "Server-rendered HTMX templates inside Python"
+        reason_rejected: "Limits client-side responsiveness for 1,000-row virtualized queues, interactive delta_locks contention graphs, and wave bisection visualizations."
   - id: DEC-SYS-SEPARATE-EXECUTION-PLANE
     title: "Separate Execution Plane From Deterministic Eidos Core"
     decision: "Implement scheduling, sandboxing, contract-hash approval, and forge brokering in the standalone eidos-factory repository, invoking eidos-ai strictly via CLI (--json) and Agent Skills."
@@ -78,6 +88,6 @@ decisions:
 
 ## Technical Profile
 
-- **Languages & Frameworks**: Python 3.14 (`uv`, Typer, Rich, Pydantic v2, `fastyaml-rs`, `orjson`, `alembic`, `sqlalchemy[asyncio]`, `sqlmodel`, `psycopg[binary]`, `httpx`, `temporalio`, `starlette`, `uvicorn`), Alembic PostgreSQL migrations over single-source SQL DDL in parity with SQLModel, Open Factory Spec v0.1 (`factory.yaml`)
+- **Languages & Frameworks**: Python 3.14 (`uv`, Typer, Rich, Pydantic v2, `fastyaml-rs`, `orjson`, `alembic`, `sqlalchemy[asyncio]`, `sqlmodel`, `psycopg[binary]`, `httpx`, `temporalio`, `starlette`, `uvicorn`), Node 22 / TypeScript / React Router v8 SSR (`web/`), Alembic PostgreSQL migrations over single-source SQL DDL in parity with SQLModel, Open Factory Spec v0.1 (`factory.yaml`)
 - **Governance**: Eidos living specifications (`eidos/`), Git-native verification (`eidos validate`, `eidos drift`)
 - **Target Execution Stack**: Temporal (`temporalio`, MIT), Docker Compose & cloud-agnostic Kustomize + `agent-sandbox` / gVisor, headless Goose (`aaif-goose/goose`, Apache-2.0) CLI / ACP agents, GitHub & GitLab Forge Brokers

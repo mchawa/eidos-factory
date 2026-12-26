@@ -595,3 +595,259 @@ def test_postgres_store_chunks_large_lock_batches(monkeypatch: pytest.MonkeyPatc
         assert total_rows == 5
 
     asyncio.run(_run())
+
+
+def test_in_memory_and_postgres_console_queries_and_mutations() -> None:
+    """Verify console read/query, ticket create/retry/flags, worker run summaries, waves, and audit listings."""
+    from datetime import timedelta
+
+    from eidos_factory.db import (
+        Repo,
+        RepoRecord,
+        Ticket,
+        WaveBatch,
+        WaveBatchRecord,
+        WorkerRun,
+        WorkerRunRecord,
+    )
+
+    now = datetime.now(UTC)
+
+    async def _run() -> None:
+        # 1. InMemoryFactoryStateStore full coverage
+        mem = InMemoryFactoryStateStore()
+        mem.seed_repo(RepoRecord(id=1, slug="mchawa/eidos-factory", forge="github"))
+        assert (await mem.get_repo(1)) is not None
+        assert len(await mem.list_repos()) == 1
+
+        t1 = await mem.create_ticket(repo_id=1, title="Plan console", body="Details", mode="planned", priority=10)
+        t2 = await mem.create_ticket(
+            repo_id=1, title="Child task", body="Sub", mode="direct", parent_ticket_id=t1.id, priority=20
+        )
+        with pytest.raises(ValueError, match="already exists"):
+            await mem.create_ticket(repo_id=1, ticket_id=t1.id, title="Dup", body="", mode="direct")
+
+        assert (await mem.fetch_ticket(t1.id)) is not None
+        assert [c.id for c in await mem.list_child_tickets(t1.id)] == [t2.id]
+        items, total = await mem.list_tickets(repo_id=1, mode="planned", query="console")
+        assert total == 1 and items[0].id == t1.id
+        counts = await mem.count_tickets_by_state(repo_id=1)
+        assert counts["queued"] == 2
+
+        with pytest.raises(ValueError, match="cannot be retried"):
+            await mem.retry_ticket(t1.id)
+        await mem.update_ticket_state(t1.id, "failed")
+        retried = await mem.retry_ticket(t1.id)
+        assert retried.state == "queued" and retried.attempts == 1
+        with pytest.raises(KeyError):
+            await mem.retry_ticket(9999)
+
+        with pytest.raises(ValueError, match="merged"):
+            await mem.update_ticket_flags(t1.id, reverted=True)
+        await mem.update_ticket_state(t1.id, "merged")
+        flagged = await mem.update_ticket_flags(t1.id, missed_conflict=True, reverted=True)
+        assert flagged.missed_conflict is True and flagged.reverted is True
+        with pytest.raises(KeyError):
+            await mem.update_ticket_flags(9999, missed_conflict=True)
+
+        await mem.try_acquire_locks(1, t1.id, [LockRequest("entity_direct", "CMP-A", "modify")])
+        assert len(await mem.list_ticket_locks(t1.id, active_only=True)) == 1
+        assert len(await mem.list_all_active_locks(repo_id=1)) == 1
+
+        mem.seed_worker_run(
+            WorkerRunRecord(
+                id=1,
+                ticket_id=t1.id,
+                stage="build",
+                provider="anthropic",
+                model="claude-sonnet-4-6",
+                harness="goose",
+                input_tokens=1000,
+                output_tokens=500,
+                started_at=now - timedelta(seconds=30),
+                finished_at=now,
+            )
+        )
+        assert len(await mem.list_worker_runs(ticket_id=t1.id)) == 1
+        summary = await mem.summarize_worker_runs_by_ticket([t1.id])
+        assert summary[t1.id][0] == 1500
+        assert summary[t1.id][1] == pytest.approx(30.0, abs=0.5)
+
+        mem.seed_wave_batch(
+            WaveBatchRecord(id=1, repo_id=1, wave_branch="factory/wave-1", state="merged", ticket_ids=(t1.id,))
+        )
+        assert len(await mem.list_wave_batches(repo_id=1, state="merged")) == 1
+
+        await mem.append_audit_event(ticket_id=t1.id, actor="alice", event_type="ticket_submitted", payload={"k": 1})
+        evs, ev_total = await mem.list_audit_events(ticket_id=t1.id, actor="ali", event_type="submitted")
+        assert ev_total == 1 and evs[0].id == 1
+
+        # 2. PostgresFactoryStateStore compiled SQL coverage
+        session = _FakeSession()
+        pg = PostgresFactoryStateStore(session_factory=_session_factory(session))
+
+        session.scalars = [
+            Repo(id=1, slug="mchawa/eidos-factory", forge="github", default_branch="main", created_at=now)
+        ]
+        assert len(await pg.list_repos()) == 1
+        assert (await pg.get_repo(1)) is not None
+
+        sample_ticket = Ticket(
+            id=7,
+            repo_id=1,
+            title="PG Ticket",
+            body="Body",
+            mode="planned",
+            state="merged",
+            priority=50,
+            attempts=1,
+            max_attempts=3,
+            missed_conflict=False,
+            reverted=False,
+            created_at=now,
+            updated_at=now,
+        )
+        session.scalars = [sample_ticket]
+        session.scalar_one = 1
+        created_pg = await pg.create_ticket(repo_id=1, title="PG Ticket", body="Body", mode="planned", ticket_id=7)
+        assert created_pg.id == 7
+        assert (await pg.fetch_ticket(7)) is not None
+        pg_tickets, pg_total = await pg.list_tickets(repo_id=1, state="merged", mode="planned", query="7")
+        assert pg_total == 1 and len(pg_tickets) == 1
+        assert len(await pg.list_child_tickets(7)) == 1
+        assert (await pg.retry_ticket(7)).id == 7
+        assert (await pg.update_ticket_flags(7, missed_conflict=True, reverted=True)).id == 7
+
+        session.rows = [{"state": "merged", "cnt": 3}]
+        pg_counts = await pg.count_tickets_by_state(repo_id=1)
+        assert pg_counts["merged"] == 3
+
+        session.scalars = [
+            DeltaLock(
+                repo_id=1,
+                ticket_id=7,
+                scope_kind="entity_direct",
+                scope_key="CMP-X",
+                operation="modify",
+                lock_state="held",
+                updated_at=now,
+            )
+        ]
+        assert len(await pg.list_ticket_locks(7, active_only=True)) == 1
+        assert len(await pg.list_all_active_locks(repo_id=1)) == 1
+
+        session.scalars = [
+            WorkerRun(
+                id=2,
+                ticket_id=7,
+                stage="build",
+                provider="anthropic",
+                model="claude-sonnet-4-6",
+                harness="goose",
+                input_tokens=500,
+                output_tokens=200,
+                started_at=now,
+                finished_at=None,
+            )
+        ]
+        assert len(await pg.list_worker_runs(ticket_id=7, active_only=True)) == 1
+        session.rows = [{"ticket_id": 7, "total_tokens": 700, "compute_seconds": 12.5}]
+        assert (await pg.summarize_worker_runs_by_ticket([7]))[7] == (700, 12.5)
+
+        session.scalars = [
+            WaveBatch(id=1, repo_id=1, wave_branch="factory/wave-1", state="testing", ticket_ids=[7], created_at=now)
+        ]
+        assert len(await pg.list_wave_batches(repo_id=1, state="testing")) == 1
+
+        session.scalars = [AuditEvent(id=3, ticket_id=7, actor="alice", event_type="test", payload={}, created_at=now)]
+        session.scalar_one = 1
+        pg_evs, pg_ev_total = await pg.list_audit_events(ticket_id=7, actor="alice", event_type="test")
+        assert pg_ev_total == 1 and pg_evs[0].id == 3
+
+        # 3. Hardening regressions: fetch_tickets_by_ids, list_recent_tickets_for_metrics, claim_ticket_approval,
+        # escaped ILIKE wildcards, Unicode/BIGINT search guards, and IntegrityError mapping.
+        assert [t.id for t in await mem.fetch_tickets_by_ids([t1.id, 99999])] == [t1.id]
+        recent_mem = await mem.list_recent_tickets_for_metrics(repo_id=1, limit=10)
+        assert len(recent_mem) == 2
+
+        await mem.update_ticket_state(t2.id, "awaiting_spec_approval")
+        await mem.record_ticket_approval(t2.id, approved_contract_hash="ab" * 32, approved_by="planner")
+        assert await mem.claim_ticket_approval(t2.id, expected_contract_hash="ab" * 32, approved_by="ops") is True
+        assert await mem.claim_ticket_approval(t2.id, expected_contract_hash="ab" * 32, approved_by="ops") is False
+        # Conditional rollback restores prior metadata when waiting_lock owned by actor
+        assert (
+            await mem.release_ticket_approval_claim(
+                t2.id, expected_approved_by="ops", restore_approved_by="planner", restore_approved_at=None
+            )
+            is True
+        )
+        t2_restored = await mem.fetch_ticket(t2.id)
+        assert t2_restored is not None and t2_restored.state == "awaiting_spec_approval"
+        assert t2_restored.approved_by == "planner"
+        # Re-claim and simulate concurrent cancellation: conditional rollback must NOT overwrite cancelled state
+        assert await mem.claim_ticket_approval(t2.id, expected_contract_hash="ab" * 32, approved_by="ops") is True
+        await mem.update_ticket_state(t2.id, "cancelled")
+        assert await mem.release_ticket_approval_claim(t2.id, expected_approved_by="ops") is False
+        t2_cancelled = await mem.fetch_ticket(t2.id)
+        assert t2_cancelled is not None and t2_cancelled.state == "cancelled"
+
+        # Postgres fetch_tickets_by_ids, list_recent_tickets_for_metrics, claim_ticket_approval, rollback
+        session.scalars = [sample_ticket]
+        assert [t.id for t in await pg.fetch_tickets_by_ids([7, (1 << 63) + 1])] == [7]
+        assert await pg.fetch_tickets_by_ids([]) == []
+        assert len(await pg.list_recent_tickets_for_metrics(repo_id=1, limit=50)) == 1
+        session.rowcount = 1
+        assert await pg.claim_ticket_approval(7, expected_contract_hash="ab" * 32, approved_by="ops") is True
+        assert await pg.release_ticket_approval_claim(7, expected_approved_by="ops") is True
+        session.rowcount = 0
+        assert await pg.claim_ticket_approval(7, expected_contract_hash="ab" * 32, approved_by="ops") is False
+        assert await pg.release_ticket_approval_claim(7, expected_approved_by="ops") is False
+
+        # Unicode superscript "²", huge integer, and ILIKE wildcard characters compile safely
+        session.scalars = [sample_ticket]
+        session.scalar_one = 1
+        session.statements.clear()
+        await pg.list_tickets(query="²")
+        await pg.list_tickets(query="99999999999999999999999999")
+        await pg.list_tickets(query=r"50%_\test")
+        session.scalars = [
+            AuditEvent(id=4, ticket_id=7, actor="ops_100%", event_type="spec_%", payload={}, created_at=now)
+        ]
+        await pg.list_audit_events(actor="ops_100%", event_type="spec_%")
+        ilike_sqls = [sql for sql, _ in session.statements if "ESCAPE" in sql]
+        assert ilike_sqls, "Expected ESCAPE clause in ILIKE SQL queries"
+        assert any(v == r"%50\%\_\\test%" for _, params in session.statements for v in params.values())
+
+        # Atomic update_ticket_flags missing ticket vs non-merged reverted=True
+        session.scalars = []
+        with pytest.raises(KeyError):
+            await pg.update_ticket_flags(9999, missed_conflict=True)
+        with pytest.raises(KeyError):
+            await pg.update_ticket_flags(9999)
+
+        # IntegrityError mapping on create_ticket (23503 FK -> KeyError, 23505 unique -> ValueError)
+        from sqlalchemy.exc import IntegrityError
+
+        class _PgOrigError(RuntimeError):
+            def __init__(self, message: str, sqlstate: str) -> None:
+                super().__init__(message)
+                self.sqlstate = sqlstate
+
+        class _ErrSession(_FakeSession):
+            def __init__(self, sqlstate: str) -> None:
+                super().__init__()
+                self._sqlstate = sqlstate
+
+            async def execute(self, stmt: Any, params: dict[str, Any] | None = None) -> _FakeExecuteResult:
+                raise IntegrityError(
+                    "INSERT INTO tickets", {}, _PgOrigError(f"pg error {self._sqlstate}", self._sqlstate)
+                )
+
+        pg_fk = PostgresFactoryStateStore(session_factory=_session_factory(_ErrSession("23503")))
+        with pytest.raises(KeyError):
+            await pg_fk.create_ticket(repo_id=999, title="FK fail", body="", mode="direct")
+        pg_dup = PostgresFactoryStateStore(session_factory=_session_factory(_ErrSession("23505")))
+        with pytest.raises(ValueError, match="already exists"):
+            await pg_dup.create_ticket(repo_id=1, ticket_id=7, title="Dup fail", body="", mode="direct")
+
+    asyncio.run(_run())

@@ -617,3 +617,27 @@ def test_serve_worker_runtime_wiring_and_db_upgrade_redaction(tmp_path: Path, mo
     assert "p%40ss%2Fword" not in bad_up.output
     assert "db.internal" not in bad_up.output
     assert "[REDACTED]" in bad_up.output
+
+
+def test_serve_console_api_fail_closed(tmp_path: Path, monkeypatch) -> None:
+    """Verify serve-console-api fails closed on invalid config, missing API token, missing DB URL, and bad repo path."""
+    repo_root = Path(__file__).resolve().parents[1]
+    factory_yaml = str(repo_root / "factory.yaml")
+
+    assert runner.invoke(app, ["serve-console-api", "--config", str(tmp_path / "missing.yaml")]).exit_code == 1
+
+    monkeypatch.delenv("FACTORY_API_TOKEN", raising=False)
+    r_no_tok = runner.invoke(app, ["serve-console-api", "--config", factory_yaml])
+    assert r_no_tok.exit_code == 1 and "FACTORY_API_TOKEN" in r_no_tok.output
+
+    monkeypatch.setenv("FACTORY_API_TOKEN", "console-tok")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    r_no_db = runner.invoke(app, ["serve-console-api", "--config", factory_yaml])
+    assert r_no_db.exit_code == 1 and "DATABASE_URL" in r_no_db.output
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost/db")
+    r_bad_repo = runner.invoke(
+        app,
+        ["serve-console-api", "--config", factory_yaml, "--repo", str(tmp_path / "does-not-exist")],
+    )
+    assert r_bad_repo.exit_code == 1 and "Repository directory not found" in r_bad_repo.output
