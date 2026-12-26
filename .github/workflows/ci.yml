@@ -138,3 +138,249 @@ jobs:
           pnpm run typecheck
           pnpm run test
           pnpm run build
+
+  compose-smoke:
+    name: Container Builds & Live Compose E2E Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      COMPOSE_PROJECT_NAME: eidos-smoke
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Build and verify worker-control and worker-sandbox images
+        run: |
+          set -euo pipefail
+          docker build -f apps/worker/Dockerfile -t eidos-factory/worker-control:smoke .
+          docker run --rm \
+            --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+            --tmpfs /home/factory:rw,nosuid,nodev,uid=1000,gid=1000 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            eidos-factory/worker-control:smoke \
+            sh -eu -c '
+              test "$(id -u)" = "1000"
+              eidos-factory serve-worker --help >/dev/null
+              eidos --version
+              if command -v goose >/dev/null 2>&1; then
+                echo "unexpected goose binary in worker-control" >&2
+                exit 1
+              fi
+              if command -v opencode >/dev/null 2>&1; then
+                echo "unexpected opencode binary in worker-control" >&2
+                exit 1
+              fi
+            '
+
+          docker build -f apps/worker/Dockerfile.sandbox -t eidos-factory/worker-sandbox:smoke .
+          docker run --rm \
+            --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+            --tmpfs /home/worker:rw,nosuid,nodev,uid=1000,gid=1000 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            eidos-factory/worker-sandbox:smoke \
+            sh -eu -c '
+              test "$(id -u)" = "1000"
+              goose --version
+              opencode --version
+              eidos --version
+              python3 -c "import orjson; print(orjson.__version__)"
+              test -x /opt/eidos/bin/eidos_acp_runner.py
+              test -d /opt/eidos/skills
+            '
+
+      - name: Boot Docker Compose stack and run live E2E smoke checks
+        run: |
+          set -euo pipefail
+          SMOKE_ENV="${RUNNER_TEMP}/eidos-smoke.env"
+          SMOKE_REPO="${RUNNER_TEMP}/eidos-smoke-repo"
+
+          rm -rf "$SMOKE_REPO" "$SMOKE_ENV"
+          mkdir -p "$SMOKE_REPO"
+          git archive HEAD | tar -x -C "$SMOKE_REPO"
+          git -C "$SMOKE_REPO" init -q
+          git -C "$SMOKE_REPO" config user.email "ci@eidos-factory.local"
+          git -C "$SMOKE_REPO" config user.name "Eidos Factory CI"
+          git -C "$SMOKE_REPO" add -A
+          git -C "$SMOKE_REPO" commit -q -m "smoke baseline"
+          sudo chown -R 1000:1000 "$SMOKE_REPO"
+
+          PG_PW="$(openssl rand -hex 16)"
+          API_TOK="$(openssl rand -hex 24)"
+          SESS_SEC="$(openssl rand -hex 24)"
+          umask 077
+          cat > "$SMOKE_ENV" <<EOF
+          POSTGRES_USER=eidos
+          POSTGRES_PASSWORD=${PG_PW}
+          POSTGRES_DB=eidos_factory
+          DATABASE_URL=postgresql://eidos:${PG_PW}@postgres:5432/eidos_factory
+          TEMPORAL_ADDRESS=temporal:7233
+          TEMPORAL_NAMESPACE=default
+          FACTORY_API_TOKEN=${API_TOK}
+          CONSOLE_SESSION_SECRET=${SESS_SEC}
+          CONSOLE_COOKIE_SECURE=false
+          TEMPORAL_UI_URL=http://127.0.0.1:8233
+          TARGET_REPO_HOST_PATH=${SMOKE_REPO}
+          EOF
+
+          docker compose --env-file "$SMOKE_ENV" -f deploy/compose/docker-compose.yml up -d --build
+
+          wait_http() {
+            local url="$1"
+            local label="$2"
+            local i
+            for ((i = 0; i < 90; i++)); do
+              if curl -fsS --max-time 3 "$url" >/dev/null 2>&1; then
+                echo "Ready: ${label} (${url})"
+                return 0
+              fi
+              sleep 2
+            done
+            echo "Timed out waiting for ${label} at ${url}" >&2
+            return 1
+          }
+
+          wait_http "http://127.0.0.1:8080/healthz" "intake"
+          wait_http "http://127.0.0.1:8081/healthz" "index-service"
+          wait_http "http://127.0.0.1:8082/healthz" "console-api"
+          wait_http "http://127.0.0.1:8233/" "temporal-ui"
+          wait_http "http://127.0.0.1:3000/healthz" "console"
+
+          SMOKE_API_TOKEN="$API_TOK" python3 - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+
+          token = os.environ["SMOKE_API_TOKEN"]
+          auth_headers = {"Authorization": f"Bearer {token}"}
+
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+
+          no_redirect_opener = urllib.request.build_opener(NoRedirect)
+
+
+          def request(method, url, *, headers=None, payload=None, follow_redirects=True):
+              data = json.dumps(payload).encode("utf-8") if payload is not None else None
+              req_headers = dict(headers or {})
+              if data is not None:
+                  req_headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+              opener = urllib.request.urlopen if follow_redirects else no_redirect_opener.open
+              try:
+                  with opener(req, timeout=30) as resp:
+                      return resp.status, dict(resp.headers.items()), resp.read().decode("utf-8")
+              except urllib.error.HTTPError as exc:
+                  return exc.code, dict(exc.headers.items()), exc.read().decode("utf-8")
+
+
+          # 1. intake: /healthz reflects live PostgreSQL 18 + fail-closed 401 & pre-setup 503
+          code, _, body = request("GET", "http://127.0.0.1:8080/healthz")
+          assert code == 200, (code, body)
+          intake_health = json.loads(body)
+          assert intake_health["status"] == "ok", intake_health
+          assert intake_health["db_ok"] is True, intake_health
+          assert intake_health["setup_completed"] is False, intake_health
+
+          code, _, _ = request("POST", "http://127.0.0.1:8080/v1/tickets", payload={"ticket_id": 1, "title": "t"})
+          assert code == 401, code
+          code, _, body = request(
+              "POST",
+              "http://127.0.0.1:8080/v1/tickets",
+              headers=auth_headers,
+              payload={"ticket_id": 1, "title": "t"},
+          )
+          assert code == 503, (code, body)
+
+          # 2. index-service: /healthz + fail-closed 401 + live eidos context query over writable /repo
+          code, _, body = request("GET", "http://127.0.0.1:8081/healthz")
+          assert code == 200, (code, body)
+          index_health = json.loads(body)
+          assert index_health["status"] == "ok", index_health
+          assert index_health["service"] == "eidos-factory-index", index_health
+
+          code, _, _ = request("POST", "http://127.0.0.1:8081/v1/context", payload={"files": ["apps/intake/src/intake/api/app.py"]})
+          assert code == 401, code
+          code, _, body = request(
+              "POST",
+              "http://127.0.0.1:8081/v1/context",
+              headers=auth_headers,
+              payload={"files": ["apps/intake/src/intake/api/app.py"]},
+          )
+          assert code == 200, (code, body)
+          ctx = json.loads(body)
+          assert isinstance(ctx, dict) and ctx, ctx
+
+          # 3. console-api: /healthz (db_ok + index_enabled) + fail-closed 401 + PG 18 seeded defaults + overview
+          code, _, body = request("GET", "http://127.0.0.1:8082/healthz")
+          assert code == 200, (code, body)
+          console_api_health = json.loads(body)
+          assert console_api_health["status"] == "ok", console_api_health
+          assert console_api_health["service"] == "eidos-factory-console-api", console_api_health
+          assert console_api_health["db_ok"] is True, console_api_health
+          assert console_api_health["index_enabled"] is True, console_api_health
+
+          code, _, _ = request("GET", "http://127.0.0.1:8082/v1/setup/status")
+          assert code == 401, code
+          code, _, body = request("GET", "http://127.0.0.1:8082/v1/setup/status", headers=auth_headers)
+          assert code == 200, (code, body)
+          setup_status = json.loads(body)
+          assert setup_status["setup_completed"] is False, setup_status
+          assert setup_status["agent_count"] == 5, setup_status
+
+          code, _, body = request("GET", "http://127.0.0.1:8082/v1/harnesses", headers=auth_headers)
+          assert code == 200, (code, body)
+          harnesses = {item["name"] for item in json.loads(body)["items"]}
+          assert harnesses == {"goose", "opencode"}, harnesses
+
+          code, _, body = request("GET", "http://127.0.0.1:8082/v1/overview", headers=auth_headers)
+          assert code == 200, (code, body)
+          assert isinstance(json.loads(body), dict)
+
+          # 4. console (React Router v8 SSR): /healthz + unauthenticated redirect to /login + /login HTML
+          code, _, body = request("GET", "http://127.0.0.1:3000/healthz")
+          assert code == 200, (code, body)
+          console_health = json.loads(body)
+          assert console_health["status"] == "ok", console_health
+          assert console_health["service"] == "eidos-factory-console-web", console_health
+
+          code, hdrs, _ = request("GET", "http://127.0.0.1:3000/", follow_redirects=False)
+          assert code == 302, (code, hdrs)
+          location = next((v for k, v in hdrs.items() if k.lower() == "location"), "")
+          assert location.startswith("/login"), location
+
+          code, _, login_html = request("GET", "http://127.0.0.1:3000/login")
+          assert code == 200 and "<html" in login_html.lower(), code
+
+          print("All live Docker Compose E2E smoke assertions passed!")
+          PY
+
+      - name: Dump Compose status and logs on failure
+        if: failure()
+        run: |
+          set +e
+          SMOKE_ENV="${RUNNER_TEMP}/eidos-smoke.env"
+          if [ -f "$SMOKE_ENV" ]; then
+            docker compose --env-file "$SMOKE_ENV" -f deploy/compose/docker-compose.yml ps -a
+            docker compose --env-file "$SMOKE_ENV" -f deploy/compose/docker-compose.yml logs --no-color --tail=200
+          fi
+
+      - name: Teardown Compose stack and temporary files
+        if: always()
+        run: |
+          set +e
+          SMOKE_ENV="${RUNNER_TEMP}/eidos-smoke.env"
+          SMOKE_REPO="${RUNNER_TEMP}/eidos-smoke-repo"
+          if [ -f "$SMOKE_ENV" ]; then
+            docker compose --env-file "$SMOKE_ENV" -f deploy/compose/docker-compose.yml down -v --remove-orphans
+          fi
+          sudo rm -rf "$SMOKE_REPO" "$SMOKE_ENV"

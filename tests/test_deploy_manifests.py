@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import fast_yaml
 import orjson
@@ -437,3 +437,120 @@ def test_devcontainer_config_and_post_create_valid() -> None:
     from factory_core.config import DEFAULT_PROTECTED_PATHS
 
     assert ".devcontainer/**" in DEFAULT_PROTECTED_PATHS
+
+
+def test_ci_compose_smoke_and_ghcr_release_workflows_valid() -> None:
+    """Validate CI compose-smoke and multi-arch GHCR release workflows for SHA pinning, hardening, and 6-image K8s parity."""
+    raw_ci = fast_yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    raw_release = fast_yaml.safe_load((REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+    assert isinstance(raw_ci, dict) and isinstance(raw_release, dict)
+    ci_wf: dict[str, Any] = cast(dict[str, Any], raw_ci)
+    release_wf: dict[str, Any] = cast(dict[str, Any], raw_release)
+
+    # Top-level permissions stay least-privilege (contents: read) on both workflows.
+    assert ci_wf["permissions"] == {"contents": "read"}
+    assert release_wf["permissions"] == {"contents": "read"}
+    assert release_wf["concurrency"]["cancel-in-progress"] is False
+
+    # Every action across both workflows must be pinned to a 40-char commit SHA, every checkout disables
+    # persist-credentials, and no run: script may interpolate raw ${{ ... }} expressions (zizmor template injection).
+    for wf_name, wf in (("ci.yml", ci_wf), ("release.yml", release_wf)):
+        for job_name, job in wf["jobs"].items():
+            assert isinstance(job.get("timeout-minutes"), int) and job["timeout-minutes"] > 0, (wf_name, job_name)
+            for step in job["steps"]:
+                uses = step.get("uses")
+                if uses is not None:
+                    assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", uses), f"Unpinned action in {wf_name}:{job_name}: {uses}"
+                    if uses.startswith("actions/checkout@"):
+                        assert step.get("with", {}).get("persist-credentials") is False, (wf_name, job_name)
+                run_script = step.get("run")
+                if run_script is not None:
+                    assert "${{" not in run_script, f"Raw template interpolation in {wf_name}:{job_name}"
+
+    # compose-smoke builds worker-control + worker-sandbox explicitly, runs Compose up --build (covering the other 4),
+    # passes bash -n syntax validation, dumps logs on failure, and always tears down the stack.
+    smoke_job = ci_wf["jobs"]["compose-smoke"]
+    smoke_steps = smoke_job["steps"]
+    smoke_scripts = [step["run"] for step in smoke_steps if "run" in step]
+    combined_smoke = "\n".join(smoke_scripts)
+    assert re.search(r"apps/worker/Dockerfile(?!\.sandbox)\b", combined_smoke) is not None
+    assert "eidos-factory/worker-control:smoke" in combined_smoke
+    assert "apps/worker/Dockerfile.sandbox" in combined_smoke
+    assert "eidos-factory/worker-sandbox:smoke" in combined_smoke
+    assert "deploy/compose/docker-compose.yml up -d --build" in combined_smoke
+    failure_steps = [step for step in smoke_steps if step.get("if") == "failure()"]
+    always_steps = [step for step in smoke_steps if step.get("if") == "always()"]
+    assert any("logs --no-color" in step.get("run", "") for step in failure_steps)
+    assert any(
+        "deploy/compose/docker-compose.yml down -v --remove-orphans" in step.get("run", "") for step in always_steps
+    )
+
+    for script in smoke_scripts:
+        bash_check = subprocess.run(["bash", "-n"], input=script, capture_output=True, text=True, check=False)
+        assert bash_check.returncode == 0, bash_check.stderr
+
+    # release.yml triggers on semver tags + workflow_dispatch dry-run default (push_images=false).
+    release_on = release_wf.get("on", release_wf.get(True))
+    assert isinstance(release_on, dict)
+    assert "tags" in release_on["push"]
+    dispatch_input = release_on["workflow_dispatch"]["inputs"]["push_images"]
+    assert dispatch_input["type"] == "boolean"
+    assert dispatch_input["default"] is False
+
+    pub_job = release_wf["jobs"]["publish-images"]
+    assert pub_job["permissions"] == {
+        "contents": "read",
+        "packages": "write",
+        "id-token": "write",
+        "attestations": "write",
+    }
+    matrix_entries = pub_job["strategy"]["matrix"]["include"]
+    matrix_map = {entry["name"]: entry["dockerfile"] for entry in matrix_entries}
+    expected_images = {
+        "intake": "apps/intake/Dockerfile",
+        "index-service": "apps/index-service/Dockerfile",
+        "console-api": "apps/console-api/Dockerfile",
+        "worker-control": "apps/worker/Dockerfile",
+        "worker": "apps/worker/Dockerfile.sandbox",
+        "console": "apps/console/Dockerfile",
+    }
+    assert matrix_map == expected_images
+    for df_rel in matrix_map.values():
+        assert (REPO_ROOT / df_rel).is_file(), f"Missing Dockerfile: {df_rel}"
+
+    # Every ghcr.io/mchawa/eidos-factory/<name> image referenced by K8s base manifests must be built by release.yml.
+    k8s_ghcr_names: set[str] = set()
+    for path in sorted((REPO_ROOT / "deploy/k8s/base").glob("*.yaml")):
+        for match in re.finditer(r"ghcr\.io/mchawa/eidos-factory/([a-z0-9-]+):", path.read_text(encoding="utf-8")):
+            k8s_ghcr_names.add(match.group(1))
+    assert k8s_ghcr_names == set(expected_images)
+
+    # Disable GHA cache restoration in setup actions inside privileged release jobs.
+    qemu_step = next(s for s in pub_job["steps"] if s.get("uses", "").startswith("docker/setup-qemu-action@"))
+    assert qemu_step["with"]["cache-image"] is False
+    buildx_step = next(s for s in pub_job["steps"] if s.get("uses", "").startswith("docker/setup-buildx-action@"))
+    assert buildx_step["with"]["cache-binary"] is False
+
+    # Build step compiles linux/amd64,linux/arm64 with SBOM and no GHA cache poisoning; login/push/attest gate on dry-run.
+    login_step = next(s for s in pub_job["steps"] if s.get("uses", "").startswith("docker/login-action@"))
+    assert "github.event_name == 'push'" in login_step["if"]
+    assert "inputs.push_images" in login_step["if"]
+
+    build_step = next(s for s in pub_job["steps"] if s.get("id") == "build")
+    assert build_step["with"]["platforms"] == "linux/amd64,linux/arm64"
+    assert build_step["with"]["sbom"] is True
+    assert build_step["with"]["provenance"] is False
+    assert isinstance(build_step["with"]["push"], str)
+    assert "github.event_name == 'push'" in build_step["with"]["push"]
+    assert "inputs.push_images" in build_step["with"]["push"]
+    assert "cache-from" not in build_step["with"]
+    assert "cache-to" not in build_step["with"]
+
+    attest_step = next(s for s in pub_job["steps"] if s.get("uses", "").startswith("actions/attest-build-provenance@"))
+    assert "github.event_name == 'push'" in attest_step["if"]
+    assert "inputs.push_images" in attest_step["if"]
+    assert attest_step["with"]["push-to-registry"] is True
+    for step in pub_job["steps"]:
+        if "run" in step:
+            bash_check = subprocess.run(["bash", "-n"], input=step["run"], capture_output=True, text=True, check=False)
+            assert bash_check.returncode == 0, bash_check.stderr
