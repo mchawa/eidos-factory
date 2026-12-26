@@ -632,13 +632,14 @@ def test_intake_push_webhook_triggers_idempotent_rebuild() -> None:
 
                 # 4. Fail-open when index-service is unreachable: webhook still returns 200 with rebuild_triggered=False
                 fail_index = True
-                fo_res = await client.post(
+                fail_open_res = await client.post(
                     "/webhooks/github",
                     headers={"X-GitHub-Event": "push", "X-Hub-Signature-256": _gh_sig("gh-sec", gh_body)},
                     content=gh_body,
                 )
-                assert fo_res.status_code == 200
-                assert fo_res.json()["handled"] is True and fo_res.json()["rebuild_triggered"] is False
+                assert fail_open_res.status_code == 200
+                assert fail_open_res.json()["handled"] is True
+                assert fail_open_res.json()["rebuild_triggered"] is False
         finally:
             await index_client.aclose()
 
