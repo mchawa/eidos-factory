@@ -1,6 +1,7 @@
 import type { Route } from "./+types/api.blast-radius";
 import { ConsoleApiError, createConsoleApiClient } from "~/lib/api.server";
 import { getOperatorSession } from "~/lib/session.server";
+import { parseIntStrict } from "~/lib/validation";
 
 export async function action({ request }: Route.ActionArgs) {
   const session = await getOperatorSession(request);
@@ -19,10 +20,16 @@ export async function action({ request }: Route.ActionArgs) {
   const body = rawBody as Record<string, unknown>;
 
   const target = typeof body.target === "string" ? body.target.trim() : "";
-  const depth = typeof body.depth === "number" ? body.depth : 2;
-  const repoId = typeof body.repo_id === "number" ? body.repo_id : 1;
   if (!target) {
     return Response.json({ error: "Provide a file path or Eidos entity ID." }, { status: 400 });
+  }
+  const depth = parseIntStrict(body.depth, { min: 1, max: 5, defaultValue: 2 });
+  if (depth === null) {
+    return Response.json({ error: "depth must be an integer between 1 and 5." }, { status: 400 });
+  }
+  const repoId = parseIntStrict(body.repo_id, { min: 1, max: 1_000_000, defaultValue: 1 });
+  if (repoId === null) {
+    return Response.json({ error: "repo_id must be a positive integer." }, { status: 400 });
   }
 
   const client = createConsoleApiClient({ actor: session.actor });

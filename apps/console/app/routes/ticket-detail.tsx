@@ -1,4 +1,3 @@
-import { Form, Link, useActionData, useNavigation } from "react-router";
 import {
   ArrowLeft,
   CheckCircle2,
@@ -11,9 +10,40 @@ import {
   Unlock,
   XCircle,
 } from "lucide-react";
+import { useState } from "react";
+import {
+  Form,
+  isRouteErrorResponse,
+  Link,
+  useActionData,
+  useNavigation,
+  useOutletContext,
+  useRouteError,
+  useSubmit,
+} from "react-router";
 
+import type { ConsoleOutletContext } from "./console-layout";
 import type { Route } from "./+types/ticket-detail";
+import { ConfirmActionButton } from "~/components/ConfirmActionButton";
+import { ConsoleErrorPanel } from "~/components/ConsoleErrorPanel";
 import { StatusBadge } from "~/components/StatusBadge";
+import { Alert, AlertDescription } from "~/components/ui/alert";
+import { Badge, badgeVariants } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "~/components/ui/card";
+import { Empty, EmptyDescription } from "~/components/ui/empty";
+import { Field, FieldLabel } from "~/components/ui/field";
+import { Input } from "~/components/ui/input";
+import { NativeSelect } from "~/components/ui/native-select";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "~/components/ui/table";
 import { ConsoleApiError, createConsoleApiClient } from "~/lib/api.server";
 import {
   formatCompactTokens,
@@ -24,22 +54,31 @@ import {
   TICKET_PIPELINE_STAGES,
 } from "~/lib/format";
 import { requireOperatorSession } from "~/lib/session.server";
+import { cn } from "~/lib/utils";
+import { parseIntStrict } from "~/lib/validation";
 
 export const meta: Route.MetaFunction = ({ loaderData }) => [
-  { title: loaderData?.detail ? `Ticket #${loaderData.detail.ticket.id} — Eidos Factory Console` : "Ticket Inspector" },
-  { name: "description", content: "Detailed ticket lifecycle inspector, worker runs, delta locks, and operator recovery controls." },
+  {
+    title: loaderData?.detail
+      ? `Ticket #${loaderData.detail.ticket.id} — Eidos Factory Console`
+      : "Ticket Inspector",
+  },
+  {
+    name: "description",
+    content: "Detailed ticket lifecycle inspector, worker runs, delta locks, and operator recovery controls.",
+  },
 ];
 
 export async function loader({ request, params }: Route.LoaderArgs) {
   const session = await requireOperatorSession(request);
-  const ticketId = Number(params.ticketId);
-  if (!Number.isInteger(ticketId) || ticketId < 1) {
+  const ticketId = parseIntStrict(params.ticketId, { min: 1 });
+  if (ticketId === null) {
     throw new Response("Invalid ticket ID", { status: 400 });
   }
   const client = createConsoleApiClient({ actor: session.actor });
   try {
-    const [detail, config] = await Promise.all([client.getTicketDetail(ticketId), client.getConfig()]);
-    return { detail, config, serverNowMs: Date.now() };
+    const detail = await client.getTicketDetail(ticketId);
+    return { detail, serverNowMs: Date.now() };
   } catch (err) {
     if (err instanceof ConsoleApiError && err.status === 404) {
       throw new Response(`Ticket #${ticketId} not found`, { status: 404 });
@@ -50,8 +89,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
 
 export async function action({ request, params }: Route.ActionArgs) {
   const session = await requireOperatorSession(request);
-  const ticketId = Number(params.ticketId);
-  if (!Number.isInteger(ticketId) || ticketId < 1) {
+  const ticketId = parseIntStrict(params.ticketId, { min: 1 });
+  if (ticketId === null) {
     return Response.json({ error: "Invalid ticket ID." }, { status: 400 });
   }
   const formData = await request.formData();
@@ -62,12 +101,18 @@ export async function action({ request, params }: Route.ActionArgs) {
     if (intent === "approve_spec") {
       const contractHash = String(formData.get("contract_hash") || "").trim();
       await client.approveSpec(ticketId, { contract_hash: contractHash, post_forge_status: true });
-      return { ok: true, message: `Spec approved for ticket #${ticketId} and Temporal workflow signaled.` };
+      return {
+        ok: true,
+        message: `Spec approved for ticket #${ticketId} and Temporal workflow signaled.`,
+      };
     }
     if (intent === "cancel_ticket") {
       const reason = String(formData.get("reason") || "Cancelled from Ticket Inspector").trim();
       const res = await client.cancelTicket(ticketId, reason);
-      return { ok: true, message: `Cancelled ticket #${ticketId} and released ${res.released_locks} lock(s).` };
+      return {
+        ok: true,
+        message: `Cancelled ticket #${ticketId} and released ${res.released_locks} lock(s).`,
+      };
     }
     if (intent === "retry_ticket") {
       const provider = String(formData.get("provider") || "").trim() || undefined;
@@ -76,7 +121,9 @@ export async function action({ request, params }: Route.ActionArgs) {
       return { ok: true, message: `Retried ticket #${ticketId} on workflow ${res.workflow_id}.` };
     }
     if (intent === "release_locks") {
-      const reason = String(formData.get("reason") || "Manual operator lock override").trim();
+      const reason = String(
+        formData.get("reason") || "Manual operator lock override",
+      ).trim();
       const res = await client.releaseTicketLocks(ticketId, reason);
       return { ok: true, message: `Force-released ${res.released_count} active lock(s).` };
     }
@@ -92,150 +139,209 @@ export async function action({ request, params }: Route.ActionArgs) {
     return Response.json({ error: `Unsupported action: ${intent}` }, { status: 400 });
   } catch (err) {
     const message = err instanceof ConsoleApiError ? err.message : "Operation failed.";
-    return Response.json({ error: message }, { status: err instanceof ConsoleApiError ? err.status : 500 });
+    return Response.json(
+      { error: message },
+      { status: err instanceof ConsoleApiError ? err.status : 500 },
+    );
   }
 }
 
 export default function TicketDetailPage({ loaderData }: Route.ComponentProps) {
-  const { detail, config, serverNowMs } = loaderData;
+  const { detail, serverNowMs } = loaderData;
+  const { config } = useOutletContext<ConsoleOutletContext>();
   const { ticket, worker_runs, locks, children, audit_events } = detail;
   const actionData = useActionData<{ ok?: boolean; message?: string; error?: string }>();
   const navigation = useNavigation();
-  const busy = navigation.state !== "idle";
+  const submit = useSubmit();
+  const [cancelReason, setCancelReason] = useState("");
+
+  const activeIntent =
+    navigation.state !== "idle" && navigation.formData
+      ? String(navigation.formData.get("intent") || "")
+      : "";
 
   const stageIndex = TICKET_PIPELINE_STAGES.indexOf(ticket.state);
   const activeLocksCount = locks.filter((l) => l.lock_state !== "released").length;
-  const retryable = ticket.state === "failed" || ticket.state === "blocked" || ticket.state === "cancelled";
+  const retryable =
+    ticket.state === "failed" || ticket.state === "blocked" || ticket.state === "cancelled";
   const cancellable = ticket.state !== "merged" && ticket.state !== "cancelled";
-  const providers = Object.keys(config.x_eidos.providers);
+  const providers = config ? Object.keys(config.x_eidos.providers) : ["anthropic", "openai", "google"];
 
   return (
     <>
-      <div className="page-header">
-        <div>
-          <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "6px" }}>
-            <Link to="/tickets" className="btn btn-ghost btn-sm" style={{ paddingLeft: 0 }}>
-              <ArrowLeft size={14} />
-              Tickets
-            </Link>
-            <span className="mono" style={{ color: "var(--ink-muted)" }}>
-              #{ticket.id}
-            </span>
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="min-w-0">
+          <div className="mb-1.5 flex flex-wrap items-center gap-2">
+            <Button asChild variant="ghost" size="sm" className="pl-0">
+              <Link to="/tickets">
+                <ArrowLeft data-icon="inline-start" />
+                Tickets
+              </Link>
+            </Button>
+            <span className="mono text-muted-foreground">#{ticket.id}</span>
             <StatusBadge value={ticket.state} />
-            <span className="badge badge-neutral">{ticket.mode}</span>
-            {ticket.dlt_id && <span className="badge badge-info">{ticket.dlt_id}</span>}
-            {ticket.exp_id && <span className="badge badge-info">{ticket.exp_id}</span>}
+            <Badge variant="neutral">{ticket.mode}</Badge>
+            {ticket.dlt_id && <Badge variant="info">{ticket.dlt_id}</Badge>}
+            {ticket.exp_id && <Badge variant="info">{ticket.exp_id}</Badge>}
           </div>
-          <h1 className="page-title">{ticket.title}</h1>
-          <p className="page-subtitle mono">
-            {ticket.repo_slug} · branch {ticket.branch_name || "pending"} · priority P{ticket.priority} · attempts{" "}
-            {ticket.attempts}/{ticket.max_attempts}
+          <h1 className="m-0 text-[21px] font-semibold tracking-[-0.02em] text-foreground">
+            {ticket.title}
+          </h1>
+          <p className="mono m-0 mt-1 text-[12.5px] text-ink-secondary">
+            {ticket.repo_slug} · branch {ticket.branch_name || "pending"} · priority P
+            {ticket.priority} · attempts {ticket.attempts}/{ticket.max_attempts}
           </p>
         </div>
 
-        <div className="header-actions">
-          {ticket.pr_url && (
-            <a href={ticket.pr_url} target="_blank" rel="noreferrer" className="btn btn-sm">
+        {ticket.pr_url && (
+          <Button asChild size="sm">
+            <a href={ticket.pr_url} target="_blank" rel="noreferrer">
               Open PR #{ticket.pr_number}
-              <ExternalLink size={13} />
+              <ExternalLink data-icon="inline-end" />
             </a>
-          )}
-        </div>
+          </Button>
+        )}
       </div>
 
       {actionData?.message && (
-        <div className="banner banner-success" role="status" id="ticket-detail-feedback">
-          <span style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-            <CheckCircle2 size={15} />
-            {actionData.message}
-          </span>
-        </div>
+        <Alert variant="success" role="status" id="ticket-detail-feedback">
+          <CheckCircle2 />
+          <AlertDescription>{actionData.message}</AlertDescription>
+        </Alert>
       )}
       {actionData?.error && (
-        <div className="banner banner-danger" role="alert">
-          <span>{actionData.error}</span>
-        </div>
+        <Alert variant="danger" role="alert">
+          <AlertDescription>{actionData.error}</AlertDescription>
+        </Alert>
       )}
 
       {/* Stage Stepper */}
-      <section className="panel">
-        <div className="panel-body" style={{ padding: "12px 16px" }}>
-          <div className="stepper" aria-label="Workflow lifecycle progression">
+      <Card>
+        <CardContent className="px-4 py-3">
+          <div className="flex flex-wrap items-center gap-1.5" aria-label="Workflow lifecycle progression">
             {TICKET_PIPELINE_STAGES.map((stage, idx) => {
-              const statusClass =
-                stageIndex === -1
-                  ? ""
-                  : idx < stageIndex
-                    ? "done"
-                    : idx === stageIndex
-                      ? "current"
-                      : "";
+              const isDone = stageIndex !== -1 && idx < stageIndex;
+              const isCurrent = stageIndex !== -1 && idx === stageIndex;
               return (
-                <span key={stage} className={`step-pill ${statusClass}`}>
+                <span
+                  key={stage}
+                  aria-current={isCurrent ? "step" : undefined}
+                  className={cn(
+                    "mono inline-flex items-center gap-1.5 whitespace-nowrap rounded-sm border px-2 py-1 text-[11px]",
+                    isDone
+                      ? "border-success bg-success-bg text-success"
+                      : isCurrent
+                        ? "border-primary bg-primary-tint font-semibold text-primary"
+                        : "border-border bg-secondary text-muted-foreground",
+                  )}
+                >
                   {idx + 1}. {humanizeState(stage)}
                 </span>
               );
             })}
           </div>
-        </div>
-      </section>
+        </CardContent>
+      </Card>
 
       {/* Operator Controls + Metadata */}
-      <div className="two-col">
-        <section className="panel" aria-labelledby="ticket-controls-heading">
-          <div className="panel-header">
-            <h2 id="ticket-controls-heading" className="panel-title">
-              Operator Lifecycle Controls
-            </h2>
-            <span className="panel-meta">All mutations logged in audit_events</span>
-          </div>
-          <div className="panel-body" style={{ display: "grid", gap: "14px" }}>
+      <div className="grid grid-cols-1 items-start gap-4 min-[1025px]:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
+        <Card>
+          <CardHeader>
+            <CardTitle id="ticket-controls-heading">Operator Lifecycle Controls</CardTitle>
+            <CardDescription>All mutations logged in audit_events</CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3.5">
             {ticket.state === "awaiting_spec_approval" && ticket.approved_contract_hash && (
-              <div className="banner banner-warning" style={{ flexWrap: "wrap" }}>
-                <div>
+              <Alert variant="warning" className="flex-wrap">
+                <div className="min-w-0">
                   <strong>Draft SpecDelta awaiting approval</strong>
-                  <div className="mono" style={{ fontSize: "11.5px", marginTop: "2px" }}>
+                  <div className="mono mt-0.5 break-all text-[11.5px]">
                     SHA-256: {ticket.approved_contract_hash}
                   </div>
                 </div>
                 <Form method="post">
                   <input type="hidden" name="intent" value="approve_spec" />
                   <input type="hidden" name="contract_hash" value={ticket.approved_contract_hash} />
-                  <button id="detail-approve-spec-btn" type="submit" className="btn btn-success btn-sm" disabled={busy}>
-                    <ShieldCheck size={14} />
-                    Approve Spec
-                  </button>
+                  <Button
+                    id="detail-approve-spec-btn"
+                    type="submit"
+                    variant="success"
+                    size="sm"
+                    disabled={activeIntent === "approve_spec"}
+                  >
+                    <ShieldCheck data-icon="inline-start" />
+                    {activeIntent === "approve_spec" ? "Approving…" : "Approve Spec"}
+                  </Button>
                 </Form>
-              </div>
+              </Alert>
             )}
 
-            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
+            <div className="flex flex-wrap items-center gap-2">
               {cancellable && (
-                <Form key={`cancel-${ticket.id}`} method="post" style={{ display: "flex", gap: "6px", alignItems: "center" }}>
-                  <input type="hidden" name="intent" value="cancel_ticket" />
-                  <input
-                    name="reason"
-                    type="text"
-                    className="input"
-                    style={{ width: "200px" }}
-                    placeholder="Cancellation reason..."
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Field className="w-[210px]">
+                    <FieldLabel htmlFor="detail-cancel-reason" className="sr-only">
+                      Cancellation reason
+                    </FieldLabel>
+                    <Input
+                      id="detail-cancel-reason"
+                      name="reason"
+                      type="text"
+                      className="h-8 text-[13px]"
+                      autoComplete="off"
+                      placeholder="Cancellation reason…"
+                      value={cancelReason}
+                      onChange={(e) => setCancelReason(e.target.value)}
+                    />
+                  </Field>
+                  <ConfirmActionButton
+                    id="detail-cancel-btn"
+                    triggerIcon={<XCircle data-icon="inline-start" />}
+                    triggerLabel={activeIntent === "cancel_ticket" ? "Cancelling…" : "Cancel Ticket"}
+                    variant="destructive"
+                    size="sm"
+                    disabled={activeIntent === "cancel_ticket"}
+                    dialogTitle={`Cancel ticket #${ticket.id}?`}
+                    dialogDescription="This cancels the running workflow and releases all active locks owned by this ticket."
+                    confirmLabel="Cancel Ticket"
+                    onConfirm={() => {
+                      submit(
+                        {
+                          intent: "cancel_ticket",
+                          reason: cancelReason.trim() || "Cancelled from Ticket Inspector",
+                        },
+                        { method: "post" },
+                      );
+                    }}
                   />
-                  <button id="detail-cancel-btn" type="submit" className="btn btn-danger btn-sm" disabled={busy}>
-                    <XCircle size={13} />
-                    Cancel Ticket
-                  </button>
-                </Form>
+                </div>
               )}
 
               {activeLocksCount > 0 && (
-                <Form method="post">
-                  <input type="hidden" name="intent" value="release_locks" />
-                  <input type="hidden" name="reason" value="Operator manual lock release from Ticket Inspector" />
-                  <button id="detail-release-locks-btn" type="submit" className="btn btn-sm" disabled={busy}>
-                    <Unlock size={13} />
-                    Force Release {activeLocksCount} Lock(s)
-                  </button>
-                </Form>
+                <ConfirmActionButton
+                  id="detail-release-locks-btn"
+                  triggerIcon={<Unlock data-icon="inline-start" />}
+                  triggerLabel={
+                    activeIntent === "release_locks"
+                      ? "Releasing…"
+                      : `Force Release ${activeLocksCount} Lock(s)`
+                  }
+                  variant="outline"
+                  size="sm"
+                  disabled={activeIntent === "release_locks"}
+                  dialogTitle={`Force release ${activeLocksCount} lock(s) on ticket #${ticket.id}?`}
+                  dialogDescription="Unblocking waiting tickets while this branch is still active can cause concurrent edit conflicts."
+                  confirmLabel="Force Release Locks"
+                  onConfirm={() => {
+                    submit(
+                      {
+                        intent: "release_locks",
+                        reason: "Operator manual lock release from Ticket Inspector",
+                      },
+                      { method: "post" },
+                    );
+                  }}
+                />
               )}
             </div>
 
@@ -243,56 +349,62 @@ export default function TicketDetailPage({ loaderData }: Route.ComponentProps) {
               <Form
                 key={`retry-${ticket.id}-${worker_runs[0]?.id ?? 0}`}
                 method="post"
-                style={{
-                  display: "flex",
-                  gap: "8px",
-                  flexWrap: "wrap",
-                  alignItems: "center",
-                  padding: "10px",
-                  borderRadius: "var(--radius-sm)",
-                  background: "var(--bg-surface-subtle)",
-                }}
+                className="flex flex-wrap items-center gap-2 rounded-sm bg-secondary p-2.5"
               >
                 <input type="hidden" name="intent" value="retry_ticket" />
-                <select name="provider" className="select" style={{ width: "auto" }} defaultValue={providers[0] || "anthropic"}>
-                  {providers.map((p) => (
-                    <option key={p} value={p}>
-                      {p}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  name="model"
-                  type="text"
-                  className="input input-mono"
-                  style={{ width: "190px" }}
-                  defaultValue={worker_runs[0]?.model || "claude-sonnet-4-6"}
-                />
-                <button id="detail-retry-btn" type="submit" className="btn btn-primary btn-sm" disabled={busy}>
-                  <RotateCcw size={13} />
-                  Retry Ticket
-                </button>
+                <Field className="w-auto">
+                  <FieldLabel htmlFor="detail-retry-provider" className="sr-only">
+                    Retry provider
+                  </FieldLabel>
+                  <NativeSelect
+                    id="detail-retry-provider"
+                    name="provider"
+                    className="h-8 w-auto text-[13px]"
+                    defaultValue={providers[0] || "anthropic"}
+                  >
+                    {providers.map((p) => (
+                      <option key={p} value={p}>
+                        {p}
+                      </option>
+                    ))}
+                  </NativeSelect>
+                </Field>
+                <Field className="w-[200px]">
+                  <FieldLabel htmlFor="detail-retry-model" className="sr-only">
+                    Retry model identifier
+                  </FieldLabel>
+                  <Input
+                    id="detail-retry-model"
+                    name="model"
+                    type="text"
+                    className="h-8 font-mono text-xs"
+                    spellCheck={false}
+                    autoComplete="off"
+                    defaultValue={worker_runs[0]?.model || "claude-sonnet-4-6"}
+                  />
+                </Field>
+                <Button
+                  id="detail-retry-btn"
+                  type="submit"
+                  variant="default"
+                  size="sm"
+                  disabled={activeIntent === "retry_ticket"}
+                >
+                  <RotateCcw data-icon="inline-start" />
+                  {activeIntent === "retry_ticket" ? "Retrying…" : "Retry Ticket"}
+                </Button>
               </Form>
             )}
 
-            {/* Readiness Metric Outcome Flags */}
             <Form
               key={`flags-${ticket.id}-${ticket.missed_conflict}-${ticket.reverted}-${ticket.state}`}
               method="post"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: "12px",
-                flexWrap: "wrap",
-                paddingTop: "8px",
-                borderTop: "1px solid var(--border-subtle)",
-              }}
+              className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-2.5"
             >
               <input type="hidden" name="intent" value="update_flags" />
               {ticket.state === "merged" && <input type="hidden" name="allow_reverted" value="1" />}
-              <div style={{ display: "flex", gap: "14px", flexWrap: "wrap" }}>
-                <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "13px" }}>
+              <div className="flex flex-wrap gap-3.5">
+                <label className="inline-flex min-h-6 cursor-pointer items-center gap-1.5 text-[13px]">
                   <input
                     id="flag-missed-conflict"
                     type="checkbox"
@@ -302,13 +414,10 @@ export default function TicketDetailPage({ loaderData }: Route.ComponentProps) {
                   Missed conflict (blast-radius gap)
                 </label>
                 <label
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "6px",
-                    fontSize: "13px",
-                    opacity: ticket.state === "merged" ? 1 : 0.55,
-                  }}
+                  className={cn(
+                    "inline-flex min-h-6 items-center gap-1.5 text-[13px]",
+                    ticket.state === "merged" ? "cursor-pointer" : "opacity-55",
+                  )}
                 >
                   <input
                     id="flag-reverted"
@@ -320,42 +429,54 @@ export default function TicketDetailPage({ loaderData }: Route.ComponentProps) {
                   Reverted post-merge
                 </label>
               </div>
-              <button id="detail-save-flags-btn" type="submit" className="btn btn-sm" disabled={busy}>
-                <Flag size={13} />
-                Save Metric Flags
-              </button>
+              <Button
+                id="detail-save-flags-btn"
+                type="submit"
+                size="sm"
+                disabled={activeIntent === "update_flags"}
+              >
+                <Flag data-icon="inline-start" />
+                {activeIntent === "update_flags" ? "Saving…" : "Save Metric Flags"}
+              </Button>
             </Form>
-          </div>
-        </section>
+          </CardContent>
+        </Card>
 
-        <section className="panel" aria-labelledby="ticket-meta-heading">
-          <div className="panel-header">
-            <h2 id="ticket-meta-heading" className="panel-title">
-              Contract & Governance Metadata
-            </h2>
-          </div>
-          <div className="panel-body" style={{ display: "grid", gap: "10px", fontSize: "13px" }}>
+        <Card>
+          <CardHeader>
+            <CardTitle id="ticket-meta-heading">Contract &amp; Governance Metadata</CardTitle>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-2.5 text-[13px]">
             <div>
-              <span className="kpi-label">Approved Contract Hash</span>
-              <div className="mono" style={{ wordBreak: "break-all", marginTop: "2px" }}>
-                {ticket.approved_contract_hash || "—"}
-              </div>
+              <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+                Approved Contract Hash
+              </span>
+              <div className="mono mt-0.5 break-all">{ticket.approved_contract_hash || "—"}</div>
             </div>
-            <div className="two-col-even" style={{ gap: "10px" }}>
+            <div className="grid grid-cols-2 gap-2.5">
               <div>
-                <span className="kpi-label">Approved By</span>
+                <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+                  Approved By
+                </span>
                 <div className="mono">{ticket.approved_by || "—"}</div>
               </div>
               <div>
-                <span className="kpi-label">Base Commit SHA</span>
+                <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+                  Base Commit SHA
+                </span>
                 <div className="mono">{shortHash(ticket.base_commit_sha, 12)}</div>
               </div>
             </div>
             {ticket.parent_ticket_id && (
               <div>
-                <span className="kpi-label">Parent Exploration / Ticket</span>
+                <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+                  Parent Exploration / Ticket
+                </span>
                 <div>
-                  <Link to={`/tickets/${ticket.parent_ticket_id}`} className="mono">
+                  <Link
+                    to={`/tickets/${ticket.parent_ticket_id}`}
+                    className="mono inline-flex min-h-6 items-center hover:underline"
+                  >
                     #{ticket.parent_ticket_id}
                   </Link>
                 </div>
@@ -363,10 +484,19 @@ export default function TicketDetailPage({ loaderData }: Route.ComponentProps) {
             )}
             {children.length > 0 && (
               <div>
-                <span className="kpi-label">Spawned Child Tickets</span>
-                <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "4px" }}>
+                <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+                  Spawned Child Tickets
+                </span>
+                <div className="mt-1 flex flex-wrap gap-1.5">
                   {children.map((c) => (
-                    <Link key={c.id} to={`/tickets/${c.id}`} className="badge badge-info">
+                    <Link
+                      key={c.id}
+                      to={`/tickets/${c.id}`}
+                      className={cn(
+                        badgeVariants({ variant: "info" }),
+                        "min-h-6 no-underline hover:underline",
+                      )}
+                    >
                       #{c.id} {c.dlt_id || c.title.slice(0, 24)}
                     </Link>
                   ))}
@@ -375,149 +505,182 @@ export default function TicketDetailPage({ loaderData }: Route.ComponentProps) {
             )}
             {ticket.body && (
               <div>
-                <span className="kpi-label">Task Brief</span>
-                <pre className="code-block" style={{ marginTop: "4px" }}>
+                <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+                  Task Brief
+                </span>
+                <pre className="m-0 mt-1 overflow-x-auto rounded-sm border border-border bg-secondary p-3 font-mono text-xs break-words whitespace-pre-wrap">
                   {ticket.body}
                 </pre>
               </div>
             )}
-          </div>
-        </section>
+          </CardContent>
+        </Card>
       </div>
 
-      {/* Worker Runs Table */}
-      <section className="panel" aria-labelledby="worker-runs-heading">
-        <div className="panel-header">
-          <h2 id="worker-runs-heading" className="panel-title">
-            <Terminal size={15} />
+      {/* Worker Runs */}
+      <Card>
+        <CardHeader>
+          <CardTitle id="worker-runs-heading">
+            <Terminal />
             Sandboxed Worker Runs ({worker_runs.length})
-          </h2>
-        </div>
-        <div className="panel-body-flush table-wrap">
+          </CardTitle>
+        </CardHeader>
+        <TableContainer>
           {worker_runs.length === 0 ? (
-            <div className="empty-state">No sandboxed harness executions recorded yet.</div>
+            <Empty>
+              <EmptyDescription>No sandboxed harness executions recorded yet.</EmptyDescription>
+            </Empty>
           ) : (
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Run</th>
-                  <th>Stage</th>
-                  <th>Provider / Model</th>
-                  <th>Harness / Sandbox</th>
-                  <th>Exit</th>
-                  <th>Tokens</th>
-                  <th>Duration</th>
-                  <th>Patch SHA</th>
-                </tr>
-              </thead>
-              <tbody>
+            <Table>
+              <TableHeader>
+                <TableRow className="hover:bg-transparent">
+                  <TableHead>Run</TableHead>
+                  <TableHead>Stage</TableHead>
+                  <TableHead>Provider / Model</TableHead>
+                  <TableHead>Harness / Sandbox</TableHead>
+                  <TableHead>Exit</TableHead>
+                  <TableHead>Tokens</TableHead>
+                  <TableHead>Duration</TableHead>
+                  <TableHead>Patch SHA</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
                 {worker_runs.map((run) => (
-                  <tr key={run.id}>
-                    <td className="mono">#{run.id}</td>
-                    <td>
-                      <span className="badge badge-info">{run.stage}</span>
-                    </td>
-                    <td className="mono">
+                  <TableRow key={run.id}>
+                    <TableCell className="mono">#{run.id}</TableCell>
+                    <TableCell>
+                      <Badge variant="info">{run.stage}</Badge>
+                    </TableCell>
+                    <TableCell className="mono">
                       {run.provider} / {run.model}
-                    </td>
-                    <td className="mono">
+                    </TableCell>
+                    <TableCell className="mono">
                       {run.harness}
                       {run.sandbox_name ? ` · ${run.sandbox_name}` : ""}
-                    </td>
-                    <td>
+                    </TableCell>
+                    <TableCell>
                       {run.exit_code === null ? (
                         <StatusBadge value="building" label="running" />
                       ) : (
-                        <StatusBadge value={run.exit_code === 0 ? "merged" : "failed"} label={`exit ${run.exit_code}`} />
-                      )}
-                    </td>
-                    <td className="mono">{formatCompactTokens(run.total_tokens)}</td>
-                    <td className="mono">{formatDuration(run.duration_seconds)}</td>
-                    <td className="mono">{shortHash(run.patch_sha256, 10)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </div>
-      </section>
-
-      {/* Locks + Scoped Audit */}
-      <div style={{ display: "grid", gap: "16px" }}>
-        <section className="panel" aria-labelledby="ticket-locks-heading">
-          <div className="panel-header">
-            <h2 id="ticket-locks-heading" className="panel-title">
-              <Lock size={15} />
-              Delta Locks ({locks.length})
-            </h2>
-          </div>
-          <div className="panel-body-flush table-wrap">
-            {locks.length === 0 ? (
-              <div className="empty-state">No delta_locks entries for this ticket.</div>
-            ) : (
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Scope Key</th>
-                    <th>Kind</th>
-                    <th>Op</th>
-                    <th>State</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {locks.map((lk, idx) => (
-                    <tr key={`${lk.scope_kind}-${lk.scope_key}-${idx}`}>
-                      <td className="mono">{lk.scope_key}</td>
-                      <td className="mono">{lk.scope_kind}</td>
-                      <td className="mono">{lk.operation}</td>
-                      <td>
                         <StatusBadge
-                          value={lk.lock_state === "held" ? "building" : lk.lock_state === "declared" ? "waiting_lock" : "merged"}
+                          value={run.exit_code === 0 ? "merged" : "failed"}
+                          label={`exit ${run.exit_code}`}
+                        />
+                      )}
+                    </TableCell>
+                    <TableCell className="mono">{formatCompactTokens(run.total_tokens)}</TableCell>
+                    <TableCell className="mono">{formatDuration(run.duration_seconds)}</TableCell>
+                    <TableCell className="mono">{shortHash(run.patch_sha256, 10)}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+        </TableContainer>
+      </Card>
+
+      {/* Locks & Scoped Audit */}
+      <div className="flex flex-col gap-4">
+        <Card>
+          <CardHeader>
+            <CardTitle id="ticket-locks-heading">
+              <Lock />
+              Delta Locks ({locks.length})
+            </CardTitle>
+          </CardHeader>
+          <TableContainer>
+            {locks.length === 0 ? (
+              <Empty>
+                <EmptyDescription>No delta_locks entries for this ticket.</EmptyDescription>
+              </Empty>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow className="hover:bg-transparent">
+                    <TableHead>Scope Key</TableHead>
+                    <TableHead>Kind</TableHead>
+                    <TableHead>Op</TableHead>
+                    <TableHead>State</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {locks.map((lk, idx) => (
+                    <TableRow key={`${lk.scope_kind}-${lk.scope_key}-${idx}`}>
+                      <TableCell className="mono">{lk.scope_key}</TableCell>
+                      <TableCell className="mono">{lk.scope_kind}</TableCell>
+                      <TableCell className="mono">{lk.operation}</TableCell>
+                      <TableCell>
+                        <StatusBadge
+                          value={
+                            lk.lock_state === "held"
+                              ? "building"
+                              : lk.lock_state === "declared"
+                                ? "waiting_lock"
+                                : "merged"
+                          }
                           label={lk.lock_state}
                         />
-                      </td>
-                    </tr>
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             )}
-          </div>
-        </section>
+          </TableContainer>
+        </Card>
 
-        <section className="panel" aria-labelledby="ticket-audit-heading">
-          <div className="panel-header">
-            <h2 id="ticket-audit-heading" className="panel-title">
+        <Card>
+          <CardHeader>
+            <CardTitle id="ticket-audit-heading">
               Scoped Audit Events ({audit_events.length})
-            </h2>
-          </div>
-          <div className="panel-body-flush table-wrap">
+            </CardTitle>
+          </CardHeader>
+          <TableContainer>
             {audit_events.length === 0 ? (
-              <div className="empty-state">No audit events recorded for this ticket.</div>
+              <Empty>
+                <EmptyDescription>No audit events recorded for this ticket.</EmptyDescription>
+              </Empty>
             ) : (
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Event</th>
-                    <th>Actor</th>
-                    <th>When</th>
-                  </tr>
-                </thead>
-                <tbody>
+              <Table>
+                <TableHeader>
+                  <TableRow className="hover:bg-transparent">
+                    <TableHead>Event</TableHead>
+                    <TableHead>Actor</TableHead>
+                    <TableHead>When</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
                   {audit_events.map((ev, idx) => (
-                    <tr key={ev.id ?? `${ev.event_type}-${idx}`}>
-                      <td className="mono">{ev.event_type}</td>
-                      <td className="mono">{ev.actor}</td>
-                      <td className="mono" style={{ color: "var(--ink-muted)" }}>
+                    <TableRow key={ev.id ?? `${ev.event_type}-${idx}`}>
+                      <TableCell className="mono">{ev.event_type}</TableCell>
+                      <TableCell className="mono">{ev.actor}</TableCell>
+                      <TableCell className="mono text-muted-foreground">
                         {formatRelativeAge(ev.created_at, serverNowMs)}
-                      </td>
-                    </tr>
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             )}
-          </div>
-        </section>
+          </TableContainer>
+        </Card>
       </div>
     </>
   );
+}
+
+export function ErrorBoundary() {
+  const error = useRouteError();
+  let heading = "Ticket Inspector Error";
+  let details = "An unexpected error occurred while loading this ticket.";
+  if (isRouteErrorResponse(error)) {
+    heading = error.status === 404 ? "404 — Ticket Not Found" : `HTTP ${error.status}`;
+    details =
+      typeof error.data === "string" && error.data.trim()
+        ? error.data
+        : error.statusText || details;
+  } else if (error instanceof Error) {
+    details = error.message;
+  }
+  return <ConsoleErrorPanel heading={heading} details={details} />;
 }

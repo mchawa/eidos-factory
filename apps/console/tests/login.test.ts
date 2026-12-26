@@ -32,7 +32,7 @@ describe("Login safeNextPath open-redirect protection", () => {
 });
 
 describe("api.blast-radius action payload validation", () => {
-  it("rejects null and array JSON payloads with HTTP 400", async () => {
+  it("rejects null, array, string, and out-of-range numeric payloads with HTTP 400", async () => {
     const prevToken = process.env.FACTORY_API_TOKEN;
     const prevSecret = process.env.CONSOLE_SESSION_SECRET;
     process.env.FACTORY_API_TOKEN = "test-api-token";
@@ -40,7 +40,16 @@ describe("api.blast-radius action payload validation", () => {
     try {
       const setCookie = await createOperatorSessionCookie("qa@ops");
       const cookie = setCookie.split(";")[0] ?? "";
-      for (const payload of ["null", "[]", '"hello"']) {
+      for (const payload of [
+        "null",
+        "[]",
+        '"hello"',
+        JSON.stringify({ target: "   " }),
+        JSON.stringify({ target: "CMP-A", depth: 0 }),
+        JSON.stringify({ target: "CMP-A", depth: 99 }),
+        JSON.stringify({ target: "CMP-A", depth: 2.5 }),
+        JSON.stringify({ target: "CMP-A", depth: 2, repo_id: -1 }),
+      ]) {
         const req = new Request("http://console.local/api/blast-radius", {
           method: "POST",
           headers: { "Content-Type": "application/json", Cookie: cookie },

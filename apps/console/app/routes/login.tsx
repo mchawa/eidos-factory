@@ -1,7 +1,12 @@
-import { Form, redirect, useActionData, useNavigation } from "react-router";
 import { ShieldCheck } from "lucide-react";
+import { Form, redirect, useActionData, useNavigation } from "react-router";
 
 import type { Route } from "./+types/login";
+import { Alert, AlertDescription } from "~/components/ui/alert";
+import { Button } from "~/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader } from "~/components/ui/card";
+import { Field, FieldGroup, FieldLabel } from "~/components/ui/field";
+import { Input } from "~/components/ui/input";
 import {
   createOperatorSessionCookie,
   getOperatorSession,
@@ -86,75 +91,96 @@ export default function LoginPage({ loaderData }: Route.ComponentProps) {
   const submitting = navigation.state === "submitting";
 
   return (
-    <main className="login-page">
-      <section className="login-card" aria-labelledby="login-heading">
-        <div className="brand-header" style={{ padding: 0, border: 0, margin: 0 }}>
-          <div className="brand-mark">EF</div>
-          <div>
-            <h1 id="login-heading" className="brand-title" style={{ margin: 0, fontSize: "17px" }}>
-              Eidos Factory Console
-            </h1>
-            <div className="brand-sub">Control-Plane Operator Sign In</div>
+    <main className="grid min-h-screen place-items-center bg-background p-6">
+      <Card aria-labelledby="login-heading" className="w-[min(440px,100%)] rounded-lg shadow-sm">
+        <CardHeader className="flex-col items-start gap-2.5 border-b-0 px-7 pb-0 pt-7">
+          <div className="flex items-center gap-2.5">
+            <div
+              className="grid size-7 shrink-0 place-items-center rounded-sm bg-primary font-mono text-[13px] font-bold text-primary-foreground"
+              aria-hidden="true"
+            >
+              EF
+            </div>
+            <div>
+              <h1
+                id="login-heading"
+                className="m-0 text-[17px] font-semibold leading-tight tracking-[-0.01em] text-foreground"
+              >
+                Eidos Factory Console
+              </h1>
+              <CardDescription className="text-[11px]">
+                Control-Plane Operator Sign In
+              </CardDescription>
+            </div>
           </div>
-        </div>
+          <p className="m-0 text-[13px] text-ink-secondary">
+            Authenticate with your control-plane <code className="mono">FACTORY_API_TOKEN</code>.
+            Your token is verified strictly server-side and exchanged for a signed{" "}
+            <code className="mono">HttpOnly</code> cookie.
+          </p>
+        </CardHeader>
 
-        <p style={{ margin: 0, fontSize: "13px", color: "var(--ink-secondary)" }}>
-          Authenticate with your control-plane <code className="mono">FACTORY_API_TOKEN</code>. Your token is verified
-          strictly server-side and exchanged for a signed <code className="mono">HttpOnly</code> cookie.
-        </p>
+        <CardContent className="flex flex-col gap-4 px-7 pb-7 pt-4">
+          {!loaderData.tokenConfigured && (
+            <Alert variant="danger" role="alert">
+              <AlertDescription>
+                <strong>Fail-Closed:</strong> <code className="mono">FACTORY_API_TOKEN</code> is
+                unset on the console server.
+              </AlertDescription>
+            </Alert>
+          )}
 
-        {!loaderData.tokenConfigured && (
-          <div className="banner banner-danger" role="alert">
-            <span>
-              <strong>Fail-Closed:</strong> <code>FACTORY_API_TOKEN</code> is unset on the console server.
-            </span>
-          </div>
-        )}
+          {actionData?.error && (
+            <Alert variant="danger" role="alert" id="login-error">
+              <AlertDescription>{actionData.error}</AlertDescription>
+            </Alert>
+          )}
 
-        {actionData?.error && (
-          <div className="banner banner-danger" role="alert" id="login-error">
-            <span>{actionData.error}</span>
-          </div>
-        )}
-
-        <Form method="post" className="form-grid" id="operator-login-form">
-          <input type="hidden" name="next" value={loaderData.next} />
-          <div className="field">
-            <label htmlFor="login-actor">Operator Handle (recorded in audit_events)</label>
-            <input
-              id="login-actor"
-              name="actor"
-              type="text"
-              className="input input-mono"
-              placeholder="e.g. marwan@ops"
-              defaultValue="factory-operator"
-              autoComplete="username"
-              required
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="login-token">Control-Plane Bearer Token</label>
-            <input
-              id="login-token"
-              name="token"
-              type="password"
-              className="input input-mono"
-              placeholder="FACTORY_API_TOKEN"
-              autoComplete="current-password"
-              required
-            />
-          </div>
-          <button
-            id="login-submit"
-            type="submit"
-            className="btn btn-primary"
-            disabled={submitting || !loaderData.tokenConfigured}
-          >
-            <ShieldCheck size={16} />
-            {submitting ? "Verifying session..." : "Open Control Tower"}
-          </button>
-        </Form>
-      </section>
+          <Form method="post" id="operator-login-form" className="flex flex-col gap-3.5">
+            <input type="hidden" name="next" value={loaderData.next} />
+            <FieldGroup>
+              <Field>
+                <FieldLabel htmlFor="login-actor">
+                  Operator Handle (recorded in audit_events)
+                </FieldLabel>
+                <Input
+                  id="login-actor"
+                  name="actor"
+                  type="text"
+                  className="font-mono text-[12.5px]"
+                  placeholder="e.g. marwan@ops…"
+                  defaultValue="factory-operator"
+                  autoComplete="username"
+                  spellCheck={false}
+                  required
+                />
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="login-token">Control-Plane Bearer Token</FieldLabel>
+                <Input
+                  id="login-token"
+                  name="token"
+                  type="password"
+                  className="font-mono text-[12.5px]"
+                  placeholder="FACTORY_API_TOKEN…"
+                  autoComplete="current-password"
+                  spellCheck={false}
+                  required
+                />
+              </Field>
+            </FieldGroup>
+            <Button
+              id="login-submit"
+              type="submit"
+              variant="default"
+              disabled={submitting || !loaderData.tokenConfigured}
+            >
+              <ShieldCheck data-icon="inline-start" />
+              {submitting ? "Verifying session…" : "Open Control Tower"}
+            </Button>
+          </Form>
+        </CardContent>
+      </Card>
     </main>
   );
 }

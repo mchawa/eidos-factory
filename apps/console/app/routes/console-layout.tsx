@@ -1,5 +1,3 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Form, isRouteErrorResponse, Link, NavLink, Outlet, useRevalidator, useRouteError } from "react-router";
 import {
   Activity,
   CheckSquare,
@@ -11,17 +9,72 @@ import {
   Menu,
   Moon,
   Plus,
+  Rows3,
   ScrollText,
   ShieldAlert,
   Sun,
-  X,
 } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Form,
+  isRouteErrorResponse,
+  NavLink,
+  Outlet,
+  useLocation,
+  useNavigation,
+  useRevalidator,
+  useRouteError,
+  type ShouldRevalidateFunctionArgs,
+} from "react-router";
 
 import type { Route } from "./+types/console-layout";
+import { ConsoleErrorPanel } from "~/components/ConsoleErrorPanel";
+import { ConsoleSkeleton } from "~/components/ConsoleSkeleton";
 import { SubmitTicketDrawer } from "~/components/SubmitTicketDrawer";
+import { Alert, AlertDescription } from "~/components/ui/alert";
+import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import { Separator } from "~/components/ui/separator";
+import { Sheet, SheetContent, SheetDescription, SheetTitle } from "~/components/ui/sheet";
 import { ConsoleApiError, createConsoleApiClient } from "~/lib/api.server";
 import { requireOperatorSession } from "~/lib/session.server";
 import type { OverviewPayload, SanitizedConfigPayload } from "~/lib/types";
+import { cn } from "~/lib/utils";
+
+export type ConsoleDensity = "comfortable" | "compact";
+
+export interface ConsoleOutletContext {
+  overview: OverviewPayload | null;
+  config: SanitizedConfigPayload | null;
+  density: ConsoleDensity;
+  openSubmitDrawer: () => void;
+}
+
+const SSE_MUTATION_EVENTS = [
+  "ticket_submitted",
+  "spec_approved",
+  "ticket_cancelled",
+  "ticket_retried",
+  "locks_released",
+  "ticket_flags_updated",
+  "circuit_breaker_changed",
+  "delta_archive_triggered",
+] as const;
+
+const SSE_DEBOUNCE_MS = 400;
+
+export function shouldRevalidate({
+  currentUrl,
+  nextUrl,
+  formMethod,
+  defaultShouldRevalidate,
+}: ShouldRevalidateFunctionArgs) {
+  // Pure same-route GET filter/search/pagination updates don't alter layout overview/config.
+  if (!formMethod && currentUrl.pathname === nextUrl.pathname && currentUrl.search !== nextUrl.search) {
+    return false;
+  }
+  return defaultShouldRevalidate;
+}
 
 export async function loader({ request }: Route.LoaderArgs) {
   const session = await requireOperatorSession(request);
@@ -34,7 +87,8 @@ export async function loader({ request }: Route.LoaderArgs) {
   try {
     [overview, config] = await Promise.all([client.getOverview(), client.getConfig()]);
   } catch (err) {
-    backendError = err instanceof ConsoleApiError ? err.message : "Unable to reach Console Ops API.";
+    backendError =
+      err instanceof ConsoleApiError ? err.message : "Unable to reach Console Ops API.";
   }
 
   return {
@@ -49,55 +103,271 @@ export async function loader({ request }: Route.LoaderArgs) {
   };
 }
 
+function SidebarNavContent({
+  actor,
+  overview,
+  config,
+  externalLinks,
+  onNavigate,
+}: {
+  actor: string;
+  overview: OverviewPayload | null;
+  config: SanitizedConfigPayload | null;
+  externalLinks: { temporalUiUrl: string | null; eidosPortalUrl: string | null };
+  onNavigate?: () => void;
+}) {
+  const pendingApprovals = overview?.awaiting_spec_approval ?? 0;
+  const activeLocks = overview?.active_locks ?? 0;
+  const activeWaves = overview?.active_waves ?? 0;
+
+  const linkClass = ({ isActive }: { isActive: boolean }) =>
+    cn(
+      "flex min-h-8 items-center justify-between gap-2 rounded-sm px-2.5 py-1.5 text-[13.5px] font-medium no-underline transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+      isActive
+        ? "bg-primary-tint font-semibold text-primary"
+        : "text-ink-secondary hover:bg-accent hover:text-foreground",
+    );
+
+  return (
+    <div className="flex h-full flex-col gap-1 overflow-y-auto overscroll-contain px-3 py-3.5">
+      <div className="mb-2 flex items-center gap-2.5 border-b border-border px-2 pb-3.5 pt-1">
+        <div
+          className="grid size-7 shrink-0 place-items-center rounded-sm bg-primary font-mono text-[13px] font-bold text-primary-foreground"
+          aria-hidden="true"
+        >
+          EF
+        </div>
+        <div className="min-w-0">
+          <div className="truncate text-[13.5px] font-semibold leading-tight tracking-[-0.01em] text-foreground">
+            {overview?.factory_name || config?.name || "eidos-factory"}
+          </div>
+          <div className="font-mono text-[11px] text-muted-foreground">Operator Console</div>
+        </div>
+      </div>
+
+      <nav aria-label="Primary console navigation" className="flex flex-col gap-1">
+        <div className="px-2 pb-1 pt-2 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-muted-foreground">
+          Control Tower
+        </div>
+        <ul className="m-0 flex list-none flex-col gap-0.5 p-0">
+          <li>
+            <NavLink to="/" end className={linkClass} onClick={onNavigate}>
+              <span className="flex min-w-0 items-center gap-2">
+                <Activity className="size-[15px] shrink-0" aria-hidden="true" />
+                <span className="truncate">Mission Control</span>
+              </span>
+            </NavLink>
+          </li>
+          <li>
+            <NavLink to="/approvals" className={linkClass} onClick={onNavigate}>
+              <span className="flex min-w-0 items-center gap-2">
+                <CheckSquare className="size-[15px] shrink-0" aria-hidden="true" />
+                <span className="truncate">Approval Inbox</span>
+              </span>
+              {pendingApprovals > 0 && (
+                <Badge variant="warning" className="px-1.5 py-0">
+                  {pendingApprovals}
+                </Badge>
+              )}
+            </NavLink>
+          </li>
+          <li>
+            <NavLink to="/tickets" className={linkClass} onClick={onNavigate}>
+              <span className="flex min-w-0 items-center gap-2">
+                <ListChecks className="size-[15px] shrink-0" aria-hidden="true" />
+                <span className="truncate">Tickets Queue</span>
+              </span>
+              {overview && (
+                <Badge variant="neutral" className="px-1.5 py-0">
+                  {overview.total_tickets}
+                </Badge>
+              )}
+            </NavLink>
+          </li>
+        </ul>
+
+        <div className="px-2 pb-1 pt-3 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-muted-foreground">
+          Scale &amp; Governance
+        </div>
+        <ul className="m-0 flex list-none flex-col gap-0.5 p-0">
+          <li>
+            <NavLink to="/locks" className={linkClass} onClick={onNavigate}>
+              <span className="flex min-w-0 items-center gap-2">
+                <Lock className="size-[15px] shrink-0" aria-hidden="true" />
+                <span className="truncate">Conflict Graph</span>
+              </span>
+              {activeLocks > 0 && (
+                <Badge variant="neutral" className="px-1.5 py-0">
+                  {activeLocks}
+                </Badge>
+              )}
+            </NavLink>
+          </li>
+          <li>
+            <NavLink to="/waves" className={linkClass} onClick={onNavigate}>
+              <span className="flex min-w-0 items-center gap-2">
+                <GitMerge className="size-[15px] shrink-0" aria-hidden="true" />
+                <span className="truncate">Wave Merge Queue</span>
+              </span>
+              {activeWaves > 0 && (
+                <Badge variant="neutral" className="px-1.5 py-0">
+                  {activeWaves}
+                </Badge>
+              )}
+            </NavLink>
+          </li>
+          <li>
+            <NavLink to="/audit" className={linkClass} onClick={onNavigate}>
+              <span className="flex min-w-0 items-center gap-2">
+                <ScrollText className="size-[15px] shrink-0" aria-hidden="true" />
+                <span className="truncate">Audit &amp; Config</span>
+              </span>
+            </NavLink>
+          </li>
+        </ul>
+
+        {(externalLinks.temporalUiUrl || externalLinks.eidosPortalUrl) && (
+          <>
+            <div className="px-2 pb-1 pt-3 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-muted-foreground">
+              Companion Surfaces
+            </div>
+            <ul className="m-0 flex list-none flex-col gap-0.5 p-0">
+              {externalLinks.temporalUiUrl && (
+                <li>
+                  <a
+                    href={externalLinks.temporalUiUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="flex min-h-8 items-center justify-between gap-2 rounded-sm px-2.5 py-1.5 text-[13.5px] font-medium text-ink-secondary no-underline transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  >
+                    <span className="truncate">Temporal UI</span>
+                    <ExternalLink className="size-3.5 shrink-0" aria-hidden="true" />
+                  </a>
+                </li>
+              )}
+              {externalLinks.eidosPortalUrl && (
+                <li>
+                  <a
+                    href={externalLinks.eidosPortalUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="flex min-h-8 items-center justify-between gap-2 rounded-sm px-2.5 py-1.5 text-[13.5px] font-medium text-ink-secondary no-underline transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  >
+                    <span className="truncate">Eidos Living Portal</span>
+                    <ExternalLink className="size-3.5 shrink-0" aria-hidden="true" />
+                  </a>
+                </li>
+              )}
+            </ul>
+          </>
+        )}
+      </nav>
+
+      <div className="mt-auto flex flex-col gap-2 pt-3">
+        <Separator />
+        <div className="flex items-center justify-between gap-2 rounded-sm bg-secondary px-2 py-1.5 text-xs">
+          <span className="mono min-w-0 truncate font-medium text-foreground" title={actor}>
+            {actor}
+          </span>
+          <Form method="post" action="/logout">
+            <Button
+              id="logout-btn"
+              type="submit"
+              variant="ghost"
+              size="icon-sm"
+              aria-label="Sign out"
+              title="Sign out"
+            >
+              <LogOut />
+            </Button>
+          </Form>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function ConsoleLayout({ loaderData }: Route.ComponentProps) {
   const { actor, overview, config, backendError, externalLinks } = loaderData;
   const revalidator = useRevalidator();
+  const navigation = useNavigation();
+  const location = useLocation();
   const revalidatorRef = useRef(revalidator);
-  revalidatorRef.current = revalidator;
-  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const pendingSseRefreshRef = useRef(false);
+
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [theme, setTheme] = useState<"light" | "dark">("light");
+  const [density, setDensity] = useState<ConsoleDensity>("comfortable");
   const [sseState, setSseState] = useState<"connecting" | "live" | "offline">("connecting");
 
   const openDrawer = useCallback(() => setDrawerOpen(true), []);
   const closeDrawer = useCallback(() => setDrawerOpen(false), []);
 
   useEffect(() => {
-    const current = document.documentElement.dataset.theme;
-    setTheme(current === "dark" ? "dark" : "light");
+    revalidatorRef.current = revalidator;
+    if (revalidator.state === "idle" && pendingSseRefreshRef.current) {
+      pendingSseRefreshRef.current = false;
+      revalidator.revalidate();
+    }
+  }, [revalidator]);
+
+  useEffect(() => {
+    setTheme(document.documentElement.dataset.theme === "dark" ? "dark" : "light");
+    setDensity(document.documentElement.dataset.density === "compact" ? "compact" : "comfortable");
   }, []);
 
   useEffect(() => {
     let closed = false;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingWhileHidden = false;
+
+    const flushRefresh = () => {
+      debounceTimer = null;
+      if (closed) return;
+      if (document.hidden) {
+        pendingWhileHidden = true;
+        return;
+      }
+      if (revalidatorRef.current.state === "idle") {
+        revalidatorRef.current.revalidate();
+      } else {
+        pendingSseRefreshRef.current = true;
+      }
+    };
+
+    const scheduleRefresh = () => {
+      if (closed) return;
+      if (debounceTimer !== null) return;
+      debounceTimer = setTimeout(flushRefresh, SSE_DEBOUNCE_MS);
+    };
+
+    const handleVisibility = () => {
+      if (!document.hidden && pendingWhileHidden) {
+        pendingWhileHidden = false;
+        scheduleRefresh();
+      }
+    };
+
     const source = new EventSource("/api/events");
     source.onopen = () => {
       if (!closed) setSseState("live");
     };
-    const triggerRefresh = () => {
-      if (!closed && revalidatorRef.current.state === "idle") {
-        revalidatorRef.current.revalidate();
-      }
-    };
     source.addEventListener("overview", () => {
       if (!closed) setSseState("live");
     });
-    for (const evt of [
-      "ticket_submitted",
-      "spec_approved",
-      "ticket_cancelled",
-      "ticket_retried",
-      "locks_released",
-      "ticket_flags_updated",
-      "circuit_breaker_changed",
-      "delta_archive_triggered",
-    ]) {
-      source.addEventListener(evt, triggerRefresh);
+    for (const evt of SSE_MUTATION_EVENTS) {
+      source.addEventListener(evt, scheduleRefresh);
     }
     source.onerror = () => {
       if (!closed) setSseState("offline");
     };
+    document.addEventListener("visibilitychange", handleVisibility);
+
     return () => {
       closed = true;
+      if (debounceTimer !== null) clearTimeout(debounceTimer);
+      document.removeEventListener("visibilitychange", handleVisibility);
       source.close();
     };
   }, []);
@@ -106,6 +376,10 @@ export default function ConsoleLayout({ loaderData }: Route.ComponentProps) {
     const next = theme === "dark" ? "light" : "dark";
     setTheme(next);
     document.documentElement.dataset.theme = next;
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute("content", next === "dark" ? "#111418" : "#f5f4f0");
+    }
     try {
       localStorage.setItem("eidos-console-theme", next);
     } catch {
@@ -113,194 +387,186 @@ export default function ConsoleLayout({ loaderData }: Route.ComponentProps) {
     }
   };
 
-  const pendingApprovals = overview?.awaiting_spec_approval ?? 0;
-  const activeLocks = overview?.active_locks ?? 0;
-  const activeWaves = overview?.active_waves ?? 0;
+  const toggleDensity = () => {
+    const next: ConsoleDensity = density === "compact" ? "comfortable" : "compact";
+    setDensity(next);
+    document.documentElement.dataset.density = next;
+    try {
+      localStorage.setItem("eidos-console-density", next);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
   const breakerOpen = overview?.circuit_breaker.state === "open";
+  const indexDisabled = Boolean(config && !config.integrations.index_enabled);
+  const showHomeSkeleton =
+    navigation.state === "loading" &&
+    location.pathname !== "/" &&
+    navigation.location?.pathname === "/";
 
   return (
-    <div className="console-shell">
-      <aside className={`console-sidebar ${sidebarOpen ? "open" : ""}`} aria-label="Primary console navigation">
-        <div className="brand-header">
-          <div className="brand-mark">EF</div>
-          <div style={{ minWidth: 0 }}>
-            <div className="brand-title">{overview?.factory_name || config?.name || "eidos-factory"}</div>
-            <div className="brand-sub">Operator Console</div>
-          </div>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm mobile-menu-btn"
-            style={{ marginLeft: "auto" }}
-            onClick={() => setSidebarOpen(false)}
-            aria-label="Close sidebar"
-          >
-            <X size={16} />
-          </button>
-        </div>
+    <div className="grid min-h-screen grid-cols-1 min-[821px]:grid-cols-[var(--sidebar-width)_minmax(0,1fr)]">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-[60] focus:rounded-sm focus:bg-primary focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-primary-foreground focus:outline-2 focus:outline-offset-2 focus:outline-ring"
+      >
+        Skip to main content
+      </a>
 
-        <div className="nav-section-label">Control Tower</div>
-        <ul className="nav-list">
-          <li>
-            <NavLink to="/" end className={({ isActive }) => `nav-link ${isActive ? "active" : ""}`} onClick={() => setSidebarOpen(false)}>
-              <span className="nav-link-left">
-                <Activity size={15} />
-                Mission Control
-              </span>
-            </NavLink>
-          </li>
-          <li>
-            <NavLink to="/approvals" className={({ isActive }) => `nav-link ${isActive ? "active" : ""}`} onClick={() => setSidebarOpen(false)}>
-              <span className="nav-link-left">
-                <CheckSquare size={15} />
-                Approval Inbox
-              </span>
-              {pendingApprovals > 0 && <span className="nav-counter warning">{pendingApprovals}</span>}
-            </NavLink>
-          </li>
-          <li>
-            <NavLink to="/tickets" className={({ isActive }) => `nav-link ${isActive ? "active" : ""}`} onClick={() => setSidebarOpen(false)}>
-              <span className="nav-link-left">
-                <ListChecks size={15} />
-                Tickets Queue
-              </span>
-              {overview && <span className="nav-counter">{overview.total_tickets}</span>}
-            </NavLink>
-          </li>
-        </ul>
-
-        <div className="nav-section-label">Scale & Governance</div>
-        <ul className="nav-list">
-          <li>
-            <NavLink to="/locks" className={({ isActive }) => `nav-link ${isActive ? "active" : ""}`} onClick={() => setSidebarOpen(false)}>
-              <span className="nav-link-left">
-                <Lock size={15} />
-                Conflict Graph
-              </span>
-              {activeLocks > 0 && <span className="nav-counter">{activeLocks}</span>}
-            </NavLink>
-          </li>
-          <li>
-            <NavLink to="/waves" className={({ isActive }) => `nav-link ${isActive ? "active" : ""}`} onClick={() => setSidebarOpen(false)}>
-              <span className="nav-link-left">
-                <GitMerge size={15} />
-                Wave Merge Queue
-              </span>
-              {activeWaves > 0 && <span className="nav-counter">{activeWaves}</span>}
-            </NavLink>
-          </li>
-          <li>
-            <NavLink to="/audit" className={({ isActive }) => `nav-link ${isActive ? "active" : ""}`} onClick={() => setSidebarOpen(false)}>
-              <span className="nav-link-left">
-                <ScrollText size={15} />
-                Audit & Config
-              </span>
-            </NavLink>
-          </li>
-        </ul>
-
-        {(externalLinks.temporalUiUrl || externalLinks.eidosPortalUrl) && (
-          <>
-            <div className="nav-section-label">Companion Surfaces</div>
-            <ul className="nav-list">
-              {externalLinks.temporalUiUrl && (
-                <li>
-                  <a href={externalLinks.temporalUiUrl} target="_blank" rel="noreferrer" className="nav-link">
-                    <span className="nav-link-left">Temporal UI</span>
-                    <ExternalLink size={13} />
-                  </a>
-                </li>
-              )}
-              {externalLinks.eidosPortalUrl && (
-                <li>
-                  <a href={externalLinks.eidosPortalUrl} target="_blank" rel="noreferrer" className="nav-link">
-                    <span className="nav-link-left">Eidos Living Portal</span>
-                    <ExternalLink size={13} />
-                  </a>
-                </li>
-              )}
-            </ul>
-          </>
-        )}
-
-        <div className="sidebar-footer">
-          <div className="operator-chip">
-            <span className="operator-handle" title={actor}>
-              {actor}
-            </span>
-            <Form method="post" action="/logout">
-              <button id="logout-btn" type="submit" className="btn btn-ghost btn-sm" title="Sign out">
-                <LogOut size={13} />
-              </button>
-            </Form>
-          </div>
-        </div>
+      {/* Desktop persistent sidebar */}
+      <aside className="sticky top-0 hidden h-dvh border-r border-border bg-sidebar min-[821px]:block">
+        <SidebarNavContent
+          actor={actor}
+          overview={overview}
+          config={config}
+          externalLinks={externalLinks}
+        />
       </aside>
 
-      <div className="console-main">
-        <header className="console-topbar">
-          <div className="topbar-left">
-            <button
+      {/* Mobile navigation Sheet (focus-trapped, Escape close, backdrop, scroll lock) */}
+      <Sheet open={mobileMenuOpen} onOpenChange={setMobileMenuOpen}>
+        <SheetContent side="left" closeLabel="Close navigation menu">
+          <SheetTitle className="sr-only">Console Navigation</SheetTitle>
+          <SheetDescription className="sr-only">
+            Navigate between Eidos Factory Operator Console views.
+          </SheetDescription>
+          <SidebarNavContent
+            actor={actor}
+            overview={overview}
+            config={config}
+            externalLinks={externalLinks}
+            onNavigate={() => setMobileMenuOpen(false)}
+          />
+        </SheetContent>
+      </Sheet>
+
+      <div className="flex min-w-0 flex-col">
+        <header className="sticky top-0 z-20 flex h-[var(--topbar-height)] items-center justify-between gap-3 border-b border-border bg-card px-3.5 min-[821px]:px-6">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Button
               type="button"
-              className="btn btn-ghost btn-sm mobile-menu-btn"
-              onClick={() => setSidebarOpen(true)}
+              variant="ghost"
+              size="icon-sm"
+              className="min-[821px]:hidden"
+              onClick={() => setMobileMenuOpen(true)}
               aria-label="Open navigation menu"
             >
-              <Menu size={18} />
-            </button>
-            <span className="sse-pill" id="sse-status">
+              <Menu />
+            </Button>
+            <span
+              id="sse-status"
+              className="mono inline-flex items-center gap-1.5 rounded-sm border border-border bg-secondary px-2 py-0.5 text-[11px] text-ink-secondary"
+            >
               <span
-                className={`status-dot ${sseState === "live" ? "success" : sseState === "connecting" ? "warning" : "danger"}`}
+                aria-hidden="true"
+                className={cn(
+                  "size-[7px] shrink-0 rounded-full",
+                  sseState === "live"
+                    ? "bg-success"
+                    : sseState === "connecting"
+                      ? "bg-warning"
+                      : "bg-destructive",
+                )}
               />
-              {sseState === "live" ? "SSE Live" : sseState === "connecting" ? "Connecting" : "Stream Offline"}
+              {sseState === "live"
+                ? "SSE Live"
+                : sseState === "connecting"
+                  ? "Connecting…"
+                  : "Stream Offline"}
             </span>
             {breakerOpen && (
-              <span className="badge badge-danger" id="topbar-breaker-alert">
-                <ShieldAlert size={12} />
+              <Badge variant="danger" id="topbar-breaker-alert">
+                <ShieldAlert />
                 Circuit Breaker Open
-              </span>
+              </Badge>
             )}
           </div>
 
-          <div className="topbar-right">
-            <button
+          <div className="flex min-w-0 items-center gap-2">
+            <Button
+              id="density-toggle-btn"
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={toggleDensity}
+              aria-pressed={density === "compact"}
+              aria-label={`Switch to ${density === "compact" ? "comfortable" : "compact"} density`}
+              title={`Density: ${density}`}
+            >
+              <Rows3 data-icon="inline-start" />
+              <span className="hidden sm:inline">
+                {density === "compact" ? "Compact" : "Comfortable"}
+              </span>
+            </Button>
+            <Button
               id="theme-toggle-btn"
               type="button"
-              className="btn btn-ghost btn-sm"
+              variant="ghost"
+              size="sm"
               onClick={toggleTheme}
-              aria-label="Toggle light or dark theme"
+              aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
             >
-              {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
-              <span className="hide-mobile">{theme === "dark" ? "Light" : "Dark"}</span>
-            </button>
-            <button
+              {theme === "dark" ? (
+                <Sun data-icon="inline-start" />
+              ) : (
+                <Moon data-icon="inline-start" />
+              )}
+              <span className="hidden sm:inline">{theme === "dark" ? "Light" : "Dark"}</span>
+            </Button>
+            <Button
               id="global-submit-ticket-btn"
               type="button"
-              className="btn btn-primary btn-sm"
+              variant="default"
+              size="sm"
               onClick={openDrawer}
               disabled={breakerOpen}
-              title={breakerOpen ? "Reset circuit breaker to dispatch new tickets" : "Dispatch a new ticket"}
+              title={
+                breakerOpen
+                  ? "Reset circuit breaker to dispatch new tickets"
+                  : "Dispatch a new ticket"
+              }
             >
-              <Plus size={14} />
+              <Plus data-icon="inline-start" />
               New Ticket
-            </button>
+            </Button>
           </div>
         </header>
 
-        <main className="console-content">
+        <main
+          id="main-content"
+          tabIndex={-1}
+          className="mx-auto flex w-full max-w-[1480px] flex-col gap-[18px] px-[var(--content-pad-x)] pb-10 pt-[var(--content-pad-y)] outline-none"
+        >
           {backendError && (
-            <div className="banner banner-danger" role="alert">
-              <span>
+            <Alert variant="danger" role="alert">
+              <AlertDescription>
                 <strong>Console Ops API Unreachable:</strong> {backendError}
-              </span>
-            </div>
+              </AlertDescription>
+            </Alert>
           )}
-          <Outlet context={{ overview, config, openSubmitDrawer: openDrawer }} />
+          {!backendError && indexDisabled && (
+            <Alert variant="warning" role="status">
+              <AlertDescription>
+                <strong>Index Service Offline:</strong> Blast-radius collision previews are
+                unavailable until <code className="mono">index_service</code> is connected.
+              </AlertDescription>
+            </Alert>
+          )}
+          {showHomeSkeleton ? (
+            <ConsoleSkeleton />
+          ) : (
+            <Outlet
+              context={
+                { overview, config, density, openSubmitDrawer: openDrawer } satisfies ConsoleOutletContext
+              }
+            />
+          )}
         </main>
       </div>
 
       {drawerOpen && (
         <SubmitTicketDrawer
-          open
           onClose={closeDrawer}
           repos={overview?.repos ?? []}
           config={config}
@@ -327,25 +593,8 @@ export function ErrorBoundary() {
   }
 
   return (
-    <main className="login-page">
-      <section className="login-card" role="alert">
-        <div className="brand-header" style={{ padding: 0, border: 0, margin: 0 }}>
-          <div className="brand-mark">EF</div>
-          <div>
-            <div className="brand-title">Eidos Factory Console</div>
-            <div className="brand-sub">{heading}</div>
-          </div>
-        </div>
-        <p style={{ margin: 0, color: "var(--ink-secondary)" }}>{details}</p>
-        <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-          <Link to="/" className="btn btn-primary">
-            Mission Control
-          </Link>
-          <Link to="/tickets" className="btn">
-            Tickets Queue
-          </Link>
-        </div>
-      </section>
+    <main className="grid min-h-screen place-items-center bg-background p-6">
+      <ConsoleErrorPanel heading={heading} details={details} />
     </main>
   );
 }

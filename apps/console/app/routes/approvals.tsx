@@ -1,15 +1,39 @@
-import { Form, Link, useActionData, useNavigation } from "react-router";
-import { AlertTriangle, CheckCircle2, CheckSquare, ExternalLink, ShieldCheck, XCircle } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  CheckSquare,
+  ExternalLink,
+  ShieldCheck,
+  XCircle,
+} from "lucide-react";
+import { useEffect, useState } from "react";
+import { Link, useFetcher } from "react-router";
 
 import type { Route } from "./+types/approvals";
+import { ConfirmActionButton } from "~/components/ConfirmActionButton";
 import { StatusBadge } from "~/components/StatusBadge";
+import { Alert, AlertDescription } from "~/components/ui/alert";
+import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+} from "~/components/ui/card";
+import { Empty, EmptyActions, EmptyDescription, EmptyTitle } from "~/components/ui/empty";
 import { ConsoleApiError, createConsoleApiClient } from "~/lib/api.server";
 import { formatRelativeAge, shortHash } from "~/lib/format";
 import { requireOperatorSession } from "~/lib/session.server";
+import type { TicketItem } from "~/lib/types";
+import { parseIntStrict } from "~/lib/validation";
 
 export const meta: Route.MetaFunction = () => [
   { title: "Spec Approval Inbox — Eidos Factory Console" },
-  { name: "description", content: "Triage Option 1 Draft PR SpecDeltas awaiting_spec_approval with SHA-256 contract-hash verification." },
+  {
+    name: "description",
+    content: "Triage Option 1 Draft PR SpecDeltas awaiting_spec_approval with SHA-256 contract-hash verification.",
+  },
 ];
 
 export async function loader({ request }: Route.LoaderArgs) {
@@ -20,7 +44,6 @@ export async function loader({ request }: Route.LoaderArgs) {
     client.getLockGraph(),
   ]);
 
-  // Sort oldest-updated first so longest-waiting specs surface at the top of the inbox.
   const pending = [...ticketsResp.items].sort(
     (a, b) => Date.parse(a.updated_at) - Date.parse(b.updated_at),
   );
@@ -38,9 +61,7 @@ export async function loader({ request }: Route.LoaderArgs) {
           h.ticket_id !== ticket.id &&
           (h.operation !== "read_guard" || lk.operation !== "read_guard"),
       );
-      if (hasConflict) {
-        colliding.add(lk.scope_key);
-      }
+      if (hasConflict) colliding.add(lk.scope_key);
     }
     if (colliding.size > 0) {
       collidingScopesByTicket[ticket.id] = Array.from(colliding);
@@ -58,12 +79,11 @@ export async function action({ request }: Route.ActionArgs) {
   const session = await requireOperatorSession(request);
   const formData = await request.formData();
   const intent = String(formData.get("intent") || "");
-  const ticketId = Number(formData.get("ticket_id") || "0");
-  const client = createConsoleApiClient({ actor: session.actor });
-
-  if (!Number.isInteger(ticketId) || ticketId < 1) {
+  const ticketId = parseIntStrict(formData.get("ticket_id"), { min: 1 });
+  if (ticketId === null) {
     return Response.json({ error: "Invalid ticket ID." }, { status: 400 });
   }
+  const client = createConsoleApiClient({ actor: session.actor });
 
   try {
     if (intent === "approve_spec") {
@@ -86,180 +106,236 @@ export async function action({ request }: Route.ActionArgs) {
     return Response.json({ error: `Unknown intent: ${intent}` }, { status: 400 });
   } catch (err) {
     const message = err instanceof ConsoleApiError ? err.message : "Approval operation failed.";
-    return Response.json({ error: message }, { status: err instanceof ConsoleApiError ? err.status : 500 });
+    return Response.json(
+      { error: message },
+      { status: err instanceof ConsoleApiError ? err.status : 500 },
+    );
   }
+}
+
+function ApprovalCard({
+  ticket,
+  collidingScopes,
+  serverNowMs,
+  onFeedback,
+}: {
+  ticket: TicketItem;
+  collidingScopes: string[];
+  serverNowMs: number;
+  onFeedback: (msg: { ok: boolean; text: string }) => void;
+}) {
+  const fetcher = useFetcher<{ ok?: boolean; message?: string; error?: string }>();
+  const busy = fetcher.state !== "idle";
+
+  useEffect(() => {
+    if (fetcher.state === "idle" && fetcher.data) {
+      if (fetcher.data.message) onFeedback({ ok: true, text: fetcher.data.message });
+      else if (fetcher.data.error) onFeedback({ ok: false, text: fetcher.data.error });
+    }
+  }, [fetcher.state, fetcher.data, onFeedback]);
+
+  const locks = ticket.active_locks || [];
+  const collidingSet = new Set(collidingScopes);
+  const collisions = locks.filter((lk) => collidingSet.has(lk.scope_key));
+  const hasValidHash = Boolean(
+    ticket.approved_contract_hash && ticket.approved_contract_hash.length === 64,
+  );
+
+  return (
+    <Card id={`approval-card-${ticket.id}`}>
+      <CardHeader>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <Link to={`/tickets/${ticket.id}`} className="mono font-bold hover:underline">
+            #{ticket.id}
+          </Link>
+          <Link
+            to={`/tickets/${ticket.id}`}
+            className="font-semibold text-foreground no-underline hover:underline"
+          >
+            {ticket.title}
+          </Link>
+          {ticket.dlt_id && <Badge variant="info">{ticket.dlt_id}</Badge>}
+          {ticket.pr_number && <Badge variant="neutral">PR #{ticket.pr_number}</Badge>}
+        </div>
+        <CardDescription>waiting since {formatRelativeAge(ticket.updated_at, serverNowMs)}</CardDescription>
+      </CardHeader>
+
+      <CardContent className="flex flex-col gap-3">
+        <div className="grid grid-cols-[repeat(auto-fit,minmax(220px,1fr))] gap-2.5 text-[12.5px]">
+          <div>
+            <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+              Repository / Branch
+            </span>
+            <div className="mono mt-0.5">
+              {ticket.repo_slug} · {ticket.branch_name || "—"}
+            </div>
+          </div>
+          <div>
+            <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+              Canonical Contract Hash (SHA-256)
+            </span>
+            <div className="mono mt-0.5 break-all">
+              {ticket.approved_contract_hash || "missing"}
+            </div>
+          </div>
+        </div>
+
+        {locks.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="mr-1 text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+              Declared Scopes:
+            </span>
+            {locks.map((lk) => (
+              <StatusBadge
+                key={`${lk.scope_kind}-${lk.scope_key}`}
+                value={collidingSet.has(lk.scope_key) ? "blocked" : "queued"}
+                label={`${lk.scope_key} (${lk.operation})`}
+              />
+            ))}
+          </div>
+        )}
+
+        {collisions.length > 0 && (
+          <Alert variant="warning" className="justify-start py-2">
+            <AlertTriangle />
+            <AlertDescription>
+              <strong>{collisions.length} overlapping held lock(s):</strong> approving will queue
+              this ticket in <code className="mono">waiting_lock</code> until active holder PRs
+              merge.
+            </AlertDescription>
+          </Alert>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap gap-2">
+            {ticket.pr_url && (
+              <Button asChild size="sm">
+                <a href={ticket.pr_url} target="_blank" rel="noreferrer">
+                  Open Draft PR #{ticket.pr_number}
+                  <ExternalLink data-icon="inline-end" />
+                </a>
+              </Button>
+            )}
+            <Button asChild size="sm">
+              <Link to={`/tickets/${ticket.id}`}>Inspect Ticket</Link>
+            </Button>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <ConfirmActionButton
+              id={`reject-spec-${ticket.id}`}
+              triggerIcon={<XCircle data-icon="inline-start" />}
+              triggerLabel="Cancel Ticket"
+              variant="destructive"
+              size="sm"
+              disabled={busy}
+              dialogTitle={`Cancel ticket #${ticket.id}?`}
+              dialogDescription="This cancels the workflow, marks the ticket cancelled, and releases any associated delta locks."
+              confirmLabel="Cancel Ticket"
+              onConfirm={() => {
+                fetcher.submit(
+                  {
+                    intent: "cancel_ticket",
+                    ticket_id: String(ticket.id),
+                    reason: "Rejected in Approval Inbox",
+                  },
+                  { method: "post" },
+                );
+              }}
+            />
+
+            <fetcher.Form method="post">
+              <input type="hidden" name="intent" value="approve_spec" />
+              <input type="hidden" name="ticket_id" value={ticket.id} />
+              <input
+                type="hidden"
+                name="contract_hash"
+                value={ticket.approved_contract_hash || ""}
+              />
+              <Button
+                id={`approve-spec-${ticket.id}`}
+                type="submit"
+                variant="success"
+                size="sm"
+                disabled={busy || !hasValidHash || !ticket.pr_number}
+                title={
+                  hasValidHash
+                    ? `Approve contract ${shortHash(ticket.approved_contract_hash)} and signal Temporal`
+                    : "Ticket is missing a valid 64-char contract hash"
+                }
+              >
+                <ShieldCheck data-icon="inline-start" />
+                {busy
+                  ? "Submitting…"
+                  : `Approve Spec (${shortHash(ticket.approved_contract_hash, 8)})`}
+              </Button>
+            </fetcher.Form>
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  );
 }
 
 export default function ApprovalInboxPage({ loaderData }: Route.ComponentProps) {
   const { pending, collidingScopesByTicket, serverNowMs } = loaderData;
-  const actionData = useActionData<{ ok?: boolean; message?: string; error?: string }>();
-  const navigation = useNavigation();
-  const busy = navigation.state !== "idle";
+  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   return (
     <>
-      <div className="page-header">
+      <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h1 className="page-title">Spec Approval Inbox</h1>
-          <p className="page-subtitle">
-            Option 1 Draft PRs awaiting human <code className="mono">spec:approved</code> verification bound to canonical SHA-256 contract hashes.
+          <h1 className="m-0 text-[21px] font-semibold tracking-[-0.02em] text-foreground">
+            Spec Approval Inbox
+          </h1>
+          <p className="m-0 mt-1 text-[13px] text-ink-secondary">
+            Option 1 Draft PRs awaiting human <code className="mono">spec:approved</code>{" "}
+            verification bound to canonical SHA-256 contract hashes.
           </p>
         </div>
-        <div className="header-actions">
-          <StatusBadge value={pending.length > 0 ? "awaiting_spec_approval" : "merged"} label={`${pending.length} pending`} />
-        </div>
+        <StatusBadge
+          value={pending.length > 0 ? "awaiting_spec_approval" : "merged"}
+          label={`${pending.length} pending`}
+        />
       </div>
 
-      {actionData?.message && (
-        <div className="banner banner-success" role="status" id="approval-feedback">
-          <span style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-            <CheckCircle2 size={15} />
-            {actionData.message}
-          </span>
-        </div>
-      )}
-      {actionData?.error && (
-        <div className="banner banner-danger" role="alert">
-          <span>{actionData.error}</span>
-        </div>
+      {feedback && (
+        <Alert
+          variant={feedback.ok ? "success" : "danger"}
+          role={feedback.ok ? "status" : "alert"}
+          id="approval-feedback"
+        >
+          {feedback.ok && <CheckCircle2 />}
+          <AlertDescription>{feedback.text}</AlertDescription>
+        </Alert>
       )}
 
       {pending.length === 0 ? (
-        <section className="panel">
-          <div className="empty-state">
-            <CheckSquare size={28} />
-            <strong>Approval Inbox Clear</strong>
-            <span>No tickets are currently blocked in awaiting_spec_approval.</span>
-            <Link to="/tickets" className="btn btn-sm" style={{ marginTop: "6px" }}>
-              Browse Tickets Queue
-            </Link>
-          </div>
-        </section>
+        <Card>
+          <Empty>
+            <CheckSquare aria-hidden="true" />
+            <EmptyTitle>Approval Inbox Clear</EmptyTitle>
+            <EmptyDescription>
+              No tickets are currently blocked in awaiting_spec_approval.
+            </EmptyDescription>
+            <EmptyActions>
+              <Button asChild size="sm">
+                <Link to="/tickets">Browse Tickets Queue</Link>
+              </Button>
+            </EmptyActions>
+          </Empty>
+        </Card>
       ) : (
-        <div style={{ display: "grid", gap: "12px" }}>
-          {pending.map((ticket) => {
-            const locks = ticket.active_locks || [];
-            const collidingSet = new Set(collidingScopesByTicket[ticket.id] || []);
-            const collisions = locks.filter((lk) => collidingSet.has(lk.scope_key));
-            const hasValidHash = Boolean(ticket.approved_contract_hash && ticket.approved_contract_hash.length === 64);
-
-            return (
-              <article key={ticket.id} className="panel" id={`approval-card-${ticket.id}`}>
-                <div className="panel-header">
-                  <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
-                    <Link to={`/tickets/${ticket.id}`} className="mono" style={{ fontWeight: 700 }}>
-                      #{ticket.id}
-                    </Link>
-                    <Link to={`/tickets/${ticket.id}`} style={{ fontWeight: 600, color: "var(--ink-primary)" }}>
-                      {ticket.title}
-                    </Link>
-                    {ticket.dlt_id && <span className="badge badge-info">{ticket.dlt_id}</span>}
-                    {ticket.pr_number && <span className="badge badge-neutral">PR #{ticket.pr_number}</span>}
-                  </div>
-                  <span className="panel-meta">waiting since {formatRelativeAge(ticket.updated_at, serverNowMs)}</span>
-                </div>
-
-                <div className="panel-body" style={{ display: "grid", gap: "12px" }}>
-                  <div
-                    style={{
-                      display: "grid",
-                      gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
-                      gap: "10px",
-                      fontSize: "12.5px",
-                    }}
-                  >
-                    <div>
-                      <span className="kpi-label">Repository / Branch</span>
-                      <div className="mono" style={{ marginTop: "2px" }}>
-                        {ticket.repo_slug} · {ticket.branch_name || "—"}
-                      </div>
-                    </div>
-                    <div>
-                      <span className="kpi-label">Canonical Contract Hash (SHA-256)</span>
-                      <div className="mono" style={{ marginTop: "2px", wordBreak: "break-all" }}>
-                        {ticket.approved_contract_hash || "missing"}
-                      </div>
-                    </div>
-                  </div>
-
-                  {locks.length > 0 && (
-                    <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
-                      <span className="kpi-label" style={{ marginRight: "4px" }}>
-                        Declared Scopes:
-                      </span>
-                      {locks.map((lk) => (
-                        <StatusBadge
-                          key={`${lk.scope_kind}-${lk.scope_key}`}
-                          value={collidingSet.has(lk.scope_key) ? "blocked" : "queued"}
-                          label={`${lk.scope_key} (${lk.operation})`}
-                        />
-                      ))}
-                    </div>
-                  )}
-
-                  {collisions.length > 0 && (
-                    <div className="banner banner-warning" style={{ padding: "8px 10px", justifyContent: "flex-start" }}>
-                      <AlertTriangle size={15} style={{ flexShrink: 0 }} />
-                      <span>
-                        <strong>{collisions.length} overlapping held lock(s):</strong> approving will queue this ticket in{" "}
-                        <code className="mono">waiting_lock</code> until active holder PRs merge.
-                      </span>
-                    </div>
-                  )}
-
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", flexWrap: "wrap" }}>
-                    <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-                      {ticket.pr_url && (
-                        <a href={ticket.pr_url} target="_blank" rel="noreferrer" className="btn btn-sm">
-                          Open Draft PR #{ticket.pr_number}
-                          <ExternalLink size={13} />
-                        </a>
-                      )}
-                      <Link to={`/tickets/${ticket.id}`} className="btn btn-sm">
-                        Inspect Ticket
-                      </Link>
-                    </div>
-
-                    <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-                      <Form method="post">
-                        <input type="hidden" name="intent" value="cancel_ticket" />
-                        <input type="hidden" name="ticket_id" value={ticket.id} />
-                        <button
-                          id={`reject-spec-${ticket.id}`}
-                          type="submit"
-                          className="btn btn-danger btn-sm"
-                          disabled={busy}
-                        >
-                          <XCircle size={13} />
-                          Cancel Ticket
-                        </button>
-                      </Form>
-
-                      <Form method="post">
-                        <input type="hidden" name="intent" value="approve_spec" />
-                        <input type="hidden" name="ticket_id" value={ticket.id} />
-                        <input type="hidden" name="contract_hash" value={ticket.approved_contract_hash || ""} />
-                        <button
-                          id={`approve-spec-${ticket.id}`}
-                          type="submit"
-                          className="btn btn-success btn-sm"
-                          disabled={busy || !hasValidHash || !ticket.pr_number}
-                          title={
-                            hasValidHash
-                              ? `Approve contract ${shortHash(ticket.approved_contract_hash)} and signal Temporal`
-                              : "Ticket is missing a valid 64-char contract hash"
-                          }
-                        >
-                          <ShieldCheck size={14} />
-                          Approve Spec ({shortHash(ticket.approved_contract_hash, 8)})
-                        </button>
-                      </Form>
-                    </div>
-                  </div>
-                </div>
-              </article>
-            );
-          })}
+        <div className="flex flex-col gap-3">
+          {pending.map((ticket) => (
+            <ApprovalCard
+              key={ticket.id}
+              ticket={ticket}
+              collidingScopes={collidingScopesByTicket[ticket.id] || []}
+              serverNowMs={serverNowMs}
+              onFeedback={setFeedback}
+            />
+          ))}
         </div>
       )}
     </>

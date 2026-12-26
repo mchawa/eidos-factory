@@ -7,7 +7,7 @@ ENV PATH="$PNPM_HOME:$PATH"
 RUN corepack enable && corepack prepare pnpm@12.21.0 --activate
 
 WORKDIR /app
-COPY apps/console/package.json apps/console/pnpm-lock.yaml ./
+COPY apps/console/package.json apps/console/pnpm-lock.yaml apps/console/pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 
 COPY apps/console/app ./app
@@ -22,7 +22,7 @@ ENV PATH="$PNPM_HOME:$PATH"
 RUN corepack enable && corepack prepare pnpm@12.21.0 --activate
 
 WORKDIR /app
-COPY apps/console/package.json apps/console/pnpm-lock.yaml ./
+COPY apps/console/package.json apps/console/pnpm-lock.yaml apps/console/pnpm-workspace.yaml ./
 RUN pnpm install --prod --frozen-lockfile
 
 FROM node:22-slim AS runtime

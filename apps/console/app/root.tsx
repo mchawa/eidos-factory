@@ -9,6 +9,7 @@ import {
 
 import type { Route } from "./+types/root";
 import "./app.css";
+import { ConsoleErrorPanel } from "~/components/ConsoleErrorPanel";
 
 export const links: Route.LinksFunction = () => [
   { rel: "preconnect", href: "https://fonts.googleapis.com" },
@@ -23,7 +24,7 @@ export const links: Route.LinksFunction = () => [
   },
 ];
 
-const THEME_INIT_SCRIPT = `(function(){try{var s=localStorage.getItem("eidos-console-theme");var m=window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.dataset.theme=s==="dark"||s==="light"?s:m;}catch(e){}})();`;
+const PREFS_INIT_SCRIPT = `(function(){try{var s=localStorage.getItem("eidos-console-theme");var m=window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";var t=s==="dark"||s==="light"?s:m;document.documentElement.dataset.theme=t;var mc=document.querySelector('meta[name="theme-color"]');if(mc){mc.setAttribute("content",t==="dark"?"#111418":"#f5f4f0");}var d=localStorage.getItem("eidos-console-density");if(d==="compact"||d==="comfortable"){document.documentElement.dataset.density=d;}}catch(e){}})();`;
 
 export function Layout({ children }: { children: React.ReactNode }) {
   return (
@@ -31,9 +32,10 @@ export function Layout({ children }: { children: React.ReactNode }) {
       <head>
         <meta charSet="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <meta name="theme-color" content="#f5f4f0" />
         <Meta />
         <Links />
-        <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
+        <script dangerouslySetInnerHTML={{ __html: PREFS_INIT_SCRIPT }} />
       </head>
       <body>
         {children}
@@ -70,26 +72,8 @@ export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
   }
 
   return (
-    <main className="login-page">
-      <section className="login-card">
-        <div className="brand-header" style={{ padding: 0, border: 0, margin: 0 }}>
-          <div className="brand-mark">EF</div>
-          <div>
-            <div className="brand-title">Eidos Factory Console</div>
-            <div className="brand-sub">{heading}</div>
-          </div>
-        </div>
-        <p style={{ margin: 0, color: "var(--ink-secondary)" }}>{details}</p>
-        {stack && <pre className="code-block">{stack}</pre>}
-        <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-          <a href="/" className="btn btn-primary">
-            Return to Mission Control
-          </a>
-          <a href="/tickets" className="btn">
-            Tickets Queue
-          </a>
-        </div>
-      </section>
+    <main className="grid min-h-screen place-items-center bg-background p-6">
+      <ConsoleErrorPanel heading={heading} details={details} stack={stack} useAnchors />
     </main>
   );
 }

@@ -1,15 +1,37 @@
-import { Form, Link, useActionData, useNavigation, useSearchParams } from "react-router";
 import { Archive, CheckCircle2, ScrollText, Settings, Shield } from "lucide-react";
+import { Form, Link, useActionData, useNavigation, useOutletContext, useSearchParams } from "react-router";
 
+import type { ConsoleOutletContext } from "./console-layout";
 import type { Route } from "./+types/audit";
 import { StatusBadge } from "~/components/StatusBadge";
+import { Alert, AlertDescription } from "~/components/ui/alert";
+import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "~/components/ui/card";
+import { Empty, EmptyDescription } from "~/components/ui/empty";
+import { Field, FieldGroup, FieldLabel } from "~/components/ui/field";
+import { Input } from "~/components/ui/input";
+import { NativeSelect } from "~/components/ui/native-select";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "~/components/ui/table";
 import { ConsoleApiError, createConsoleApiClient } from "~/lib/api.server";
 import { formatRelativeAge } from "~/lib/format";
 import { requireOperatorSession } from "~/lib/session.server";
+import { parseIntStrict } from "~/lib/validation";
 
 export const meta: Route.MetaFunction = () => [
   { title: "Audit Stream & Factory Config — Eidos Factory Console" },
-  { name: "description", content: "Immutable operational audit_events log, sanitized factory.yaml view, and archive maintenance." },
+  {
+    name: "description",
+    content: "Immutable operational audit_events log, sanitized factory.yaml view, and archive maintenance.",
+  },
 ];
 
 export async function loader({ request }: Route.LoaderArgs) {
@@ -21,40 +43,43 @@ export async function loader({ request }: Route.LoaderArgs) {
   const ticketId = /^\d+$/.test(rawTicketId) ? Number(rawTicketId) : undefined;
 
   const client = createConsoleApiClient({ actor: session.actor });
-  const [audit, config, overview] = await Promise.all([
-    client.listAuditEvents({
-      ticketId,
-      actor: actor || undefined,
-      eventType: eventType || undefined,
-      limit: 150,
-    }),
-    client.getConfig(),
-    client.getOverview(),
-  ]);
+  const audit = await client.listAuditEvents({
+    ticketId,
+    actor: actor || undefined,
+    eventType: eventType || undefined,
+    limit: 150,
+  });
 
   return {
     audit: audit.items,
     total: audit.total,
-    config,
-    repos: overview.repos,
     filters: { actor, eventType, ticketId: rawTicketId },
     serverNowMs: Date.now(),
   };
 }
 
-function parseIntField(raw: FormDataEntryValue | null, fallback: number): number {
-  if (raw === null) return fallback;
-  const trimmed = String(raw).trim();
-  if (!trimmed) return fallback;
-  const parsed = Number(trimmed);
-  return Number.isInteger(parsed) ? parsed : fallback;
-}
-
 export async function action({ request }: Route.ActionArgs) {
   const session = await requireOperatorSession(request);
   const formData = await request.formData();
-  const repoId = parseIntField(formData.get("repo_id"), 1);
-  const keepRecent = parseIntField(formData.get("keep_recent"), 15);
+  const repoId = parseIntStrict(formData.get("repo_id"), {
+    min: 1,
+    max: 1_000_000,
+    defaultValue: 1,
+  });
+  const keepRecent = parseIntStrict(formData.get("keep_recent"), {
+    min: 1,
+    max: 500,
+    defaultValue: 15,
+  });
+  if (repoId === null) {
+    return Response.json({ error: "repo_id must be a positive integer." }, { status: 400 });
+  }
+  if (keepRecent === null) {
+    return Response.json(
+      { error: "keep_recent must be an integer between 1 and 500." },
+      { status: 400 },
+    );
+  }
   const client = createConsoleApiClient({ actor: session.actor });
   try {
     const res = await client.triggerDeltaArchive({ repo_id: repoId, keep_recent: keepRecent });
@@ -64,278 +89,343 @@ export async function action({ request }: Route.ActionArgs) {
     };
   } catch (err) {
     const message = err instanceof ConsoleApiError ? err.message : "Archive trigger failed.";
-    return Response.json({ error: message }, { status: err instanceof ConsoleApiError ? err.status : 500 });
+    return Response.json(
+      { error: message },
+      { status: err instanceof ConsoleApiError ? err.status : 500 },
+    );
   }
 }
 
 export default function AuditAndConfigPage({ loaderData }: Route.ComponentProps) {
-  const { audit, total, config, repos, filters, serverNowMs } = loaderData;
+  const { audit, total, filters, serverNowMs } = loaderData;
+  const { config, overview } = useOutletContext<ConsoleOutletContext>();
   const actionData = useActionData<{ ok?: boolean; message?: string; error?: string }>();
   const navigation = useNavigation();
   const [, setSearchParams] = useSearchParams();
-  const busy = navigation.state !== "idle";
+  const archiveBusy = navigation.state === "submitting";
+  const repos = overview?.repos ?? [];
 
   return (
     <>
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">Audit Stream &amp; Factory Configuration</h1>
-          <p className="page-subtitle">
-            Append-only operational <code className="mono">audit_events</code> and sanitized <code className="mono">factory.yaml</code>{" "}
-            settings (environment variable references only — zero secret values).
-          </p>
-        </div>
+      <div>
+        <h1 className="m-0 text-[21px] font-semibold tracking-[-0.02em] text-foreground">
+          Audit Stream &amp; Factory Configuration
+        </h1>
+        <p className="m-0 mt-1 text-[13px] text-ink-secondary">
+          Append-only operational <code className="mono">audit_events</code> and sanitized{" "}
+          <code className="mono">factory.yaml</code> settings (environment variable references only
+          — zero secret values).
+        </p>
       </div>
 
       {actionData?.message && (
-        <div className="banner banner-success" role="status" id="audit-feedback">
-          <span style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-            <CheckCircle2 size={15} />
-            {actionData.message}
-          </span>
-        </div>
+        <Alert variant="success" role="status" id="audit-feedback">
+          <CheckCircle2 />
+          <AlertDescription>{actionData.message}</AlertDescription>
+        </Alert>
       )}
       {actionData?.error && (
-        <div className="banner banner-danger" role="alert">
-          <span>{actionData.error}</span>
-        </div>
+        <Alert variant="danger" role="alert">
+          <AlertDescription>{actionData.error}</AlertDescription>
+        </Alert>
       )}
 
-      <div className="two-col">
-        {/* Audit Events Feed */}
-        <section className="panel" aria-labelledby="audit-stream-heading">
-          <div className="panel-header">
-            <h2 id="audit-stream-heading" className="panel-title">
-              <ScrollText size={15} />
+      <div className="grid grid-cols-1 items-start gap-4 min-[1025px]:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
+        <Card>
+          <CardHeader>
+            <CardTitle id="audit-stream-heading">
+              <ScrollText />
               Audit Events ({total})
-            </h2>
-          </div>
-          <div className="panel-body" style={{ borderBottom: "1px solid var(--border-subtle)", padding: "10px 16px" }}>
+            </CardTitle>
+          </CardHeader>
+          <div className="border-b border-border px-4 py-2.5">
             <Form
               key={`audit-filters-${filters.eventType}-${filters.actor}-${filters.ticketId}`}
               method="get"
-              className="filter-bar"
+              className="flex flex-wrap items-center gap-2"
             >
-              <input
-                id="audit-event-filter"
-                name="event_type"
-                type="text"
-                className="input input-mono"
-                placeholder="Event type..."
-                defaultValue={filters.eventType}
-              />
-              <input
-                id="audit-actor-filter"
-                name="actor"
-                type="text"
-                className="input input-mono"
-                placeholder="Actor..."
-                defaultValue={filters.actor}
-              />
-              <input
-                id="audit-ticket-filter"
-                name="ticket_id"
-                type="text"
-                className="input input-mono"
-                style={{ width: "110px" }}
-                placeholder="Ticket #ID"
-                defaultValue={filters.ticketId}
-              />
-              <button type="submit" className="btn btn-sm">
+              <Field className="w-auto min-w-[150px]">
+                <FieldLabel htmlFor="audit-event-filter" className="sr-only">
+                  Filter by event type
+                </FieldLabel>
+                <Input
+                  id="audit-event-filter"
+                  name="event_type"
+                  type="text"
+                  className="h-8 font-mono text-xs"
+                  placeholder="Event type…"
+                  spellCheck={false}
+                  autoComplete="off"
+                  defaultValue={filters.eventType}
+                />
+              </Field>
+              <Field className="w-auto min-w-[150px]">
+                <FieldLabel htmlFor="audit-actor-filter" className="sr-only">
+                  Filter by actor
+                </FieldLabel>
+                <Input
+                  id="audit-actor-filter"
+                  name="actor"
+                  type="text"
+                  className="h-8 font-mono text-xs"
+                  placeholder="Actor…"
+                  spellCheck={false}
+                  autoComplete="off"
+                  defaultValue={filters.actor}
+                />
+              </Field>
+              <Field className="w-[110px]">
+                <FieldLabel htmlFor="audit-ticket-filter" className="sr-only">
+                  Filter by ticket ID
+                </FieldLabel>
+                <Input
+                  id="audit-ticket-filter"
+                  name="ticket_id"
+                  type="text"
+                  inputMode="numeric"
+                  className="h-8 font-mono text-xs"
+                  placeholder="Ticket #ID…"
+                  autoComplete="off"
+                  defaultValue={filters.ticketId}
+                />
+              </Field>
+              <Button type="submit" size="sm">
                 Filter
-              </button>
+              </Button>
               {(filters.actor || filters.eventType || filters.ticketId) && (
-                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setSearchParams({})}>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setSearchParams({})}
+                >
                   Clear
-                </button>
+                </Button>
               )}
             </Form>
           </div>
-          <div className="panel-body-flush table-wrap">
+          <TableContainer>
             {audit.length === 0 ? (
-              <div className="empty-state">No audit events match the current filter.</div>
+              <Empty>
+                <EmptyDescription>No audit events match the current filter.</EmptyDescription>
+              </Empty>
             ) : (
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Event</th>
-                    <th>Actor</th>
-                    <th>Ticket</th>
-                    <th>Payload</th>
-                    <th>When</th>
-                  </tr>
-                </thead>
-                <tbody>
+              <Table>
+                <TableHeader>
+                  <TableRow className="hover:bg-transparent">
+                    <TableHead>Event</TableHead>
+                    <TableHead>Actor</TableHead>
+                    <TableHead>Ticket</TableHead>
+                    <TableHead>Payload</TableHead>
+                    <TableHead>When</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
                   {audit.map((ev, idx) => (
-                    <tr key={ev.id ?? `${ev.event_type}-${idx}`}>
-                      <td className="mono" style={{ fontWeight: 600 }}>
-                        {ev.event_type}
-                      </td>
-                      <td className="mono">{ev.actor}</td>
-                      <td className="mono">
-                        {ev.ticket_id ? <Link to={`/tickets/${ev.ticket_id}`}>#{ev.ticket_id}</Link> : "system"}
-                      </td>
-                      <td>
+                    <TableRow key={ev.id ?? `${ev.event_type}-${idx}`}>
+                      <TableCell className="mono font-semibold">{ev.event_type}</TableCell>
+                      <TableCell className="mono">{ev.actor}</TableCell>
+                      <TableCell className="mono">
+                        {ev.ticket_id ? (
+                          <Link to={`/tickets/${ev.ticket_id}`} className="hover:underline">
+                            #{ev.ticket_id}
+                          </Link>
+                        ) : (
+                          "system"
+                        )}
+                      </TableCell>
+                      <TableCell>
                         <details>
-                          <summary className="mono" style={{ cursor: "pointer", fontSize: "11.5px", color: "var(--ink-secondary)" }}>
+                          <summary className="mono cursor-pointer text-[11.5px] text-ink-secondary">
                             {Object.keys(ev.payload).length} key(s)
                           </summary>
-                          <pre className="code-block" style={{ marginTop: "6px", maxWidth: "320px" }}>
+                          <pre className="m-0 mt-1.5 max-w-[320px] overflow-x-auto rounded-sm border border-border bg-secondary p-2.5 font-mono text-xs break-words whitespace-pre-wrap">
                             {JSON.stringify(ev.payload, null, 2)}
                           </pre>
                         </details>
-                      </td>
-                      <td className="mono" style={{ color: "var(--ink-muted)", fontSize: "12px" }}>
+                      </TableCell>
+                      <TableCell className="mono text-xs text-muted-foreground">
                         {formatRelativeAge(ev.created_at, serverNowMs)}
-                      </td>
-                    </tr>
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             )}
-          </div>
-        </section>
+          </TableContainer>
+        </Card>
 
-        {/* Right Column: Sanitized Config + Maintenance */}
-        <div style={{ display: "grid", gap: "16px" }}>
-          <section className="panel" aria-labelledby="config-heading">
-            <div className="panel-header">
-              <h2 id="config-heading" className="panel-title">
-                <Settings size={15} />
+        <div className="flex flex-col gap-4">
+          <Card>
+            <CardHeader>
+              <CardTitle id="config-heading">
+                <Settings />
                 Sanitized factory.yaml
-              </h2>
-              <span className="badge badge-success">
-                <Shield size={11} />
+              </CardTitle>
+              <Badge variant="success">
+                <Shield />
                 Env names only
-              </span>
-            </div>
-            <div className="panel-body" style={{ display: "grid", gap: "12px", fontSize: "13px" }}>
-              <div className="two-col-even" style={{ gap: "10px" }}>
+              </Badge>
+            </CardHeader>
+            {!config ? (
+              <CardContent>
+                <Alert variant="danger" role="alert">
+                  <AlertDescription>Configuration is temporarily unavailable.</AlertDescription>
+                </Alert>
+              </CardContent>
+            ) : (
+              <CardContent className="flex flex-col gap-3 text-[13px]">
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+                      Factory / Schema
+                    </span>
+                    <div className="mono">
+                      {config.name} · v{config.schema_version}
+                    </div>
+                  </div>
+                  <div>
+                    <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+                      Base Ref / Drift
+                    </span>
+                    <div className="mono">
+                      {config.x_eidos.base_ref} · strict={String(config.x_eidos.strict_drift)}
+                    </div>
+                  </div>
+                </div>
+
                 <div>
-                  <span className="kpi-label">Factory / Schema</span>
-                  <div className="mono">
-                    {config.name} · v{config.schema_version}
-                  </div>
-                </div>
-                <div>
-                  <span className="kpi-label">Base Ref / Drift</span>
-                  <div className="mono">
-                    {config.x_eidos.base_ref} · strict={String(config.x_eidos.strict_drift)}
-                  </div>
-                </div>
-              </div>
-
-              <div>
-                <span className="kpi-label">Integrations</span>
-                <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "4px" }}>
-                  <StatusBadge
-                    value={config.integrations.github_enabled ? "merged" : "queued"}
-                    label={`github: ${config.integrations.github_enabled ? "enabled" : "off"}`}
-                  />
-                  <StatusBadge
-                    value={config.integrations.gitlab_enabled ? "merged" : "queued"}
-                    label={`gitlab: ${config.integrations.gitlab_enabled ? "enabled" : "off"}`}
-                  />
-                  <StatusBadge
-                    value={config.integrations.index_enabled ? "merged" : "queued"}
-                    label={`index: ${config.integrations.index_enabled ? "connected" : "off"}`}
-                  />
-                </div>
-              </div>
-
-              <div>
-                <span className="kpi-label">Model Providers (Env-Var References Only)</span>
-                <table className="data-table" style={{ marginTop: "6px" }}>
-                  <thead>
-                    <tr>
-                      <th>Provider</th>
-                      <th>apiKeyEnv</th>
-                      <th>Max Runs</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {Object.entries(config.x_eidos.providers).map(([name, pcfg]) => (
-                      <tr key={name}>
-                        <td className="mono" style={{ fontWeight: 600 }}>
-                          {name}
-                        </td>
-                        <td className="mono">{pcfg.api_key_env}</td>
-                        <td className="mono">{pcfg.max_concurrent_runs}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-
-              <div>
-                <span className="kpi-label">Option 1 Spec Approval &amp; Merge Policy</span>
-                <div className="mono" style={{ fontSize: "12px", marginTop: "4px", color: "var(--ink-secondary)" }}>
-                  label={config.x_eidos.spec_approval.label} · cmd={config.x_eidos.spec_approval.command} · status=
-                  {config.x_eidos.spec_approval.status_context}
-                  <br />
-                  merge={config.x_eidos.merge_policy.mode} · wave_batch_size={config.x_eidos.merge_policy.wave_batch_size}
-                </div>
-              </div>
-
-              <div>
-                <span className="kpi-label">Protected Paths</span>
-                <div style={{ display: "flex", gap: "5px", flexWrap: "wrap", marginTop: "4px" }}>
-                  {config.x_eidos.protected_paths.map((p) => (
-                    <code key={p} className="badge badge-danger">
-                      {p}
-                    </code>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </section>
-
-          <section className="panel" aria-labelledby="archive-maint-heading">
-            <div className="panel-header">
-              <h2 id="archive-maint-heading" className="panel-title">
-                <Archive size={15} />
-                Delta Archive Maintenance
-              </h2>
-            </div>
-            <div className="panel-body">
-              <Form method="post" className="form-grid">
-                <div className="two-col-even">
-                  <div className="field">
-                    <label htmlFor="audit-archive-repo">Repository</label>
-                    <select id="audit-archive-repo" name="repo_id" className="select" defaultValue={String(repos[0]?.id ?? 1)}>
-                      {repos.length > 0 ? (
-                        repos.map((r) => (
-                          <option key={r.id} value={r.id}>
-                            {r.slug}
-                          </option>
-                        ))
-                      ) : (
-                        <option value="1">Primary repo (#1)</option>
-                      )}
-                    </select>
-                  </div>
-                  <div className="field">
-                    <label htmlFor="audit-archive-keep">Keep Recent Deltas</label>
-                    <input
-                      id="audit-archive-keep"
-                      name="keep_recent"
-                      type="number"
-                      className="input input-mono"
-                      defaultValue={15}
-                      min={1}
-                      max={500}
+                  <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+                    Integrations
+                  </span>
+                  <div className="mt-1 flex flex-wrap gap-1.5">
+                    <StatusBadge
+                      value={config.integrations.github_enabled ? "merged" : "queued"}
+                      label={`github: ${config.integrations.github_enabled ? "enabled" : "off"}`}
+                    />
+                    <StatusBadge
+                      value={config.integrations.gitlab_enabled ? "merged" : "queued"}
+                      label={`gitlab: ${config.integrations.gitlab_enabled ? "enabled" : "off"}`}
+                    />
+                    <StatusBadge
+                      value={config.integrations.index_enabled ? "merged" : "queued"}
+                      label={`index: ${config.integrations.index_enabled ? "connected" : "off"}`}
                     />
                   </div>
                 </div>
+
                 <div>
-                  <button id="audit-trigger-archive-btn" type="submit" className="btn btn-primary btn-sm" disabled={busy}>
-                    <Archive size={14} />
-                    Trigger DeltaArchiveWorkflow
-                  </button>
+                  <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+                    Model Providers (Env-Var References Only)
+                  </span>
+                  <Table className="mt-1.5">
+                    <TableHeader>
+                      <TableRow className="hover:bg-transparent">
+                        <TableHead>Provider</TableHead>
+                        <TableHead>apiKeyEnv</TableHead>
+                        <TableHead>Max Runs</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {Object.entries(config.x_eidos.providers).map(([name, pcfg]) => (
+                        <TableRow key={name}>
+                          <TableCell className="mono font-semibold">{name}</TableCell>
+                          <TableCell className="mono">{pcfg.api_key_env}</TableCell>
+                          <TableCell className="mono">{pcfg.max_concurrent_runs}</TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+
+                <div>
+                  <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+                    Option 1 Spec Approval &amp; Merge Policy
+                  </span>
+                  <div className="mono mt-1 text-xs text-ink-secondary">
+                    label={config.x_eidos.spec_approval.label} · cmd=
+                    {config.x_eidos.spec_approval.command} · status=
+                    {config.x_eidos.spec_approval.status_context}
+                    <br />
+                    merge={config.x_eidos.merge_policy.mode} · wave_batch_size=
+                    {config.x_eidos.merge_policy.wave_batch_size}
+                  </div>
+                </div>
+
+                <div>
+                  <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+                    Protected Paths
+                  </span>
+                  <div className="mt-1 flex flex-wrap gap-1.5">
+                    {config.x_eidos.protected_paths.map((p) => (
+                      <Badge key={p} variant="danger">
+                        {p}
+                      </Badge>
+                    ))}
+                  </div>
+                </div>
+              </CardContent>
+            )}
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle id="archive-maint-heading">
+                <Archive />
+                Delta Archive Maintenance
+              </CardTitle>
+            </CardHeader>
+            <CardContent>
+              <Form method="post" className="flex flex-col gap-3">
+                <FieldGroup>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <Field>
+                      <FieldLabel htmlFor="audit-archive-repo">Repository</FieldLabel>
+                      <NativeSelect
+                        id="audit-archive-repo"
+                        name="repo_id"
+                        defaultValue={String(repos[0]?.id ?? 1)}
+                      >
+                        {repos.length > 0 ? (
+                          repos.map((r) => (
+                            <option key={r.id} value={r.id}>
+                              {r.slug}
+                            </option>
+                          ))
+                        ) : (
+                          <option value="1">Primary repo (#1)</option>
+                        )}
+                      </NativeSelect>
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="audit-archive-keep">Keep Recent Deltas</FieldLabel>
+                      <Input
+                        id="audit-archive-keep"
+                        name="keep_recent"
+                        type="number"
+                        className="font-mono text-xs"
+                        defaultValue={15}
+                        min={1}
+                        max={500}
+                      />
+                    </Field>
+                  </div>
+                </FieldGroup>
+                <div>
+                  <Button
+                    id="audit-trigger-archive-btn"
+                    type="submit"
+                    variant="default"
+                    size="sm"
+                    disabled={archiveBusy}
+                  >
+                    <Archive data-icon="inline-start" />
+                    {archiveBusy ? "Triggering…" : "Trigger DeltaArchiveWorkflow"}
+                  </Button>
                 </div>
               </Form>
-            </div>
-          </section>
+            </CardContent>
+          </Card>
         </div>
       </div>
     </>

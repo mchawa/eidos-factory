@@ -10,6 +10,7 @@ import type {
   TicketItem,
   TicketMode,
   WaveBatchItem,
+  WaveTriggerReceipt,
 } from "./types";
 
 export class ConsoleApiError extends Error {
@@ -218,6 +219,18 @@ export class ConsoleApiClient {
     if (params.limit) qs.set("limit", String(params.limit));
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return this.requestJson(`/v1/waves${suffix}`);
+  }
+
+  triggerWaveMerge(input: {
+    repo_id?: number;
+    wave_prefix?: string;
+    max_batch_size?: number;
+    check_baseline?: boolean;
+  } = {}): Promise<WaveTriggerReceipt> {
+    return this.requestJson<WaveTriggerReceipt>("/v1/waves/run", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
   }
 
   previewBlastRadius(input: {

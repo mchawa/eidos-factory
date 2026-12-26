@@ -47,5 +47,29 @@ describe("ConsoleApiClient server BFF client", () => {
       status: 503,
       message: "Circuit breaker open",
     });
+
+    const waveFetch: typeof fetch = vi.fn(async (input, init) => {
+      expect(String(input)).toBe("http://console-api:8082/v1/waves/run");
+      expect(init?.method).toBe("POST");
+      return new Response(
+        JSON.stringify({
+          workflow_id: "wave-merge-1-abcd1234",
+          repo_id: 1,
+          repo_slug: "mchawa/eidos-factory",
+          wave_prefix: "eidos/wave",
+          max_batch_size: 15,
+          check_baseline: true,
+        }),
+        { status: 202, headers: { "Content-Type": "application/json" } },
+      );
+    });
+    const waveClient = createConsoleApiClient({
+      baseUrl: "http://console-api:8082",
+      apiToken: "tok-123",
+      actor: "alice-ops",
+      fetchImpl: waveFetch,
+    });
+    const receipt = await waveClient.triggerWaveMerge({ repo_id: 1 });
+    expect(receipt.workflow_id).toBe("wave-merge-1-abcd1234");
   });
 });

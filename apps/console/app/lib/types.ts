@@ -263,6 +263,15 @@ export interface WaveBatchItem {
   merged_at: string | null;
 }
 
+export interface WaveTriggerReceipt {
+  workflow_id: string;
+  repo_id: number;
+  repo_slug: string;
+  wave_prefix: string;
+  max_batch_size: number;
+  check_baseline: boolean;
+}
+
 export interface SanitizedConfigPayload {
   schema_version: string;
   name: string;
