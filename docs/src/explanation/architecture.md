@@ -59,13 +59,15 @@ flowchart TD
 | **Governance Substrate** | `eidos-ai==1.2.0` (`ghcr.io/mchawa/eidos-factory/worker:0.1` + vendored Eidos Agent Skills) | MIT | Context slicing, SpecDeltas, AST blast radius, contract parity, invariant bindings, drift detection, and team memory. |
 | **Control-Plane Implementation** | Python 3.14+, `uv`, Typer, Pydantic, SQLModel, `psycopg` v3, Alembic, `orjson`, `fastyaml-rs`, Starlette, Uvicorn, httpx | MIT / Apache-2.0 (`orjson`: MPL-2.0 AND (Apache-2.0 OR MIT); `psycopg`: LGPL-3.0-only) | Aligns with `mchawa/eidos` tooling, SQLAlchemy async + Psycopg v3 default driver, Rust-backed JSON/YAML parsing, and versioned Alembic migrations. |
 | **Forge Broker** | `GitHubForgeBroker` & `GitLabForgeBroker` (this repo) | MIT | Centralizes GitHub REST v3 + GraphQL ready toggle (`X-Hub-Signature-256`) and GitLab REST v4 (`X-Gitlab-Token`) writes, push serialization, rate-limit backoff, and status aggregation. Internal bare Git remote is deferred. |
+| **Operator Console** | React Router SSR (`web/`) + dedicated Starlette `console_api` | MIT | Separate full-stack operator control tower (`:3000`) and internal Ops API (`:8082`) with `HttpOnly` cookie sessions, SSE live updates, contention/bisection visualizations, and audited mutating controls. |
 
 ## Repository Layout
 
 ```text
 eidos-factory/
 ├── docs/                       # Zensical docs (docs/zensical.toml + docs/src/)
-├── eidos/                      # Living specifications, SpecDeltas, policies, team memory & eidos.yaml
+├── eidos/                      # Living specifications, SpecDeltas, design tokens, policies, team memory & eidos.yaml
+├── web/                        # Standalone full-stack React Router SSR Operator Console
 ├── alembic.ini                 # Alembic config pointing to packaged Psycopg v3 migrations
 ├── src/eidos_factory/
 │   ├── cli.py                  # Typer CLI (info, config, run, spec-hash, register-repo, db-upgrade, serve-*, metrics)
@@ -78,11 +80,12 @@ eidos-factory/
 │   ├── scheduler/              # SpecIdAllocator, LockManager & WaveBisectCoordinator
 │   ├── forge_broker/           # GitHub & GitLab scoped Forge Brokers
 │   ├── workflows/              # Temporal SinglePRTicketWorkflow, DeltaArchiveWorkflow, executor & worker
-│   ├── intake/                 # Starlette ticket API + GitHub/GitLab webhook ASGI server
-│   └── index_service/          # Read-only Eidos context & blast-radius HTTP service
+│   ├── intake/                 # Starlette ticket API + GitHub/GitLab webhook ASGI server (:8080)
+│   ├── console_api/            # Dedicated Console Ops API: reads, SSE & mutating controls (:8082)
+│   └── index_service/          # Read-only Eidos context & blast-radius HTTP service (:8081)
 ├── workers/                    # Role prompts (triage, planner, builder, researcher, reviewer)
 ├── runners/                    # Open Factory Spec runner definitions
-├── docker/                     # Hardened worker Dockerfile (goose + sha256sum) & lean control-plane Dockerfile
+├── docker/                     # Hardened worker Dockerfile (goose + sha256sum), control-plane Dockerfile & console SSR Dockerfile
 ├── deploy/
 │   ├── compose/                # Local / single-VPS Docker Compose stack + .env.example
 │   └── k8s/                    # Cloud-agnostic Kustomize base (incl. migrate Job & worker RBAC) + gVisor overlay

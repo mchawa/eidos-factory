@@ -45,7 +45,7 @@ spec:
         - protocol: TCP
           port: 443
 ---
-# Restrict PostgreSQL (5432) and Temporal (7233) access to intake, orchestrator, worker, and migration pods only.
+# Restrict PostgreSQL (5432) and Temporal (7233) access to intake, console-api, orchestrator, worker, and migration pods only.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -63,6 +63,9 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/component: intake
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: console-api
         - podSelector:
             matchLabels:
               app.kubernetes.io/component: orchestrator
@@ -162,6 +165,9 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/component: intake
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: console-api
         - podSelector:
             matchLabels:
               app.kubernetes.io/component: orchestrator
@@ -320,3 +326,142 @@ spec:
       ports:
         - protocol: TCP
           port: 5432
+---
+# Restrict console-api ingress exclusively to the console web BFF pods on port 8082.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: console-api-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: console-api
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: console
+      ports:
+        - protocol: TCP
+          port: 8082
+---
+# Allow console-api egress to DNS, PostgreSQL (5432), Temporal (7233), index-service (8081), and external HTTPS (443) for Forge status checks.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: console-api-egress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: console-api
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: coredns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+        - protocol: UDP
+          port: 5353
+        - protocol: TCP
+          port: 5353
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: persistence
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: orchestrator
+      ports:
+        - protocol: TCP
+          port: 7233
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: index-service
+      ports:
+        - protocol: TCP
+          port: 8081
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+---
+# Base console web ingress allows port 3000; in production, restrict `from:` to your ingress controller / OAuth2 Proxy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: console-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: console
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 3000
+---
+# Restrict console web BFF egress strictly to DNS and internal console-api (8082).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: console-egress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: console
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: coredns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+        - protocol: UDP
+          port: 5353
+        - protocol: TCP
+          port: 5353
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: console-api
+      ports:
+        - protocol: TCP
+          port: 8082

@@ -1,18 +1,19 @@
-"""Operational state store, atomic spec ID allocator, and lock repository."""
+"""Operational state store, atomic spec ID allocator, lock repository, and console queries."""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from itertools import batched
 from typing import Any, Literal, Protocol, cast
 
-from sqlalchemy import and_, case, func, not_, select, text, update
+from sqlalchemy import and_, case, func, not_, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlmodel import col
 
@@ -49,10 +50,30 @@ TicketState = Literal[
 LockScopeKind = Literal["entity_direct", "entity_blast_radius", "file_path"]
 LockOperation = Literal["add", "modify", "remove", "deprecate", "read_guard"]
 LockState = Literal["declared", "held", "released"]
+WorkerStage = Literal["triage", "explore", "plan", "build", "verify", "review"]
+WaveBatchState = Literal["assembling", "testing", "bisecting", "merged", "aborted"]
 
 WRITE_LOCK_OPERATIONS: frozenset[LockOperation] = frozenset({"add", "modify", "remove", "deprecate"})
 _VALID_SPEC_PREFIXES: frozenset[str] = frozenset({"DLT", "EXP"})
 _MAX_SPEC_SEQ: int = 2_147_483_646  # Keep room for subsequent allocate_spec_seq (+1) within PostgreSQL INT4.
+RETRYABLE_TICKET_STATES: frozenset[TicketState] = frozenset({"failed", "blocked", "cancelled"})
+_MAX_BIGINT = (1 << 63) - 1
+ALL_TICKET_STATES: tuple[TicketState, ...] = (
+    "queued",
+    "triaging",
+    "planning",
+    "awaiting_spec_approval",
+    "waiting_lock",
+    "building",
+    "verifying",
+    "reviewing",
+    "awaiting_merge",
+    "merging",
+    "merged",
+    "blocked",
+    "failed",
+    "cancelled",
+)
 
 
 def _validate_spec_seq_args(prefix: SpecPrefix, year: int, *, min_seq: int | None = None) -> None:
@@ -69,6 +90,11 @@ def _validate_spec_seq_args(prefix: SpecPrefix, year: int, *, min_seq: int | Non
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+def _escape_ilike(value: str) -> str:
+    """Escape SQL ILIKE wildcard characters so queries perform literal substring matching."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def locks_conflict(op_a: LockOperation, op_b: LockOperation) -> bool:
@@ -96,6 +122,7 @@ class RepoRecord:
     forge: ForgeKind
     default_branch: str = "main"
     internal_remote_url: str | None = None
+    indexed_main_sha: str | None = None
     created_at: datetime = field(default_factory=_utc_now)
 
 
@@ -152,41 +179,48 @@ class TicketRecord:
     approved_contract_hash: str | None = None
     approved_by: str | None = None
     approved_at: datetime | None = None
-    merged_at: datetime | None = None
     created_at: datetime = field(default_factory=_utc_now)
     updated_at: datetime = field(default_factory=_utc_now)
+    parent_ticket_id: int | None = None
+    attempts: int = 0
+    max_attempts: int = 3
+    gate_passed_at: datetime | None = None
+    merged_at: datetime | None = None
+    missed_conflict: bool = False
+    reverted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class WorkerRunRecord:
-    """Sandboxed worker stage execution receipt from worker_runs."""
+    """Sandboxed harness execution receipt row from worker_runs."""
 
     id: int
     ticket_id: int
-    stage: str
+    stage: WorkerStage
     provider: str
     model: str
     harness: str
+    sandbox_name: str | None = None
     exit_code: int | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
     patch_sha256: str | None = None
     artifact_uri: str | None = None
-    sandbox_name: str | None = None
     started_at: datetime = field(default_factory=_utc_now)
     finished_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class WaveBatchRecord:
-    """Wave merge batch record from wave_batches."""
+    """Batched wave merge coordination record from wave_batches."""
 
     id: int
     repo_id: int
     wave_branch: str
-    state: str
-    ticket_ids: tuple[int, ...]
+    state: WaveBatchState
+    ticket_ids: tuple[int, ...] = ()
     created_at: datetime = field(default_factory=_utc_now)
+    merged_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,6 +232,105 @@ class AuditEventRecord:
     event_type: str
     payload: dict[str, Any]
     created_at: datetime = field(default_factory=_utc_now)
+    id: int | None = None
+
+
+def _ticket_model_to_record(row: Ticket) -> TicketRecord:
+    return TicketRecord(
+        id=int(row.id or 0),
+        repo_id=int(row.repo_id),
+        title=str(row.title),
+        body=str(row.body),
+        mode=cast(TicketMode, row.mode),
+        state=cast(TicketState, row.state),
+        priority=int(row.priority),
+        external_forge=row.external_forge,
+        external_issue_id=row.external_issue_id,
+        branch_name=row.branch_name,
+        pr_number=row.pr_number,
+        exp_id=row.exp_id,
+        dlt_id=row.dlt_id,
+        base_commit_sha=row.base_commit_sha,
+        draft_head_sha=row.draft_head_sha,
+        approved_contract_hash=row.approved_contract_hash,
+        approved_by=row.approved_by,
+        approved_at=row.approved_at,
+        created_at=row.created_at or _utc_now(),
+        updated_at=row.updated_at or _utc_now(),
+        parent_ticket_id=row.parent_ticket_id,
+        attempts=int(row.attempts),
+        max_attempts=int(row.max_attempts),
+        gate_passed_at=row.gate_passed_at,
+        merged_at=row.merged_at,
+        missed_conflict=bool(row.missed_conflict),
+        reverted=bool(row.reverted),
+    )
+
+
+def _repo_model_to_record(row: Repo) -> RepoRecord:
+    return RepoRecord(
+        id=int(row.id or 0),
+        slug=str(row.slug),
+        forge=cast(ForgeKind, row.forge),
+        default_branch=str(row.default_branch),
+        internal_remote_url=row.internal_remote_url,
+        indexed_main_sha=row.indexed_main_sha,
+        created_at=row.created_at or _utc_now(),
+    )
+
+
+def _worker_run_model_to_record(row: WorkerRun) -> WorkerRunRecord:
+    return WorkerRunRecord(
+        id=int(row.id or 0),
+        ticket_id=int(row.ticket_id),
+        stage=cast(WorkerStage, row.stage),
+        provider=str(row.provider),
+        model=str(row.model),
+        harness=str(row.harness),
+        sandbox_name=row.sandbox_name,
+        exit_code=row.exit_code,
+        input_tokens=row.input_tokens,
+        output_tokens=row.output_tokens,
+        patch_sha256=row.patch_sha256,
+        artifact_uri=row.artifact_uri,
+        started_at=row.started_at or _utc_now(),
+        finished_at=row.finished_at,
+    )
+
+
+def _wave_batch_model_to_record(row: WaveBatch) -> WaveBatchRecord:
+    return WaveBatchRecord(
+        id=int(row.id or 0),
+        repo_id=int(row.repo_id),
+        wave_branch=str(row.wave_branch),
+        state=cast(WaveBatchState, row.state),
+        ticket_ids=tuple(int(tid) for tid in (row.ticket_ids or ())),
+        created_at=row.created_at or _utc_now(),
+        merged_at=row.merged_at,
+    )
+
+
+def _audit_model_to_record(row: AuditEvent) -> AuditEventRecord:
+    return AuditEventRecord(
+        id=int(row.id) if row.id is not None else None,
+        ticket_id=int(row.ticket_id) if row.ticket_id is not None else None,
+        actor=str(row.actor),
+        event_type=str(row.event_type),
+        payload=dict(row.payload or {}),
+        created_at=row.created_at or _utc_now(),
+    )
+
+
+def _lock_model_to_record(row: DeltaLock) -> DeltaLockRecord:
+    return DeltaLockRecord(
+        repo_id=int(row.repo_id),
+        ticket_id=int(row.ticket_id),
+        scope_kind=cast(LockScopeKind, row.scope_kind),
+        scope_key=str(row.scope_key),
+        operation=cast(LockOperation, row.operation),
+        lock_state=cast(LockState, row.lock_state),
+        updated_at=row.updated_at or _utc_now(),
+    )
 
 
 class FactoryStateStore(Protocol):
@@ -393,6 +526,151 @@ class FactoryStateStore(Protocol):
         """Return (ticket_id, approved_contract_hash) for a ticket awaiting approval on pr_number."""
         ...
 
+    async def list_repos(self) -> list[RepoRecord]:
+        """Return all registered repositories ordered by id."""
+        ...
+
+    async def get_repo(self, repo_id: int) -> RepoRecord | None:
+        """Return a single registered repository by id, or None."""
+        ...
+
+    async def create_ticket(
+        self,
+        *,
+        repo_id: int,
+        title: str,
+        body: str,
+        mode: TicketMode,
+        priority: int = 100,
+        ticket_id: int | None = None,
+        parent_ticket_id: int | None = None,
+        external_forge: str | None = None,
+        external_issue_id: str | None = None,
+    ) -> TicketRecord:
+        """Create and persist a new queued ticket row."""
+        ...
+
+    async def fetch_ticket(self, ticket_id: int) -> TicketRecord | None:
+        """Return a single ticket by id, or None if missing."""
+        ...
+
+    async def fetch_tickets_by_ids(self, ticket_ids: Sequence[int]) -> list[TicketRecord]:
+        """Return tickets matching the requested IDs without fixed-limit truncation."""
+        ...
+
+    async def list_recent_tickets_for_metrics(
+        self,
+        *,
+        repo_id: int | None = None,
+        limit: int = 1000,
+    ) -> list[TicketRecord]:
+        """Return recent non-cancelled tickets ordered newest-first for readiness metrics."""
+        ...
+
+    async def claim_ticket_approval(
+        self,
+        ticket_id: int,
+        *,
+        expected_contract_hash: str,
+        approved_by: str,
+        approved_at: datetime | None = None,
+    ) -> bool:
+        """Atomically transition awaiting_spec_approval -> waiting_lock when contract hash matches."""
+        ...
+
+    async def release_ticket_approval_claim(
+        self,
+        ticket_id: int,
+        *,
+        expected_approved_by: str,
+        restore_approved_by: str | None = None,
+        restore_approved_at: datetime | None = None,
+    ) -> bool:
+        """Conditionally roll back a waiting_lock approval claim to awaiting_spec_approval when signaling fails."""
+        ...
+
+    async def list_tickets(
+        self,
+        *,
+        repo_id: int | None = None,
+        state: TicketState | None = None,
+        mode: TicketMode | None = None,
+        query: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[TicketRecord], int]:
+        """List tickets matching filters with total match count."""
+        ...
+
+    async def count_tickets_by_state(self, *, repo_id: int | None = None) -> dict[str, int]:
+        """Return ticket counts grouped across all operational states."""
+        ...
+
+    async def list_child_tickets(self, parent_ticket_id: int) -> list[TicketRecord]:
+        """List child tickets spawned from a parent exploration/ticket."""
+        ...
+
+    async def retry_ticket(self, ticket_id: int) -> TicketRecord:
+        """Increment attempts and transition a failed/blocked/cancelled ticket back to queued."""
+        ...
+
+    async def update_ticket_flags(
+        self,
+        ticket_id: int,
+        *,
+        missed_conflict: bool | None = None,
+        reverted: bool | None = None,
+    ) -> TicketRecord:
+        """Update readiness outcome flags (missed_conflict, reverted) for a ticket."""
+        ...
+
+    async def list_ticket_locks(self, ticket_id: int, *, active_only: bool = False) -> list[DeltaLockRecord]:
+        """List delta_locks associated with a single ticket."""
+        ...
+
+    async def list_all_active_locks(self, *, repo_id: int | None = None) -> list[DeltaLockRecord]:
+        """List active declared/held locks across all repos or one repo."""
+        ...
+
+    async def list_worker_runs(
+        self,
+        *,
+        ticket_id: int | None = None,
+        active_only: bool = False,
+        limit: int = 100,
+    ) -> list[WorkerRunRecord]:
+        """List worker_runs filtered by ticket_id or unfinished status."""
+        ...
+
+    async def summarize_worker_runs_by_ticket(
+        self,
+        ticket_ids: Sequence[int],
+    ) -> dict[int, tuple[int, float]]:
+        """Return {ticket_id: (total_tokens, compute_seconds)} aggregated across worker_runs."""
+        ...
+
+    async def list_wave_batches(
+        self,
+        *,
+        repo_id: int | None = None,
+        state: WaveBatchState | None = None,
+        limit: int = 50,
+    ) -> list[WaveBatchRecord]:
+        """List wave_batches ordered newest-first."""
+        ...
+
+    async def list_audit_events(
+        self,
+        *,
+        ticket_id: int | None = None,
+        actor: str | None = None,
+        event_type: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[AuditEventRecord], int]:
+        """List append-only audit_events newest-first with total count."""
+        ...
+
 
 class InMemoryFactoryStateStore:
     """Single-loop task-safe in-memory state store mirroring PostgreSQL semantics for tests."""
@@ -409,9 +687,21 @@ class InMemoryFactoryStateStore:
         self._staged_artifacts: dict[str, dict[str, Any]] = {}
         self._audit_events: list[AuditEventRecord] = []
 
+    def seed_repo(self, repo: RepoRecord) -> None:
+        """Insert or replace a repo record during test setup."""
+        self._repos[repo.id] = repo
+
     def seed_ticket(self, ticket: TicketRecord) -> None:
         """Insert or replace a ticket record during single-loop test setup."""
         self._tickets[ticket.id] = ticket
+
+    def seed_worker_run(self, run: WorkerRunRecord) -> None:
+        """Append a worker run receipt during test setup."""
+        self._worker_runs.append(run)
+
+    def seed_wave_batch(self, batch: WaveBatchRecord) -> None:
+        """Append a wave batch record during test setup."""
+        self._wave_batches.append(batch)
 
     def get_ticket(self, ticket_id: int) -> TicketRecord | None:
         """Return a ticket record if present."""
@@ -624,7 +914,7 @@ class InMemoryFactoryStateStore:
                 WorkerRunRecord(
                     id=run_id,
                     ticket_id=ticket_id,
-                    stage=stage,
+                    stage=cast(WorkerStage, stage),
                     provider=provider,
                     model=model,
                     harness=harness,
@@ -655,7 +945,7 @@ class InMemoryFactoryStateStore:
                     id=batch_id,
                     repo_id=repo_id,
                     wave_branch=wave_branch,
-                    state=state,
+                    state=cast(WaveBatchState, state),
                     ticket_ids=tuple(int(t) for t in ticket_ids),
                 )
             )
@@ -828,15 +1118,7 @@ class InMemoryFactoryStateStore:
         async with self._guard:
             for key, record in list(self._locks.items()):
                 if record.repo_id == repo_id and record.ticket_id == ticket_id and record.lock_state != "released":
-                    self._locks[key] = DeltaLockRecord(
-                        repo_id=record.repo_id,
-                        ticket_id=record.ticket_id,
-                        scope_kind=record.scope_kind,
-                        scope_key=record.scope_key,
-                        operation=record.operation,
-                        lock_state="released",
-                        updated_at=now,
-                    )
+                    self._locks[key] = replace(record, lock_state="released", updated_at=now)
                     updated += 1
         return updated
 
@@ -861,27 +1143,11 @@ class InMemoryFactoryStateStore:
             if ticket is None:
                 raise KeyError(f"Ticket {ticket_id} not found.")
             stamp = approved_at or _utc_now()
-            self._tickets[ticket_id] = TicketRecord(
-                id=ticket.id,
-                repo_id=ticket.repo_id,
-                title=ticket.title,
-                body=ticket.body,
-                mode=ticket.mode,
-                state=ticket.state,
-                priority=ticket.priority,
-                external_forge=ticket.external_forge,
-                external_issue_id=ticket.external_issue_id,
-                branch_name=ticket.branch_name,
-                pr_number=ticket.pr_number,
-                exp_id=ticket.exp_id,
-                dlt_id=ticket.dlt_id,
-                base_commit_sha=ticket.base_commit_sha,
-                draft_head_sha=ticket.draft_head_sha,
+            self._tickets[ticket_id] = replace(
+                ticket,
                 approved_contract_hash=approved_contract_hash.strip().lower(),
                 approved_by=approved_by,
                 approved_at=stamp,
-                merged_at=ticket.merged_at,
-                created_at=ticket.created_at,
                 updated_at=stamp,
             )
 
@@ -890,29 +1156,7 @@ class InMemoryFactoryStateStore:
             ticket = self._tickets.get(ticket_id)
             if ticket is None:
                 raise KeyError(f"Ticket {ticket_id} not found.")
-            self._tickets[ticket_id] = TicketRecord(
-                id=ticket.id,
-                repo_id=ticket.repo_id,
-                title=ticket.title,
-                body=ticket.body,
-                mode=ticket.mode,
-                state=state,
-                priority=ticket.priority,
-                external_forge=ticket.external_forge,
-                external_issue_id=ticket.external_issue_id,
-                branch_name=ticket.branch_name,
-                pr_number=ticket.pr_number,
-                exp_id=ticket.exp_id,
-                dlt_id=ticket.dlt_id,
-                base_commit_sha=ticket.base_commit_sha,
-                draft_head_sha=ticket.draft_head_sha,
-                approved_contract_hash=ticket.approved_contract_hash,
-                approved_by=ticket.approved_by,
-                approved_at=ticket.approved_at,
-                merged_at=ticket.merged_at,
-                created_at=ticket.created_at,
-                updated_at=_utc_now(),
-            )
+            self._tickets[ticket_id] = replace(ticket, state=state, updated_at=_utc_now())
 
     async def append_audit_event(
         self,
@@ -923,8 +1167,10 @@ class InMemoryFactoryStateStore:
         payload: Mapping[str, Any] | None = None,
     ) -> None:
         async with self._guard:
+            next_id = len(self._audit_events) + 1
             self._audit_events.append(
                 AuditEventRecord(
+                    id=next_id,
                     ticket_id=ticket_id,
                     actor=actor,
                     event_type=event_type,
@@ -962,6 +1208,306 @@ class InMemoryFactoryStateStore:
             ):
                 return None
             return (chosen.id, str(chosen.approved_contract_hash))
+
+    async def list_repos(self) -> list[RepoRecord]:
+        async with self._guard:
+            return sorted(self._repos.values(), key=lambda r: r.id)
+
+    async def get_repo(self, repo_id: int) -> RepoRecord | None:
+        async with self._guard:
+            return self._repos.get(repo_id)
+
+    async def create_ticket(
+        self,
+        *,
+        repo_id: int,
+        title: str,
+        body: str,
+        mode: TicketMode,
+        priority: int = 100,
+        ticket_id: int | None = None,
+        parent_ticket_id: int | None = None,
+        external_forge: str | None = None,
+        external_issue_id: str | None = None,
+    ) -> TicketRecord:
+        now = _utc_now()
+        async with self._guard:
+            if self._repos and repo_id not in self._repos:
+                raise KeyError(f"Repository {repo_id} not found.")
+            if parent_ticket_id is not None and parent_ticket_id not in self._tickets:
+                raise KeyError(f"Parent ticket {parent_ticket_id} not found.")
+            if ticket_id is None:
+                assigned_id = max(self._tickets, default=0) + 1
+            else:
+                if ticket_id in self._tickets:
+                    raise ValueError(f"Ticket {ticket_id} already exists.")
+                assigned_id = ticket_id
+            rec = TicketRecord(
+                id=assigned_id,
+                repo_id=repo_id,
+                parent_ticket_id=parent_ticket_id,
+                external_forge=external_forge,
+                external_issue_id=external_issue_id,
+                title=title,
+                body=body,
+                mode=mode,
+                state="queued",
+                priority=priority,
+                created_at=now,
+                updated_at=now,
+            )
+            self._tickets[assigned_id] = rec
+            return rec
+
+    async def fetch_ticket(self, ticket_id: int) -> TicketRecord | None:
+        async with self._guard:
+            return self._tickets.get(ticket_id)
+
+    async def fetch_tickets_by_ids(self, ticket_ids: Sequence[int]) -> list[TicketRecord]:
+        wanted = set(ticket_ids)
+        if not wanted:
+            return []
+        async with self._guard:
+            return [t for tid, t in self._tickets.items() if tid in wanted]
+
+    async def list_recent_tickets_for_metrics(
+        self,
+        *,
+        repo_id: int | None = None,
+        limit: int = 1000,
+    ) -> list[TicketRecord]:
+        async with self._guard:
+            items = [
+                t
+                for t in self._tickets.values()
+                if t.state != "cancelled" and (repo_id is None or t.repo_id == repo_id)
+            ]
+            items.sort(key=lambda t: (t.updated_at, t.id), reverse=True)
+            return items[:limit]
+
+    async def claim_ticket_approval(
+        self,
+        ticket_id: int,
+        *,
+        expected_contract_hash: str,
+        approved_by: str,
+        approved_at: datetime | None = None,
+    ) -> bool:
+        normalized = expected_contract_hash.strip().lower()
+        stamp = approved_at or _utc_now()
+        async with self._guard:
+            ticket = self._tickets.get(ticket_id)
+            if ticket is None or ticket.state != "awaiting_spec_approval":
+                return False
+            recorded = (ticket.approved_contract_hash or "").strip().lower()
+            if recorded != normalized:
+                return False
+            self._tickets[ticket_id] = replace(
+                ticket,
+                state="waiting_lock",
+                approved_contract_hash=normalized,
+                approved_by=approved_by,
+                approved_at=stamp,
+                updated_at=stamp,
+            )
+            return True
+
+    async def release_ticket_approval_claim(
+        self,
+        ticket_id: int,
+        *,
+        expected_approved_by: str,
+        restore_approved_by: str | None = None,
+        restore_approved_at: datetime | None = None,
+    ) -> bool:
+        async with self._guard:
+            ticket = self._tickets.get(ticket_id)
+            if ticket is None or ticket.state != "waiting_lock" or ticket.approved_by != expected_approved_by:
+                return False
+            self._tickets[ticket_id] = replace(
+                ticket,
+                state="awaiting_spec_approval",
+                approved_by=restore_approved_by,
+                approved_at=restore_approved_at,
+                updated_at=_utc_now(),
+            )
+            return True
+
+    async def list_tickets(
+        self,
+        *,
+        repo_id: int | None = None,
+        state: TicketState | None = None,
+        mode: TicketMode | None = None,
+        query: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[TicketRecord], int]:
+        needle = (query or "").strip().lower()
+        async with self._guard:
+            filtered = [
+                t
+                for t in self._tickets.values()
+                if (repo_id is None or t.repo_id == repo_id)
+                and (state is None or t.state == state)
+                and (mode is None or t.mode == mode)
+                and (
+                    not needle
+                    or needle in t.title.lower()
+                    or needle in t.body.lower()
+                    or needle in str(t.id)
+                    or (t.dlt_id is not None and needle in t.dlt_id.lower())
+                    or (t.exp_id is not None and needle in t.exp_id.lower())
+                    or (t.branch_name is not None and needle in t.branch_name.lower())
+                )
+            ]
+            filtered.sort(key=lambda t: (t.priority, -t.updated_at.timestamp(), -t.id))
+            total = len(filtered)
+            return filtered[offset : offset + limit], total
+
+    async def count_tickets_by_state(self, *, repo_id: int | None = None) -> dict[str, int]:
+        counts: dict[str, int] = dict.fromkeys(ALL_TICKET_STATES, 0)
+        async with self._guard:
+            for t in self._tickets.values():
+                if repo_id is None or t.repo_id == repo_id:
+                    counts[t.state] = counts.get(t.state, 0) + 1
+        return counts
+
+    async def list_child_tickets(self, parent_ticket_id: int) -> list[TicketRecord]:
+        async with self._guard:
+            children = [t for t in self._tickets.values() if t.parent_ticket_id == parent_ticket_id]
+            children.sort(key=lambda t: t.id)
+            return children
+
+    async def retry_ticket(self, ticket_id: int) -> TicketRecord:
+        async with self._guard:
+            ticket = self._tickets.get(ticket_id)
+            if ticket is None:
+                raise KeyError(f"Ticket {ticket_id} not found.")
+            if ticket.state not in RETRYABLE_TICKET_STATES:
+                raise ValueError(f"Ticket {ticket_id} in state '{ticket.state}' cannot be retried.")
+            updated = replace(ticket, state="queued", attempts=ticket.attempts + 1, updated_at=_utc_now())
+            self._tickets[ticket_id] = updated
+            return updated
+
+    async def update_ticket_flags(
+        self,
+        ticket_id: int,
+        *,
+        missed_conflict: bool | None = None,
+        reverted: bool | None = None,
+    ) -> TicketRecord:
+        async with self._guard:
+            ticket = self._tickets.get(ticket_id)
+            if ticket is None:
+                raise KeyError(f"Ticket {ticket_id} not found.")
+            next_reverted = ticket.reverted if reverted is None else reverted
+            if next_reverted and ticket.state != "merged":
+                raise ValueError("Only merged tickets can be flagged as reverted.")
+            next_missed = ticket.missed_conflict if missed_conflict is None else missed_conflict
+            updated = replace(
+                ticket,
+                missed_conflict=next_missed,
+                reverted=next_reverted,
+                updated_at=_utc_now(),
+            )
+            self._tickets[ticket_id] = updated
+            return updated
+
+    async def list_ticket_locks(self, ticket_id: int, *, active_only: bool = False) -> list[DeltaLockRecord]:
+        async with self._guard:
+            items = [
+                rec
+                for rec in self._locks.values()
+                if rec.ticket_id == ticket_id and (not active_only or rec.lock_state in ("declared", "held"))
+            ]
+            items.sort(key=lambda r: (r.lock_state, r.scope_kind, r.scope_key))
+            return items
+
+    async def list_all_active_locks(self, *, repo_id: int | None = None) -> list[DeltaLockRecord]:
+        async with self._guard:
+            items = [
+                rec
+                for rec in self._locks.values()
+                if rec.lock_state in ("declared", "held") and (repo_id is None or rec.repo_id == repo_id)
+            ]
+            items.sort(key=lambda r: (r.repo_id, r.ticket_id, r.scope_kind, r.scope_key))
+            return items
+
+    async def list_worker_runs(
+        self,
+        *,
+        ticket_id: int | None = None,
+        active_only: bool = False,
+        limit: int = 100,
+    ) -> list[WorkerRunRecord]:
+        async with self._guard:
+            items = [
+                run
+                for run in self._worker_runs
+                if (ticket_id is None or run.ticket_id == ticket_id) and (not active_only or run.finished_at is None)
+            ]
+            items.sort(key=lambda r: (r.started_at, r.id), reverse=True)
+            return items[:limit]
+
+    async def summarize_worker_runs_by_ticket(
+        self,
+        ticket_ids: Sequence[int],
+    ) -> dict[int, tuple[int, float]]:
+        wanted = set(ticket_ids)
+        if not wanted:
+            return {}
+        totals: dict[int, list[float]] = {tid: [0.0, 0.0] for tid in wanted}
+        async with self._guard:
+            for run in self._worker_runs:
+                if run.ticket_id not in wanted:
+                    continue
+                bucket = totals[run.ticket_id]
+                bucket[0] += float((run.input_tokens or 0) + (run.output_tokens or 0))
+                if run.finished_at is not None and run.started_at is not None:
+                    delta = (run.finished_at - run.started_at).total_seconds()
+                    if delta > 0.0:
+                        bucket[1] += delta
+        return {tid: (int(vals[0]), vals[1]) for tid, vals in totals.items()}
+
+    async def list_wave_batches(
+        self,
+        *,
+        repo_id: int | None = None,
+        state: WaveBatchState | None = None,
+        limit: int = 50,
+    ) -> list[WaveBatchRecord]:
+        async with self._guard:
+            items = [
+                wb
+                for wb in self._wave_batches
+                if (repo_id is None or wb.repo_id == repo_id) and (state is None or wb.state == state)
+            ]
+            items.sort(key=lambda b: (b.created_at, b.id), reverse=True)
+            return items[:limit]
+
+    async def list_audit_events(
+        self,
+        *,
+        ticket_id: int | None = None,
+        actor: str | None = None,
+        event_type: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[AuditEventRecord], int]:
+        actor_filter = (actor or "").strip().lower()
+        type_filter = (event_type or "").strip().lower()
+        async with self._guard:
+            items = [
+                ev
+                for ev in self._audit_events
+                if (ticket_id is None or ev.ticket_id == ticket_id)
+                and (not actor_filter or actor_filter in ev.actor.lower())
+                and (not type_filter or type_filter in ev.event_type.lower())
+            ]
+            items.sort(key=lambda e: (e.created_at, e.id or 0), reverse=True)
+            total = len(items)
+            return items[offset : offset + limit], total
 
 
 _LOCK_LOOKUP_CHUNK_SIZE = 10_000
@@ -1479,18 +2025,7 @@ class PostgresFactoryStateStore:
         )
         async with self._open_session() as session:
             rows = (await session.execute(stmt)).scalars().all()
-        return [
-            DeltaLockRecord(
-                repo_id=int(row.repo_id),
-                ticket_id=int(row.ticket_id),
-                scope_kind=cast(LockScopeKind, row.scope_kind),
-                scope_key=str(row.scope_key),
-                operation=cast(LockOperation, row.operation),
-                lock_state=cast(LockState, row.lock_state),
-                updated_at=row.updated_at or _utc_now(),
-            )
-            for row in rows
-        ]
+        return [_lock_model_to_record(row) for row in rows]
 
     async def record_ticket_approval(
         self,
@@ -1575,3 +2110,392 @@ class PostgresFactoryStateStore:
         ):
             return None
         return (int(row["id"]), str(row["approved_contract_hash"]))
+
+    async def list_repos(self) -> list[RepoRecord]:
+        stmt = select(Repo).order_by(col(Repo.id))
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        return [_repo_model_to_record(row) for row in rows]
+
+    async def get_repo(self, repo_id: int) -> RepoRecord | None:
+        stmt = select(Repo).where(col(Repo.id) == repo_id).limit(1)
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        return _repo_model_to_record(rows[0]) if rows else None
+
+    async def create_ticket(
+        self,
+        *,
+        repo_id: int,
+        title: str,
+        body: str,
+        mode: TicketMode,
+        priority: int = 100,
+        ticket_id: int | None = None,
+        parent_ticket_id: int | None = None,
+        external_forge: str | None = None,
+        external_issue_id: str | None = None,
+    ) -> TicketRecord:
+        values: dict[str, Any] = {
+            "repo_id": repo_id,
+            "parent_ticket_id": parent_ticket_id,
+            "external_forge": external_forge,
+            "external_issue_id": external_issue_id,
+            "title": title,
+            "body": body,
+            "mode": mode,
+            "state": "queued",
+            "priority": priority,
+        }
+        if ticket_id is not None:
+            values["id"] = ticket_id
+        stmt = pg_insert(Ticket).values(**values).returning(Ticket)
+        try:
+            async with self._open_session() as session, session.begin():
+                row = (await session.execute(stmt)).scalars().all()[0]
+        except IntegrityError as exc:
+            orig = getattr(exc, "orig", None)
+            sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+            msg = str(orig or exc).lower()
+            if sqlstate == "23503" or "foreign key" in msg:
+                raise KeyError(f"Referenced repository or parent ticket does not exist for repo_id={repo_id}.") from exc
+            if sqlstate == "23505" or "unique" in msg or "duplicate key" in msg:
+                raise ValueError(f"Ticket {ticket_id or ''} already exists.") from exc
+            raise
+        return _ticket_model_to_record(row)
+
+    async def fetch_ticket(self, ticket_id: int) -> TicketRecord | None:
+        stmt = select(Ticket).where(col(Ticket.id) == ticket_id).limit(1)
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        return _ticket_model_to_record(rows[0]) if rows else None
+
+    async def fetch_tickets_by_ids(self, ticket_ids: Sequence[int]) -> list[TicketRecord]:
+        unique_ids = sorted({tid for tid in ticket_ids if 1 <= tid <= _MAX_BIGINT})
+        if not unique_ids:
+            return []
+        results: list[TicketRecord] = []
+        async with self._open_session() as session:
+            for id_chunk in batched(unique_ids, _LOCK_LOOKUP_CHUNK_SIZE, strict=False):
+                stmt = select(Ticket).where(col(Ticket.id).in_(id_chunk))
+                rows = (await session.execute(stmt)).scalars().all()
+                results.extend(_ticket_model_to_record(row) for row in rows)
+        return results
+
+    async def list_recent_tickets_for_metrics(
+        self,
+        *,
+        repo_id: int | None = None,
+        limit: int = 1000,
+    ) -> list[TicketRecord]:
+        stmt = select(Ticket).where(col(Ticket.state) != "cancelled")
+        if repo_id is not None:
+            stmt = stmt.where(col(Ticket.repo_id) == repo_id)
+        stmt = stmt.order_by(col(Ticket.updated_at).desc(), col(Ticket.id).desc()).limit(limit)
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        return [_ticket_model_to_record(row) for row in rows]
+
+    async def claim_ticket_approval(
+        self,
+        ticket_id: int,
+        *,
+        expected_contract_hash: str,
+        approved_by: str,
+        approved_at: datetime | None = None,
+    ) -> bool:
+        normalized = expected_contract_hash.strip().lower()
+        stamp = approved_at or _utc_now()
+        stmt = (
+            update(Ticket)
+            .where(
+                col(Ticket.id) == ticket_id,
+                col(Ticket.state) == "awaiting_spec_approval",
+                func.lower(col(Ticket.approved_contract_hash)) == normalized,
+            )
+            .values(
+                state="waiting_lock",
+                approved_contract_hash=normalized,
+                approved_by=approved_by,
+                approved_at=stamp,
+                updated_at=func.now(),
+            )
+        )
+        async with self._open_session() as session, session.begin():
+            result = cast(CursorResult[Any], await session.execute(stmt))
+        return int(result.rowcount or 0) > 0
+
+    async def release_ticket_approval_claim(
+        self,
+        ticket_id: int,
+        *,
+        expected_approved_by: str,
+        restore_approved_by: str | None = None,
+        restore_approved_at: datetime | None = None,
+    ) -> bool:
+        stmt = (
+            update(Ticket)
+            .where(
+                col(Ticket.id) == ticket_id,
+                col(Ticket.state) == "waiting_lock",
+                col(Ticket.approved_by) == expected_approved_by,
+            )
+            .values(
+                state="awaiting_spec_approval",
+                approved_by=restore_approved_by,
+                approved_at=restore_approved_at,
+                updated_at=func.now(),
+            )
+        )
+        async with self._open_session() as session, session.begin():
+            result = cast(CursorResult[Any], await session.execute(stmt))
+        return int(result.rowcount or 0) > 0
+
+    async def list_tickets(
+        self,
+        *,
+        repo_id: int | None = None,
+        state: TicketState | None = None,
+        mode: TicketMode | None = None,
+        query: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[TicketRecord], int]:
+        conditions: list[Any] = []
+        if repo_id is not None:
+            conditions.append(col(Ticket.repo_id) == repo_id)
+        if state is not None:
+            conditions.append(col(Ticket.state) == state)
+        if mode is not None:
+            conditions.append(col(Ticket.mode) == mode)
+        needle = (query or "").strip()
+        if needle:
+            pattern = f"%{_escape_ilike(needle)}%"
+            search_clauses: list[Any] = [
+                col(Ticket.title).ilike(pattern, escape="\\"),
+                col(Ticket.body).ilike(pattern, escape="\\"),
+                col(Ticket.dlt_id).ilike(pattern, escape="\\"),
+                col(Ticket.exp_id).ilike(pattern, escape="\\"),
+                col(Ticket.branch_name).ilike(pattern, escape="\\"),
+            ]
+            if needle.isascii() and needle.isdigit():
+                parsed_id = int(needle)
+                if 1 <= parsed_id <= _MAX_BIGINT:
+                    search_clauses.append(col(Ticket.id) == parsed_id)
+            conditions.append(or_(*search_clauses))
+        count_stmt = select(func.count()).select_from(Ticket)
+        data_stmt = select(Ticket)
+        if conditions:
+            count_stmt = count_stmt.where(*conditions)
+            data_stmt = data_stmt.where(*conditions)
+        data_stmt = (
+            data_stmt.order_by(col(Ticket.priority), col(Ticket.updated_at).desc(), col(Ticket.id).desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        async with self._open_session() as session:
+            total = int((await session.execute(count_stmt)).scalar_one() or 0)
+            rows = (await session.execute(data_stmt)).scalars().all()
+        return [_ticket_model_to_record(row) for row in rows], total
+
+    async def count_tickets_by_state(self, *, repo_id: int | None = None) -> dict[str, int]:
+        counts: dict[str, int] = dict.fromkeys(ALL_TICKET_STATES, 0)
+        stmt = select(col(Ticket.state), func.count().label("cnt")).group_by(col(Ticket.state))
+        if repo_id is not None:
+            stmt = stmt.where(col(Ticket.repo_id) == repo_id)
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).mappings().all()
+        for row in rows:
+            counts[str(row["state"])] = int(row["cnt"])
+        return counts
+
+    async def list_child_tickets(self, parent_ticket_id: int) -> list[TicketRecord]:
+        stmt = select(Ticket).where(col(Ticket.parent_ticket_id) == parent_ticket_id).order_by(col(Ticket.id))
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        return [_ticket_model_to_record(row) for row in rows]
+
+    async def retry_ticket(self, ticket_id: int) -> TicketRecord:
+        stmt = (
+            update(Ticket)
+            .where(
+                col(Ticket.id) == ticket_id,
+                col(Ticket.state).in_(tuple(RETRYABLE_TICKET_STATES)),
+            )
+            .values(state="queued", attempts=col(Ticket.attempts) + 1, updated_at=func.now())
+            .returning(Ticket)
+        )
+        async with self._open_session() as session, session.begin():
+            rows = (await session.execute(stmt)).scalars().all()
+            if rows:
+                return _ticket_model_to_record(rows[0])
+            exists_rows = (
+                (await session.execute(select(Ticket).where(col(Ticket.id) == ticket_id).limit(1))).scalars().all()
+            )
+        if not exists_rows:
+            raise KeyError(f"Ticket {ticket_id} not found.")
+        raise ValueError(f"Ticket {ticket_id} in state '{exists_rows[0].state}' cannot be retried.")
+
+    async def update_ticket_flags(
+        self,
+        ticket_id: int,
+        *,
+        missed_conflict: bool | None = None,
+        reverted: bool | None = None,
+    ) -> TicketRecord:
+        update_values: dict[str, Any] = {"updated_at": func.now()}
+        if missed_conflict is not None:
+            update_values["missed_conflict"] = missed_conflict
+        if reverted is not None:
+            update_values["reverted"] = reverted
+
+        where_clauses: list[Any] = [col(Ticket.id) == ticket_id]
+        if reverted is True:
+            where_clauses.append(col(Ticket.state) == "merged")
+
+        async with self._open_session() as session, session.begin():
+            if len(update_values) == 1:
+                existing_rows = (
+                    (await session.execute(select(Ticket).where(col(Ticket.id) == ticket_id).limit(1))).scalars().all()
+                )
+                if not existing_rows:
+                    raise KeyError(f"Ticket {ticket_id} not found.")
+                return _ticket_model_to_record(existing_rows[0])
+
+            upd = update(Ticket).where(*where_clauses).values(**update_values).returning(Ticket)
+            updated_rows = (await session.execute(upd)).scalars().all()
+            if updated_rows:
+                return _ticket_model_to_record(updated_rows[0])
+            exists_rows = (
+                (await session.execute(select(Ticket).where(col(Ticket.id) == ticket_id).limit(1))).scalars().all()
+            )
+        if not exists_rows:
+            raise KeyError(f"Ticket {ticket_id} not found.")
+        raise ValueError("Only merged tickets can be flagged as reverted.")
+
+    async def list_ticket_locks(self, ticket_id: int, *, active_only: bool = False) -> list[DeltaLockRecord]:
+        stmt = select(DeltaLock).where(col(DeltaLock.ticket_id) == ticket_id)
+        if active_only:
+            stmt = stmt.where(col(DeltaLock.lock_state).in_(("declared", "held")))
+        stmt = stmt.order_by(col(DeltaLock.lock_state), col(DeltaLock.scope_kind), col(DeltaLock.scope_key))
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        return [_lock_model_to_record(row) for row in rows]
+
+    async def list_all_active_locks(self, *, repo_id: int | None = None) -> list[DeltaLockRecord]:
+        stmt = select(DeltaLock).where(col(DeltaLock.lock_state).in_(("declared", "held")))
+        if repo_id is not None:
+            stmt = stmt.where(col(DeltaLock.repo_id) == repo_id)
+        stmt = stmt.order_by(
+            col(DeltaLock.repo_id),
+            col(DeltaLock.ticket_id),
+            col(DeltaLock.scope_kind),
+            col(DeltaLock.scope_key),
+        )
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        return [_lock_model_to_record(row) for row in rows]
+
+    async def list_worker_runs(
+        self,
+        *,
+        ticket_id: int | None = None,
+        active_only: bool = False,
+        limit: int = 100,
+    ) -> list[WorkerRunRecord]:
+        stmt = select(WorkerRun)
+        if ticket_id is not None:
+            stmt = stmt.where(col(WorkerRun.ticket_id) == ticket_id)
+        if active_only:
+            stmt = stmt.where(col(WorkerRun.finished_at).is_(None))
+        stmt = stmt.order_by(col(WorkerRun.started_at).desc(), col(WorkerRun.id).desc()).limit(limit)
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        return [_worker_run_model_to_record(row) for row in rows]
+
+    async def summarize_worker_runs_by_ticket(
+        self,
+        ticket_ids: Sequence[int],
+    ) -> dict[int, tuple[int, float]]:
+        unique_ids = sorted(set(ticket_ids))
+        if not unique_ids:
+            return {}
+        totals: dict[int, tuple[int, float]] = {tid: (0, 0.0) for tid in unique_ids}
+        async with self._open_session() as session:
+            for id_chunk in batched(unique_ids, _LOCK_LOOKUP_CHUNK_SIZE, strict=False):
+                stmt = (
+                    select(
+                        col(WorkerRun.ticket_id),
+                        func.coalesce(
+                            func.sum(
+                                func.coalesce(col(WorkerRun.input_tokens), 0)
+                                + func.coalesce(col(WorkerRun.output_tokens), 0)
+                            ),
+                            0,
+                        ).label("total_tokens"),
+                        func.coalesce(
+                            func.sum(
+                                func.greatest(
+                                    func.extract("epoch", col(WorkerRun.finished_at) - col(WorkerRun.started_at)),
+                                    0.0,
+                                )
+                            ),
+                            0.0,
+                        ).label("compute_seconds"),
+                    )
+                    .where(col(WorkerRun.ticket_id).in_(id_chunk))
+                    .group_by(col(WorkerRun.ticket_id))
+                )
+                rows = (await session.execute(stmt)).mappings().all()
+                for row in rows:
+                    totals[int(row["ticket_id"])] = (
+                        int(row["total_tokens"] or 0),
+                        float(row["compute_seconds"] or 0.0),
+                    )
+        return totals
+
+    async def list_wave_batches(
+        self,
+        *,
+        repo_id: int | None = None,
+        state: WaveBatchState | None = None,
+        limit: int = 50,
+    ) -> list[WaveBatchRecord]:
+        stmt = select(WaveBatch)
+        if repo_id is not None:
+            stmt = stmt.where(col(WaveBatch.repo_id) == repo_id)
+        if state is not None:
+            stmt = stmt.where(col(WaveBatch.state) == state)
+        stmt = stmt.order_by(col(WaveBatch.created_at).desc(), col(WaveBatch.id).desc()).limit(limit)
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        return [_wave_batch_model_to_record(row) for row in rows]
+
+    async def list_audit_events(
+        self,
+        *,
+        ticket_id: int | None = None,
+        actor: str | None = None,
+        event_type: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[AuditEventRecord], int]:
+        conditions: list[Any] = []
+        if ticket_id is not None:
+            conditions.append(col(AuditEvent.ticket_id) == ticket_id)
+        if actor and actor.strip():
+            conditions.append(col(AuditEvent.actor).ilike(f"%{_escape_ilike(actor.strip())}%", escape="\\"))
+        if event_type and event_type.strip():
+            conditions.append(col(AuditEvent.event_type).ilike(f"%{_escape_ilike(event_type.strip())}%", escape="\\"))
+        count_stmt = select(func.count()).select_from(AuditEvent)
+        data_stmt = select(AuditEvent)
+        if conditions:
+            count_stmt = count_stmt.where(*conditions)
+            data_stmt = data_stmt.where(*conditions)
+        data_stmt = (
+            data_stmt.order_by(col(AuditEvent.created_at).desc(), col(AuditEvent.id).desc()).limit(limit).offset(offset)
+        )
+        async with self._open_session() as session:
+            total = int((await session.execute(count_stmt)).scalar_one() or 0)
+            rows = (await session.execute(data_stmt)).scalars().all()
+        return [_audit_model_to_record(row) for row in rows], total

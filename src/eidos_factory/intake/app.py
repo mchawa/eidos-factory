@@ -116,7 +116,12 @@ class StoreApprovalResolver:
         if found is None:
             return None
         ticket_id, contract_hash = found
-        return (f"ticket-{repo_id}-{ticket_id}", contract_hash)
+        ticket = await self._store.fetch_ticket(ticket_id)
+        attempts = ticket.attempts if ticket is not None else 0
+        workflow_id = (
+            f"ticket-{repo_id}-{ticket_id}-attempt-{attempts}" if attempts > 0 else f"ticket-{repo_id}-{ticket_id}"
+        )
+        return (workflow_id, contract_hash)
 
 
 class TicketDispatcher(Protocol):

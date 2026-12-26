@@ -496,6 +496,110 @@ def serve_intake(
     asyncio.run(_serve())
 
 
+@app.command(name="serve-console-api", rich_help_panel="Hosting")
+def serve_console_api(
+    config_path: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yaml.")] = Path("factory.yaml"),
+    host: Annotated[str, typer.Option("--host", help="Bind host interface.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", help="Bind TCP port.")] = 8082,
+    api_token_env: Annotated[
+        str, typer.Option("--api-token-env", help="Env var holding Bearer token for /v1/* console API endpoints.")
+    ] = "FACTORY_API_TOKEN",
+    database_url_env: Annotated[
+        str, typer.Option("--database-url-env", help="Env var holding PostgreSQL DSN.")
+    ] = "DATABASE_URL",
+    index_service_url: Annotated[
+        str | None, typer.Option("--index-service-url", help="Optional HTTP URL of CNT-FACTORY-INDEX-SERVICE.")
+    ] = None,
+    repo: Annotated[
+        Path | None, typer.Option("--repo", help="Optional local repository checkout for blast-radius previews.")
+    ] = None,
+) -> None:
+    """Start the dedicated Control-Plane Operator Console Ops API (read queries, SSE, and mutating controls)."""
+    from eidos_factory.console_api import (
+        BlastRadiusClient,
+        HttpBlastRadiusClient,
+        LocalBlastRadiusClient,
+        TemporalConsoleController,
+        create_console_api_app,
+    )
+    from eidos_factory.db import PostgresFactoryStateStore, create_postgres_engine
+
+    try:
+        cfg = load_factory_config(config_path)
+    except FactoryConfigError as exc:
+        console.print(f"[red]Invalid configuration:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+    if not os.environ.get(api_token_env, "").strip():
+        console.print(f"[red]Error:[/red] Required API token env var '{api_token_env}' is not set.")
+        raise typer.Exit(code=1)
+    database_url = os.environ.get(database_url_env, "").strip()
+    if not database_url:
+        console.print(f"[red]Error:[/red] Required database DSN env var '{database_url_env}' is not set.")
+        raise typer.Exit(code=1)
+
+    github_broker: GitHubForgeBroker | None = None
+    gitlab_broker: GitLabForgeBroker | None = None
+    allowed_approvers = cfg.x_eidos.spec_approval.allowed_approvers
+    for repo_cfg in cfg.repositories:
+        if repo_cfg.forge == "github" and github_broker is None:
+            token_env = repo_cfg.token_env or "GITHUB_TOKEN"
+            if os.environ.get(token_env, "").strip():
+                github_broker = GitHubForgeBroker(
+                    owner=repo_cfg.owner,
+                    repo=repo_cfg.name,
+                    token_env=token_env,
+                    webhook_secret_env=repo_cfg.webhook_secret_env or "GITHUB_WEBHOOK_SECRET",
+                    api_base_url=repo_cfg.api_base_url or DEFAULT_GITHUB_API_URL,
+                    allowed_approvers=allowed_approvers,
+                )
+        elif repo_cfg.forge == "gitlab" and gitlab_broker is None:
+            token_env = repo_cfg.token_env or "GITLAB_TOKEN"
+            if os.environ.get(token_env, "").strip():
+                gitlab_broker = GitLabForgeBroker(
+                    owner=repo_cfg.owner,
+                    repo=repo_cfg.name,
+                    token_env=token_env,
+                    webhook_secret_env=repo_cfg.webhook_secret_env or "GITLAB_WEBHOOK_TOKEN",
+                    api_base_url=repo_cfg.api_base_url or DEFAULT_GITLAB_API_URL,
+                    allowed_approvers=allowed_approvers,
+                )
+
+    blast_client: BlastRadiusClient | None = None
+    resolved_index_url = (index_service_url or os.environ.get("INDEX_SERVICE_URL", "")).strip()
+    if resolved_index_url:
+        blast_client = HttpBlastRadiusClient(resolved_index_url, api_token_env=api_token_env)
+    elif repo is not None:
+        if not repo.is_dir():
+            console.print(f"[red]Error:[/red] Repository directory not found: {repo}")
+            raise typer.Exit(code=1)
+        blast_client = LocalBlastRadiusClient(ReadOnlyIndexService(repo))
+
+    temporal_address = os.environ.get("TEMPORAL_ADDRESS") or cfg.x_eidos.temporal.address
+    temporal_namespace = os.environ.get("TEMPORAL_NAMESPACE") or cfg.x_eidos.temporal.namespace
+
+    async def _serve() -> None:
+        engine = create_postgres_engine(database_url)
+        try:
+            store = PostgresFactoryStateStore(engine)
+            client = await Client.connect(temporal_address, namespace=temporal_namespace)
+            controller = TemporalConsoleController(client, base_queue=cfg.x_eidos.temporal.task_queue)
+            asgi_app = create_console_api_app(
+                store=store,
+                controller=controller,
+                config=cfg,
+                github_broker=github_broker,
+                gitlab_broker=gitlab_broker,
+                blast_radius_client=blast_client,
+                api_token_env=api_token_env,
+            )
+            server = uvicorn.Server(uvicorn.Config(asgi_app, host=host, port=port, log_level="info"))
+            await server.serve()
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_serve())
+
+
 @app.command(name="serve-index", rich_help_panel="Hosting")
 def serve_index(
     repo: Annotated[Path, typer.Option("--repo", help="Target repository checkout path (writable eidos/.cache).")] = (

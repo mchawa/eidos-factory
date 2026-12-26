@@ -3,7 +3,7 @@
 #:schema https://www.schemastore.org/prek.json
 
 default_install_hook_types = ["pre-commit", "commit-msg"]
-exclude = '^(uv\.lock$|\.agents/skills/)'
+exclude = '^(uv\.lock$|web/pnpm-lock\.yaml$|\.agents/skills/)'
 
 [[repos]]
 repo = "builtin"

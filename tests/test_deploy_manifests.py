@@ -142,14 +142,47 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     repo_mount = next(m for m in idx_spec["containers"][0]["volumeMounts"] if m["name"] == "repo-mirror")
     assert repo_mount.get("readOnly") is not True
 
+    # Dockerfile.console runs React Router SSR as non-root UID 1000:1000 without npx writes or broad web/ copy.
+    console_df = (REPO_ROOT / "docker/Dockerfile.console").read_text(encoding="utf-8")
+    assert "FROM node:22-slim" in console_df
+    assert "USER 1000:1000" in console_df
+    assert "react-router-serve" in console_df
+    assert "COPY web/ ./" not in console_df
+    assert "COPY web/app ./app" in console_df
+
+    # Root .dockerignore excludes host node_modules, virtualenvs, and local .env secrets.
+    root_dockerignore = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8")
+    for pattern in ("web/node_modules", ".venv", "deploy/compose/.env"):
+        assert pattern in root_dockerignore
+
+    # console-api runs single-replica with Recreate while circuit breaker and SSE broadcaster are in-process.
+    console_api_deploy = parsed["deploy/k8s/base/console-api.yaml"][1]["spec"]
+    assert console_api_deploy["replicas"] == 1
+    assert console_api_deploy["strategy"]["type"] == "Recreate"
+
     # Non-API-calling K8s workloads disable SA token automount and declare CPU/memory limits.
-    for manifest in ("intake.yaml", "index-service.yaml", "postgres.yaml", "temporal.yaml"):
+    for manifest in (
+        "intake.yaml",
+        "console-api.yaml",
+        "console.yaml",
+        "index-service.yaml",
+        "postgres.yaml",
+        "temporal.yaml",
+    ):
         spec = parsed[f"deploy/k8s/base/{manifest}"][1]["spec"]["template"]["spec"]
         assert spec["automountServiceAccountToken"] is False
         assert "limits" in spec["containers"][0]["resources"]
         assert "requests" in spec["containers"][0]["resources"]
 
-    # NetworkPolicies cover CoreDNS (ports 53 & 5353), exclude metadata CIDRs, and scope DB/Temporal + worker/migration.
+    # console web BFF never mounts DATABASE_URL or Forge tokens.
+    console_spec = parsed["deploy/k8s/base/console.yaml"][1]["spec"]["template"]["spec"]
+    assert console_spec["securityContext"]["runAsUser"] == 1000
+    assert "envFrom" not in console_spec["containers"][0]
+    console_env_names = {entry["name"] for entry in console_spec["containers"][0]["env"]}
+    assert {"CONSOLE_API_URL", "FACTORY_API_TOKEN", "CONSOLE_SESSION_SECRET"} <= console_env_names
+    assert "DATABASE_URL" not in console_env_names and "GITHUB_TOKEN" not in console_env_names
+
+    # NetworkPolicies cover CoreDNS (ports 53 & 5353), exclude metadata CIDRs, and scope DB/Temporal + worker/migration/console.
     netpol_docs = {doc["metadata"]["name"]: doc for doc in parsed["deploy/k8s/base/networkpolicy.yaml"]}
     assert {
         "worker-sandbox-egress",
@@ -160,6 +193,10 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         "index-service-egress",
         "worker-egress",
         "migration-egress",
+        "console-api-ingress",
+        "console-api-egress",
+        "console-ingress",
+        "console-egress",
     } <= set(netpol_docs)
     for egress_policy in (
         "worker-sandbox-egress",
@@ -167,6 +204,8 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         "index-service-egress",
         "worker-egress",
         "migration-egress",
+        "console-api-egress",
+        "console-egress",
     ):
         dns_ports = {p["port"] for p in netpol_docs[egress_policy]["spec"]["egress"][0]["ports"]}
         assert {53, 5353} <= dns_ports
@@ -174,8 +213,14 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     egress_except = netpol_docs["worker-sandbox-egress"]["spec"]["egress"][1]["to"][0]["ipBlock"]["except"]
     for cidr in ("10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16"):
         assert cidr in egress_except
+    dns_peers = netpol_docs["worker-sandbox-egress"]["spec"]["egress"][0]["to"]
+    assert any(peer["podSelector"]["matchLabels"].get("app.kubernetes.io/name") == "coredns" for peer in dns_peers)
     intake_egress_ports = {p["port"] for rule in netpol_docs["intake-egress"]["spec"]["egress"] for p in rule["ports"]}
     assert intake_egress_ports == {53, 5353, 5432, 7233, 8081}
+    console_egress_ports = {
+        p["port"] for rule in netpol_docs["console-egress"]["spec"]["egress"] for p in rule["ports"]
+    }
+    assert console_egress_ports == {53, 5353, 8082}
     idx_egress = netpol_docs["index-service-egress"]["spec"]["egress"]
     assert {p["port"] for rule in idx_egress for p in rule["ports"]} == {53, 5353, 443}
     idx_except = idx_egress[1]["to"][0]["ipBlock"]["except"]
@@ -186,12 +231,12 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     db_rule = netpol_docs["control-data-ingress"]["spec"]["ingress"][0]
     assert {p["port"] for p in db_rule["ports"]} == {5432, 7233}
     allowed_components = {peer["podSelector"]["matchLabels"]["app.kubernetes.io/component"] for peer in db_rule["from"]}
-    assert allowed_components == {"intake", "orchestrator", "worker", "migration"}
+    assert allowed_components == {"intake", "console-api", "orchestrator", "worker", "migration"}
     idx_allowed = {
         peer["podSelector"]["matchLabels"]["app.kubernetes.io/component"]
         for peer in netpol_docs["index-service-ingress"]["spec"]["ingress"][0]["from"]
     }
-    assert idx_allowed == {"intake", "orchestrator", "worker"}
+    assert idx_allowed == {"intake", "console-api", "orchestrator", "worker"}
 
     # gVisor overlay enables RuntimeClass runsc on worker sandboxes.
     assert parsed["deploy/k8s/overlays/gvisor/runtimeclass-gvisor.yaml"][0]["handler"] == "runsc"
@@ -200,7 +245,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         == "gvisor"
     )
 
-    # Docker Compose: Temporal healthcheck, migrate runs register-repo, intake waits on healthy temporal, hardened worker profile.
+    # Docker Compose: Temporal healthcheck, migrate runs register-repo, intake/console-api wait on migrate/temporal, hardened worker & console.
     compose = parsed["deploy/compose/docker-compose.yml"][0]
     assert "healthcheck" in compose["services"]["temporal"]
     migrate_svc = compose["services"]["migrate"]
@@ -210,14 +255,17 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert ":?" in migrate_svc["environment"]["DATABASE_URL"]
     assert compose["services"]["intake"]["depends_on"]["migrate"]["condition"] == "service_completed_successfully"
     assert compose["services"]["intake"]["depends_on"]["temporal"]["condition"] == "service_healthy"
+    assert compose["services"]["console-api"]["depends_on"]["migrate"]["condition"] == "service_completed_successfully"
     assert "GITHUB_TOKEN" not in compose["services"]["intake"]["environment"]
     assert "GITLAB_TOKEN" not in compose["services"]["intake"]["environment"]
+    assert "DATABASE_URL" not in compose["services"]["console"]["environment"]
+    assert ":?" in compose["services"]["intake"]["environment"]["DATABASE_URL"]
     compose_worker = compose["services"]["worker"]
     assert compose_worker["profiles"] == ["worker"]
     assert "--runner" in compose_worker["command"] and "k8s" in compose_worker["command"]
     for llm_key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"):
         assert llm_key not in compose_worker["environment"]
-    for svc_name in ("migrate", "intake", "worker", "index-service"):
+    for svc_name in ("migrate", "intake", "worker", "index-service", "console-api", "console"):
         svc = compose["services"][svc_name]
         assert svc["read_only"] is True and svc["cap_drop"] == ["ALL"]
 

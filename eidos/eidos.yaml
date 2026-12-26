@@ -4,18 +4,22 @@
 # Run `eidos config schema` to inspect all supported keys, constraints, and EIDOS_* env vars.
 version: 1
 
-# workspace:
-#   exclude:                       # completely ignored from indexing, source ownership, tests, and drift
-#     - "generated/**"
-#   tests:
-#     include: []                  # extra globs classified as automated tests
-#     exclude: []                  # reclassified from test -> production source (use workspace.exclude to ignore helper scripts)
-#   subprojects_exclude:
-#     - "examples/**"
+workspace:
+  exclude:
+    - "web/node_modules/**"
+    - "web/build/**"
+    - "web/.react-router/**"
+    - "web/coverage/**"
+  tests:
+    include:
+      - "web/tests/**/*.test.ts"
+      - "web/tests/**/*.test.tsx"
 
 drift:
   ignore_paths:
     - ".agents/skills/**"
+    - "web/pnpm-lock.yaml"
+    - "web/package-lock.json"
 #   base_ref: null
 #   strict: false
 #   warn_only: false

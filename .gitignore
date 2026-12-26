@@ -19,6 +19,12 @@ eidos/.cache/
 docs/.cache/
 docs/site/
 
+# Node / React Router console
+web/node_modules/
+web/build/
+web/.react-router/
+web/coverage/
+
 # Env / local secrets
 .env
 .env.*
