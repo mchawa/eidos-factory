@@ -5,9 +5,9 @@ The **Eidos Factory Operator Console** (`apps/console/`, `CNT-FACTORY-CONSOLE-WE
 ## Architecture & Security Separation
 
 - **Separate from `intake`**: External GitHub/GitLab webhook traffic stays isolated on `intake` (`:8080`). Operator telemetry, SSE streams, and lifecycle mutations run on `console-api` (`:8082`), reachable only by `console` (`:3000`) under the base Kubernetes `NetworkPolicy`.
-- **Zero browser token exposure (`INV-CONSOLE-WEB-NO-TOKEN-EXPOSURE`)**: Operators sign in at `/login` with `FACTORY_API_TOKEN` and an operator handle (or behind a reverse proxy setting `CONSOLE_TRUSTED_USER_HEADER`, e.g. `X-Forwarded-User`). The React Router server verifies the token in constant time and issues a signed `HttpOnly; SameSite=Strict` cookie containing only the operator handle.
-- **Full audit trail (`INV-CONSOLE-MUTATION-AUDIT-LOG`)**: Every mutating action records an append-only row in PostgreSQL `audit_events` attributed to the signed-in operator.
-- **Single-replica `console-api` breaker & SSE scope**: The base Kubernetes `console-api` Deployment runs with `replicas: 1` (`Recreate` strategy) so the in-process wave circuit breaker (which gates `console-api` ticket dispatches and retries) and SSE event broadcaster remain consistent across operator requests.
+- **Zero browser token exposure (`INV-CONSOLE-WEB-NO-TOKEN-EXPOSURE`, `INV-CONSOLE-WEB-TRUSTED-PROXY-SECRET`)**: Operators sign in at `/login` with `FACTORY_API_TOKEN` and an operator handle (or behind a reverse proxy setting `CONSOLE_TRUSTED_USER_HEADER`, e.g. `X-Forwarded-User`). When using reverse-proxy forward-auth, set `CONSOLE_TRUSTED_PROXY_SECRET` (checked in constant time against `CONSOLE_TRUSTED_PROXY_HEADER`, default `X-Console-Proxy-Secret`) so direct/spoofed requests missing the proxy secret fail closed. The React Router server verifies the token in constant time and issues a signed `HttpOnly; SameSite=Strict` cookie containing only the operator handle.
+- **Full audit trail (`INV-CONSOLE-MUTATION-AUDIT-LOG`)**: Every mutating action (including `POST /v1/waves/run`) records an append-only row in PostgreSQL `audit_events` attributed to the signed-in operator.
+- **Multi-replica `console-api` breaker & SSE (`INV-CIRCUIT-BREAKER-SHARED-PERSISTENCE`, `INV-CONSOLE-SSE-PG-NOTIFY`)**: The base Kubernetes `console-api` Deployment runs with `replicas: 2` (`RollingUpdate` strategy). Circuit-breaker state persists in PostgreSQL `circuit_breaker_state` (enforced across `console-api`, `intake`, and `WaveMergeWorkflow`) and operational events fan out across all replicas via PostgreSQL `LISTEN/NOTIFY` (`eidos_factory_events`).
 
 ## Screens & Mutating Controls
 
@@ -18,7 +18,7 @@ The **Eidos Factory Operator Console** (`apps/console/`, `CNT-FACTORY-CONSOLE-WE
 | **Tickets Queue** | `/tickets` | Virtualized 1,000+ row ticket queue with search/state/track filters, inline **Retry** / **Cancel**, and slide-over **Dispatch Ticket** drawer with live **Blast-Radius & Lock Collision Preview**. |
 | **Ticket Inspector** | `/tickets/:id` | Lifecycle stepper, contract metadata, parent/child lineage, `worker_runs` receipts, `delta_locks`, scoped `audit_events`, plus **Approve Spec**, **Cancel**, **Retry**, **Force Release Locks**, and **Save Metric Flags (`missed_conflict` / `reverted`)**. |
 | **Conflict Graph** | `/locks` | Interactive SVG contention topology (`holding -> scope_key -> waiting`), hot-entity contention leaderboard, and **Force Release Locks** overrides. |
-| **Wave Merge Queue** | `/waves` | Active and historical `wave_batches` with interactive binary-bisection tree visualization isolating failing culprits from clean PRs. |
+| **Wave Merge Queue** | `/waves` | Paginated active and historical `wave_batches` with **Trigger Wave Merge** (`WaveMergeWorkflow` via `POST /v1/waves/run`) and interactive binary-bisection tree visualization isolating failing culprits from clean PRs. |
 | **Audit & Config** | `/audit` | Filterable `audit_events` stream, sanitized `factory.yaml` inspector (env-var names only, zero secret values), and archive maintenance trigger. |
 
 ## Running Locally (Development)

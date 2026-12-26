@@ -17,7 +17,7 @@ contracts:
 # Container: React Router Full-Stack Operator Console
 
 ## Architectural Boundary
-Standalone full-stack React Router v8 SSR web application (`apps/console/`, default port `3000`, packaged via `apps/console/Dockerfile`) rendering `CLT-FACTORY-CONSOLE` (`SCR-MISSION-CONTROL`, `SCR-APPROVAL-INBOX`, `SCR-TICKETS-QUEUE`, `SCR-TICKET-DETAIL`, `SCR-CONFLICT-GRAPH`, `SCR-WAVE-QUEUE`, `SCR-AUDIT-CONFIG`). Uses server `loader`s, server `action`s, signed `HttpOnly; SameSite=Strict` cookie sessions, and an authenticated SSE proxy (`/api/events`) so `FACTORY_API_TOKEN` never reaches browser JavaScript (`INV-CONSOLE-WEB-NO-TOKEN-EXPOSURE`).
+Standalone full-stack React Router v8 SSR web application (`apps/console/`, default port `3000`, packaged via `apps/console/Dockerfile`) rendering `CLT-FACTORY-CONSOLE` (`SCR-MISSION-CONTROL`, `SCR-APPROVAL-INBOX`, `SCR-TICKETS-QUEUE`, `SCR-TICKET-DETAIL`, `SCR-CONFLICT-GRAPH`, `SCR-WAVE-QUEUE`, `SCR-AUDIT-CONFIG`), including the `/waves` `WaveMergeWorkflow` trigger action (`POST /v1/waves/run`). Uses server `loader`s, server `action`s, signed `HttpOnly; SameSite=Strict` cookie sessions, optional reverse-proxy forward-auth guarded by constant-time `CONSOLE_TRUSTED_PROXY_SECRET` (`CONSOLE_TRUSTED_PROXY_HEADER`, default `X-Console-Proxy-Secret`) verification (`INV-CONSOLE-WEB-TRUSTED-PROXY-SECRET`), and an authenticated SSE proxy (`/api/events`) so `FACTORY_API_TOKEN` never reaches browser JavaScript (`INV-CONSOLE-WEB-NO-TOKEN-EXPOSURE`).
 
 ## Public Surface
 - `ConsoleApiClient`

@@ -206,3 +206,40 @@ def test_binary_config_file_raises_config_error(tmp_path: Path) -> None:
     bad.write_bytes(b"\xff\xfe\x00\x01")
     with pytest.raises(FactoryConfigError, match="Could not read"):
         load_factory_config(bad)
+
+
+def test_holdout_suite_config_validation_forbids_unsafe_host_exec() -> None:
+    """Verify x-eidos.holdout parses valid settings and strictly forbids allow_unsafe_host_exec."""
+    cfg = parse_factory_yaml(
+        MINIMAL_YAML
+        + "  holdout:\n"
+        + "    suiteDir: /opt/holdout-suite\n"
+        + "    command:\n"
+        + "      - pytest\n"
+        + "      - -q\n"
+        + "    timeoutSeconds: 180\n"
+        + "    image: ghcr.io/mchawa/eidos-factory/worker:0.1\n"
+        + "    cpus: '1.5'\n"
+        + "    memory: 1g\n"
+        + "    pidsLimit: 128\n"
+    )
+    assert cfg.x_eidos.holdout is not None
+    assert cfg.x_eidos.holdout.suite_dir == "/opt/holdout-suite"
+    assert cfg.x_eidos.holdout.command == ["pytest", "-q"]
+    assert cfg.x_eidos.holdout.timeout_seconds == 180
+    assert cfg.x_eidos.holdout.pids_limit == 128
+
+    # Repo-supplied factory.yaml must NEVER enable allow_unsafe_host_exec
+    with pytest.raises(FactoryConfigError):
+        parse_factory_yaml(
+            MINIMAL_YAML
+            + "  holdout:\n"
+            + "    suiteDir: /opt/holdout-suite\n"
+            + "    command: [pytest]\n"
+            + "    allow_unsafe_host_exec: true\n"
+        )
+    # Comma in suiteDir or invalid resource strings rejected
+    with pytest.raises(FactoryConfigError):
+        parse_factory_yaml(MINIMAL_YAML + "  holdout:\n    suiteDir: /opt/a,b\n    command: [pytest]\n")
+    with pytest.raises(FactoryConfigError):
+        parse_factory_yaml(MINIMAL_YAML + "  holdout:\n    suiteDir: /opt/h\n    command: [pytest]\n    cpus: bad\n")

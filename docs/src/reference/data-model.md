@@ -18,6 +18,7 @@ The schema is versioned with **Alembic** over **`postgresql+psycopg://` (Psycopg
 - Initial schema migration (`0001`): [`001_initial_schema.sql`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/eidos_factory/db/migrations/001_initial_schema.sql)
 - Phase 4 approval index & metric columns (`0002`): [`002_approval_index_and_metrics.sql`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/eidos_factory/db/migrations/002_approval_index_and_metrics.sql)
 - Staged artifacts, `draft_head_sha`, & concurrency indexes (`0003`): [`003_staged_artifacts_and_indexes.sql`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/eidos_factory/db/migrations/003_staged_artifacts_and_indexes.sql)
+- Shared circuit-breaker persistence (`0004`): [`004_circuit_breaker_state.sql`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/eidos_factory/db/migrations/004_circuit_breaker_state.sql)
 
 ## Entity Summary
 
@@ -30,6 +31,7 @@ The schema is versioned with **Alembic** over **`postgresql+psycopg://` (Psycopg
 | `worker_runs` | Sandboxed harness execution receipts (`stage`, `provider`, `model`, `harness`, token counts, `patch_sha256`, `artifact_uri`). | `CHECK (stage IN ('triage', 'explore', 'plan', 'build', 'verify', 'review'))`; `idx_worker_runs_ticket_id` |
 | `wave_batches` | Batched wave merge coordination records (`wave_branch`, `state`, `ticket_ids[]`, `merged_at`). | `CHECK (state IN ('assembling', 'testing', 'bisecting', 'merged', 'aborted'))` |
 | `staged_artifacts` | Immutable SHA-256 keyed verified patch payloads and independent review verdicts shared across multi-pod worker replicas (`PostgresPatchArtifactStore`). | `PRIMARY KEY (patch_sha256)`; `idx_staged_artifacts_repo_ticket` on `(repo_id, ticket_id)` |
+| `circuit_breaker_state` | Shared wave circuit-breaker state (`closed`, `open`, `half_open`, `manual_override`, `failure_rate`, `reason`, `updated_by`) enforcing dispatch gating across `console-api`, `intake`, and `worker`, paired with `pg_notify('eidos_factory_events', ...)` fan-out. | `PRIMARY KEY (breaker_key)`; `CHECK (state IN ('closed', 'open', 'half_open'))` |
 | `audit_events` | Append-only operational audit log with `JSONB` payload. | `ticket_id ON DELETE SET NULL`; `idx_audit_events_ticket_id` |
 
 ## Emitting Full DDL Offline

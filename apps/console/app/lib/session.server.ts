@@ -7,10 +7,18 @@ export interface OperatorSession {
 }
 
 const SESSION_COOKIE_NAME = "__eidos_factory_console_session";
+const DEFAULT_TRUSTED_PROXY_HEADER = "X-Console-Proxy-Secret";
 const MAX_ACTOR_LEN = 120;
 
 function sha256(value: string): Buffer {
   return createHash("sha256").update(value, "utf8").digest();
+}
+
+function timingSafeTextEqual(supplied: string, expected: string): boolean {
+  if (!supplied || !expected) {
+    return false;
+  }
+  return timingSafeEqual(sha256(supplied), sha256(expected));
 }
 
 function resolveSessionSecrets(env: NodeJS.ProcessEnv = process.env): string[] | null {
@@ -81,14 +89,26 @@ export async function getOperatorSession(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<OperatorSession | null> {
   // Optional reverse-proxy forward-auth header (e.g. OAuth2 Proxy / Authelia X-Forwarded-User).
+  // When CONSOLE_TRUSTED_PROXY_SECRET is configured, require a constant-time match on
+  // CONSOLE_TRUSTED_PROXY_HEADER (default X-Console-Proxy-Secret) before trusting forwarded identity.
   const trustedHeader = (env.CONSOLE_TRUSTED_USER_HEADER || "").trim();
   if (trustedHeader) {
-    const forwarded = request.headers.get(trustedHeader);
-    if (forwarded && forwarded.trim()) {
-      return {
-        actor: sanitizeActor(forwarded),
-        authenticatedAt: new Date().toISOString(),
-      };
+    const proxySecret = (env.CONSOLE_TRUSTED_PROXY_SECRET || "").trim();
+    let proxyAuthorized = true;
+    if (proxySecret) {
+      const secretHeaderName =
+        (env.CONSOLE_TRUSTED_PROXY_HEADER || "").trim() || DEFAULT_TRUSTED_PROXY_HEADER;
+      const suppliedProxySecret = (request.headers.get(secretHeaderName) || "").trim();
+      proxyAuthorized = timingSafeTextEqual(suppliedProxySecret, proxySecret);
+    }
+    if (proxyAuthorized) {
+      const forwarded = request.headers.get(trustedHeader);
+      if (forwarded && forwarded.trim()) {
+        return {
+          actor: sanitizeActor(forwarded),
+          authenticatedAt: new Date().toISOString(),
+        };
+      }
     }
   }
 

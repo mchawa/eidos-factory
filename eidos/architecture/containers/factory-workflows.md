@@ -36,16 +36,21 @@ decisions:
 # Container: Temporal Durable Orchestration Workflows
 
 ## Architectural Boundary
-Service-tier orchestration definitions running on Temporal (`temporalio`, MIT). Coordinates Option 1 Single-PR Draft Spec approval signals, Direct Mode execution, isolated Exploration (`EXP-*`) spikes, per-provider task-queue throttling (including routing independent reviews to the configured reviewer provider queue) with exponential backoff retries and activity heartbeats, deterministic lock release on exit (preserving locks after PR publish for PR-closed/merged webhook release), concrete zero-LLM-SDK `FactoryStageExecutor` execution, and periodic `eidos delta archive` maintenance. Package-level `__init__.py` lazily loads executor/worker modules via PEP 562 `__getattr__` so Temporal's `SandboxedWorkflowRunner` imports `SinglePRTicketWorkflow` and `DeltaArchiveWorkflow` cleanly.
+Service-tier orchestration definitions running on Temporal (`temporalio`, MIT). Coordinates Option 1 Single-PR Draft Spec approval signals, Direct Mode execution, isolated Exploration (`EXP-*`) spikes, per-provider task-queue throttling (including routing independent reviews to the configured reviewer provider queue) with exponential backoff retries and activity heartbeats, deterministic lock release on exit (preserving locks after PR publish for PR-closed/merged webhook release), concrete zero-LLM-SDK `FactoryStageExecutor` execution, end-to-end disjoint wave merging and binary bisection (`WaveMergeWorkflow` + `GitWaveMergeDriver`), and periodic `eidos delta archive` maintenance. Package-level `__init__.py` eagerly imports only sandbox-safe workflow modules (`archive.py`, `single_pr.py`, `wave_merge.py`) and lazily loads I/O executor/driver/worker modules via PEP 562 `__getattr__` so Temporal's `SandboxedWorkflowRunner` imports `SinglePRTicketWorkflow`, `DeltaArchiveWorkflow`, and `WaveMergeWorkflow` cleanly.
 
 ## Public Surface
 - `SinglePRTicketWorkflow`
 - `DeltaArchiveWorkflow`
+- `WaveMergeWorkflow`
 - `TicketWorkflowInput`
 - `TicketWorkflowResult`
 - `SpecApprovalSignal`
 - `DeltaArchiveInput`
 - `DeltaArchiveResult`
+- `WaveMergeInput`
+- `WaveCandidateSelection`
+- `WaveMergeOutcome`
+- `WaveMergeState`
 - `provider_task_queue`
 - `build_retry_policy`
 - `FactoryActivities`
@@ -65,6 +70,9 @@ Service-tier orchestration definitions running on Temporal (`temporalio`, MIT). 
 - `HoldoutConfig`
 - `IndexBlastRadiusProtocol`
 - `FactoryStageExecutor`
+- `GitWaveMergeDriver`
+- `select_disjoint_wave_tickets`
+- `run_wave_merge_batch`
 - `verify_and_fetch_pinned_spec_approval`
 - `verify_pinned_spec_approval`
 - `build_workers`

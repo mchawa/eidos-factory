@@ -641,3 +641,124 @@ def test_serve_console_api_fail_closed(tmp_path: Path, monkeypatch) -> None:
         ["serve-console-api", "--config", factory_yaml, "--repo", str(tmp_path / "does-not-exist")],
     )
     assert r_bad_repo.exit_code == 1 and "Repository directory not found" in r_bad_repo.output
+
+
+def test_serve_worker_holdout_wiring_and_k8s_fail_closed(tmp_path: Path, monkeypatch) -> None:
+    """Verify serve-worker holdout CLI/config wiring, dry-run output, outside-repo guard, and fail-closed k8s rejection."""
+    repo_root = Path(__file__).resolve().parents[1]
+    factory_yaml = str(repo_root / "factory.yaml")
+    holdout_dir = tmp_path / "holdout-suite"
+    holdout_dir.mkdir()
+    target_repo = tmp_path / "target-repo"
+    target_repo.mkdir()
+
+    # 1. Partial holdout flags fail closed
+    partial = runner.invoke(
+        app,
+        ["serve-worker", "--config", factory_yaml, "--holdout-dir", str(holdout_dir), "--dry-run"],
+    )
+    assert partial.exit_code == 1
+
+    # 2. --runner k8s with holdout configured fails closed at startup (no Docker socket in K8s worker pod)
+    k8s_holdout = runner.invoke(
+        app,
+        [
+            "serve-worker",
+            "--config",
+            factory_yaml,
+            "--runner",
+            "k8s",
+            "--holdout-dir",
+            str(holdout_dir),
+            "--holdout-command",
+            "pytest",
+            "--dry-run",
+        ],
+    )
+    assert k8s_holdout.exit_code == 1
+    assert "k8s" in k8s_holdout.output.lower()
+
+    # 3. --runner local-docker --dry-run exposes holdout topology
+    dry = runner.invoke(
+        app,
+        [
+            "serve-worker",
+            "--config",
+            factory_yaml,
+            "--runner",
+            "local-docker",
+            "--holdout-dir",
+            str(holdout_dir),
+            "--holdout-command",
+            "pytest",
+            "--holdout-command",
+            "-q",
+            "--holdout-timeout",
+            "120",
+            "--dry-run",
+        ],
+    )
+    assert dry.exit_code == 0, dry.output
+    topo = json.loads(dry.output)
+    assert topo["holdout"]["suite_dir"] == str(holdout_dir)
+    assert topo["holdout"]["command"] == ["pytest", "-q"]
+    assert topo["holdout"]["timeout_seconds"] == 120
+
+    # 4. Holdout directory inside target repo fails closed before connecting
+    inside_holdout = target_repo / "nested-holdout"
+    inside_holdout.mkdir()
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost/db")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("GEMINI_API_KEY", "sk-test")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp-test")
+    inside_res = runner.invoke(
+        app,
+        [
+            "serve-worker",
+            "--config",
+            factory_yaml,
+            "--repo",
+            str(target_repo),
+            "--runner",
+            "local-docker",
+            "--reviewer-model",
+            "gpt-5",
+            "--holdout-dir",
+            str(inside_holdout),
+            "--holdout-command",
+            "pytest",
+        ],
+    )
+    assert inside_res.exit_code == 1
+    assert "outside" in inside_res.output.lower()
+
+
+def test_serve_commands_emit_friendly_error_when_optional_package_missing(monkeypatch) -> None:
+    """Verify serve-* commands fail closed with clear workspace-package guidance on ModuleNotFoundError."""
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _missing_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name.startswith(
+            (
+                "eidos_factory.intake",
+                "eidos_factory.console_api",
+                "eidos_factory.index_service",
+                "eidos_factory.workflows",
+            )
+        ):
+            raise ModuleNotFoundError(f"No module named '{name}'", name=name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _missing_import)
+    for cmd, pkg in [
+        (["serve-intake"], "eidos-factory-intake"),
+        (["serve-console-api"], "eidos-factory-console-api"),
+        (["serve-index"], "eidos-factory-index-service"),
+        (["serve-worker"], "eidos-factory-worker"),
+    ]:
+        res = runner.invoke(app, cmd)
+        assert res.exit_code == 1
+        assert pkg in res.output

@@ -1,4 +1,4 @@
-"""SQLModel table definitions mirroring the PostgreSQL schema (migrations 001 + 002 + 003)."""
+"""SQLModel table definitions mirroring the PostgreSQL schema (migrations 001 + 002 + 003 + 004)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from sqlalchemy import (
     CheckConstraint,
     Column,
     DateTime,
+    Double,
     ForeignKey,
     Index,
     Integer,
@@ -285,6 +286,37 @@ class StagedArtifact(SQLModel, table=True):
         default=None,
         sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
     )
+    updated_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
+
+
+class CircuitBreakerState(SQLModel, table=True):
+    """Shared persistent wave/dispatch circuit-breaker state across control-plane replicas."""
+
+    __tablename__ = "circuit_breaker_state"  # type: ignore[assignment]
+    __table_args__ = (
+        PrimaryKeyConstraint("breaker_key", name="circuit_breaker_state_pkey"),
+        CheckConstraint("state IN ('closed', 'open', 'half_open')", name="circuit_breaker_state_state_check"),
+        CheckConstraint(
+            "failure_rate >= 0.0 AND failure_rate <= 1.0",
+            name="circuit_breaker_state_failure_rate_check",
+        ),
+    )
+
+    breaker_key: str = Field(sa_column=Column(Text(), nullable=False))
+    state: str = Field(default="closed", sa_column=Column(Text(), nullable=False, server_default=text("'closed'")))
+    manual_override: bool = Field(
+        default=False,
+        sa_column=Column(Boolean(), nullable=False, server_default=text("false")),
+    )
+    failure_rate: float = Field(
+        default=0.0,
+        sa_column=Column(Double(), nullable=False, server_default=text("0.0")),
+    )
+    reason: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    updated_by: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
     updated_at: datetime | None = Field(
         default=None,
         sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),

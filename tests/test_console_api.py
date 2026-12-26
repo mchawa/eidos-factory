@@ -18,6 +18,7 @@ from eidos_factory.console_api import (
     HttpBlastRadiusClient,
     LocalBlastRadiusClient,
     TemporalConsoleController,
+    WaveTriggerReceipt,
     build_lock_contention_graph,
     create_console_api_app,
 )
@@ -44,6 +45,7 @@ class _FakeController:
         self.signals: list[dict[str, Any]] = []
         self.cancelled: list[tuple[int, int, int]] = []
         self.archives: list[dict[str, Any]] = []
+        self.waves: list[dict[str, Any]] = []
         self.fail_start = fail_start
         self.fail_signal = fail_signal
         self.fail_archive = fail_archive
@@ -115,6 +117,35 @@ class _FakeController:
             repo_id=repo_id,
             repo_slug=repo_slug,
             keep_recent=keep_recent,
+        )
+
+    async def trigger_wave_merge(
+        self,
+        *,
+        repo_id: int,
+        repo_slug: str,
+        wave_prefix: str = "eidos/wave",
+        max_batch_size: int = 15,
+        check_baseline: bool = True,
+    ) -> WaveTriggerReceipt:
+        if self.fail_archive:
+            raise ConsoleMutationError("Wave unavailable", status_code=503)
+        self.waves.append(
+            {
+                "repo_id": repo_id,
+                "repo_slug": repo_slug,
+                "wave_prefix": wave_prefix,
+                "max_batch_size": max_batch_size,
+                "check_baseline": check_baseline,
+            }
+        )
+        return WaveTriggerReceipt(
+            workflow_id=f"wave-merge-{repo_id}-abcd1234",
+            repo_id=repo_id,
+            repo_slug=repo_slug,
+            wave_prefix=wave_prefix,
+            max_batch_size=max_batch_size,
+            check_baseline=check_baseline,
         )
 
 
@@ -330,6 +361,7 @@ def test_console_api_auth_fail_closed() -> None:
         ("POST", "/v1/tickets/4/flags"),
         ("GET", "/v1/locks"),
         ("GET", "/v1/waves"),
+        ("POST", "/v1/waves/run"),
         ("POST", "/v1/blast-radius"),
         ("GET", "/v1/circuit-breaker"),
         ("POST", "/v1/circuit-breaker/trip"),
@@ -481,11 +513,20 @@ def test_console_mutations_record_audit_events_and_enforce_guards() -> None:
     assert rst.status_code == 200
     assert rst.json()["state"] == "closed"
 
-    # 7. Trigger DeltaArchiveWorkflow maintenance job
+    # 7. Trigger DeltaArchiveWorkflow maintenance job & WaveMergeWorkflow
     arch = client.post("/v1/maintenance/archive", headers=headers, json={"repo_id": 1, "keep_recent": 10})
     assert arch.status_code == 202
     assert arch.json()["keep_recent"] == 10
     assert ctrl.archives[-1]["repo_slug"] == "mchawa/eidos-factory"
+
+    wave_run = client.post(
+        "/v1/waves/run",
+        headers=headers,
+        json={"repo_id": 1, "max_batch_size": 10, "wave_prefix": "eidos/wave", "check_baseline": True},
+    )
+    assert wave_run.status_code == 202
+    assert wave_run.json()["max_batch_size"] == 10
+    assert ctrl.waves[-1]["repo_slug"] == "mchawa/eidos-factory"
 
     recorded_types = {ev.event_type for ev in store.audit_events}
     assert {
@@ -497,6 +538,7 @@ def test_console_mutations_record_audit_events_and_enforce_guards() -> None:
         "circuit_breaker_tripped",
         "circuit_breaker_reset",
         "delta_archive_triggered",
+        "wave_merge_triggered",
     } <= recorded_types
     assert all(ev.actor == "ops-marwan" for ev in store.audit_events)
 
@@ -613,8 +655,13 @@ def test_http_and_local_blast_clients_and_temporal_controller() -> None:
             def __init__(self) -> None:
                 self.started: list[str] = []
                 self.handles: dict[str, _FakeHandle] = {}
+                self.already_started_ids: set[str] = set()
 
-            async def start_workflow(self, fn: Any, arg: Any, *, id: str, task_queue: str) -> None:
+            async def start_workflow(self, fn: Any, arg: Any, *, id: str, task_queue: str, **kwargs: Any) -> None:
+                if id in self.already_started_ids:
+                    from temporalio.exceptions import WorkflowAlreadyStartedError
+
+                    raise WorkflowAlreadyStartedError(id, "WaveMergeWorkflow")
                 self.started.append(id)
 
             def get_workflow_handle(self, wf_id: str) -> _FakeHandle:
@@ -643,6 +690,16 @@ def test_http_and_local_blast_clients_and_temporal_controller() -> None:
         assert t_client.handles["ticket-1-7"].cancel_calls == 1
         arch = await ctrl.trigger_delta_archive(repo_id=1, repo_slug="mchawa/eidos-factory", keep_recent=15)
         assert arch.workflow_id.startswith("delta-archive-1-")
+        wave_rcpt = await ctrl.trigger_wave_merge(
+            repo_id=1, repo_slug="mchawa/eidos-factory", wave_prefix="eidos/wave", max_batch_size=12
+        )
+        assert wave_rcpt.workflow_id == "wave-merge-1" and wave_rcpt.max_batch_size == 12
+
+        # Duplicate concurrent wave trigger for same repo_id fails closed with HTTP 409
+        t_client.already_started_ids.add("wave-merge-1")
+        with pytest.raises(ConsoleMutationError) as dup_wave:
+            await ctrl.trigger_wave_merge(repo_id=1, repo_slug="mchawa/eidos-factory")
+        assert dup_wave.value.status_code == 409
 
     asyncio.run(_run())
 
@@ -873,3 +930,156 @@ def test_console_api_audit_regressions() -> None:
     assert len(graph["hot_entities"]) == 2
     assert {ent["repo_id"] for ent in graph["hot_entities"]} == {1, 2}
     assert graph["blocking_edges"] == []
+
+
+@pytest.mark.invariant
+def test_circuit_breaker_persisted_and_enforced_across_services() -> None:
+    """Verify INV-CIRCUIT-BREAKER-SHARED-PERSISTENCE across console-api replicas, intake, and wave selection."""
+    from eidos_factory.intake import CircuitBreakerOpenError, TemporalTicketDispatcher, TicketSubmission
+    from eidos_factory.scheduler import LockManager
+    from eidos_factory.workflows import select_disjoint_wave_tickets
+
+    store = _seed_store()
+    replica_1, _, _ = _make_client(store=store)
+    replica_2, _, _ = _make_client(store=store)
+    headers = {"Authorization": f"Bearer {API_TOKEN}", "X-Factory-Actor": "ops-lead"}
+
+    # Trip on replica #1 -> immediately visible on replica #2 and blocks /v1/tickets, /v1/waves/run, intake, and worker waves
+    tripped = replica_1.post("/v1/circuit-breaker/trip", headers=headers, json={"reason": "Sustained provider 429"})
+    assert tripped.status_code == 200 and tripped.json()["state"] == "open"
+
+    cb_r2 = replica_2.get("/v1/circuit-breaker", headers=headers)
+    assert cb_r2.status_code == 200
+    assert cb_r2.json()["state"] == "open"
+    assert cb_r2.json()["updated_by"] == "ops-lead"
+    assert replica_2.get("/healthz").json()["circuit_breaker_state"] == "open"
+    assert replica_2.post("/v1/waves/run", headers=headers, json={"repo_id": 1}).status_code == 503
+
+    async def _check_cross_service() -> None:
+        class _UnusedClient:
+            async def start_workflow(self, *args: object, **kwargs: object) -> None:
+                raise AssertionError("start_workflow must not be called when circuit breaker is open")
+
+        intake_disp = TemporalTicketDispatcher(_UnusedClient(), state_store=store)
+        with pytest.raises(CircuitBreakerOpenError):
+            await intake_disp.submit_ticket(
+                TicketSubmission(
+                    repo_id=1, ticket_id=777, title="Blocked", body="", mode="direct", provider="anthropic", model="m"
+                )
+            )
+        sel = await select_disjoint_wave_tickets(store, LockManager(store), repo_id=1, max_batch_size=15)
+        assert sel.allowed is False
+
+    asyncio.run(_check_cross_service())
+
+    # Reset on replica #2 -> unblocks replica #1 and worker wave selection
+    rst = replica_2.post("/v1/circuit-breaker/reset", headers=headers, json={"reason": "Healthy again"})
+    assert rst.status_code == 200 and rst.json()["state"] == "closed"
+    assert replica_1.get("/v1/circuit-breaker", headers=headers).json()["state"] == "closed"
+    assert replica_1.post("/v1/waves/run", headers=headers, json={"repo_id": 1}).status_code == 202
+
+
+@pytest.mark.invariant
+def test_console_sse_receives_cross_process_store_events() -> None:
+    """Verify INV-CONSOLE-SSE-PG-NOTIFY: Console API SSE stream bridges cross-process LISTEN/NOTIFY events live."""
+    from collections.abc import AsyncIterator
+
+    store = _seed_store()
+    ctrl = _FakeController()
+    cfg = load_factory_config(REPO_ROOT / "factory.yaml")
+
+    async def _fake_pg_notify_stream(stop_event: asyncio.Event) -> AsyncIterator[dict[str, Any]]:
+        await asyncio.sleep(0.02)
+        if not stop_event.is_set():
+            yield {
+                "event": "wave_merge_completed",
+                "data": {"batch_id": 9, "repo_id": 1, "state": "merged"},
+                "ts": "2026-12-26T12:00:00+00:00",
+            }
+
+    app = create_console_api_app(
+        store=store,
+        controller=ctrl,
+        config=cfg,
+        host_env={"FACTORY_API_TOKEN": API_TOKEN},
+        sse_heartbeat_seconds=0.5,
+        sse_max_events=2,
+        event_stream_factory=_fake_pg_notify_stream,
+    )
+    headers = {"Authorization": f"Bearer {API_TOKEN}"}
+    with TestClient(app) as client:
+        sse = client.get("/v1/events/stream", headers=headers)
+        assert sse.status_code == 200
+        assert "event: overview" in sse.text
+        assert "event: wave_merge_completed" in sse.text
+        assert '"batch_id":9' in sse.text
+
+
+def test_events_broadcaster_overflow_and_initial_breaker_fallback() -> None:
+    """Cover PersistentCircuitBreaker initial_breaker fallback, EventBroadcaster queue overflow, and bridge no-op."""
+    from eidos_factory.console_api.events import (
+        EventBroadcaster,
+        PersistentCircuitBreaker,
+        run_event_listener_bridge,
+    )
+    from eidos_factory.metrics import WaveCircuitBreaker
+
+    store = _seed_store()
+
+    async def _run() -> None:
+        init_cb = WaveCircuitBreaker(window_size=4, min_events=2, failure_rate_threshold=0.5)
+        init_cb.record_outcome(False)
+        init_cb.record_outcome(False)
+        pcb = PersistentCircuitBreaker(store, initial_breaker=init_cb)
+        assert await pcb.state() == "open"
+        assert await pcb.allow_dispatch() is False
+        snap = await pcb.reset(actor="ops", reason="reset initial")
+        assert snap["state"] == "closed"
+
+        broadcaster = EventBroadcaster()
+        q = broadcaster.subscribe()
+        for i in range(70):
+            broadcaster.publish("tick", {"n": i})
+        assert q.qsize() == 64
+        broadcaster.unsubscribe(q)
+
+        stop = asyncio.Event()
+        await run_event_listener_bridge(broadcaster, stop_event=stop)
+
+        # Early break closes async generator via contextlib.aclosing (no leaked LISTEN connection)
+        closed = False
+
+        async def _closable_stream(ev: asyncio.Event):
+            nonlocal closed
+            try:
+                yield {"event": "ticket_updated", "data": {"ticket_id": 1}}
+                ev.set()
+                yield {"event": "ticket_updated", "data": {"ticket_id": 2}}
+            finally:
+                closed = True
+
+        stop2 = asyncio.Event()
+        await run_event_listener_bridge(broadcaster, stream_factory=_closable_stream, stop_event=stop2)
+        assert closed is True
+
+        # /healthz catches transient DB errors and stays 200 (safe for K8s livenessProbe)
+        class _BrokenBreakerStore(InMemoryFactoryStateStore):
+            async def get_circuit_breaker(self, breaker_key: str = "global"):
+                raise RuntimeError("transient postgres failover")
+
+        cfg = load_factory_config(REPO_ROOT / "factory.yaml")
+        degraded_app = create_console_api_app(
+            store=_BrokenBreakerStore(),
+            controller=_FakeController(),
+            config=cfg,
+            host_env={"FACTORY_API_TOKEN": API_TOKEN},
+        )
+        degraded_client = TestClient(degraded_app)
+        hz = degraded_client.get("/healthz")
+        assert hz.status_code == 200
+        hz_body = hz.json()
+        assert hz_body["status"] == "ok"
+        assert hz_body["db_ok"] is False
+        assert hz_body["circuit_breaker_state"] == "unknown"
+
+    asyncio.run(_run())

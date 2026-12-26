@@ -12,6 +12,8 @@ _ENV_VAR_NAME_RE = re.compile(r"\A[A-Z][A-Z0-9_]*\Z")
 _SIMPLE_IDENTIFIER_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 _REPO_SEGMENT_RE = re.compile(r"\A[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\Z")
 _IMAGE_REF_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:/@-]*\Z")
+_RESOURCE_CPU_RE = re.compile(r"\A[0-9]+(?:\.[0-9]+)?\Z")
+_RESOURCE_MEM_RE = re.compile(r"\A[0-9]+(?:\.[0-9]+)?[kmgKMG]?\Z")
 _LITERAL_SECRET_PATTERNS = (
     re.compile(r"\Ask-[A-Za-z0-9_-]{12,}\Z"),
     re.compile(r"\Agh[pousr]_[A-Za-z0-9]{12,}\Z"),
@@ -263,6 +265,56 @@ class RunnerLimitsConfig(_StrictModel):
         return value
 
 
+class HoldoutSuiteConfig(_StrictModel):
+    """Strict out-of-repo holdout suite configuration (never allows unsafe host execution from repo config)."""
+
+    suite_dir: str = Field(alias="suiteDir", min_length=1)
+    command: list[str] = Field(min_length=1)
+    timeout_seconds: int = Field(default=300, alias="timeoutSeconds", ge=1, le=3600)
+    image: str | None = Field(default=None, min_length=1)
+    cpus: str = Field(default="2", min_length=1)
+    memory: str = Field(default="2g", min_length=1)
+    pids_limit: int = Field(default=256, alias="pidsLimit", ge=16, le=65536)
+
+    @field_validator("suite_dir")
+    @classmethod
+    def _validate_suite_dir(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or "," in cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError("holdout.suiteDir must be a valid path without control characters or commas.")
+        return cleaned
+
+    @field_validator("command")
+    @classmethod
+    def _validate_command(cls, values: list[str]) -> list[str]:
+        if not values or any(not item or "\x00" in item for item in values):
+            raise ValueError("holdout.command must be a non-empty list of non-empty arguments without NUL bytes.")
+        return values
+
+    @field_validator("image")
+    @classmethod
+    def _validate_image(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not _IMAGE_REF_RE.match(value):
+            raise ValueError(f"holdout.image '{value}' must be a valid container image reference.")
+        return value
+
+    @field_validator("cpus")
+    @classmethod
+    def _validate_cpus(cls, value: str) -> str:
+        if not _RESOURCE_CPU_RE.match(value):
+            raise ValueError(f"holdout.cpus '{value}' must be a numeric CPU limit (e.g. '2' or '1.5').")
+        return value
+
+    @field_validator("memory")
+    @classmethod
+    def _validate_memory(cls, value: str) -> str:
+        if not _RESOURCE_MEM_RE.match(value):
+            raise ValueError(f"holdout.memory '{value}' must be a Docker memory limit (e.g. '2g', '512m').")
+        return value
+
+
 class EidosFactoryExtension(_StrictModel):
     base_ref: str = Field(default="origin/main", alias="baseRef", min_length=1)
     strict_drift: bool = Field(default=True, alias="strictDrift")
@@ -273,6 +325,7 @@ class EidosFactoryExtension(_StrictModel):
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
     runners: RunnerLimitsConfig = Field(default_factory=RunnerLimitsConfig)
     temporal: TemporalConfig = Field(default_factory=TemporalConfig)
+    holdout: HoldoutSuiteConfig | None = None
 
 
 class FactoryConfig(_StrictModel):

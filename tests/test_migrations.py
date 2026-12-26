@@ -73,17 +73,17 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert node.module.split(".")[0] not in {"json", "yaml", "asyncpg"}, py_file
 
-    # 3. Single linear Alembic head covering 0001 -> 0002 -> 0003 (both packaged config and root alembic.ini)
+    # 3. Single linear Alembic head covering 0001 -> 0002 -> 0003 -> 0004 (both packaged config and root alembic.ini)
     from alembic.config import Config
 
     cfg = build_alembic_config()
     scripts = ScriptDirectory.from_config(cfg)
-    assert scripts.get_heads() == ["0003"]
-    assert [rev.revision for rev in scripts.walk_revisions()] == ["0003", "0002", "0001"]
+    assert scripts.get_heads() == ["0004"]
+    assert [rev.revision for rev in scripts.walk_revisions()] == ["0004", "0003", "0002", "0001"]
 
     ini_scripts = ScriptDirectory.from_config(Config(str(REPO_ROOT / "alembic.ini")))
-    assert ini_scripts.get_heads() == ["0003"]
-    assert [rev.revision for rev in ini_scripts.walk_revisions()] == ["0003", "0002", "0001"]
+    assert ini_scripts.get_heads() == ["0004"]
+    assert [rev.revision for rev in ini_scripts.walk_revisions()] == ["0004", "0003", "0002", "0001"]
 
     # 4. Offline PostgreSQL upgrade/downgrade SQL emission contains full schema and reversibility
     upgrade_buf = io.StringIO()
@@ -99,6 +99,7 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
         "wave_batches",
         "audit_events",
         "staged_artifacts",
+        "circuit_breaker_state",
     )
     for table in expected_tables:
         assert f"CREATE TABLE {table}" in upgrade_sql or f"CREATE TABLE IF NOT EXISTS {table}" in upgrade_sql
@@ -164,6 +165,11 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
         "worker_runs": {"worker_runs_stage_check"},
         "wave_batches": {"wave_batches_state_check"},
         "staged_artifacts": {"staged_artifacts_pkey"},
+        "circuit_breaker_state": {
+            "circuit_breaker_state_pkey",
+            "circuit_breaker_state_state_check",
+            "circuit_breaker_state_failure_rate_check",
+        },
     }
     for table_name, required_names in expected_constraints.items():
         actual_names = {c.name for c in SQLModel.metadata.tables[table_name].constraints if c.name}
@@ -171,8 +177,9 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
 
     downgrade_buf = io.StringIO()
     with redirect_stdout(downgrade_buf):
-        run_downgrade("0003:base", sql=True)
+        run_downgrade("0004:base", sql=True)
     downgrade_sql = downgrade_buf.getvalue()
+    assert "DROP TABLE IF EXISTS circuit_breaker_state" in downgrade_sql
     assert "DROP TABLE IF EXISTS staged_artifacts" in downgrade_sql
     assert "DROP COLUMN IF EXISTS draft_head_sha" in downgrade_sql
     assert "DROP INDEX IF EXISTS uq_tickets_awaiting_approval_pr" in downgrade_sql

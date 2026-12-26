@@ -4,7 +4,7 @@ id: CAP-HOSTED-FACTORY-RUNTIME
 title: "Hosted Factory Runtime, Intake & Wave Merging"
 domain: DOM-ORCHESTRATION
 status: active
-version: "0.1.0"
+version: "0.2.0"
 
 business:
   personas:
@@ -23,6 +23,7 @@ technical:
     - "CMP-INTAKE-HTTP-APP"
     - "CMP-INDEX-SERVICE-CLIENT"
     - "CMP-SCHEDULER-WAVE-COORDINATOR"
+    - "CMP-WORKFLOW-WAVE-MERGE"
     - "CMP-WORKFLOW-WORKER"
   contracts:
     - "CTR-FACTORY-INTAKE-API"
@@ -33,12 +34,18 @@ technical:
     - id: INV-INTAKE-WEBHOOK-BOUNDED
       rule: "GitHub and GitLab webhook endpoints must reject bodies exceeding max_webhook_bytes with HTTP 413 before parsing JSON or dispatching approval signals."
       test_binding: "tests/test_intake.py::test_intake_bearer_auth_and_webhook_routing"
+    - id: INV-INTAKE-RETRIED-APPROVAL-PERSISTS
+      rule: "Approval webhooks signaling retried workflows with -attempt-N workflow IDs must parse the ticket_id and persist record_ticket_approval and audit_events in PostgreSQL."
+      test_binding: "tests/test_intake.py::test_intake_retried_ticket_approval_persists_db_and_audit"
     - id: INV-INDEX-NO-FLAG-OR-PATH-INJECTION
       rule: "ReadOnlyIndexService must reject leading-dash flags, NUL bytes, absolute paths, and '..' traversal before invoking eidos CLI with shell=False."
       test_binding: "tests/test_index_service.py::test_index_service_blocks_injection_and_serves_queries"
     - id: INV-WAVE-BISECT-ISOLATES-CULPRITS
       rule: "WaveBisectCoordinator must merge every clean ticket in a disjoint wave and isolate only failing culprit ticket(s) via binary bisection without dropping healthy tickets."
       test_binding: "tests/test_wave_bisect.py::test_wave_bisect_merges_clean_and_isolates_culprits"
+    - id: INV-WAVE-WORKFLOW-END-TO-END
+      rule: "WaveMergeWorkflow must remain Temporal SandboxedWorkflowRunner-safe, select mutually disjoint ready tickets via LockManager.select_ready_wave, run GitWaveMergeDriver + WaveBisectCoordinator bisection, transition merged/culprit tickets and release locks, and persist circuit-breaker trips."
+      test_binding: "tests/test_wave_merge_workflow.py::test_wave_merge_workflow_selects_bisects_and_updates_state"
     - id: INV-WORKER-PROVIDER-SEMAPHORE
       rule: "build_workers must create one control-plane worker on base_queue plus one worker per configured provider capped by max_concurrent_runs."
       test_binding: "tests/test_worker.py::test_factory_activities_and_provider_worker_queues"

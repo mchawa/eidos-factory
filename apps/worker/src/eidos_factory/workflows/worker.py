@@ -15,9 +15,11 @@ from temporalio.client import Client
 from temporalio.worker import Worker
 
 from eidos_factory.config.schema import ProviderConfig, TemporalConfig
-from eidos_factory.db.repository import LockRequest
+from eidos_factory.db.repository import FactoryStateStore, LockRequest
+from eidos_factory.metrics.ramp import WaveCircuitBreaker
 from eidos_factory.scheduler.locks import LockManager, _normalize_file_path
 from eidos_factory.scheduler.spec_allocator import SpecIdAllocator
+from eidos_factory.scheduler.waves import WaveMergeDriver
 from eidos_factory.workflows.archive import DeltaArchiveResult, DeltaArchiveWorkflow
 from eidos_factory.workflows.single_pr import (
     BuildVerifyOutcome,
@@ -28,6 +30,8 @@ from eidos_factory.workflows.single_pr import (
     SinglePRTicketWorkflow,
     provider_task_queue,
 )
+from eidos_factory.workflows.wave_driver import run_wave_merge_batch, select_disjoint_wave_tickets
+from eidos_factory.workflows.wave_merge import WaveCandidateSelection, WaveMergeOutcome, WaveMergeWorkflow
 
 _ENTITY_ID_RE = re.compile(
     r"\A(?:SYS|CNT|CMP|DOM|CAP|PER|POL|CTR|DEC|INV|DS|CLT|UIC|SCR|FLOW|ARCH|DLT|EXP)-[A-Z0-9][A-Z0-9_-]*\Z"
@@ -151,11 +155,25 @@ class FactoryActivities:
         lock_manager: LockManager,
         stage_executor: StageExecutor,
         heartbeat_interval_seconds: float = 15.0,
+        state_store: FactoryStateStore | None = None,
+        wave_merge_driver: WaveMergeDriver | None = None,
+        wave_circuit_breaker: WaveCircuitBreaker | None = None,
+        expected_repo_id: int | None = None,
     ) -> None:
         self._spec_allocator = spec_allocator
         self._lock_manager = lock_manager
         self._stage_executor = stage_executor
         self._heartbeat_interval_seconds = heartbeat_interval_seconds
+        self._state_store = state_store
+        self._wave_merge_driver = wave_merge_driver
+        self._wave_circuit_breaker = wave_circuit_breaker
+        self._expected_repo_id = expected_repo_id
+
+    def _assert_wave_repo_id(self, repo_id: int) -> None:
+        if self._expected_repo_id is not None and repo_id != self._expected_repo_id:
+            raise ValueError(
+                f"Worker wave activity bound to repo_id={self._expected_repo_id}, refusing foreign repo_id={repo_id}."
+            )
 
     @activity.defn(name="allocate_spec_id")
     async def allocate_spec_id(self, repo_id: int, prefix: str, year: int | None = None) -> str:
@@ -290,6 +308,50 @@ class FactoryActivities:
     async def run_delta_archive(self, repo_id: int, repo_slug: str, keep_recent: int) -> DeltaArchiveResult:
         return await self._stage_executor.run_delta_archive(repo_id, repo_slug, keep_recent)
 
+    @activity.defn(name="select_wave_candidates")
+    async def select_wave_candidates(self, repo_id: int, max_batch_size: int = 15) -> WaveCandidateSelection:
+        if self._state_store is None:
+            raise RuntimeError("select_wave_candidates requires state_store on FactoryActivities.")
+        self._assert_wave_repo_id(repo_id)
+        return await select_disjoint_wave_tickets(
+            self._state_store,
+            self._lock_manager,
+            repo_id=repo_id,
+            max_batch_size=max_batch_size,
+        )
+
+    @activity.defn(name="execute_wave_merge")
+    async def execute_wave_merge(
+        self,
+        repo_id: int,
+        repo_slug: str,
+        wave_prefix: str,
+        ticket_ids: Sequence[int],
+        check_baseline: bool = True,
+        max_wave_calls: int | None = None,
+    ) -> WaveMergeOutcome:
+        if self._state_store is None or self._wave_merge_driver is None:
+            raise RuntimeError("execute_wave_merge requires state_store and wave_merge_driver on FactoryActivities.")
+        self._assert_wave_repo_id(repo_id)
+        if self._wave_circuit_breaker is not None and self._wave_circuit_breaker.state != "closed":
+            db_breaker = await self._state_store.get_circuit_breaker()
+            if db_breaker.state == "closed":
+                self._wave_circuit_breaker = WaveCircuitBreaker()
+        return await _run_with_heartbeats(
+            run_wave_merge_batch(
+                self._state_store,
+                self._wave_merge_driver,
+                repo_id=repo_id,
+                repo_slug=repo_slug,
+                wave_prefix=wave_prefix,
+                ticket_ids=ticket_ids,
+                check_baseline=check_baseline,
+                max_wave_calls=max_wave_calls,
+                breaker=self._wave_circuit_breaker,
+            ),
+            interval_seconds=self._heartbeat_interval_seconds,
+        )
+
 
 def build_workers(
     client: Client,
@@ -307,7 +369,7 @@ def build_workers(
         Worker(
             client,
             task_queue=base_queue,
-            workflows=[SinglePRTicketWorkflow, DeltaArchiveWorkflow],
+            workflows=[SinglePRTicketWorkflow, DeltaArchiveWorkflow, WaveMergeWorkflow],
             activities=[
                 activities.allocate_spec_id,
                 activities.acquire_locks,
@@ -315,6 +377,8 @@ def build_workers(
                 activities.publish_and_mark_ready,
                 activities.publish_commit_statuses,
                 activities.run_delta_archive,
+                activities.select_wave_candidates,
+                activities.execute_wave_merge,
             ],
             max_concurrent_activities=max_control_activities,
             graceful_shutdown_timeout=graceful_shutdown_timeout,

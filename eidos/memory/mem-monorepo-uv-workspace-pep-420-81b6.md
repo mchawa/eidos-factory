@@ -15,8 +15,8 @@ targets:
     - factory.yaml
     - packages/factory-core/src/eidos_factory/cli.py
     - apps/intake/Dockerfile
-verified_at: "2026-12-25"
-verified_commit: cf172deedcd2d242558e9592eb65c89ce9d1ea90
+verified_at: "2026-12-26"
+verified_commit: 74c6c072bcc4250a8cdc2bafa902a09dd91d6d71
 ---
 # Memory: Monorepo uv workspace, PEP 420 namespace, and per-app Dockerfile gotchas
 

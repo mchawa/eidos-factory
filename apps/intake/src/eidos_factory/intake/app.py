@@ -45,7 +45,7 @@ _MAX_BIGINT = (1 << 63) - 1
 _MIN_INT32 = -(1 << 31)
 _MAX_INT32 = (1 << 31) - 1
 _PROVIDER_NAME_RE = re.compile(r"\A[a-zA-Z0-9][a-zA-Z0-9_-]*\Z")
-_WORKFLOW_ID_RE = re.compile(r"\Aticket-(\d+)-(\d+)\Z")
+_WORKFLOW_ID_RE = re.compile(r"\Aticket-(\d+)-(\d+)(?:-attempt-\d+)?\Z")
 _VALID_MODES: frozenset[str] = frozenset({"planned", "direct", "exploration"})
 
 
@@ -79,6 +79,10 @@ class DuplicateTicketError(RuntimeError):
 
 class DispatchUnavailableError(RuntimeError):
     """Raised when the workflow orchestrator is temporarily unreachable."""
+
+
+class CircuitBreakerOpenError(DispatchUnavailableError):
+    """Raised when the persisted wave/dispatch circuit breaker is open."""
 
 
 class ApprovalTargetResolver(Protocol):
@@ -157,6 +161,10 @@ class TemporalTicketDispatcher:
     async def submit_ticket(self, submission: TicketSubmission) -> DispatchReceipt:
         workflow_id = f"ticket-{submission.repo_id}-{submission.ticket_id}"
         if self._state_store is not None:
+            if not await self._state_store.is_dispatch_allowed():
+                raise CircuitBreakerOpenError(
+                    "Wave circuit breaker is open; reset breaker before submitting new tickets."
+                )
             ticket_rec = await self._state_store.upsert_ticket(
                 submission.ticket_id,
                 repo_id=submission.repo_id,
@@ -395,6 +403,8 @@ def create_intake_app(
             )
         except DuplicateTicketError as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
+        except CircuitBreakerOpenError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=503)
         except DispatchUnavailableError:
             return JSONResponse({"error": "Orchestrator temporarily unavailable."}, status_code=503)
         return JSONResponse(

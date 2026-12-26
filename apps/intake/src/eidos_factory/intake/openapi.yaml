@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Eidos Factory Intake API
-  version: 0.3.0
+  version: 0.4.0
 components:
   securitySchemes:
     bearerAuth:
@@ -65,7 +65,7 @@ paths:
         "413":
           description: Payload exceeds size limit
         "503":
-          description: Orchestrator temporarily unavailable
+          description: Wave circuit breaker is open or orchestrator temporarily unavailable
   /webhooks/github:
     post:
       summary: Receive HMAC-SHA256 verified GitHub Option 1 approval and PR-closed/merged webhooks

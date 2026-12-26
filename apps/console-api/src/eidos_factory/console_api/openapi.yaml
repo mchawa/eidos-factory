@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Eidos Factory Console Ops API
-  version: 0.1.0
+  version: 0.2.0
 components:
   securitySchemes:
     bearerAuth:
@@ -211,6 +211,26 @@ paths:
           description: Wave batches list
         "401":
           description: Missing or invalid Bearer token
+  /v1/waves/run:
+    post:
+      summary: Trigger WaveMergeWorkflow to select and bisect-merge a disjoint ready wave batch
+      security:
+        - bearerAuth: []
+      responses:
+        "202":
+          description: Wave merge workflow triggered
+        "400":
+          description: Invalid wave parameters
+        "401":
+          description: Missing or invalid Bearer token
+        "404":
+          description: Repository not found
+        "409":
+          description: WaveMergeWorkflow already running for this repository
+        "413":
+          description: Request body too large
+        "503":
+          description: Circuit breaker open or orchestrator unavailable
   /v1/blast-radius:
     post:
       summary: Live AST/spec blast-radius preview annotated with active delta_locks collisions
@@ -229,7 +249,7 @@ paths:
           description: Index backend not configured
   /v1/circuit-breaker:
     get:
-      summary: Inspect current WaveCircuitBreaker state and rolling failure rate
+      summary: Inspect persisted PostgreSQL circuit breaker state and rolling failure rate
       security:
         - bearerAuth: []
       responses:
@@ -283,7 +303,7 @@ paths:
           description: Missing or invalid Bearer token
   /v1/events/stream:
     get:
-      summary: Bearer-authenticated Server-Sent Events stream for live console updates
+      summary: Bearer-authenticated Server-Sent Events stream bridged across replicas via PostgreSQL LISTEN/NOTIFY
       security:
         - bearerAuth: []
       responses:

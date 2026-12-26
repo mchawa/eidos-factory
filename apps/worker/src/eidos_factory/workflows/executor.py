@@ -3,15 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import hashlib
 import logging
-import os
 import re
 import shutil
-import subprocess
-import tempfile
-import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -20,8 +14,6 @@ from typing import Any, Protocol
 
 import orjson
 
-from eidos_factory.adapters.base import AdapterRequest, HarnessAdapter
-from eidos_factory.adapters.goose import GooseAdapter
 from eidos_factory.config.schema import FactoryConfig
 from eidos_factory.db.repository import FactoryStateStore
 from eidos_factory.forge_broker.base import (
@@ -31,7 +23,6 @@ from eidos_factory.forge_broker.base import (
     FileChange,
     ForgeBroker,
     PullRequestRef,
-    normalize_repo_file_path,
 )
 from eidos_factory.gatekeeper.contract_hash import DEFAULT_HASH_SECTIONS
 from eidos_factory.gatekeeper.holdout import DockerHoldoutConfig, HoldoutSuiteResult, run_holdout_suite
@@ -48,14 +39,34 @@ from eidos_factory.gatekeeper.spec_approval import (
     extract_delta_mutations,
     parse_spec_delta_frontmatter,
 )
-from eidos_factory.runner.docker_runner import (
-    _SAFE_GIT_CONFIG_FLAGS,
-    DockerRunConfig,
-    LocalDockerRunner,
-    _minimal_git_env,
-)
-from eidos_factory.runner.k8s_runner import K8sRunConfig, KubernetesSandboxRunner
 from eidos_factory.workflows.archive import DeltaArchiveResult
+from eidos_factory.workflows.artifacts import (
+    _HEX64_RE,
+    FilesystemPatchArtifactStore,
+    PatchArtifactStore,
+    PatchArtifactStoreProtocol,
+    PostgresPatchArtifactStore,
+    StagedPatchArtifact,
+    _check_unique_file_changes,
+    _delta_path_matches_spec_id,
+    _normalize_spec_id,
+    compute_artifact_digest,
+)
+from eidos_factory.workflows.sandboxes import (
+    CliEidosVerifier,
+    EidosVerifierProtocol,
+    KubernetesStageSandboxRunner,
+    LocalDockerSandboxRunner,
+    SandboxRunnerProtocol,
+    StageRunOutput,
+    _apply_patch_to_temp_clone,
+    _clone_repo_at_ref,
+    _create_seeded_temp_repo,
+    _extract_file_changes_from_clone,
+    _git_local_commit,
+    _minimal_env,
+    _write_file_changes_to_clone,
+)
 from eidos_factory.workflows.single_pr import (
     BuildVerifyOutcome,
     DraftSpecPlan,
@@ -63,21 +74,11 @@ from eidos_factory.workflows.single_pr import (
     ReviewOutcome,
 )
 
-_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _HEX_SHA_RE = re.compile(r"\A(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\Z")
-_DELTA_ID_RE = re.compile(r"\Adlt-[a-z0-9][a-z0-9-]*\Z")
-_SAFE_REF_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._/-]*\Z")
-_SAFE_DELTA_ARG_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]*\Z")
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
-_ALLOWLISTED_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "LANG", "TERM")
 _MAX_PROMPT_DELTA_CHARS = 8_000
 _MAX_PROMPT_DIFF_CHARS = 12_000
 _VALID_STAGE1_DELTA_STATUSES: frozenset[str] = frozenset({"proposed", "in_review"})
-
-
-def _minimal_env() -> dict[str, str]:
-    """Strip ambient forge tokens, database DSNs, and model API keys from verifier subprocesses."""
-    return {key: os.environ[key] for key in _ALLOWLISTED_ENV_KEYS if key in os.environ}
 
 
 def _extract_assistant_text_from_goose(parsed: object) -> str | None:
@@ -187,27 +188,6 @@ def _parse_review_verdict(stdout: str) -> ReviewOutcome:
     return ReviewOutcome(approved=False, reason="Reviewer JSON must contain boolean 'approved'.")
 
 
-def _normalize_spec_id(spec_id: str) -> str:
-    slug = spec_id.strip().lower()
-    if not _DELTA_ID_RE.fullmatch(slug):
-        raise ValueError(f"Unsafe or invalid SpecDelta ID: '{spec_id}'.")
-    return slug
-
-
-def _delta_path_matches_spec_id(path: str, spec_id: str) -> bool:
-    slug = _normalize_spec_id(spec_id)
-    pattern = re.compile(rf"\Aeidos/deltas/{re.escape(slug)}(?:-[a-z0-9-]+)?\.md\Z")
-    return bool(pattern.fullmatch(path))
-
-
-def _check_unique_file_changes(file_changes: Sequence[FileChange]) -> None:
-    seen: set[str] = set()
-    for change in file_changes:
-        if change.path in seen:
-            raise ValueError(f"Duplicate file path in emitted file_changes: '{change.path}'.")
-        seen.add(change.path)
-
-
 def _extract_unique_delta_change(file_changes: Sequence[FileChange], spec_id: str) -> FileChange | None:
     _check_unique_file_changes(file_changes)
     matches = [change for change in file_changes if _delta_path_matches_spec_id(change.path, spec_id)]
@@ -219,994 +199,6 @@ def _extract_unique_delta_change(file_changes: Sequence[FileChange], spec_id: st
     if delta_change.action == "delete":
         raise ValueError(f"SpecDelta '{delta_change.path}' must not be deleted.")
     return delta_change
-
-
-def _write_file_changes_to_clone(clone_dir: Path, changes: Sequence[FileChange]) -> None:
-    """Safely apply FileChange entries inside clone_dir, rejecting path traversal and symlinks."""
-    root = clone_dir.resolve()
-    for change in changes:
-        rel = normalize_repo_file_path(change.path)
-        if rel == ".git" or rel.startswith(".git/") or "/.git/" in f"/{rel}/":
-            raise ValueError(f"Refusing to write into .git metadata path: '{rel}'.")
-        parts = rel.split("/")
-        cur = root
-        for part in parts[:-1]:
-            cur = cur / part
-            if cur.is_symlink():
-                raise ValueError(f"Refusing to traverse symlink directory while applying '{rel}'.")
-            cur.mkdir(exist_ok=True)
-        target = cur / parts[-1]
-        if target.is_symlink():
-            raise ValueError(f"Refusing to overwrite symlink target '{rel}'.")
-        resolved_parent = cur.resolve()
-        if resolved_parent != root and not resolved_parent.is_relative_to(root):
-            raise ValueError(f"File change escapes workspace root: '{rel}'.")
-        if change.action == "delete":
-            if target.exists():
-                target.unlink()
-        else:
-            target.write_text(change.content, encoding="utf-8")
-            os.chmod(target, 0o755 if change.executable else 0o644)
-
-
-def _git_local_commit(clone_dir: Path, message: str, *, git_env: dict[str, str]) -> None:
-    add_proc = subprocess.run(
-        ["git", *_SAFE_GIT_CONFIG_FLAGS, "-C", str(clone_dir), "add", "-A"],
-        env=git_env,
-        capture_output=True,
-        text=True,
-        shell=False,
-        timeout=60,
-        check=False,
-    )
-    if add_proc.returncode != 0:
-        raise RuntimeError(f"git add failed: {(add_proc.stderr.strip() or add_proc.stdout.strip())[:300]}")
-    commit_proc = subprocess.run(
-        [
-            "git",
-            *_SAFE_GIT_CONFIG_FLAGS,
-            "-c",
-            "user.name=eidos-factory",
-            "-c",
-            "user.email=factory@eidos.local",
-            "-C",
-            str(clone_dir),
-            "commit",
-            "--no-gpg-sign",
-            "--quiet",
-            "--allow-empty",
-            "-m",
-            message,
-        ],
-        env=git_env,
-        capture_output=True,
-        text=True,
-        shell=False,
-        timeout=60,
-        check=False,
-    )
-    if commit_proc.returncode != 0:
-        raise RuntimeError(f"git commit failed: {(commit_proc.stderr.strip() or commit_proc.stdout.strip())[:300]}")
-
-
-def _clone_repo_at_ref(repo_path: Path, base_ref: str, *, prefix: str = "eidos-factory-verify-") -> Path:
-    """Clone repo_path at base_ref into an isolated temp directory detached at base_sha."""
-    if not _SAFE_REF_RE.fullmatch(base_ref) or ".." in base_ref:
-        raise ValueError(f"Unsafe base_ref: '{base_ref}'.")
-    temp_dir = Path(tempfile.mkdtemp(prefix=prefix))
-    clone_dir = temp_dir / "workspace"
-    try:
-        git_env = _minimal_git_env()
-        clone = subprocess.run(
-            [
-                "git",
-                *_SAFE_GIT_CONFIG_FLAGS,
-                "clone",
-                "--no-hardlinks",
-                "--quiet",
-                str(repo_path.resolve()),
-                str(clone_dir),
-            ],
-            env=git_env,
-            capture_output=True,
-            text=True,
-            shell=False,
-            timeout=60,
-            check=False,
-        )
-        if clone.returncode != 0:
-            raise RuntimeError(f"git clone failed: {(clone.stderr.strip() or clone.stdout.strip())[:300]}")
-        sha_proc = subprocess.run(
-            [
-                "git",
-                *_SAFE_GIT_CONFIG_FLAGS,
-                "-C",
-                str(repo_path.resolve()),
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                f"{base_ref}^{{commit}}",
-            ],
-            env=git_env,
-            capture_output=True,
-            text=True,
-            shell=False,
-            timeout=60,
-            check=False,
-        )
-        if sha_proc.returncode != 0:
-            raise RuntimeError(f"Cannot resolve base_ref '{base_ref}'.")
-        base_sha = sha_proc.stdout.strip()
-        checkout = subprocess.run(
-            ["git", *_SAFE_GIT_CONFIG_FLAGS, "-C", str(clone_dir), "checkout", "--quiet", "--detach", base_sha],
-            env=git_env,
-            capture_output=True,
-            text=True,
-            shell=False,
-            timeout=60,
-            check=False,
-        )
-        if checkout.returncode != 0:
-            raise RuntimeError(f"git checkout failed: {checkout.stderr.strip()[:300]}")
-        return clone_dir
-    except Exception:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        raise
-
-
-def _create_seeded_temp_repo(
-    repo_path: Path,
-    base_ref: str,
-    *,
-    seed_files: Sequence[FileChange] = (),
-    apply_changes: Sequence[FileChange] = (),
-    patch_text: str = "",
-    prefix: str = "eidos-factory-stage-",
-) -> Path:
-    """Create an isolated temp clone with optional seeded base commit and staged patch commit at HEAD."""
-    clone_dir = _clone_repo_at_ref(repo_path, base_ref, prefix=prefix)
-    git_env = _minimal_git_env()
-    try:
-        mark_proc = subprocess.run(
-            [
-                "git",
-                *_SAFE_GIT_CONFIG_FLAGS,
-                "-C",
-                str(clone_dir),
-                "update-ref",
-                "refs/eidos-factory/seed-base",
-                "HEAD",
-            ],
-            env=git_env,
-            capture_output=True,
-            text=True,
-            shell=False,
-            timeout=30,
-            check=False,
-        )
-        if mark_proc.returncode != 0:
-            raise RuntimeError(f"git update-ref seed-base failed: {mark_proc.stderr.strip()[:300]}")
-        if seed_files:
-            _write_file_changes_to_clone(clone_dir, seed_files)
-            _git_local_commit(clone_dir, "factory: seed Stage 1 base", git_env=git_env)
-        if apply_changes:
-            _write_file_changes_to_clone(clone_dir, apply_changes)
-            _git_local_commit(clone_dir, "factory: apply staged patch", git_env=git_env)
-        elif patch_text.strip():
-            symlinks = extract_patch_symlink_paths(patch_text)
-            if symlinks:
-                raise ValueError(f"Patch contains forbidden symlink entries: {', '.join(symlinks)}")
-            patch_file = clone_dir.parent / "stage.diff"
-            patch_file.write_text(patch_text, encoding="utf-8")
-            applied = subprocess.run(
-                ["git", *_SAFE_GIT_CONFIG_FLAGS, "-C", str(clone_dir), "apply", "--whitespace=nowarn", str(patch_file)],
-                env=git_env,
-                capture_output=True,
-                text=True,
-                shell=False,
-                timeout=60,
-                check=False,
-            )
-            if applied.returncode != 0:
-                raise RuntimeError(f"git apply failed: {(applied.stderr.strip() or applied.stdout.strip())[:300]}")
-            _git_local_commit(clone_dir, "factory: apply staged patch", git_env=git_env)
-        return clone_dir
-    except Exception:
-        shutil.rmtree(clone_dir.parent, ignore_errors=True)
-        raise
-
-
-def _apply_patch_to_temp_clone(repo_path: Path, base_ref: str, patch_text: str) -> Path:
-    """Clone repo_path at base_ref into an isolated temp directory and apply patch_text cleanly."""
-    clone_dir = _clone_repo_at_ref(repo_path, base_ref, prefix="eidos-factory-verify-")
-    try:
-        if patch_text.strip():
-            symlinks = extract_patch_symlink_paths(patch_text)
-            if symlinks:
-                raise ValueError(f"Patch contains forbidden symlink entries: {', '.join(symlinks)}")
-            patch_file = clone_dir.parent / "patch.diff"
-            patch_file.write_text(patch_text, encoding="utf-8")
-            applied = subprocess.run(
-                ["git", *_SAFE_GIT_CONFIG_FLAGS, "-C", str(clone_dir), "apply", "--whitespace=nowarn", str(patch_file)],
-                env=_minimal_git_env(),
-                capture_output=True,
-                text=True,
-                shell=False,
-                timeout=60,
-                check=False,
-            )
-            if applied.returncode != 0:
-                raise RuntimeError(f"git apply failed: {(applied.stderr.strip() or applied.stdout.strip())[:300]}")
-        return clone_dir
-    except Exception:
-        shutil.rmtree(clone_dir.parent, ignore_errors=True)
-        raise
-
-
-def _extract_file_changes_from_clone(clone_dir: Path) -> tuple[FileChange, ...]:
-    """Read modified, added, and deleted workspace entries relative to detached HEAD."""
-    status = subprocess.run(
-        ["git", *_SAFE_GIT_CONFIG_FLAGS, "-C", str(clone_dir), "status", "--porcelain", "-z", "-uall"],
-        env=_minimal_git_env(),
-        capture_output=True,
-        shell=False,
-        timeout=60,
-        check=False,
-    )
-    if status.returncode != 0:
-        raise RuntimeError("git status failed while extracting sandbox file changes.")
-    changes: list[FileChange] = []
-    entries = status.stdout.split(b"\x00")
-    idx = 0
-    while idx < len(entries):
-        entry = entries[idx]
-        idx += 1
-        if not entry:
-            continue
-        code = entry[:2].decode("ascii", errors="replace")
-        rel_path = entry[3:].decode("utf-8", errors="replace")
-        if ("R" in code or "C" in code) and idx < len(entries):
-            old_path = entries[idx].decode("utf-8", errors="replace")
-            idx += 1
-            if "R" in code:
-                changes.append(FileChange(path=old_path, content="", action="delete"))
-        full = clone_dir / rel_path
-        if "D" in code or not full.exists():
-            changes.append(FileChange(path=rel_path, content="", action="delete"))
-        elif full.is_file() and not full.is_symlink():
-            action = "create" if code == "??" or "A" in code else "update"
-            try:
-                content = full.read_text(encoding="utf-8")
-            except UnicodeDecodeError as exc:
-                raise RuntimeError(f"Non-UTF-8 or binary file in sandbox patch: '{rel_path}'.") from exc
-            executable = bool(full.lstat().st_mode & 0o111)
-            changes.append(FileChange(path=rel_path, content=content, action=action, executable=executable))
-    return tuple(changes)
-
-
-@dataclass(frozen=True, slots=True)
-class StageRunOutput:
-    """Normalized output emitted by a sandboxed harness execution."""
-
-    exit_code: int
-    timed_out: bool
-    patch_text: str
-    stdout: str = ""
-    stderr: str = ""
-    file_changes: tuple[FileChange, ...] = ()
-    delta_path: str | None = None
-
-
-class SandboxRunnerProtocol(Protocol):
-    """Abstraction over Docker/Kubernetes sandbox runners emitting patch artifacts without forge creds."""
-
-    async def run_stage(
-        self,
-        *,
-        role: str,
-        prompt: str,
-        repo_path: Path,
-        base_ref: str,
-        provider: str,
-        model: str,
-        api_key_env: str,
-        read_only: bool,
-        timeout_seconds: int,
-        max_turns: int,
-    ) -> StageRunOutput: ...
-
-
-class EidosVerifierProtocol(Protocol):
-    """Deterministic external Eidos CLI verification and delta-archival seam."""
-
-    def verify_workspace(
-        self,
-        *,
-        repo_path: Path,
-        base_ref: str,
-        delta_id: str | None = None,
-        uncommitted: bool = False,
-    ) -> tuple[bool, str]: ...
-
-    def archive_deltas(self, *, repo_path: Path, keep_recent: int) -> DeltaArchiveResult: ...
-
-
-class LocalDockerSandboxRunner:
-    """SandboxRunnerProtocol backed by LocalDockerRunner and HarnessAdapter (Goose by default)."""
-
-    def __init__(
-        self,
-        *,
-        docker_config: DockerRunConfig,
-        adapter: HarnessAdapter | None = None,
-        runner: LocalDockerRunner | None = None,
-    ) -> None:
-        self._docker_config = docker_config
-        self._adapter = adapter or GooseAdapter()
-        self._runner = runner
-
-    def _run_sync(
-        self,
-        request: AdapterRequest,
-        *,
-        repo_path: Path,
-        base_ref: str,
-        read_only: bool,
-    ) -> StageRunOutput:
-        run_dir: Path | None = None
-        if self._runner is None:
-            if self._docker_config.artifact_dir is not None:
-                run_dir = self._docker_config.artifact_dir / uuid.uuid4().hex
-            else:
-                run_dir = Path(tempfile.mkdtemp(prefix="eidos-factory-run-"))
-            cfg = self._docker_config.model_copy(update={"base_ref": base_ref, "artifact_dir": run_dir})
-            active_runner = LocalDockerRunner(self._adapter, config=cfg)
-        else:
-            active_runner = self._runner
-        try:
-            result = active_runner.run(request)
-            patch_file = Path(result.patch_path)
-            stdout_file = Path(result.stdout_path)
-            stderr_file = Path(result.stderr_path)
-            patch_text = patch_file.read_text(encoding="utf-8", errors="replace") if patch_file.is_file() else ""
-            stdout = stdout_file.read_text(encoding="utf-8", errors="replace") if stdout_file.is_file() else ""
-            stderr = stderr_file.read_text(encoding="utf-8", errors="replace") if stderr_file.is_file() else ""
-        finally:
-            if run_dir is not None:
-                shutil.rmtree(run_dir, ignore_errors=True)
-        file_changes: tuple[FileChange, ...] = ()
-        if not read_only and not result.timed_out and result.exit_code == 0 and patch_text.strip():
-            clone_dir = _apply_patch_to_temp_clone(repo_path, base_ref, patch_text)
-            try:
-                file_changes = _extract_file_changes_from_clone(clone_dir)
-            finally:
-                shutil.rmtree(clone_dir.parent, ignore_errors=True)
-        return StageRunOutput(
-            exit_code=result.exit_code,
-            timed_out=result.timed_out,
-            patch_text=patch_text,
-            stdout=stdout,
-            stderr=stderr,
-            file_changes=file_changes,
-        )
-
-    async def run_stage(
-        self,
-        *,
-        role: str,
-        prompt: str,
-        repo_path: Path,
-        base_ref: str,
-        provider: str,
-        model: str,
-        api_key_env: str,
-        read_only: bool,
-        timeout_seconds: int,
-        max_turns: int,
-    ) -> StageRunOutput:
-        request = AdapterRequest(
-            prompt=f"[role={role}]\n{prompt}",
-            workspace=repo_path,
-            provider=provider,
-            model=model,
-            api_key_env=api_key_env,
-            max_turns=max_turns,
-            timeout_seconds=timeout_seconds,
-            read_only=read_only,
-        )
-        return await asyncio.to_thread(
-            self._run_sync,
-            request,
-            repo_path=repo_path,
-            base_ref=base_ref,
-            read_only=read_only,
-        )
-
-
-class KubernetesStageSandboxRunner:
-    """SandboxRunnerProtocol backed by KubernetesSandboxRunner (ephemeral hardened batch/v1 Jobs)."""
-
-    def __init__(
-        self,
-        *,
-        k8s_config: K8sRunConfig | None = None,
-        adapter: HarnessAdapter | None = None,
-        runner: KubernetesSandboxRunner | None = None,
-    ) -> None:
-        if runner is not None:
-            self._runner = runner
-        else:
-            self._runner = KubernetesSandboxRunner(adapter=adapter or GooseAdapter(), config=k8s_config)
-
-    async def aclose(self) -> None:
-        await self._runner.aclose()
-
-    async def run_stage(
-        self,
-        *,
-        role: str,
-        prompt: str,
-        repo_path: Path,
-        base_ref: str,
-        provider: str,
-        model: str,
-        api_key_env: str,
-        read_only: bool,
-        timeout_seconds: int,
-        max_turns: int,
-    ) -> StageRunOutput:
-        request = AdapterRequest(
-            prompt=f"[role={role}]\n{prompt}",
-            workspace=repo_path,
-            provider=provider,
-            model=model,
-            api_key_env=api_key_env,
-            max_turns=max_turns,
-            timeout_seconds=timeout_seconds,
-            read_only=read_only,
-        )
-        result = await self._runner.run(request, base_ref=base_ref)
-        file_changes: tuple[FileChange, ...] = ()
-        if not read_only and not result.timed_out and result.exit_code == 0 and result.patch_text.strip():
-            clone_dir = await asyncio.to_thread(_apply_patch_to_temp_clone, repo_path, base_ref, result.patch_text)
-            try:
-                file_changes = await asyncio.to_thread(_extract_file_changes_from_clone, clone_dir)
-            finally:
-                await asyncio.to_thread(shutil.rmtree, clone_dir.parent, True)
-        return StageRunOutput(
-            exit_code=result.exit_code,
-            timed_out=result.timed_out,
-            patch_text=result.patch_text,
-            stdout=result.stdout,
-            stderr=result.stderr,
-            file_changes=file_changes,
-        )
-
-
-class CliEidosVerifier:
-    """Runs deterministic eidos validate/delta/drift/archive commands with shell=False and stripped env."""
-
-    def __init__(
-        self,
-        *,
-        eidos_binary: str = "eidos",
-        timeout_seconds: int = 120,
-        strict_drift: bool = True,
-        fail_on_warnings: bool = False,
-    ) -> None:
-        if not isinstance(timeout_seconds, int) or isinstance(timeout_seconds, bool) or timeout_seconds < 1:
-            raise ValueError("timeout_seconds must be a positive integer.")
-        self._eidos_binary = eidos_binary
-        self._timeout_seconds = timeout_seconds
-        self._strict_drift = strict_drift
-        self._fail_on_warnings = fail_on_warnings
-
-    def _run(self, repo_path: Path, args: Sequence[str]) -> tuple[int, str, str]:
-        proc = subprocess.run(
-            [self._eidos_binary, *args],
-            cwd=repo_path,
-            env=_minimal_env(),
-            capture_output=True,
-            text=True,
-            shell=False,
-            timeout=self._timeout_seconds,
-            check=False,
-        )
-        return proc.returncode, proc.stdout, proc.stderr
-
-    def verify_workspace(
-        self,
-        *,
-        repo_path: Path,
-        base_ref: str,
-        delta_id: str | None = None,
-        uncommitted: bool = False,
-    ) -> tuple[bool, str]:
-        if not uncommitted and (not _SAFE_REF_RE.fullmatch(base_ref) or ".." in base_ref):
-            return False, f"Unsafe base_ref: '{base_ref}'."
-        commands: list[tuple[str, list[str]]] = [("validate", ["validate", "eidos", "--json"])]
-        if delta_id is not None:
-            if not _SAFE_DELTA_ARG_RE.fullmatch(delta_id):
-                return False, f"Unsafe delta_id: '{delta_id}'."
-            commands.append(("delta verify", ["delta", "verify", delta_id, "--json"]))
-            commands.append(("delta audit", ["delta", "audit", delta_id, "--strict", "--json"]))
-        drift_args = ["drift", "--uncommitted"] if uncommitted else ["drift", "--base", base_ref]
-        if self._strict_drift:
-            drift_args.append("--strict")
-        if self._fail_on_warnings:
-            drift_args.append("--fail-on-warnings")
-        drift_args.append("--json")
-        commands.append(("drift", drift_args))
-        for label, args in commands:
-            try:
-                rc, stdout, stderr = self._run(repo_path, args)
-            except (subprocess.TimeoutExpired, OSError) as exc:
-                return False, f"eidos {label} failed: {exc.__class__.__name__}"
-            if rc != 0:
-                detail = (stderr.strip() or stdout.strip())[:300]
-                return False, f"eidos {label} exited {rc}: {detail}"
-        return True, "ok"
-
-    def archive_deltas(self, *, repo_path: Path, keep_recent: int) -> DeltaArchiveResult:
-        if not isinstance(keep_recent, int) or isinstance(keep_recent, bool) or keep_recent < 1:
-            raise ValueError("keep_recent must be a positive integer.")
-        rc, stdout, stderr = self._run(
-            repo_path,
-            ["delta", "archive", "--keep-recent", str(keep_recent), "--json"],
-        )
-        if rc != 0:
-            raise RuntimeError(f"eidos delta archive exited {rc}: {(stderr.strip() or stdout.strip())[:300]}")
-        try:
-            payload = orjson.loads(stdout)
-        except orjson.JSONDecodeError as exc:
-            raise RuntimeError("eidos delta archive returned invalid JSON.") from exc
-        if not isinstance(payload, dict) or not isinstance(payload.get("deltas"), dict):
-            raise RuntimeError("eidos delta archive returned unexpected JSON shape.")
-        count = payload["deltas"].get("archived_count")
-        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-            raise RuntimeError("eidos delta archive missing valid integer deltas.archived_count.")
-        return DeltaArchiveResult(archived_count=count)
-
-
-def compute_artifact_digest(
-    *,
-    patch_text: str,
-    file_changes: Sequence[FileChange],
-    repo_id: int,
-    ticket_id: int,
-    pr_number: int | None,
-    branch: str,
-    base_head_sha: str,
-    spec_id: str | None,
-    delta_path: str | None,
-    spec_verified: bool,
-) -> str:
-    """Hash canonical UTF-8 JSON over every immutable patch, file-change, and routing field."""
-    canonical = orjson.dumps(
-        {
-            "base_head_sha": base_head_sha,
-            "branch": branch,
-            "delta_path": delta_path,
-            "file_changes": [change.model_dump() for change in file_changes],
-            "patch_text": patch_text,
-            "pr_number": pr_number,
-            "repo_id": repo_id,
-            "spec_id": spec_id,
-            "spec_verified": spec_verified,
-            "ticket_id": ticket_id,
-        },
-        option=orjson.OPT_SORT_KEYS,
-    )
-    return hashlib.sha256(canonical).hexdigest()
-
-
-@dataclass(frozen=True, slots=True)
-class StagedPatchArtifact:
-    """Immutable verified build artifact staged between build_and_verify and publish_and_mark_ready."""
-
-    patch_sha256: str
-    patch_text: str
-    file_changes: tuple[FileChange, ...]
-    repo_id: int
-    ticket_id: int
-    pr_number: int | None
-    branch: str
-    base_head_sha: str
-    spec_id: str | None = None
-    delta_path: str | None = None
-    spec_verified: bool = False
-
-
-def _serialize_artifact_payload(artifact: StagedPatchArtifact, actual_digest: str) -> dict[str, Any]:
-    return {
-        "patch_sha256": actual_digest,
-        "patch_text": artifact.patch_text,
-        "file_changes": [change.model_dump() for change in artifact.file_changes],
-        "repo_id": artifact.repo_id,
-        "ticket_id": artifact.ticket_id,
-        "pr_number": artifact.pr_number,
-        "branch": artifact.branch,
-        "base_head_sha": artifact.base_head_sha,
-        "spec_id": artifact.spec_id,
-        "delta_path": artifact.delta_path,
-        "spec_verified": artifact.spec_verified,
-    }
-
-
-def _deserialize_and_verify_artifact(patch_sha256: str, data: object) -> StagedPatchArtifact:
-    if not isinstance(data, dict):
-        raise ValueError("Patch artifact payload must be a JSON object.")
-    if not isinstance(data.get("spec_verified"), bool):
-        raise ValueError("Patch artifact missing boolean 'spec_verified'.")
-    raw_repo_id = data.get("repo_id")
-    raw_ticket_id = data.get("ticket_id")
-    raw_pr_number = data.get("pr_number")
-    if type(raw_repo_id) is not int or type(raw_ticket_id) is not int:
-        raise ValueError("Patch artifact 'repo_id' and 'ticket_id' must be integers.")
-    if raw_pr_number is not None and type(raw_pr_number) is not int:
-        raise ValueError("Patch artifact 'pr_number' must be an integer or null.")
-    changes = tuple(FileChange.model_validate(item) for item in data.get("file_changes", []))
-    _check_unique_file_changes(changes)
-    expected = patch_sha256.strip().lower()
-    stored_sha = str(data.get("patch_sha256", "")).strip().lower()
-    recomputed = compute_artifact_digest(
-        patch_text=str(data["patch_text"]),
-        file_changes=changes,
-        repo_id=raw_repo_id,
-        ticket_id=raw_ticket_id,
-        pr_number=raw_pr_number,
-        branch=str(data["branch"]),
-        base_head_sha=str(data["base_head_sha"]),
-        spec_id=data.get("spec_id"),
-        delta_path=data.get("delta_path"),
-        spec_verified=data["spec_verified"],
-    )
-    if stored_sha != expected or recomputed != expected:
-        raise ValueError("Patch artifact integrity check failed: canonical digest mismatch.")
-    return StagedPatchArtifact(
-        patch_sha256=recomputed,
-        patch_text=str(data["patch_text"]),
-        file_changes=changes,
-        repo_id=raw_repo_id,
-        ticket_id=raw_ticket_id,
-        pr_number=raw_pr_number,
-        branch=str(data["branch"]),
-        base_head_sha=str(data["base_head_sha"]),
-        spec_id=data.get("spec_id"),
-        delta_path=data.get("delta_path"),
-        spec_verified=data["spec_verified"],
-    )
-
-
-class PatchArtifactStoreProtocol(Protocol):
-    """Async contract for staging verified patches and review verdicts across multi-pod workers."""
-
-    async def asave(self, artifact: StagedPatchArtifact) -> str: ...
-
-    async def aload(self, patch_sha256: str) -> StagedPatchArtifact: ...
-
-    async def asave_review(
-        self,
-        patch_sha256: str,
-        *,
-        repo_id: int,
-        ticket_id: int,
-        spec_id: str | None,
-        pr_number: int | None,
-        approved: bool,
-        reason: str,
-    ) -> None: ...
-
-    async def aload_review(
-        self,
-        patch_sha256: str,
-        *,
-        repo_id: int,
-        ticket_id: int,
-        spec_id: str | None,
-        pr_number: int | None,
-    ) -> bool: ...
-
-
-class PatchArtifactStore:
-    """Write-once filesystem artifact store with canonical full-payload SHA-256 integrity."""
-
-    def __init__(self, root_dir: str | Path) -> None:
-        self._root = Path(root_dir).resolve()
-        self._root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with contextlib.suppress(OSError):
-            os.chmod(self._root, 0o700)
-
-    def _artifact_path(self, patch_sha256: str, *, suffix: str = ".json") -> Path:
-        digest = patch_sha256.strip().lower()
-        if not _HEX64_RE.fullmatch(digest):
-            raise ValueError("patch_sha256 must be a 64-character lowercase SHA-256 hex digest.")
-        return self._root / f"{digest}{suffix}"
-
-    def _atomic_write_json(self, target: Path, payload: dict[str, object]) -> None:
-        encoded = orjson.dumps(payload, option=orjson.OPT_SORT_KEYS)
-        fd, tmp_name = tempfile.mkstemp(prefix=".patch-", suffix=".tmp", dir=self._root)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                os.fchmod(handle.fileno(), 0o600)
-                handle.write(encoded)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_name, target)
-        except Exception:
-            Path(tmp_name).unlink(missing_ok=True)
-            raise
-
-    def save(self, artifact: StagedPatchArtifact) -> str:
-        actual = compute_artifact_digest(
-            patch_text=artifact.patch_text,
-            file_changes=artifact.file_changes,
-            repo_id=artifact.repo_id,
-            ticket_id=artifact.ticket_id,
-            pr_number=artifact.pr_number,
-            branch=artifact.branch,
-            base_head_sha=artifact.base_head_sha,
-            spec_id=artifact.spec_id,
-            delta_path=artifact.delta_path,
-            spec_verified=artifact.spec_verified,
-        )
-        if actual != artifact.patch_sha256.strip().lower():
-            raise ValueError("Staged patch_sha256 does not match canonical artifact digest.")
-        target = self._artifact_path(actual)
-        if target.exists() or target.is_symlink():
-            existing = self.load(actual)
-            if existing != artifact:
-                raise FileExistsError(f"Artifact digest collision for '{actual}'.")
-            return actual
-        self._atomic_write_json(target, _serialize_artifact_payload(artifact, actual))
-        return actual
-
-    def load(self, patch_sha256: str) -> StagedPatchArtifact:
-        target = self._artifact_path(patch_sha256)
-        if target.is_symlink() or not target.is_file():
-            raise FileNotFoundError(f"Verified patch artifact not found for digest '{patch_sha256}'.")
-        data = orjson.loads(target.read_bytes())
-        return _deserialize_and_verify_artifact(patch_sha256, data)
-
-    def save_review(
-        self,
-        patch_sha256: str,
-        *,
-        repo_id: int,
-        ticket_id: int,
-        spec_id: str | None,
-        pr_number: int | None,
-        approved: bool,
-        reason: str,
-    ) -> None:
-        if not isinstance(approved, bool):
-            raise ValueError("Review approved flag must be a boolean.")
-        target = self._artifact_path(patch_sha256, suffix=".review.json")
-        self._atomic_write_json(
-            target,
-            {
-                "patch_sha256": patch_sha256.strip().lower(),
-                "repo_id": repo_id,
-                "ticket_id": ticket_id,
-                "spec_id": spec_id,
-                "pr_number": pr_number,
-                "approved": approved,
-                "reason": reason[:300],
-            },
-        )
-
-    def load_review(
-        self,
-        patch_sha256: str,
-        *,
-        repo_id: int,
-        ticket_id: int,
-        spec_id: str | None,
-        pr_number: int | None,
-    ) -> bool:
-        target = self._artifact_path(patch_sha256, suffix=".review.json")
-        if target.is_symlink() or not target.is_file():
-            return False
-        data = orjson.loads(target.read_bytes())
-        if not isinstance(data, dict) or not isinstance(data.get("approved"), bool):
-            return False
-        return (
-            data.get("patch_sha256") == patch_sha256.strip().lower()
-            and type(data.get("repo_id")) is int
-            and data.get("repo_id") == repo_id
-            and type(data.get("ticket_id")) is int
-            and data.get("ticket_id") == ticket_id
-            and data.get("spec_id") == spec_id
-            and (
-                (pr_number is None and data.get("pr_number") is None)
-                or (type(data.get("pr_number")) is int and data.get("pr_number") == pr_number)
-            )
-            and data["approved"] is True
-        )
-
-    def prune_expired(self, *, max_age_seconds: int = 86_400) -> int:
-        """Delete staged JSON artifacts older than max_age_seconds; return count removed."""
-        if max_age_seconds < 0:
-            raise ValueError("max_age_seconds must be >= 0.")
-        cutoff = time.time() - max_age_seconds
-        removed = 0
-        for entry in self._root.iterdir():
-            if entry.is_symlink() or not entry.is_file():
-                continue
-            if not entry.name.endswith(".json"):
-                continue
-            try:
-                if entry.stat().st_mtime <= cutoff:
-                    entry.unlink(missing_ok=True)
-                    removed += 1
-            except OSError:
-                continue
-        return removed
-
-    def save_draft_delta_path(self, repo_id: int, ticket_id: int, spec_id: str, delta_path: str) -> None:
-        slug = _normalize_spec_id(spec_id)
-        target = self._root / f"draft-{repo_id}-{ticket_id}-{slug}.json"
-        self._atomic_write_json(target, {"delta_path": delta_path})
-
-    def load_draft_delta_path(self, repo_id: int, ticket_id: int, spec_id: str) -> str | None:
-        slug = _normalize_spec_id(spec_id)
-        target = self._root / f"draft-{repo_id}-{ticket_id}-{slug}.json"
-        if target.is_symlink() or not target.is_file():
-            return None
-        data = orjson.loads(target.read_bytes())
-        if isinstance(data, dict) and isinstance(data.get("delta_path"), str):
-            delta_path = data["delta_path"]
-            if _delta_path_matches_spec_id(delta_path, spec_id):
-                return delta_path
-        return None
-
-    async def asave(self, artifact: StagedPatchArtifact) -> str:
-        return await asyncio.to_thread(self.save, artifact)
-
-    async def aload(self, patch_sha256: str) -> StagedPatchArtifact:
-        return await asyncio.to_thread(self.load, patch_sha256)
-
-    async def asave_review(
-        self,
-        patch_sha256: str,
-        *,
-        repo_id: int,
-        ticket_id: int,
-        spec_id: str | None,
-        pr_number: int | None,
-        approved: bool,
-        reason: str,
-    ) -> None:
-        await asyncio.to_thread(
-            lambda: self.save_review(
-                patch_sha256,
-                repo_id=repo_id,
-                ticket_id=ticket_id,
-                spec_id=spec_id,
-                pr_number=pr_number,
-                approved=approved,
-                reason=reason,
-            )
-        )
-
-    async def aload_review(
-        self,
-        patch_sha256: str,
-        *,
-        repo_id: int,
-        ticket_id: int,
-        spec_id: str | None,
-        pr_number: int | None,
-    ) -> bool:
-        return await asyncio.to_thread(
-            lambda: self.load_review(
-                patch_sha256,
-                repo_id=repo_id,
-                ticket_id=ticket_id,
-                spec_id=spec_id,
-                pr_number=pr_number,
-            )
-        )
-
-
-FilesystemPatchArtifactStore = PatchArtifactStore
-
-
-class PostgresPatchArtifactStore:
-    """Shared PostgreSQL-backed PatchArtifactStoreProtocol safe across multi-pod worker replicas."""
-
-    def __init__(self, state_store: FactoryStateStore) -> None:
-        self._store = state_store
-
-    async def asave(self, artifact: StagedPatchArtifact) -> str:
-        actual = compute_artifact_digest(
-            patch_text=artifact.patch_text,
-            file_changes=artifact.file_changes,
-            repo_id=artifact.repo_id,
-            ticket_id=artifact.ticket_id,
-            pr_number=artifact.pr_number,
-            branch=artifact.branch,
-            base_head_sha=artifact.base_head_sha,
-            spec_id=artifact.spec_id,
-            delta_path=artifact.delta_path,
-            spec_verified=artifact.spec_verified,
-        )
-        if actual != artifact.patch_sha256.strip().lower():
-            raise ValueError("Staged patch_sha256 does not match canonical artifact digest.")
-        existing_row = await self._store.load_staged_artifact_row(actual)
-        if existing_row is not None:
-            existing = _deserialize_and_verify_artifact(actual, existing_row)
-            if existing != artifact:
-                raise FileExistsError(f"Artifact digest collision for '{actual}'.")
-            return actual
-        await self._store.save_staged_artifact_row(
-            actual,
-            repo_id=artifact.repo_id,
-            ticket_id=artifact.ticket_id,
-            pr_number=artifact.pr_number,
-            branch=artifact.branch,
-            base_head_sha=artifact.base_head_sha,
-            spec_id=artifact.spec_id,
-            delta_path=artifact.delta_path,
-            spec_verified=artifact.spec_verified,
-            payload=_serialize_artifact_payload(artifact, actual),
-        )
-        return actual
-
-    async def aload(self, patch_sha256: str) -> StagedPatchArtifact:
-        digest = patch_sha256.strip().lower()
-        if not _HEX64_RE.fullmatch(digest):
-            raise ValueError("patch_sha256 must be a 64-character lowercase SHA-256 hex digest.")
-        row = await self._store.load_staged_artifact_row(digest)
-        if row is None:
-            raise FileNotFoundError(f"Verified patch artifact not found for digest '{patch_sha256}'.")
-        return _deserialize_and_verify_artifact(digest, row)
-
-    async def asave_review(
-        self,
-        patch_sha256: str,
-        *,
-        repo_id: int,
-        ticket_id: int,
-        spec_id: str | None,
-        pr_number: int | None,
-        approved: bool,
-        reason: str,
-    ) -> None:
-        if not isinstance(approved, bool):
-            raise ValueError("Review approved flag must be a boolean.")
-        digest = patch_sha256.strip().lower()
-        if not _HEX64_RE.fullmatch(digest):
-            raise ValueError("patch_sha256 must be a 64-character lowercase SHA-256 hex digest.")
-        await self._store.save_staged_review_row(
-            digest,
-            repo_id=repo_id,
-            ticket_id=ticket_id,
-            spec_id=spec_id,
-            pr_number=pr_number,
-            approved=approved,
-            reason=reason[:300],
-        )
-
-    async def aload_review(
-        self,
-        patch_sha256: str,
-        *,
-        repo_id: int,
-        ticket_id: int,
-        spec_id: str | None,
-        pr_number: int | None,
-    ) -> bool:
-        digest = patch_sha256.strip().lower()
-        if not _HEX64_RE.fullmatch(digest):
-            raise ValueError("patch_sha256 must be a 64-character lowercase SHA-256 hex digest.")
-        return await self._store.load_staged_review_row(
-            digest,
-            repo_id=repo_id,
-            ticket_id=ticket_id,
-            spec_id=spec_id,
-            pr_number=pr_number,
-        )
 
 
 async def verify_and_fetch_pinned_spec_approval(
@@ -2128,3 +1120,33 @@ class FactoryStageExecutor:
             return DeltaArchiveResult(archived_count=archive_res.archived_count, pr_number=pr_ref.number)
         finally:
             await asyncio.to_thread(shutil.rmtree, clone_dir.parent, True)
+
+
+__all__ = [
+    "_HEX64_RE",
+    "CliEidosVerifier",
+    "EidosVerifierProtocol",
+    "FactoryStageExecutor",
+    "FilesystemPatchArtifactStore",
+    "HoldoutConfig",
+    "IndexBlastRadiusProtocol",
+    "KubernetesStageSandboxRunner",
+    "LocalDockerSandboxRunner",
+    "PatchArtifactStore",
+    "PatchArtifactStoreProtocol",
+    "PostgresPatchArtifactStore",
+    "SandboxRunnerProtocol",
+    "StageRunOutput",
+    "StagedPatchArtifact",
+    "_apply_patch_to_temp_clone",
+    "_clone_repo_at_ref",
+    "_create_seeded_temp_repo",
+    "_extract_file_changes_from_clone",
+    "_git_local_commit",
+    "_minimal_env",
+    "_parse_review_verdict",
+    "_write_file_changes_to_clone",
+    "compute_artifact_digest",
+    "verify_and_fetch_pinned_spec_approval",
+    "verify_pinned_spec_approval",
+]

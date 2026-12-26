@@ -80,4 +80,53 @@ describe("Operator session security (INV-CONSOLE-WEB-NO-TOKEN-EXPOSURE)", () => 
     await expect(createOperatorSessionCookie("ops", shortSecretEnv)).rejects.toThrow(/CONSOLE_SESSION_SECRET/);
     expect(await getOperatorSession(req, shortSecretEnv)).toBeNull();
   });
+
+  // INV-CONSOLE-WEB-TRUSTED-PROXY-SECRET
+  it("test_trusted_proxy_secret_enforces_constant_time_fail_closed", async () => {
+    const env: NodeJS.ProcessEnv = {
+      NODE_ENV: "production",
+      FACTORY_API_TOKEN: "tok-abc",
+      CONSOLE_SESSION_SECRET: "session-signing-secret-at-least-32-chars",
+      CONSOLE_TRUSTED_USER_HEADER: "X-Forwarded-User",
+      CONSOLE_TRUSTED_PROXY_SECRET: "proxy-shared-secret-value",
+    };
+
+    // Missing or wrong proxy secret header must reject spoofed X-Forwarded-User
+    const spoofedNoSecret = new Request("http://console.local/", {
+      headers: { "X-Forwarded-User": "admin@corp" },
+    });
+    expect(await getOperatorSession(spoofedNoSecret, env)).toBeNull();
+
+    const spoofedWrongSecret = new Request("http://console.local/", {
+      headers: {
+        "X-Forwarded-User": "admin@corp",
+        "X-Console-Proxy-Secret": "wrong-secret",
+      },
+    });
+    expect(await getOperatorSession(spoofedWrongSecret, env)).toBeNull();
+
+    // Matching shared secret accepts forwarded operator identity
+    const validProxyReq = new Request("http://console.local/", {
+      headers: {
+        "X-Forwarded-User": "alice@corp",
+        "X-Console-Proxy-Secret": "proxy-shared-secret-value",
+      },
+    });
+    const session = await getOperatorSession(validProxyReq, env);
+    expect(session?.actor).toBe("alice@corp");
+
+    // Custom CONSOLE_TRUSTED_PROXY_HEADER name is honored
+    const customEnv: NodeJS.ProcessEnv = { ...env, CONSOLE_TRUSTED_PROXY_HEADER: "X-Internal-Gateway-Secret" };
+    const customReq = new Request("http://console.local/", {
+      headers: {
+        "X-Forwarded-User": "bob@corp",
+        "X-Internal-Gateway-Secret": "proxy-shared-secret-value",
+      },
+    });
+    expect((await getOperatorSession(customReq, customEnv))?.actor).toBe("bob@corp");
+
+    // Whitespace-only CONSOLE_TRUSTED_PROXY_HEADER falls back to default X-Console-Proxy-Secret without throwing
+    const blankHeaderEnv: NodeJS.ProcessEnv = { ...env, CONSOLE_TRUSTED_PROXY_HEADER: "   " };
+    expect((await getOperatorSession(validProxyReq, blankHeaderEnv))?.actor).toBe("alice@corp");
+  });
 });

@@ -1,4 +1,4 @@
-"""Temporal durable orchestration workflows for Option 1 Single-PR execution."""
+"""Temporal durable orchestration workflows for Option 1 Single-PR, Archive, and Wave Merge execution."""
 
 from __future__ import annotations
 
@@ -25,26 +25,42 @@ from eidos_factory.workflows.single_pr import (
     build_retry_policy,
     provider_task_queue,
 )
+from eidos_factory.workflows.wave_merge import (
+    WaveCandidateSelection,
+    WaveMergeInput,
+    WaveMergeOutcome,
+    WaveMergeState,
+    WaveMergeWorkflow,
+)
 
 if TYPE_CHECKING:
-    from eidos_factory.workflows.executor import (
-        CliEidosVerifier,
-        EidosVerifierProtocol,
-        FactoryStageExecutor,
+    from eidos_factory.workflows.artifacts import (
         FilesystemPatchArtifactStore,
-        HoldoutConfig,
-        IndexBlastRadiusProtocol,
-        KubernetesStageSandboxRunner,
-        LocalDockerSandboxRunner,
         PatchArtifactStore,
         PatchArtifactStoreProtocol,
         PostgresPatchArtifactStore,
-        SandboxRunnerProtocol,
         StagedPatchArtifact,
-        StageRunOutput,
         compute_artifact_digest,
+    )
+    from eidos_factory.workflows.executor import (
+        FactoryStageExecutor,
+        HoldoutConfig,
+        IndexBlastRadiusProtocol,
         verify_and_fetch_pinned_spec_approval,
         verify_pinned_spec_approval,
+    )
+    from eidos_factory.workflows.sandboxes import (
+        CliEidosVerifier,
+        EidosVerifierProtocol,
+        KubernetesStageSandboxRunner,
+        LocalDockerSandboxRunner,
+        SandboxRunnerProtocol,
+        StageRunOutput,
+    )
+    from eidos_factory.workflows.wave_driver import (
+        GitWaveMergeDriver,
+        run_wave_merge_batch,
+        select_disjoint_wave_tickets,
     )
     from eidos_factory.workflows.worker import (
         FactoryActivities,
@@ -54,25 +70,28 @@ if TYPE_CHECKING:
     )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
-    "CliEidosVerifier": ("eidos_factory.workflows.executor", "CliEidosVerifier"),
-    "EidosVerifierProtocol": ("eidos_factory.workflows.executor", "EidosVerifierProtocol"),
+    "CliEidosVerifier": ("eidos_factory.workflows.sandboxes", "CliEidosVerifier"),
+    "EidosVerifierProtocol": ("eidos_factory.workflows.sandboxes", "EidosVerifierProtocol"),
     "FactoryActivities": ("eidos_factory.workflows.worker", "FactoryActivities"),
     "FactoryStageExecutor": ("eidos_factory.workflows.executor", "FactoryStageExecutor"),
-    "FilesystemPatchArtifactStore": ("eidos_factory.workflows.executor", "FilesystemPatchArtifactStore"),
+    "FilesystemPatchArtifactStore": ("eidos_factory.workflows.artifacts", "FilesystemPatchArtifactStore"),
+    "GitWaveMergeDriver": ("eidos_factory.workflows.wave_driver", "GitWaveMergeDriver"),
     "HoldoutConfig": ("eidos_factory.workflows.executor", "HoldoutConfig"),
     "IndexBlastRadiusProtocol": ("eidos_factory.workflows.executor", "IndexBlastRadiusProtocol"),
-    "KubernetesStageSandboxRunner": ("eidos_factory.workflows.executor", "KubernetesStageSandboxRunner"),
-    "LocalDockerSandboxRunner": ("eidos_factory.workflows.executor", "LocalDockerSandboxRunner"),
-    "PatchArtifactStore": ("eidos_factory.workflows.executor", "PatchArtifactStore"),
-    "PatchArtifactStoreProtocol": ("eidos_factory.workflows.executor", "PatchArtifactStoreProtocol"),
-    "PostgresPatchArtifactStore": ("eidos_factory.workflows.executor", "PostgresPatchArtifactStore"),
-    "SandboxRunnerProtocol": ("eidos_factory.workflows.executor", "SandboxRunnerProtocol"),
+    "KubernetesStageSandboxRunner": ("eidos_factory.workflows.sandboxes", "KubernetesStageSandboxRunner"),
+    "LocalDockerSandboxRunner": ("eidos_factory.workflows.sandboxes", "LocalDockerSandboxRunner"),
+    "PatchArtifactStore": ("eidos_factory.workflows.artifacts", "PatchArtifactStore"),
+    "PatchArtifactStoreProtocol": ("eidos_factory.workflows.artifacts", "PatchArtifactStoreProtocol"),
+    "PostgresPatchArtifactStore": ("eidos_factory.workflows.artifacts", "PostgresPatchArtifactStore"),
+    "SandboxRunnerProtocol": ("eidos_factory.workflows.sandboxes", "SandboxRunnerProtocol"),
     "StageExecutor": ("eidos_factory.workflows.worker", "StageExecutor"),
-    "StageRunOutput": ("eidos_factory.workflows.executor", "StageRunOutput"),
-    "StagedPatchArtifact": ("eidos_factory.workflows.executor", "StagedPatchArtifact"),
+    "StageRunOutput": ("eidos_factory.workflows.sandboxes", "StageRunOutput"),
+    "StagedPatchArtifact": ("eidos_factory.workflows.artifacts", "StagedPatchArtifact"),
     "build_workers": ("eidos_factory.workflows.worker", "build_workers"),
-    "compute_artifact_digest": ("eidos_factory.workflows.executor", "compute_artifact_digest"),
+    "compute_artifact_digest": ("eidos_factory.workflows.artifacts", "compute_artifact_digest"),
+    "run_wave_merge_batch": ("eidos_factory.workflows.wave_driver", "run_wave_merge_batch"),
     "run_workers": ("eidos_factory.workflows.worker", "run_workers"),
+    "select_disjoint_wave_tickets": ("eidos_factory.workflows.wave_driver", "select_disjoint_wave_tickets"),
     "verify_and_fetch_pinned_spec_approval": (
         "eidos_factory.workflows.executor",
         "verify_and_fetch_pinned_spec_approval",
@@ -102,6 +121,7 @@ __all__ = [
     "FactoryActivities",
     "FactoryStageExecutor",
     "FilesystemPatchArtifactStore",
+    "GitWaveMergeDriver",
     "HoldoutConfig",
     "IndexBlastRadiusProtocol",
     "KubernetesStageSandboxRunner",
@@ -120,13 +140,20 @@ __all__ = [
     "StagedPatchArtifact",
     "TicketWorkflowInput",
     "TicketWorkflowResult",
+    "WaveCandidateSelection",
+    "WaveMergeInput",
+    "WaveMergeOutcome",
+    "WaveMergeState",
+    "WaveMergeWorkflow",
     "WorkflowMode",
     "WorkflowStatus",
     "build_retry_policy",
     "build_workers",
     "compute_artifact_digest",
     "provider_task_queue",
+    "run_wave_merge_batch",
     "run_workers",
+    "select_disjoint_wave_tickets",
     "verify_and_fetch_pinned_spec_approval",
     "verify_pinned_spec_approval",
 ]

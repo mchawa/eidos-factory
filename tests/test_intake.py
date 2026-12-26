@@ -67,6 +67,7 @@ class _FakeWorkflowHandle:
 class _FakeTemporalClient:
     def __init__(self, *, duplicate: bool = False, signal_error_status: RPCStatusCode | None = None) -> None:
         self.started: list[dict[str, Any]] = []
+        self.handled_workflow_ids: list[str] = []
         self.handle = _FakeWorkflowHandle(rpc_error_status=signal_error_status)
         self.duplicate = duplicate
 
@@ -86,6 +87,7 @@ class _FakeTemporalClient:
         )
 
     def get_workflow_handle(self, workflow_id: str) -> _FakeWorkflowHandle:
+        self.handled_workflow_ids.append(workflow_id)
         return self.handle
 
 
@@ -424,5 +426,100 @@ def test_intake_bearer_auth_and_webhook_routing() -> None:
                     repo_id=1, ticket_id=1, title="T", body="", mode="direct", provider="openai", model="m"
                 )
             )
+
+    asyncio.run(_run())
+
+
+@pytest.mark.invariant
+def test_intake_retried_ticket_approval_persists_db_and_audit() -> None:
+    """Verify INV-INTAKE-RETRIED-APPROVAL-PERSISTS and persistent circuit-breaker gating on intake POST /v1/tickets."""
+    from eidos_factory.intake import CircuitBreakerOpenError
+
+    async def _run() -> None:
+        store = InMemoryFactoryStateStore()
+        store.seed_ticket(
+            TicketRecord(
+                id=202,
+                repo_id=1,
+                title="Retried planned ticket",
+                body="Body",
+                mode="planned",
+                state="awaiting_spec_approval",
+                pr_number=19,
+                attempts=2,
+                draft_head_sha="99aabbcc" * 5,
+                approved_contract_hash="ef" * 32,
+            )
+        )
+        resolver = StoreApprovalResolver(store, repo_ids_by_forge={"github": 1})
+        fake_client = _FakeTemporalClient()
+        dispatcher = TemporalTicketDispatcher(
+            fake_client,
+            approval_resolver=resolver,
+            state_store=store,
+            repo_ids_by_forge={"github": 1},
+        )
+        ev = ApprovalEvidence(
+            forge="github",
+            pr_number=19,
+            approver="reviewer-bob",
+            trigger="comment_command",
+            head_sha="99aabbcc" * 5,
+        )
+        assert await dispatcher.signal_approval(ev) is True
+        assert fake_client.handled_workflow_ids[-1] == "ticket-1-202-attempt-2"
+        assert len(fake_client.handle.signals) == 1
+
+        # DB approval metadata and audit_events must be recorded for retried workflows (-attempt-N)
+        persisted = await store.fetch_ticket(202)
+        assert persisted is not None
+        assert persisted.approved_by == "reviewer-bob"
+        assert persisted.approved_contract_hash == "ef" * 32
+        assert any(
+            ev_rec.ticket_id == 202
+            and ev_rec.event_type == "spec_approved"
+            and ev_rec.actor == "webhook:github:reviewer-bob"
+            for ev_rec in store.audit_events
+        )
+
+        # Persisted open circuit breaker blocks POST /v1/tickets with HTTP 503 while webhooks continue draining
+        await store.set_circuit_breaker(
+            state="open",
+            manual_override=True,
+            reason="429 storm",
+            updated_by="ops",
+        )
+        with pytest.raises(CircuitBreakerOpenError, match="circuit breaker is open"):
+            await dispatcher.submit_ticket(
+                TicketSubmission(
+                    repo_id=1, ticket_id=303, title="Blocked", body="", mode="direct", provider="openai", model="m"
+                )
+            )
+        assert await store.fetch_ticket(303) is None
+
+        app = create_intake_app(dispatcher=dispatcher, host_env={"FACTORY_API_TOKEN": "tok-sec"})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/v1/tickets",
+                headers={"Authorization": "Bearer tok-sec"},
+                json={
+                    "repo_id": 1,
+                    "ticket_id": 304,
+                    "title": "Blocked via HTTP",
+                    "provider": "openai",
+                    "model": "gpt-5",
+                },
+            )
+            assert resp.status_code == 503
+            assert "circuit breaker" in resp.json()["error"].lower()
+
+            # Resetting the persisted breaker re-enables intake submission
+            await store.set_circuit_breaker(state="closed", manual_override=False, reason="recovered", updated_by="ops")
+            ok_resp = await client.post(
+                "/v1/tickets",
+                headers={"Authorization": "Bearer tok-sec"},
+                json={"repo_id": 1, "ticket_id": 304, "title": "Allowed again", "provider": "openai", "model": "gpt-5"},
+            )
+            assert ok_resp.status_code == 202
 
     asyncio.run(_run())

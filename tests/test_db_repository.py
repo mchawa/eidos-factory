@@ -371,11 +371,15 @@ def test_postgres_store_sqlmodel_and_advisory_locking() -> None:
 
         # Disjoint read_guard acquires held
         session.rows = [{"ticket_id": 2, "scope_key": "CMP-B", "operation": "read_guard"}]
+        stmts_before_disjoint = len(session.statements)
         ok = await store.try_acquire_locks(1, 11, [LockRequest("entity_blast_radius", "CMP-B", "read_guard")])
         assert ok.acquired is True
-        disjoint_sql, disjoint_params = session.statements[-1]
+        disjoint_sql, disjoint_params = next(
+            s for s in session.statements[stmts_before_disjoint:] if s[0].startswith("INSERT INTO delta_locks")
+        )
         assert disjoint_sql.startswith("INSERT INTO delta_locks")
         assert disjoint_params["lock_state_m0"] == "held"
+        assert any("pg_notify" in sql for sql, _ in session.statements[stmts_before_disjoint:])
 
         # release_locks takes per-repo pg_advisory_xact_lock before updating delta_locks
         stmts_before_release = len(session.statements)
@@ -563,7 +567,7 @@ def test_postgres_store_sqlmodel_and_advisory_locking() -> None:
 
 def test_postgres_store_chunks_large_lock_batches(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify try_acquire_locks stays under PostgreSQL's 65,535 bind parameter limit inside one transaction."""
-    from eidos_factory.db import repository as repo_mod
+    from eidos_factory.db import postgres_store as repo_mod
 
     assert repo_mod._LOCK_LOOKUP_CHUNK_SIZE + 3 < 65_535
     assert repo_mod._LOCK_UPSERT_CHUNK_SIZE * 6 + 2 < 65_535
@@ -849,5 +853,118 @@ def test_in_memory_and_postgres_console_queries_and_mutations() -> None:
         pg_dup = PostgresFactoryStateStore(session_factory=_session_factory(_ErrSession("23505")))
         with pytest.raises(ValueError, match="already exists"):
             await pg_dup.create_ticket(repo_id=1, ticket_id=7, title="Dup fail", body="", mode="direct")
+
+    asyncio.run(_run())
+
+
+def test_circuit_breaker_persistence_wave_update_and_event_encoding() -> None:
+    """Verify persistent circuit breaker CRUD, update_wave_batch, and bounded pg_notify payload encoding."""
+    from eidos_factory.db import (
+        CircuitBreakerState,
+        WaveBatch,
+        encode_factory_event,
+        validate_pg_channel,
+    )
+
+    assert validate_pg_channel("eidos_factory_events") == "eidos_factory_events"
+    with pytest.raises(ValueError, match="channel"):
+        validate_pg_channel("bad-channel; DROP TABLE repos;")
+
+    small_ev = encode_factory_event("ticket_updated", {"ticket_id": 1, "state": "merged"})
+    assert '"ticket_updated"' in small_ev
+    huge_ev = encode_factory_event("audit", {"ticket_id": 9, "blob": "x" * 20_000})
+    assert len(huge_ev.encode("utf-8")) <= 7_000 and '"truncated":true' in huge_ev
+
+    async def _run() -> None:
+        mem = InMemoryFactoryStateStore()
+        received: list[dict[str, Any]] = []
+        unsub = mem.add_event_listener(received.append)
+
+        # Default closed breaker
+        initial = await mem.get_circuit_breaker()
+        assert initial.state == "closed" and await mem.is_dispatch_allowed() is True
+
+        tripped = await mem.set_circuit_breaker(
+            state="open",
+            manual_override=True,
+            failure_rate=0.5,
+            reason="provider outage",
+            updated_by="ops-alice",
+        )
+        assert tripped.state == "open" and tripped.manual_override is True
+        assert await mem.is_dispatch_allowed() is False
+        assert any(ev.get("event") == "circuit_breaker_changed" for ev in received)
+
+        reset = await mem.set_circuit_breaker(
+            state="closed",
+            manual_override=False,
+            failure_rate=0.0,
+            reason="recovered",
+            updated_by="ops-alice",
+        )
+        assert reset.state == "closed" and await mem.is_dispatch_allowed() is True
+
+        # update_wave_batch lifecycle
+        batch_id = await mem.record_wave_batch(
+            repo_id=1, wave_branch="eidos/wave-1", state="assembling", ticket_ids=[1, 2]
+        )
+        updated = await mem.update_wave_batch(batch_id, state="merged", ticket_ids=[1], merged=True)
+        assert updated.state == "merged" and updated.ticket_ids == (1,) and updated.merged_at is not None
+        with pytest.raises(KeyError):
+            await mem.update_wave_batch(9999, state="aborted")
+        unsub()
+
+        # Postgres SQL compilation for circuit breaker & update_wave_batch
+        now = datetime.now(UTC)
+        session = _FakeSession()
+        pg = PostgresFactoryStateStore(session_factory=_session_factory(session))
+        session.scalars = []
+        default_pg = await pg.get_circuit_breaker()
+        assert default_pg.state == "closed" and await pg.is_dispatch_allowed() is True
+
+        session.scalars = [
+            CircuitBreakerState(
+                breaker_key="global",
+                state="open",
+                manual_override=True,
+                failure_rate=0.6,
+                reason="storm",
+                updated_by="ops",
+                updated_at=now,
+            )
+        ]
+        saved_pg = await pg.set_circuit_breaker(
+            state="open",
+            manual_override=True,
+            failure_rate=0.6,
+            reason="storm",
+            updated_by="ops",
+        )
+        assert saved_pg.state == "open" and saved_pg.manual_override is True
+        assert any("INSERT INTO circuit_breaker_state" in sql for sql, _ in session.statements)
+        assert any("pg_notify" in sql for sql, _ in session.statements)
+        assert await pg.is_dispatch_allowed() is False
+
+        session.scalars = [
+            WaveBatch(
+                id=3,
+                repo_id=1,
+                wave_branch="eidos/wave-3",
+                state="merged",
+                ticket_ids=[10, 11],
+                created_at=now,
+                merged_at=now,
+            )
+        ]
+        wb_pg = await pg.update_wave_batch(3, state="merged", ticket_ids=[10, 11], merged=True)
+        assert wb_pg.id == 3 and wb_pg.state == "merged"
+        assert any("UPDATE wave_batches" in sql for sql, _ in session.statements)
+
+        session.scalars = []
+        with pytest.raises(KeyError):
+            await pg.update_wave_batch(404, state="aborted")
+
+        with pytest.raises(ValueError, match="failure_rate"):
+            await mem.set_circuit_breaker(state="open", manual_override=True, failure_rate=1.5)
 
     asyncio.run(_run())

@@ -789,7 +789,7 @@ def test_executor_blocker_regressions(tmp_path: Path, monkeypatch: pytest.Monkey
                 stderr_path=str(stderr_p),
             )
 
-    monkeypatch.setattr("eidos_factory.workflows.executor.LocalDockerRunner", _FakeDockerRunnerClass)
+    monkeypatch.setattr("eidos_factory.workflows.sandboxes.LocalDockerRunner", _FakeDockerRunnerClass)
     sandbox = LocalDockerSandboxRunner(docker_config=DockerRunConfig(base_ref="HEAD", artifact_dir=shared_runs))
     default_dir_sandbox = LocalDockerSandboxRunner(docker_config=DockerRunConfig(base_ref="HEAD", artifact_dir=None))
 

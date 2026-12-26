@@ -326,6 +326,12 @@ export interface SanitizedConfigPayload {
       namespace: string;
       task_queue: string;
     };
+    holdout?: {
+      suite_dir: string;
+      command: string[];
+      timeout_seconds: number;
+      image: string;
+    } | null;
   };
   integrations: {
     github_enabled: boolean;

@@ -16,6 +16,7 @@ from eidos_factory.db import (
     LockRequest,
     PostgresFactoryStateStore,
     create_postgres_engine,
+    listen_factory_events,
     run_downgrade,
     run_upgrade,
 )
@@ -38,8 +39,9 @@ pytestmark = [
 
 
 def _reset_and_migrate(dsn: str) -> None:
-    """Exercise upgrade -> downgrade 0002 -> upgrade head against live PostgreSQL 16."""
+    """Exercise upgrade -> downgrade 0003 -> downgrade 0002 -> upgrade head against live PostgreSQL 16."""
     run_upgrade("head", database_url=dsn)
+    run_downgrade("0003", database_url=dsn)
     run_downgrade("0002", database_url=dsn)
     run_upgrade("head", database_url=dsn)
 
@@ -342,5 +344,98 @@ def test_live_postgres_store_concurrency_locks_and_artifacts() -> None:
             assert released >= 1
         finally:
             await engine.dispose()
+
+    asyncio.run(_exercise())
+
+
+def test_live_postgres_circuit_breaker_and_listen_notify() -> None:
+    """Verify migration 0004 circuit_breaker_state persistence and real PostgreSQL LISTEN/NOTIFY fan-out."""
+    assert _TEST_DB_URL
+    _reset_and_migrate(_TEST_DB_URL)
+
+    async def _exercise() -> None:
+        engine_a = create_postgres_engine(_TEST_DB_URL)
+        engine_b = create_postgres_engine(_TEST_DB_URL)
+        stop_event = asyncio.Event()
+        received: list[dict[str, object]] = []
+        listener_ready = asyncio.Event()
+
+        async def _consume() -> None:
+            async def _run_stream() -> None:
+                async for event in listen_factory_events(
+                    _TEST_DB_URL,
+                    stop_event=stop_event,
+                    poll_timeout_seconds=0.2,
+                ):
+                    received.append(event)
+                    if len(received) >= 3:
+                        stop_event.set()
+                        break
+
+            # Signal readiness shortly after opening connection; LISTEN runs before notifications.
+            task = asyncio.create_task(_run_stream())
+            await asyncio.sleep(0.35)
+            listener_ready.set()
+            await task
+
+        try:
+            async with engine_a.begin() as conn:
+                await conn.execute(
+                    text(
+                        "TRUNCATE TABLE circuit_breaker_state, audit_events, staged_artifacts, "
+                        "worker_runs, wave_batches, delta_locks, spec_allocations, tickets, repos "
+                        "RESTART IDENTITY CASCADE"
+                    )
+                )
+
+            store_a = PostgresFactoryStateStore(engine_a)
+            store_b = PostgresFactoryStateStore(engine_b)
+            repo = await store_a.register_repo("OrgLive/NotifyRepo", "github", default_branch="main")
+            assert await store_a.is_dispatch_allowed() is True
+            assert await store_b.is_dispatch_allowed() is True
+
+            consumer_task = asyncio.create_task(_consume())
+            await asyncio.wait_for(listener_ready.wait(), timeout=5.0)
+
+            tripped = await store_a.set_circuit_breaker(
+                state="open",
+                manual_override=True,
+                failure_rate=0.45,
+                reason="Live Postgres breaker trip",
+                updated_by="ops@live",
+            )
+            assert tripped.state == "open"
+            assert tripped.manual_override is True
+            assert await store_b.is_dispatch_allowed() is False
+            reloaded = await store_b.get_circuit_breaker()
+            assert reloaded.state == "open"
+            assert reloaded.manual_override is True
+            assert reloaded.reason == "Live Postgres breaker trip"
+            assert reloaded.updated_by == "ops@live"
+
+            batch_id = await store_a.record_wave_batch(
+                repo_id=repo.id,
+                wave_branch="eidos/wave-live",
+                state="testing",
+                ticket_ids=[],
+            )
+            await store_b.update_wave_batch(batch_id, state="merged", ticket_ids=[], merged=True)
+            await store_b.set_circuit_breaker(
+                state="closed",
+                manual_override=False,
+                failure_rate=0.0,
+                reason="Operator reset",
+                updated_by="ops@live",
+            )
+            assert await store_a.is_dispatch_allowed() is True
+
+            await asyncio.wait_for(consumer_task, timeout=10.0)
+            event_names = [str(ev.get("event", "")) for ev in received]
+            assert "circuit_breaker_changed" in event_names
+            assert "wave_updated" in event_names
+        finally:
+            stop_event.set()
+            await engine_a.dispose()
+            await engine_b.dispose()
 
     asyncio.run(_exercise())

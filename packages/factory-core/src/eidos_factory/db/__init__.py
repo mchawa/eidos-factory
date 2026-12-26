@@ -10,6 +10,7 @@ from eidos_factory.db.migrate import (
 )
 from eidos_factory.db.models import (
     AuditEvent,
+    CircuitBreakerState,
     DeltaLock,
     Repo,
     SpecAllocation,
@@ -20,9 +21,14 @@ from eidos_factory.db.models import (
 )
 from eidos_factory.db.repository import (
     ALL_TICKET_STATES,
+    DEFAULT_BREAKER_KEY,
+    FACTORY_EVENTS_CHANNEL,
+    MAX_PG_NOTIFY_BYTES,
     RETRYABLE_TICKET_STATES,
     WRITE_LOCK_OPERATIONS,
     AuditEventRecord,
+    BreakerState,
+    CircuitBreakerRecord,
     DeltaLockRecord,
     FactoryStateStore,
     ForgeKind,
@@ -42,15 +48,24 @@ from eidos_factory.db.repository import (
     WaveBatchState,
     WorkerRunRecord,
     WorkerStage,
+    encode_factory_event,
+    listen_factory_events,
     locks_conflict,
+    validate_pg_channel,
 )
 
 __all__ = [
     "ALL_TICKET_STATES",
+    "DEFAULT_BREAKER_KEY",
+    "FACTORY_EVENTS_CHANNEL",
+    "MAX_PG_NOTIFY_BYTES",
     "RETRYABLE_TICKET_STATES",
     "WRITE_LOCK_OPERATIONS",
     "AuditEvent",
     "AuditEventRecord",
+    "BreakerState",
+    "CircuitBreakerRecord",
+    "CircuitBreakerState",
     "DeltaLock",
     "DeltaLockRecord",
     "FactoryStateStore",
@@ -79,9 +94,12 @@ __all__ = [
     "WorkerStage",
     "build_alembic_config",
     "create_postgres_engine",
+    "encode_factory_event",
+    "listen_factory_events",
     "locks_conflict",
     "normalize_psycopg_url",
     "run_downgrade",
     "run_upgrade",
     "split_sql_statements",
+    "validate_pg_channel",
 ]

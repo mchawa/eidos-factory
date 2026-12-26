@@ -381,11 +381,17 @@ def serve_intake(
     ] = None,
 ) -> None:
     """Start the bearer-authenticated ticket intake and GitHub/GitLab webhook HTTP server."""
-    import uvicorn
-    from temporalio.client import Client
+    try:
+        import uvicorn
+        from temporalio.client import Client
 
-    from eidos_factory.db import PostgresFactoryStateStore, create_postgres_engine
-    from eidos_factory.intake import StoreApprovalResolver, TemporalTicketDispatcher, create_intake_app
+        from eidos_factory.db import PostgresFactoryStateStore, create_postgres_engine
+        from eidos_factory.intake import StoreApprovalResolver, TemporalTicketDispatcher, create_intake_app
+    except ModuleNotFoundError as exc:
+        console.print(
+            f"[red]Error:[/red] 'serve-intake' requires the 'eidos-factory-intake' workspace package ({exc.name})."
+        )
+        raise typer.Exit(code=1) from exc
 
     try:
         cfg = load_factory_config(config_path)
@@ -514,18 +520,23 @@ def serve_console_api(
     ] = None,
 ) -> None:
     """Start the dedicated Control-Plane Operator Console Ops API (read queries, SSE, and mutating controls)."""
-    import uvicorn
-    from temporalio.client import Client
+    try:
+        import uvicorn
+        from temporalio.client import Client
 
-    from eidos_factory.console_api import (
-        BlastRadiusClient,
-        HttpBlastRadiusClient,
-        LocalBlastRadiusClient,
-        TemporalConsoleController,
-        create_console_api_app,
-    )
-    from eidos_factory.db import PostgresFactoryStateStore, create_postgres_engine
-    from eidos_factory.index_service import ReadOnlyIndexService
+        from eidos_factory.console_api import (
+            BlastRadiusClient,
+            HttpBlastRadiusClient,
+            LocalBlastRadiusClient,
+            TemporalConsoleController,
+            create_console_api_app,
+        )
+        from eidos_factory.db import PostgresFactoryStateStore, create_postgres_engine
+    except ModuleNotFoundError as exc:
+        console.print(
+            f"[red]Error:[/red] 'serve-console-api' requires the 'eidos-factory-console-api' workspace package ({exc.name})."
+        )
+        raise typer.Exit(code=1) from exc
 
     try:
         cfg = load_factory_config(config_path)
@@ -575,6 +586,13 @@ def serve_console_api(
         if not repo.is_dir():
             console.print(f"[red]Error:[/red] Repository directory not found: {repo}")
             raise typer.Exit(code=1)
+        try:
+            from eidos_factory.index_service import ReadOnlyIndexService
+        except ModuleNotFoundError as exc:
+            console.print(
+                f"[red]Error:[/red] Local --repo blast-radius requires 'eidos-factory-index-service' ({exc.name})."
+            )
+            raise typer.Exit(code=1) from exc
         blast_client = LocalBlastRadiusClient(ReadOnlyIndexService(repo))
 
     temporal_address = os.environ.get("TEMPORAL_ADDRESS") or cfg.x_eidos.temporal.address
@@ -594,6 +612,7 @@ def serve_console_api(
                 gitlab_broker=gitlab_broker,
                 blast_radius_client=blast_client,
                 api_token_env=api_token_env,
+                event_listener_dsn=database_url,
             )
             server = uvicorn.Server(uvicorn.Config(asgi_app, host=host, port=port, log_level="info"))
             await server.serve()
@@ -616,9 +635,15 @@ def serve_index(
     ] = "FACTORY_API_TOKEN",
 ) -> None:
     """Start the read-only Eidos context and blast-radius HTTP index service."""
-    import uvicorn
+    try:
+        import uvicorn
 
-    from eidos_factory.index_service import ReadOnlyIndexService, build_index_http_app
+        from eidos_factory.index_service import ReadOnlyIndexService, build_index_http_app
+    except ModuleNotFoundError as exc:
+        console.print(
+            f"[red]Error:[/red] 'serve-index' requires the 'eidos-factory-index-service' workspace package ({exc.name})."
+        )
+        raise typer.Exit(code=1) from exc
 
     if not repo.is_dir():
         console.print(f"[red]Error:[/red] Repository directory not found: {repo}")
@@ -736,6 +761,21 @@ def serve_worker(
         str | None,
         typer.Option("--k8s-repo-clone-url", help="Optional https:// Git clone URL for large repos (>768 KiB bundle)."),
     ] = None,
+    holdout_dir: Annotated[
+        Path | None,
+        typer.Option("--holdout-dir", help="Optional out-of-repo holdout suite directory (local-docker runner only)."),
+    ] = None,
+    holdout_command: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--holdout-command",
+            help="Repeatable holdout command argv tokens executed inside the isolated holdout container.",
+        ),
+    ] = None,
+    holdout_timeout: Annotated[
+        int | None,
+        typer.Option("--holdout-timeout", help="Holdout verification timeout in seconds (1-3600)."),
+    ] = None,
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Print resolved worker queue topology without connecting.")
     ] = False,
@@ -743,8 +783,16 @@ def serve_worker(
     """Run Temporal control-plane and per-provider workers backed by FactoryStageExecutor."""
     from pydantic import ValidationError
 
+    from eidos_factory.gatekeeper.holdout import DockerHoldoutConfig
     from eidos_factory.runner import K8sRunConfig
-    from eidos_factory.workflows import provider_task_queue
+
+    try:
+        from eidos_factory.workflows import provider_task_queue
+    except ModuleNotFoundError as exc:
+        console.print(
+            f"[red]Error:[/red] 'serve-worker' requires the 'eidos-factory-worker' workspace package ({exc.name})."
+        )
+        raise typer.Exit(code=1) from exc
 
     try:
         cfg = load_factory_config(config_path)
@@ -762,6 +810,46 @@ def serve_worker(
         raise typer.Exit(code=1)
 
     resolved_reviewer_model = (reviewer_model or cfg.worker_defaults.model or "").strip()
+
+    # Resolve optional out-of-repo holdout suite from CLI flags or x-eidos.holdout (never allow unsafe host exec).
+    cfg_holdout = cfg.x_eidos.holdout
+    resolved_holdout_dir: Path | None = (
+        holdout_dir if holdout_dir is not None else (Path(cfg_holdout.suite_dir) if cfg_holdout is not None else None)
+    )
+    resolved_holdout_cmd: tuple[str, ...] = (
+        tuple(holdout_command)
+        if holdout_command is not None
+        else (tuple(cfg_holdout.command) if cfg_holdout is not None else ())
+    )
+    resolved_holdout_timeout: int = (
+        holdout_timeout
+        if holdout_timeout is not None
+        else (cfg_holdout.timeout_seconds if cfg_holdout is not None else 300)
+    )
+    if (resolved_holdout_dir is None) != (not resolved_holdout_cmd):
+        console.print(
+            "[red]Error:[/red] Configure both --holdout-dir and --holdout-command (or x-eidos.holdout) together."
+        )
+        raise typer.Exit(code=1)
+    if resolved_holdout_dir is not None:
+        if any(not token or "\x00" in token for token in resolved_holdout_cmd):
+            console.print("[red]Error:[/red] --holdout-command tokens must be non-empty strings without NUL bytes.")
+            raise typer.Exit(code=1)
+        if resolved_holdout_timeout < 1 or resolved_holdout_timeout > 3600:
+            console.print("[red]Error:[/red] --holdout-timeout must be between 1 and 3600 seconds.")
+            raise typer.Exit(code=1)
+        if runner == "k8s":
+            console.print(
+                "[red]Error:[/red] Out-of-repo holdout execution requires Docker isolation and is not supported "
+                "with --runner k8s (the control-plane worker pod has no Docker daemon)."
+            )
+            raise typer.Exit(code=1)
+    resolved_holdout_image = (
+        cfg_holdout.image if cfg_holdout is not None and cfg_holdout.image else None
+    ) or cfg.x_eidos.runners.prebaked_image
+    resolved_holdout_cpus = cfg_holdout.cpus if cfg_holdout is not None else "2"
+    resolved_holdout_memory = cfg_holdout.memory if cfg_holdout is not None else "2g"
+    resolved_holdout_pids = cfg_holdout.pids_limit if cfg_holdout is not None else 256
 
     k8s_cfg: K8sRunConfig | None = None
     if runner == "k8s":
@@ -830,6 +918,13 @@ def serve_worker(
             "worker_secret_name": k8s_cfg.worker_secret_name,
             "repo_clone_url": k8s_cfg.repo_clone_url,
         }
+    if resolved_holdout_dir is not None:
+        topology["holdout"] = {
+            "suite_dir": str(resolved_holdout_dir),
+            "command": list(resolved_holdout_cmd),
+            "timeout_seconds": resolved_holdout_timeout,
+            "image": resolved_holdout_image,
+        }
     if dry_run:
         typer.echo(orjson.dumps(topology, option=orjson.OPT_INDENT_2).decode("utf-8"))
         return
@@ -842,6 +937,26 @@ def serve_worker(
     if not repo.is_dir():
         console.print(f"[red]Error:[/red] Repository directory not found: {repo}")
         raise typer.Exit(code=1)
+    if resolved_holdout_dir is not None:
+        suite_abs = Path(os.path.normpath(str(resolved_holdout_dir.absolute())))
+        repo_abs = Path(os.path.normpath(str(repo.absolute())))
+        suite_res = suite_abs.resolve()
+        repo_res = repo_abs.resolve()
+        if not suite_res.is_dir():
+            console.print(f"[red]Error:[/red] Holdout suite directory not found: {resolved_holdout_dir}")
+            raise typer.Exit(code=1)
+        if (
+            suite_abs == repo_abs
+            or suite_abs.is_relative_to(repo_abs)
+            or repo_abs.is_relative_to(suite_abs)
+            or suite_res == repo_res
+            or suite_res.is_relative_to(repo_res)
+            or repo_res.is_relative_to(suite_res)
+        ):
+            console.print(
+                "[red]Error:[/red] Holdout suite directory must reside strictly outside the target repository."
+            )
+            raise typer.Exit(code=1)
     database_url = os.environ.get(database_url_env, "").strip()
     if not database_url:
         console.print(f"[red]Error:[/red] Required database DSN env var '{database_url_env}' is not set.")
@@ -886,12 +1001,13 @@ def serve_worker(
         raise typer.Exit(code=1)
 
     from eidos_factory.db import PostgresFactoryStateStore, create_postgres_engine
-    from eidos_factory.index_service import ReadOnlyIndexService
     from eidos_factory.runner import DockerRunConfig
     from eidos_factory.scheduler import LockManager, SpecIdAllocator
     from eidos_factory.workflows import (
         FactoryActivities,
         FactoryStageExecutor,
+        GitWaveMergeDriver,
+        HoldoutConfig,
         KubernetesStageSandboxRunner,
         LocalDockerSandboxRunner,
         PatchArtifactStore,
@@ -939,23 +1055,58 @@ def serve_worker(
                         artifact_dir=artifact_dir / "sandbox-runs",
                     )
                 )
-            index_svc = ReadOnlyIndexService(repo) if (repo / "eidos").is_dir() else None
+            index_svc = None
+            if (repo / "eidos").is_dir():
+                try:
+                    from eidos_factory.index_service import ReadOnlyIndexService
+
+                    index_svc = ReadOnlyIndexService(repo)
+                except ModuleNotFoundError:
+                    index_svc = None
+            holdout_cfg: HoldoutConfig | None = None
+            if resolved_holdout_dir is not None:
+                holdout_cfg = HoldoutConfig(
+                    command=resolved_holdout_cmd,
+                    suite_dir=resolved_holdout_dir,
+                    timeout_seconds=resolved_holdout_timeout,
+                    docker_config=DockerHoldoutConfig(
+                        image=resolved_holdout_image,
+                        cpus=resolved_holdout_cpus,
+                        memory=resolved_holdout_memory,
+                        pids_limit=resolved_holdout_pids,
+                    ),
+                    allow_unsafe_host_exec=False,
+                )
             executor = FactoryStageExecutor(
                 config=cfg,
                 repo_path=repo,
                 broker=broker,
                 sandbox_runner=sandbox_runner,
                 artifact_store=artifact_store,
+                holdout=holdout_cfg,
                 reviewer_provider=reviewer_provider,
                 reviewer_model=resolved_reviewer_model,
                 state_store=store,
                 expected_repo_id=repo_rec.id,
                 index_service=index_svc,
             )
+            wave_driver = GitWaveMergeDriver(
+                repo_path=repo,
+                base_ref=cfg.x_eidos.base_ref,
+                state_store=store,
+                forge_broker=broker,
+                repo_owner=primary.owner,
+                repo_name=primary.name,
+                fetch_remote=True,
+                git_token_env=token_env,
+            )
             activities = FactoryActivities(
                 spec_allocator=SpecIdAllocator(store),
                 lock_manager=LockManager(store),
                 stage_executor=executor,
+                state_store=store,
+                wave_merge_driver=wave_driver,
+                expected_repo_id=repo_rec.id,
             )
             await run_workers(
                 temporal_cfg,

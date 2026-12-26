@@ -15,10 +15,10 @@ kind: Deployment
 metadata:
   name: console-api
 spec:
-  # Single replica until circuit breaker state and SSE event fan-out are backed by PostgreSQL LISTEN/NOTIFY.
-  replicas: 1
+  # Multi-replica safe: circuit breaker state and SSE event fan-out are backed by PostgreSQL + LISTEN/NOTIFY.
+  replicas: 2
   strategy:
-    type: Recreate
+    type: RollingUpdate
   selector:
     matchLabels:
       app: console-api

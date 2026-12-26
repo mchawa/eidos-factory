@@ -26,7 +26,7 @@ eidos-factory/
 ├── alembic.ini                 # Alembic config pointing to packaged Psycopg v3 migrations
 ├── packages/
 │   └── factory-core/           # Shared Python core package (eidos-factory-core): CLI, config, adapters,
-│                               # local/K8s runners, gatekeeper, db (0001-0003), scheduler, forge_broker & metrics
+│                               # local/K8s runners, gatekeeper, db (0001-0004), scheduler, forge_broker & metrics
 ├── apps/
 │   ├── intake/                 # Starlette ticket API + GitHub/GitLab webhook ASGI server (:8080) + Dockerfile
 │   ├── index-service/          # Read-only Eidos context & blast-radius HTTP service (:8081) + Dockerfile

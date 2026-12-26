@@ -10,7 +10,7 @@ domain: DOM-ORCHESTRATION
 # Component: Typer CLI Application
 
 ## Responsibility
-Exposes the `eidos-factory` command-line entrypoint with Rich help panels, deterministic `--json` output for CI and automation scripts, and `--runner local-docker|k8s` worker wiring (`CTR-FACTORY-CLI` `0.8.0`).
+Exposes the `eidos-factory` command-line entrypoint with Rich help panels, deterministic `--json` output for CI and automation scripts, `--runner local-docker|k8s` worker wiring with out-of-repo holdout configuration (`--holdout-dir`, `--holdout-command`, `--holdout-timeout`, and `x-eidos.holdout` fallback failing closed under `--runner k8s`), `GitWaveMergeDriver` registration, PostgreSQL `LISTEN/NOTIFY` wiring for `serve-console-api`, and friendly optional-app `ModuleNotFoundError` diagnostics (`CTR-FACTORY-CLI` `0.10.0`).
 
 ## Public Surface
 - `app`

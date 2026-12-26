@@ -52,11 +52,20 @@ export interface ConsoleOutletContext {
 
 const SSE_MUTATION_EVENTS = [
   "ticket_submitted",
+  "ticket_created",
+  "ticket_updated",
   "spec_approved",
   "ticket_cancelled",
   "ticket_retried",
+  "locks_changed",
   "locks_released",
+  "pr_merged",
+  "pr_closed",
   "ticket_flags_updated",
+  "wave_updated",
+  "wave_merge_triggered",
+  "wave_merge_completed",
+  "wave_merge_aborted",
   "circuit_breaker_changed",
   "delta_archive_triggered",
 ] as const;

@@ -182,10 +182,10 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     for pattern in ("apps/console/node_modules", ".venv", "deploy/compose/.env"):
         assert pattern in root_dockerignore
 
-    # console-api runs single-replica with Recreate while circuit breaker and SSE broadcaster are in-process.
+    # console-api runs multi-replica RollingUpdate backed by PostgreSQL circuit breaker and LISTEN/NOTIFY SSE.
     console_api_deploy = parsed["deploy/k8s/base/console-api.yaml"][1]["spec"]
-    assert console_api_deploy["replicas"] == 1
-    assert console_api_deploy["strategy"]["type"] == "Recreate"
+    assert console_api_deploy["replicas"] >= 2
+    assert console_api_deploy["strategy"]["type"] == "RollingUpdate"
 
     # Non-API-calling K8s workloads disable SA token automount and declare CPU/memory limits.
     for manifest in (

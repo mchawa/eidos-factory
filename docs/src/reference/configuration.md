@@ -80,7 +80,7 @@ x-eidos:
     prebakedImage: ghcr.io/mchawa/eidos-factory/worker:0.1
 ```
 
-## Secret References
+## Secret References & Out-of-Repo Holdout Verification
 
 `secrets` and `x-eidos.providers.*.apiKeyEnv` list **environment variable names only**—never literal API keys. Validation rejects invalid or duplicate keys via `eidos-factory config validate`:
 
@@ -88,6 +88,8 @@ x-eidos:
 uv run eidos-factory config validate factory.yaml
 uv run eidos-factory config show factory.yaml
 ```
+
+You can optionally declare an out-of-repo holdout verification suite under `x-eidos.holdout` (`suiteDir`, `command`, `timeoutSeconds`, `image`, `cpus`, `memory`, `pidsLimit`; presence of `x-eidos.holdout` enables holdout verification) or override it via `serve-worker --holdout-dir/--holdout-command/--holdout-timeout`. Host-mode execution (`allow_unsafe_host_exec`) is strictly excluded from `HoldoutSuiteConfig` (`extra="forbid"`), holdout directories inside the target repository are rejected, and `serve-worker --runner k8s` fails closed whenever holdout is enabled.
 
 ## Worker Roles & Runner Specs
 

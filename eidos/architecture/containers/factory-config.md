@@ -30,6 +30,7 @@ Core library validating repository-native `factory.yaml` files against Open Fact
 ## Public Surface
 - `FactoryConfig`
 - `FactoryConfigError`
+- `HoldoutSuiteConfig`
 - `TemporalConfig`
 - `is_forbidden_sandbox_env_key`
 - `load_factory_config`
