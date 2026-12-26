@@ -8,11 +8,14 @@ import os
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import orjson
 
 from factory_core.contracts.index import BlastConfidence, ContextTier, IndexServiceError
+
+if TYPE_CHECKING:
+    from index_service.services.snapshots import IndexSnapshotBuilder
 
 _MAX_CONTEXT_FILES = 200
 _VALID_TIERS: frozenset[str] = frozenset({"anchor", "guardrails", "deep"})
@@ -22,7 +25,7 @@ _ALLOWLISTED_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "LANG", "TERM")
 
 
 def _minimal_index_env() -> dict[str, str]:
-    """Strip FACTORY_API_TOKEN, forge secrets, and DB DSNs from eidos CLI subprocesses."""
+    """Strip FACTORY_API_TOKEN, INDEX_READ_TOKEN, forge secrets, and DB DSNs from eidos CLI subprocesses."""
     return {key: os.environ[key] for key in _ALLOWLISTED_ENV_KEYS if key in os.environ}
 
 
@@ -56,12 +59,13 @@ def _validate_repo_relative_path(raw_path: str, *, repo_root: Path | None = None
 
 
 class ReadOnlyIndexService:
-    """Executes read-only eidos context and blast-radius queries against a repo checkout."""
+    """Executes read-only eidos context and blast-radius queries against single or multi-repo worktrees."""
 
     def __init__(
         self,
-        repo_path: str | Path,
+        repo_path: str | Path | None = None,
         *,
+        snapshot_builder: IndexSnapshotBuilder | None = None,
         eidos_binary: str = "eidos",
         timeout_seconds: int = 30,
         max_concurrent_queries: int = 8,
@@ -70,7 +74,8 @@ class ReadOnlyIndexService:
             raise ValueError("timeout_seconds must be >= 1.")
         if max_concurrent_queries < 1:
             raise ValueError("max_concurrent_queries must be >= 1.")
-        self.repo_path = Path(repo_path)
+        self.repo_path: Path | None = Path(repo_path) if repo_path is not None else None
+        self.snapshot_builder = snapshot_builder
         self.eidos_binary = eidos_binary
         self.timeout_seconds = timeout_seconds
         self.max_concurrent_queries = max_concurrent_queries
@@ -83,6 +88,58 @@ class ReadOnlyIndexService:
             self._semaphore = asyncio.Semaphore(self.max_concurrent_queries)
             self._semaphore_loop = loop
         return self._semaphore
+
+    def _resolve_repo_root(self, *, repo_id: int | None = None, sha: str | None = None) -> Path:
+        if repo_id is not None:
+            if self.snapshot_builder is None:
+                raise IndexServiceError(
+                    "Multi-repo worktree routing is not enabled.",
+                    status_code=404,
+                    public_message="Repository not found.",
+                )
+            resolved = self.snapshot_builder.resolve_worktree_path(repo_id, sha=sha)
+            if resolved is None:
+                raise IndexServiceError(
+                    f"No checked-out worktree available for repo_id={repo_id}, sha={sha!r}.",
+                    status_code=404,
+                    public_message="Requested repository or commit checkout not found.",
+                )
+            return resolved
+
+        if sha is not None:
+            if self.snapshot_builder is not None:
+                repos = self.snapshot_builder.list_repos()
+                if len(repos) == 1:
+                    resolved = self.snapshot_builder.resolve_worktree_path(repos[0].repo_id, sha=sha)
+                    if resolved is not None:
+                        return resolved
+            raise IndexServiceError(
+                f"Requested commit checkout '{sha}' not found.",
+                status_code=404,
+                public_message="Requested commit checkout not found.",
+            )
+
+        if self.repo_path is not None:
+            return self.repo_path
+
+        if self.snapshot_builder is not None:
+            repos = self.snapshot_builder.list_repos()
+            if len(repos) == 1:
+                resolved = self.snapshot_builder.resolve_worktree_path(repos[0].repo_id)
+                if resolved is not None:
+                    return resolved
+            if len(repos) > 1:
+                raise IndexServiceError(
+                    "Multiple repositories are configured; specify 'repo_id'.",
+                    status_code=400,
+                    public_message="Specify 'repo_id' when querying a multi-repository index service.",
+                )
+
+        raise IndexServiceError(
+            "No repository checkout configured.",
+            status_code=404,
+            public_message="No repository checkout is currently available.",
+        )
 
     @staticmethod
     def _parse_cli_output(returncode: int, stdout: str, stderr: str) -> dict[str, Any]:
@@ -109,12 +166,12 @@ class ReadOnlyIndexService:
             )
         return data
 
-    def _run_eidos_json(self, args: Sequence[str]) -> dict[str, Any]:
+    def _run_eidos_json(self, args: Sequence[str], *, cwd: Path) -> dict[str, Any]:
         argv = [self.eidos_binary, *args]
         try:
             proc = subprocess.run(
                 argv,
-                cwd=self.repo_path,
+                cwd=cwd,
                 env=_minimal_index_env(),
                 capture_output=True,
                 text=True,
@@ -138,14 +195,14 @@ class ReadOnlyIndexService:
             ) from exc
         return self._parse_cli_output(proc.returncode, proc.stdout, proc.stderr)
 
-    async def _arun_eidos_json(self, args: Sequence[str]) -> dict[str, Any]:
+    async def _arun_eidos_json(self, args: Sequence[str], *, cwd: Path) -> dict[str, Any]:
         sem = self._get_semaphore()
         async with sem:
             try:
                 proc = await asyncio.create_subprocess_exec(
                     self.eidos_binary,
                     *args,
-                    cwd=self.repo_path,
+                    cwd=cwd,
                     env=_minimal_index_env(),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
@@ -190,6 +247,7 @@ class ReadOnlyIndexService:
         component: str | None,
         components: Sequence[str],
         tier: ContextTier,
+        repo_root: Path,
     ) -> list[str]:
         if tier not in _VALID_TIERS:
             raise IndexServiceError(f"Invalid context tier: '{tier}'")
@@ -204,7 +262,7 @@ class ReadOnlyIndexService:
             raise IndexServiceError("Provide at least one file path or a component ID.")
         args = ["context", "--tier", tier, "--json"]
         if files:
-            safe_files = [_validate_repo_relative_path(f, repo_root=self.repo_path) for f in files]
+            safe_files = [_validate_repo_relative_path(f, repo_root=repo_root) for f in files]
             args.extend(["-f", ",".join(safe_files)])
         if target_component is not None:
             safe_component = _validate_token_safe(target_component, label="component ID")
@@ -217,6 +275,7 @@ class ReadOnlyIndexService:
         *,
         depth: int,
         min_confidence: BlastConfidence,
+        repo_root: Path,
     ) -> list[str]:
         if isinstance(depth, bool) or depth < 1 or depth > 3:
             raise IndexServiceError("depth must be between 1 and 3.")
@@ -224,9 +283,9 @@ class ReadOnlyIndexService:
             raise IndexServiceError(f"Invalid min_confidence: '{min_confidence}'")
         safe_target = _validate_token_safe(target, label="blast-radius target")
         if "/" in safe_target or "\\" in safe_target or ".." in safe_target:
-            safe_target = _validate_repo_relative_path(safe_target, repo_root=self.repo_path)
+            safe_target = _validate_repo_relative_path(safe_target, repo_root=repo_root)
         else:
-            root_resolved = self.repo_path.resolve()
+            root_resolved = repo_root.resolve()
             if not (root_resolved / safe_target).resolve().is_relative_to(root_resolved):
                 raise IndexServiceError(f"Path escapes repository root: '{target}'")
         return [
@@ -248,10 +307,19 @@ class ReadOnlyIndexService:
         component: str | None = None,
         components: Sequence[str] = (),
         tier: ContextTier = "guardrails",
+        repo_id: int | None = None,
+        sha: str | None = None,
     ) -> dict[str, Any]:
         """Return a read-only Eidos governance context slice for files or a single entity ID."""
-        args = self._build_context_args(files=files, component=component, components=components, tier=tier)
-        return self._run_eidos_json(args)
+        repo_root = self._resolve_repo_root(repo_id=repo_id, sha=sha)
+        args = self._build_context_args(
+            files=files,
+            component=component,
+            components=components,
+            tier=tier,
+            repo_root=repo_root,
+        )
+        return self._run_eidos_json(args, cwd=repo_root)
 
     async def aget_context(
         self,
@@ -260,10 +328,19 @@ class ReadOnlyIndexService:
         component: str | None = None,
         components: Sequence[str] = (),
         tier: ContextTier = "guardrails",
+        repo_id: int | None = None,
+        sha: str | None = None,
     ) -> dict[str, Any]:
         """Async concurrency-bounded read-only Eidos governance context query."""
-        args = self._build_context_args(files=files, component=component, components=components, tier=tier)
-        return await self._arun_eidos_json(args)
+        repo_root = self._resolve_repo_root(repo_id=repo_id, sha=sha)
+        args = self._build_context_args(
+            files=files,
+            component=component,
+            components=components,
+            tier=tier,
+            repo_root=repo_root,
+        )
+        return await self._arun_eidos_json(args, cwd=repo_root)
 
     def get_blast_radius(
         self,
@@ -271,10 +348,18 @@ class ReadOnlyIndexService:
         *,
         depth: int = 2,
         min_confidence: BlastConfidence = "derived",
+        repo_id: int | None = None,
+        sha: str | None = None,
     ) -> dict[str, Any]:
         """Return k-hop AST/spec dependents for an entity ID or repo-relative path."""
-        args = self._build_blast_radius_args(target, depth=depth, min_confidence=min_confidence)
-        return self._run_eidos_json(args)
+        repo_root = self._resolve_repo_root(repo_id=repo_id, sha=sha)
+        args = self._build_blast_radius_args(
+            target,
+            depth=depth,
+            min_confidence=min_confidence,
+            repo_root=repo_root,
+        )
+        return self._run_eidos_json(args, cwd=repo_root)
 
     async def aget_blast_radius(
         self,
@@ -282,10 +367,18 @@ class ReadOnlyIndexService:
         *,
         depth: int = 2,
         min_confidence: BlastConfidence = "derived",
+        repo_id: int | None = None,
+        sha: str | None = None,
     ) -> dict[str, Any]:
         """Async concurrency-bounded k-hop AST/spec blast-radius query."""
-        args = self._build_blast_radius_args(target, depth=depth, min_confidence=min_confidence)
-        return await self._arun_eidos_json(args)
+        repo_root = self._resolve_repo_root(repo_id=repo_id, sha=sha)
+        args = self._build_blast_radius_args(
+            target,
+            depth=depth,
+            min_confidence=min_confidence,
+            repo_root=repo_root,
+        )
+        return await self._arun_eidos_json(args, cwd=repo_root)
 
 
 __all__ = ["ReadOnlyIndexService"]

@@ -15,7 +15,7 @@ from temporalio.common import WorkflowIDReusePolicy
 from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError
 
-from factory_core.contracts.index import BlastConfidence, IndexServiceError
+from factory_core.contracts.index import BlastConfidence, IndexServiceError, validate_index_service_url
 from factory_core.contracts.workflows import (
     APPROVE_SPEC_SIGNAL_NAME,
     DELTA_ARCHIVE_WORKFLOW_NAME,
@@ -399,3 +399,196 @@ class HttpBlastRadiusClient:
                 public_message="Index service returned invalid JSON.",
             )
         return parsed
+
+
+class IndexOnlyConsoleController:
+    """Temporal-free ConsoleWorkflowController for Remote Index Only deployments (rejects workflow ops with 503)."""
+
+    _MSG = "Factory is running in Remote Index Only mode (Temporal workflows are disabled)."
+
+    async def start_ticket_workflow(
+        self,
+        *,
+        workflow_id: str,
+        repo_id: int,
+        ticket_id: int,
+        mode: WorkflowMode,
+        title: str,
+        body: str,
+        provider: str,
+        model: str,
+        priority: int,
+        file_paths: tuple[str, ...],
+        domain_tag: str | None = None,
+        labels: tuple[str, ...] = (),
+        agent_overrides: tuple[tuple[str, int], ...] = (),
+    ) -> str:
+        raise ConsoleMutationError(self._MSG, status_code=503)
+
+    async def signal_spec_approval(
+        self,
+        *,
+        repo_id: int,
+        ticket_id: int,
+        pr_number: int,
+        approver: str,
+        contract_hash: str,
+        attempts: int = 0,
+    ) -> None:
+        raise ConsoleMutationError(self._MSG, status_code=503)
+
+    async def cancel_ticket_workflow(
+        self,
+        *,
+        repo_id: int,
+        ticket_id: int,
+        attempts: int = 0,
+    ) -> bool:
+        raise ConsoleMutationError(self._MSG, status_code=503)
+
+    async def trigger_delta_archive(
+        self,
+        *,
+        repo_id: int,
+        repo_slug: str,
+        keep_recent: int,
+    ) -> ArchiveTriggerReceipt:
+        raise ConsoleMutationError(self._MSG, status_code=503)
+
+    async def trigger_wave_merge(
+        self,
+        *,
+        repo_id: int,
+        repo_slug: str,
+        wave_prefix: str = "eidos/wave",
+        max_batch_size: int = 15,
+        check_baseline: bool = True,
+    ) -> WaveTriggerReceipt:
+        raise ConsoleMutationError(self._MSG, status_code=503)
+
+
+class IndexAdminClient(Protocol):
+    """Control-plane client syncing sanitized repo/index config and triggering rebuilds on DB-free index-service."""
+
+    async def get_admin_config(self) -> dict[str, Any]:
+        """Fetch sanitized active config and live repo/embedding status from GET /v1/admin/config."""
+        ...
+
+    async def push_admin_config(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Push sanitized repo/index config (env-var refs only) to PUT /v1/admin/config."""
+        ...
+
+    async def trigger_rebuild(
+        self,
+        repo_id: int,
+        *,
+        sha: str | None = None,
+        branch: str | None = None,
+        wait: bool = False,
+    ) -> dict[str, Any]:
+        """Trigger a snapshot rebuild via POST /v1/repos/{repo_id}/index-snapshot/rebuild."""
+        ...
+
+
+class HttpIndexAdminClient:
+    """IndexAdminClient talking to DB-free CNT-FACTORY-INDEX-SERVICE using FACTORY_API_TOKEN."""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        api_token_env: str = "FACTORY_API_TOKEN",
+        host_env: Mapping[str, str] | None = None,
+        timeout_seconds: float = 15.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._base_url = validate_index_service_url(base_url)
+        self._api_token_env = api_token_env
+        self._host_env = host_env
+        self._timeout_seconds = timeout_seconds
+        self._transport = transport
+
+    def _resolve_token(self) -> str:
+        source = os.environ if self._host_env is None else self._host_env
+        token = source.get(self._api_token_env, "").strip()
+        if not token:
+            raise IndexServiceError("Index service admin token unavailable.", status_code=503)
+        return token
+
+    async def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        payload: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        token = self._resolve_token()
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+        content: bytes | None = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            content = orjson.dumps(dict(payload))
+        try:
+            async with httpx.AsyncClient(
+                base_url=self._base_url,
+                timeout=self._timeout_seconds,
+                transport=self._transport,
+            ) as client:
+                resp = await client.request(method, path, headers=headers, content=content)
+        except httpx.HTTPError as exc:
+            raise IndexServiceError(
+                f"Index service unreachable: {exc}",
+                status_code=502,
+                public_message="Index service unreachable.",
+            ) from exc
+
+        if not (200 <= resp.status_code < 300):
+            detail = ""
+            try:
+                err_obj = orjson.loads(resp.content)
+                if isinstance(err_obj, dict) and isinstance(err_obj.get("error"), str):
+                    detail = err_obj["error"]
+            except orjson.JSONDecodeError:
+                detail = ""
+            raise IndexServiceError(
+                detail or f"Index service returned HTTP {resp.status_code}.",
+                status_code=resp.status_code if 400 <= resp.status_code < 600 else 502,
+                public_message=detail or f"Index service returned HTTP {resp.status_code}.",
+            )
+
+        try:
+            parsed = orjson.loads(resp.content)
+        except orjson.JSONDecodeError as exc:
+            raise IndexServiceError(
+                "Index service returned invalid JSON.",
+                status_code=502,
+                public_message="Index service returned invalid JSON.",
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise IndexServiceError(
+                "Index service returned non-object JSON.",
+                status_code=502,
+                public_message="Index service returned invalid JSON.",
+            )
+        return parsed
+
+    async def get_admin_config(self) -> dict[str, Any]:
+        return await self._request_json("GET", "/v1/admin/config")
+
+    async def push_admin_config(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return await self._request_json("PUT", "/v1/admin/config", payload=payload)
+
+    async def trigger_rebuild(
+        self,
+        repo_id: int,
+        *,
+        sha: str | None = None,
+        branch: str | None = None,
+        wait: bool = False,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"wait": bool(wait)}
+        if sha is not None:
+            body["sha"] = sha
+        if branch is not None:
+            body["branch"] = branch
+        return await self._request_json("POST", f"/v1/repos/{repo_id}/index-snapshot/rebuild", payload=body)

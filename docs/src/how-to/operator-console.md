@@ -13,6 +13,8 @@ The **Eidos Factory Operator Console** (`apps/console/`, `CNT-FACTORY-CONSOLE-WE
 
 | Screen | Route | Capabilities & Mutating Controls |
 | :--- | :--- | :--- |
+| **Setup Wizard** | `/setup` | First-boot onboarding selecting **Remote Index Only** (`index_only`, skipping LLM provider/model and redirecting to `/index`) or **Full Software Factory** (`full`), plus first repository registration. |
+| **Remote Index** | `/index` | Multi-repo remote index management (`SCR-REMOTE-INDEX`): global/per-repo `enable_embeddings`, `history_depth`, `max_snapshots`, `poll_interval_seconds`, live snapshot table, one-click **Rebuild Now** & **Sync Now**, and copyable developer `eidos/eidos.yaml` + `eidos index pull` snippets. |
 | **Mission Control** | `/` | 14-state pipeline funnel, Phase 4 concurrency ramp ladder (`5 -> 25 -> 100 -> 500 -> 1,000`), 4 core readiness metrics, per-provider semaphore gauges, **Trip / Reset Wave Circuit Breaker**, and **Trigger `DeltaArchiveWorkflow`**. |
 | **Spec Approval Inbox** | `/approvals` | Triage queue of `awaiting_spec_approval` Draft PRs sorted by wait age, SHA-256 contract hash verification, active lock collision warnings, Forge PR deep links, **Approve Spec (`/approve-spec`)**, and **Cancel Ticket**. |
 | **Tickets Queue** | `/tickets` | Virtualized 1,000+ row ticket queue with search/state/track filters, inline **Retry** / **Cancel**, and slide-over **Dispatch Ticket** drawer with live **Blast-Radius & Lock Collision Preview**. |
@@ -24,7 +26,7 @@ The **Eidos Factory Operator Console** (`apps/console/`, `CNT-FACTORY-CONSOLE-WE
 ## Running Locally (Development)
 
 ```bash
-# 1. Start the dedicated Python Console Ops API (port 8082)
+# 1. Start the dedicated Python Console Ops API (port 8082; add `--mode index-only` to run without Temporal)
 export DATABASE_URL="postgresql://eidos:<password>@127.0.0.1:5432/eidos_factory"
 export FACTORY_API_TOKEN="replace-with-random-bearer-token"
 uv run eidos-factory serve-console-api \

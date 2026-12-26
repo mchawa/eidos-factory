@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import os
 from pathlib import Path
 from typing import Annotated, Literal, Never
@@ -12,7 +13,11 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from factory_core.config import is_forbidden_sandbox_env_key
+from factory_core.config import (
+    FORBIDDEN_SANDBOX_ENV_KEYS,
+    FORBIDDEN_SANDBOX_ENV_PREFIXES,
+    is_forbidden_sandbox_env_key,
+)
 from factory_core.forge_broker import (
     DEFAULT_GITHUB_API_URL,
     DEFAULT_GITLAB_API_URL,
@@ -140,8 +145,14 @@ def serve_intake(
     reviewer_provider: Annotated[
         str | None, typer.Option("--reviewer-provider", help="Optional provider queue override for independent review.")
     ] = None,
+    index_service_url: Annotated[
+        str | None,
+        typer.Option("--index-service-url", help="Optional HTTP URL of index-service for push rebuild dispatch."),
+    ] = None,
 ) -> None:
     """Start the DB-driven ticket intake and GitHub/GitLab webhook HTTP server."""
+    from factory_core.contracts.index import validate_index_service_url
+
     try:
         import uvicorn
         from temporalio.client import Client
@@ -161,6 +172,15 @@ def serve_intake(
     if not database_url:
         console.print(f"[red]Error:[/red] Required database DSN env var '{database_url_env}' is not set.")
         raise typer.Exit(code=1)
+
+    raw_index_url = (index_service_url or os.environ.get("INDEX_SERVICE_URL", "")).strip()
+    resolved_index_url: str | None = None
+    if raw_index_url:
+        try:
+            resolved_index_url = validate_index_service_url(raw_index_url)
+        except ValueError as exc:
+            console.print(f"[red]Error:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
 
     temporal_address = os.environ.get("TEMPORAL_ADDRESS", "localhost:7233").strip() or "localhost:7233"
     temporal_namespace = os.environ.get("TEMPORAL_NAMESPACE", "default").strip() or "default"
@@ -200,6 +220,7 @@ def serve_intake(
             asgi_app = create_intake_app(
                 dispatcher=dispatcher,
                 state_store=store,
+                index_service_url=resolved_index_url,
                 api_token_env=api_token_env,
             )
             server = uvicorn.Server(uvicorn.Config(asgi_app, host=host, port=port, log_level="info"))
@@ -214,6 +235,13 @@ def serve_intake(
 def serve_console_api(
     host: Annotated[str, typer.Option("--host", help="Bind host interface.")] = "127.0.0.1",
     port: Annotated[int, typer.Option("--port", help="Bind TCP port.")] = 8082,
+    mode: Annotated[
+        Literal["full", "index-only"],
+        typer.Option(
+            "--mode",
+            help="Deployment mode: 'full' (connects to Temporal) or 'index-only' (zero Temporal, Remote Index UI).",
+        ),
+    ] = "full",
     api_token_env: Annotated[
         str, typer.Option("--api-token-env", help="Env var holding Bearer token for /v1/* console API endpoints.")
     ] = "FACTORY_API_TOKEN",
@@ -227,14 +255,18 @@ def serve_console_api(
         Path | None, typer.Option("--repo", help="Optional local repository checkout for blast-radius previews.")
     ] = None,
 ) -> None:
-    """Start the DB-driven Control-Plane Operator Console Ops API (Setup, CRUD, SSE, and audited controls)."""
+    """Start the DB-driven Control-Plane Operator Console Ops API (full or Temporal-free index-only mode)."""
+    from factory_core.contracts.index import validate_index_service_url
+
     try:
         import uvicorn
-        from temporalio.client import Client
 
         from console_api import (
             BlastRadiusClient,
+            ConsoleWorkflowController,
             HttpBlastRadiusClient,
+            HttpIndexAdminClient,
+            IndexOnlyConsoleController,
             LocalBlastRadiusClient,
             TemporalConsoleController,
             create_console_api_app,
@@ -255,9 +287,16 @@ def serve_console_api(
         raise typer.Exit(code=1)
 
     blast_client: BlastRadiusClient | None = None
-    resolved_index_url = (index_service_url or os.environ.get("INDEX_SERVICE_URL", "")).strip()
-    if resolved_index_url:
-        blast_client = HttpBlastRadiusClient(resolved_index_url, api_token_env=api_token_env)
+    index_admin_client: HttpIndexAdminClient | None = None
+    raw_index_url = (index_service_url or os.environ.get("INDEX_SERVICE_URL", "")).strip()
+    if raw_index_url:
+        try:
+            validated_index_url = validate_index_service_url(raw_index_url)
+        except ValueError as exc:
+            console.print(f"[red]Error:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+        blast_client = HttpBlastRadiusClient(validated_index_url, api_token_env=api_token_env)
+        index_admin_client = HttpIndexAdminClient(validated_index_url, api_token_env=api_token_env)
     elif repo is not None:
         if not repo.is_dir():
             console.print(f"[red]Error:[/red] Repository directory not found: {repo}")
@@ -273,6 +312,8 @@ def serve_console_api(
 
     temporal_address = os.environ.get("TEMPORAL_ADDRESS", "localhost:7233").strip() or "localhost:7233"
     temporal_namespace = os.environ.get("TEMPORAL_NAMESPACE", "default").strip() or "default"
+    env_mode = os.environ.get("FACTORY_DEPLOYMENT_MODE", "").strip().lower()
+    is_index_only = mode == "index-only" or env_mode in ("index-only", "index_only")
 
     async def _serve() -> None:
         engine = create_postgres_engine(database_url)
@@ -282,22 +323,31 @@ def serve_console_api(
                 store,
                 temporal_address=temporal_address,
                 temporal_namespace=temporal_namespace,
+                deployment_mode="index_only" if is_index_only else "full",
             )
             settings = await store.get_factory_settings()
-            task_queue = settings.temporal_task_queue if settings is not None else "eidos-factory"
-            eff_temporal_addr = os.environ.get("TEMPORAL_ADDRESS", "").strip() or (
-                settings.temporal_address if settings is not None else temporal_address
-            )
-            eff_temporal_ns = os.environ.get("TEMPORAL_NAMESPACE") or (
-                settings.temporal_namespace if settings is not None else temporal_namespace
-            )
-            client = await Client.connect(eff_temporal_addr, namespace=eff_temporal_ns)
-            controller = TemporalConsoleController(client, base_queue=task_queue)
+            controller: ConsoleWorkflowController
+            if is_index_only:
+                controller = IndexOnlyConsoleController()
+            else:
+                from temporalio.client import Client
+
+                task_queue = settings.temporal_task_queue if settings is not None else "eidos-factory"
+                eff_temporal_addr = os.environ.get("TEMPORAL_ADDRESS", "").strip() or (
+                    settings.temporal_address if settings is not None else temporal_address
+                )
+                eff_temporal_ns = os.environ.get("TEMPORAL_NAMESPACE") or (
+                    settings.temporal_namespace if settings is not None else temporal_namespace
+                )
+                client = await Client.connect(eff_temporal_addr, namespace=eff_temporal_ns)
+                controller = TemporalConsoleController(client, base_queue=task_queue)
             asgi_app = create_console_api_app(
                 store=store,
                 controller=controller,
                 config=None,
                 blast_radius_client=blast_client,
+                index_admin_client=index_admin_client,
+                default_deployment_mode="index_only" if is_index_only else "full",
                 api_token_env=api_token_env,
                 event_listener_dsn=database_url,
             )
@@ -311,21 +361,80 @@ def serve_console_api(
 
 @app.command(name="serve-index", rich_help_panel="Hosting")
 def serve_index(
-    repo: Annotated[Path, typer.Option("--repo", help="Target repository checkout path (writable eidos/.cache).")] = (
-        Path(".")
-    ),
+    repo: Annotated[Path | None, typer.Option("--repo", help="Optional single local repository checkout path.")] = None,
+    repos_config: Annotated[
+        Path | None, typer.Option("--repos-config", help="Optional YAML/JSON file listing multi-repo index configs.")
+    ] = None,
+    repo_id: Annotated[int, typer.Option("--repo-id", help="Repository ID for single-repo headless mode.")] = 1,
+    repo_slug: Annotated[
+        str | None, typer.Option("--repo-slug", help="Repository slug (owner/name) for single-repo mode.")
+    ] = None,
+    repo_clone_url: Annotated[
+        str | None, typer.Option("--repo-clone-url", help="Remote HTTPS Git clone URL for single-repo headless mode.")
+    ] = None,
+    default_branch: Annotated[str, typer.Option("--default-branch", help="Default branch to index.")] = "main",
+    forge: Annotated[
+        Literal["github", "gitlab", "bare_git"],
+        typer.Option("--forge", help="Forge kind for single-repo mode (github, gitlab, bare_git)."),
+    ] = "bare_git",
+    git_token_env: Annotated[
+        str | None, typer.Option("--git-token-env", help="Env var holding Git clone token for single-repo mode.")
+    ] = None,
+    webhook_secret_env: Annotated[
+        str | None,
+        typer.Option("--webhook-secret-env", help="Env var holding GitHub/GitLab webhook secret for direct webhooks."),
+    ] = None,
+    snapshot_dir: Annotated[
+        Path,
+        typer.Option("--snapshot-dir", help="Persistent directory storing snapshots, mirrors, and admin_config.json."),
+    ] = Path(".eidos-factory-snapshots"),
+    enable_embeddings: Annotated[
+        bool,
+        typer.Option(
+            "--enable-embeddings/--no-enable-embeddings",
+            help="Enable Harrier ONNX spec embedding generation and POST /v1/embed.",
+        ),
+    ] = False,
+    model_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--model-dir", help="Directory containing Harrier ONNX model weights (or EIDOS_SEMANTIC_MODEL_DIR)."
+        ),
+    ] = None,
+    history_depth: Annotated[
+        int, typer.Option("--history-depth", help="Git shallow clone/fetch commit depth (default 500).")
+    ] = 500,
+    max_snapshots: Annotated[
+        int, typer.Option("--max-snapshots", help="Maximum retained snapshots per repository (default 5).")
+    ] = 5,
+    max_rebuild_queue: Annotated[
+        int, typer.Option("--max-rebuild-queue", help="Maximum queued concurrent snapshot rebuilds (default 4).")
+    ] = 4,
+    poll_interval_seconds: Annotated[
+        int, typer.Option("--poll-interval-seconds", help="Optional git ls-remote poll interval in seconds (0=off).")
+    ] = 0,
     host: Annotated[str, typer.Option("--host", help="Bind host interface.")] = "127.0.0.1",
     port: Annotated[int, typer.Option("--port", help="Bind TCP port.")] = 8081,
     eidos_binary: Annotated[str, typer.Option("--eidos-binary", help="Path to eidos CLI executable.")] = "eidos",
     api_token_env: Annotated[
-        str, typer.Option("--api-token-env", help="Env var holding Bearer token for index queries.")
+        str, typer.Option("--api-token-env", help="Env var holding administrative Bearer token (FACTORY_API_TOKEN).")
     ] = "FACTORY_API_TOKEN",
+    read_token_env: Annotated[
+        str, typer.Option("--read-token-env", help="Env var holding read-only Bearer token (INDEX_READ_TOKEN).")
+    ] = "INDEX_READ_TOKEN",
 ) -> None:
-    """Start the read-only Eidos context and blast-radius HTTP index service."""
+    """Start the DB-free multi-repo Eidos index snapshot, warm embedding, webhook, and context service."""
     try:
         import uvicorn
 
-        from index_service import ReadOnlyIndexService, build_index_http_app
+        from index_service import (
+            EmbeddingServer,
+            IndexSnapshotBuilder,
+            ReadOnlyIndexService,
+            RepoIndexConfig,
+            build_index_http_app,
+            load_repos_config_file,
+        )
     except ModuleNotFoundError as exc:
         console.print(
             f"[red]Error:[/red] 'serve-index' requires the 'eidos-factory-index-service' workspace package ({exc.name})."
@@ -335,12 +444,201 @@ def serve_index(
     if repo is not None and not repo.is_dir():
         console.print(f"[red]Error:[/red] Repository directory not found: {repo}")
         raise typer.Exit(code=1)
-    if not os.environ.get(api_token_env, "").strip():
+    clean_api_env = api_token_env.strip()
+    clean_read_env = read_token_env.strip()
+    admin_token_val = os.environ.get(clean_api_env, "").strip() if clean_api_env else ""
+    if not admin_token_val:
         console.print(f"[red]Error:[/red] Required API token env var '{api_token_env}' is not set.")
         raise typer.Exit(code=1)
-    service = ReadOnlyIndexService(repo, eidos_binary=eidos_binary)
-    asgi_app = build_index_http_app(service, api_token_env=api_token_env)
+    if clean_read_env and clean_read_env.upper() == clean_api_env.upper():
+        console.print(
+            f"[red]Error:[/red] --read-token-env ('{read_token_env}') must not match --api-token-env ('{api_token_env}')."
+        )
+        raise typer.Exit(code=1)
+    read_token_val = os.environ.get(clean_read_env, "").strip() if clean_read_env else ""
+    if read_token_val and hmac.compare_digest(read_token_val.encode("utf-8"), admin_token_val.encode("utf-8")):
+        console.print(
+            f"[red]Error:[/red] '{read_token_env}' must not reuse the identical token value as '{api_token_env}'."
+        )
+        raise typer.Exit(code=1)
+
+    resolved_model_dir = model_dir
+    if resolved_model_dir is None:
+        env_model = os.environ.get("EIDOS_SEMANTIC_MODEL_DIR", "").strip()
+        if env_model:
+            resolved_model_dir = Path(env_model)
+
+    initial_repos: list[RepoIndexConfig] = []
+    eff_enable_embeddings = enable_embeddings
+    eff_history_depth = history_depth
+    eff_max_snapshots = max_snapshots
+    eff_poll_interval = poll_interval_seconds
+    if repos_config is not None:
+        if not repos_config.is_file():
+            console.print(f"[red]Error:[/red] Repos config file not found: {repos_config}")
+            raise typer.Exit(code=1)
+        try:
+            globals_cfg, loaded_repos = load_repos_config_file(repos_config)
+        except (OSError, ValueError) as exc:
+            console.print(f"[red]Error:[/red] Invalid --repos-config: {exc}")
+            raise typer.Exit(code=1) from exc
+        initial_repos.extend(loaded_repos)
+        if "enable_embeddings" in globals_cfg:
+            eff_enable_embeddings = bool(globals_cfg["enable_embeddings"])
+        if "history_depth" in globals_cfg:
+            eff_history_depth = int(globals_cfg["history_depth"])
+        if "max_snapshots" in globals_cfg:
+            eff_max_snapshots = int(globals_cfg["max_snapshots"])
+        if "poll_interval_seconds" in globals_cfg:
+            eff_poll_interval = int(globals_cfg["poll_interval_seconds"])
+
+    if repo is not None or repo_clone_url is not None:
+        slug = (repo_slug or (f"local/{repo.resolve().name}" if repo is not None else "remote/repo")).strip()
+        try:
+            initial_repos.append(
+                RepoIndexConfig(
+                    repo_id=repo_id,
+                    slug=slug,
+                    forge=forge,
+                    default_branch=default_branch,
+                    clone_url=repo_clone_url,
+                    local_path=str(repo.resolve()) if repo is not None else None,
+                    token_env=git_token_env,
+                    webhook_secret_env=webhook_secret_env,
+                )
+            )
+        except ValueError as exc:
+            console.print(f"[red]Error:[/red] Invalid repository flags: {exc}")
+            raise typer.Exit(code=1) from exc
+
+    try:
+        builder = IndexSnapshotBuilder(
+            snapshot_dir=snapshot_dir,
+            eidos_binary=eidos_binary,
+            model_dir=resolved_model_dir,
+            enable_embeddings=eff_enable_embeddings,
+            history_depth=eff_history_depth,
+            max_snapshots=eff_max_snapshots,
+            max_rebuild_queue=max_rebuild_queue,
+            poll_interval_seconds=eff_poll_interval,
+            repos=initial_repos,
+        )
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    embed_server = EmbeddingServer(
+        enabled=builder.enable_embeddings,
+        eidos_binary=eidos_binary,
+        model_dir=resolved_model_dir,
+    )
+    service = ReadOnlyIndexService(repo, snapshot_builder=builder, eidos_binary=eidos_binary)
+    asgi_app = build_index_http_app(
+        service,
+        snapshot_builder=builder,
+        embedding_server=embed_server,
+        api_token_env=api_token_env,
+        read_token_env=read_token_env,
+    )
     uvicorn.run(asgi_app, host=host, port=port, log_level="info")
+
+
+@app.command(name="build-index-snapshot", rich_help_panel="Hosting")
+def build_index_snapshot(
+    repo: Annotated[
+        Path | None, typer.Option("--repo", help="Local Git repository path to build snapshot from.")
+    ] = None,
+    repo_id: Annotated[int, typer.Option("--repo-id", help="Target integer repository ID.")] = 1,
+    repo_slug: Annotated[str, typer.Option("--repo-slug", help="Repository slug (owner/name).")] = "local/repo",
+    repo_clone_url: Annotated[
+        str | None, typer.Option("--repo-clone-url", help="Optional remote Git clone URL.")
+    ] = None,
+    default_branch: Annotated[str, typer.Option("--default-branch", help="Branch to snapshot.")] = "main",
+    forge: Annotated[
+        Literal["github", "gitlab", "bare_git"],
+        typer.Option("--forge", help="Repository forge kind."),
+    ] = "bare_git",
+    git_token_env: Annotated[
+        str | None, typer.Option("--git-token-env", help="Env var holding Git clone token.")
+    ] = None,
+    sha: Annotated[str | None, typer.Option("--sha", help="Optional specific commit SHA to snapshot.")] = None,
+    snapshot_dir: Annotated[Path, typer.Option("--snapshot-dir", help="Destination snapshot store directory.")] = Path(
+        ".eidos-factory-snapshots"
+    ),
+    eidos_binary: Annotated[str, typer.Option("--eidos-binary", help="Path to eidos CLI executable.")] = "eidos",
+    enable_embeddings: Annotated[
+        bool,
+        typer.Option("--enable-embeddings/--no-enable-embeddings", help="Build Harrier ONNX embeddings in snapshot."),
+    ] = False,
+    model_dir: Annotated[
+        Path | None, typer.Option("--model-dir", help="Directory containing Harrier ONNX weights.")
+    ] = None,
+    history_depth: Annotated[int, typer.Option("--history-depth", help="Git history depth (default 500).")] = 500,
+    max_snapshots: Annotated[int, typer.Option("--max-snapshots", help="Retained snapshots per repo.")] = 5,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit snapshot manifest as JSON.")] = False,
+) -> None:
+    """Build and publish one verified compressed Eidos index snapshot from CLI or CI."""
+    try:
+        from index_service import IndexSnapshotBuilder, RepoIndexConfig
+    except ModuleNotFoundError as exc:
+        console.print(f"[red]Error:[/red] 'build-index-snapshot' requires 'eidos-factory-index-service' ({exc.name}).")
+        raise typer.Exit(code=1) from exc
+
+    if repo is None and not repo_clone_url:
+        console.print("[red]Error:[/red] Provide either --repo or --repo-clone-url.")
+        raise typer.Exit(code=1)
+    if repo is not None and not repo.is_dir():
+        console.print(f"[red]Error:[/red] Repository directory not found: {repo}")
+        raise typer.Exit(code=1)
+
+    resolved_model_dir = model_dir
+    if resolved_model_dir is None:
+        env_model = os.environ.get("EIDOS_SEMANTIC_MODEL_DIR", "").strip()
+        if env_model:
+            resolved_model_dir = Path(env_model)
+
+    try:
+        repo_cfg = RepoIndexConfig(
+            repo_id=repo_id,
+            slug=repo_slug,
+            forge=forge,
+            default_branch=default_branch,
+            clone_url=repo_clone_url,
+            local_path=str(repo.resolve()) if repo is not None else None,
+            token_env=git_token_env,
+        )
+        builder = IndexSnapshotBuilder(
+            snapshot_dir=snapshot_dir,
+            eidos_binary=eidos_binary,
+            model_dir=resolved_model_dir,
+            enable_embeddings=enable_embeddings,
+            history_depth=history_depth,
+            max_snapshots=max_snapshots,
+            repos=[repo_cfg],
+            load_persisted_config=False,
+        )
+        manifest = builder.build_snapshot_sync(repo_id, sha=sha, branch=default_branch)
+    except Exception as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        typer.echo(orjson.dumps(manifest.to_dict(), option=orjson.OPT_INDENT_2).decode("utf-8"))
+        return
+
+    table = Table(title="Eidos Index Snapshot Built")
+    table.add_column("Field", style="cyan")
+    table.add_column("Value")
+    table.add_row("Repo ID", str(manifest.repo_id))
+    table.add_row("Commit SHA", manifest.commit_sha)
+    table.add_row("Schema Version", manifest.schema_version)
+    table.add_row("Embedding Schema", manifest.embedding_schema_version or "(none)")
+    table.add_row("Has Embeddings", str(manifest.has_embeddings))
+    table.add_row("Uncompressed SHA-256", manifest.uncompressed_sha256)
+    table.add_row("Uncompressed Bytes", str(manifest.uncompressed_bytes))
+    table.add_row("Zstd Wire Bytes", str(manifest.wire_bytes_zstd))
+    table.add_row("Gzip Wire Bytes", str(manifest.wire_bytes_gzip))
+    console.print(table)
 
 
 @app.command(name="metrics", rich_help_panel="Ramp")
@@ -469,8 +767,22 @@ def serve_worker(
     ] = None,
     api_token_env: Annotated[
         str,
-        typer.Option("--api-token-env", help="Env var holding Bearer token for index-service requests."),
+        typer.Option("--api-token-env", help="Env var holding Bearer token for control-plane index-service requests."),
     ] = "FACTORY_API_TOKEN",
+    index_read_token_env: Annotated[
+        str,
+        typer.Option(
+            "--index-read-token-env",
+            help="Env var holding read-only INDEX_READ_TOKEN forwarded to local-docker sandboxes (never FACTORY_API_TOKEN).",
+        ),
+    ] = "INDEX_READ_TOKEN",
+    k8s_index_read_secret: Annotated[
+        str | None,
+        typer.Option(
+            "--k8s-index-read-secret",
+            help="Optional dedicated non-control Kubernetes Secret name holding INDEX_READ_TOKEN for sandbox Jobs.",
+        ),
+    ] = None,
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Print resolved env-driven worker topology without connecting.")
     ] = False,
@@ -494,6 +806,22 @@ def serve_worker(
 
     if max_control_activities < 1:
         console.print("[red]Error:[/red] --max-control-activities must be >= 1.")
+        raise typer.Exit(code=1)
+
+    clean_read_env = index_read_token_env.strip()
+    clean_api_env = api_token_env.strip()
+    upper_read_env = clean_read_env.upper()
+    if (
+        not clean_read_env
+        or upper_read_env == "FACTORY_API_TOKEN"
+        or (clean_api_env and upper_read_env == clean_api_env.upper())
+        or upper_read_env in FORBIDDEN_SANDBOX_ENV_KEYS
+        or upper_read_env.startswith(FORBIDDEN_SANDBOX_ENV_PREFIXES)
+    ):
+        console.print(
+            f"[red]Error:[/red] --index-read-token-env ('{clean_read_env}') must never reference "
+            f"FACTORY_API_TOKEN, --api-token-env ('{clean_api_env}'), or a forbidden control-plane secret."
+        )
         raise typer.Exit(code=1)
 
     if (holdout_dir is None) != (not holdout_command):
@@ -524,6 +852,8 @@ def serve_worker(
                 runtime_class_name=(k8s_runtime_class or "").strip() or None,
                 worker_secret_name=k8s_worker_secret,
                 repo_clone_url=(k8s_repo_clone_url or "").strip() or None,
+                index_service_url=resolved_index_url or None,
+                index_read_secret_name=(k8s_index_read_secret or "").strip() or None,
             )
         except ValidationError as exc:
             console.print(f"[red]Invalid Kubernetes runner configuration:[/red] {exc}")
@@ -548,9 +878,11 @@ def serve_worker(
             "runtime_class_name": k8s_cfg.runtime_class_name,
             "worker_secret_name": k8s_cfg.worker_secret_name,
             "repo_clone_url": k8s_cfg.repo_clone_url,
+            "index_read_secret_name": k8s_cfg.index_read_secret_name,
         }
     if resolved_index_url:
         topology["index_service_url"] = resolved_index_url
+        topology["index_read_token_env"] = index_read_token_env
 
     if dry_run:
         typer.echo(orjson.dumps(topology, option=orjson.OPT_INDENT_2).decode("utf-8"))
@@ -694,12 +1026,17 @@ def serve_worker(
                 if artifact_backend == "postgres"
                 else PatchArtifactStore(artifact_dir)
             )
+            static_index_repo_id = primary_rec.id if (repo is not None and resolved_index_url) else None
             sandbox_runner: SandboxRunnerProtocol
             if runner == "k8s":
                 assert k8s_cfg is not None
                 k8s_stage_runner = KubernetesStageSandboxRunner(
                     k8s_config=k8s_cfg.model_copy(
-                        update={"image": cfg.x_eidos.runners.prebaked_image, "base_ref": cfg.x_eidos.base_ref}
+                        update={
+                            "image": cfg.x_eidos.runners.prebaked_image,
+                            "base_ref": cfg.x_eidos.base_ref,
+                            "index_repo_id": static_index_repo_id,
+                        }
                     )
                 )
                 sandbox_runner = k8s_stage_runner
@@ -709,6 +1046,9 @@ def serve_worker(
                         image=cfg.x_eidos.runners.prebaked_image,
                         base_ref=cfg.x_eidos.base_ref,
                         artifact_dir=artifact_dir / "sandbox-runs",
+                        index_service_url=resolved_index_url or None,
+                        index_read_token_env=index_read_token_env,
+                        index_repo_id=static_index_repo_id,
                     )
                 )
             index_svc = None

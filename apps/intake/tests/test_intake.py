@@ -525,3 +525,132 @@ def test_intake_retried_ticket_approval_persists_db_and_audit() -> None:
             assert ok_resp.status_code == 202
 
     asyncio.run(_run())
+
+
+def test_intake_push_webhook_triggers_idempotent_rebuild() -> None:
+    """Verify INV-INTAKE-PUSH-REBUILD-TRIGGER: GitHub/GitLab default-branch pushes trigger fail-open index rebuilds."""
+    import hashlib
+    import hmac
+
+    import orjson
+
+    def _gh_sig(secret: str, body: bytes) -> str:
+        return "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+
+    async def _run() -> None:
+        store = InMemoryFactoryStateStore()
+        await store.ensure_default_settings(setup_completed=True, spec_approval={"allowed_approvers": []})
+        gh_repo = await store.register_repo(
+            "acme/api",
+            "github",
+            default_branch="main",
+            webhook_secret_env="GH_SECRET",
+        )
+        gl_repo = await store.register_repo(
+            "acme/group/web",
+            "gitlab",
+            default_branch="main",
+            webhook_secret_env="GL_SECRET",
+        )
+
+        rebuild_calls: list[tuple[str, str, dict[str, object]]] = []
+        fail_index = False
+
+        def _index_handler(req: httpx.Request) -> httpx.Response:
+            if fail_index:
+                raise httpx.ConnectError("index-service down")
+            rebuild_calls.append((str(req.url), req.headers.get("authorization", ""), orjson.loads(req.content)))
+            return httpx.Response(202, json={"status": "queued"})
+
+        index_client = httpx.AsyncClient(transport=httpx.MockTransport(_index_handler))
+        host_env = {
+            "FACTORY_API_TOKEN": "ctrl-admin-tok",
+            "GH_SECRET": "gh-sec",
+            "GL_SECRET": "gl-sec",
+        }
+        disp = _FakeDispatcher()
+        app = create_intake_app(
+            dispatcher=disp,
+            state_store=store,
+            index_service_url="http://index-service:8081",
+            index_http_client=index_client,
+            host_env=host_env,
+        )
+
+        sha = "a" * 40
+        zero_sha = "0" * 40
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                # 1. Verified GitHub default-branch push triggers rebuild with FACTORY_API_TOKEN
+                gh_body = orjson.dumps(
+                    {"ref": "refs/heads/main", "after": sha, "repository": {"full_name": "acme/api"}}
+                )
+                gh_res = await client.post(
+                    "/webhooks/github",
+                    headers={"X-GitHub-Event": "push", "X-Hub-Signature-256": _gh_sig("gh-sec", gh_body)},
+                    content=gh_body,
+                )
+                assert gh_res.status_code == 202
+                assert gh_res.json()["rebuild_triggered"] is True
+                assert len(rebuild_calls) == 1
+                assert rebuild_calls[0][0] == f"http://index-service:8081/v1/repos/{gh_repo.id}/index-snapshot/rebuild"
+                assert rebuild_calls[0][1] == "Bearer ctrl-admin-tok"
+                assert rebuild_calls[0][2] == {"sha": sha, "wait": False}
+
+                # 2. Non-default branch, tag push, and branch deletion are ignored cleanly
+                for bad_ref, bad_sha in (
+                    ("refs/heads/feature", sha),
+                    ("refs/tags/v1.0.0", sha),
+                    ("refs/heads/main", zero_sha),
+                ):
+                    body = orjson.dumps({"ref": bad_ref, "after": bad_sha, "repository": {"full_name": "acme/api"}})
+                    r = await client.post(
+                        "/webhooks/github",
+                        headers={"X-GitHub-Event": "push", "X-Hub-Signature-256": _gh_sig("gh-sec", body)},
+                        content=body,
+                    )
+                    assert r.status_code == 200 and r.json()["ignored"] is True
+                assert len(rebuild_calls) == 1
+
+                # 3. GitLab Push Hook works even with empty allowed_approvers (approvals remain fail-closed)
+                gl_body = orjson.dumps(
+                    {
+                        "object_kind": "push",
+                        "ref": "refs/heads/main",
+                        "after": sha,
+                        "project": {"path_with_namespace": "acme/group/web"},
+                    }
+                )
+                gl_res = await client.post(
+                    "/webhooks/gitlab",
+                    headers={"X-Gitlab-Event": "Push Hook", "X-Gitlab-Token": "gl-sec"},
+                    content=gl_body,
+                )
+                assert gl_res.status_code == 202
+                assert gl_res.json()["repo_id"] == gl_repo.id
+                assert len(rebuild_calls) == 2
+
+                # 4. Fail-open when index-service is unreachable: webhook still returns 200 with rebuild_triggered=False
+                fail_index = True
+                fo_res = await client.post(
+                    "/webhooks/github",
+                    headers={"X-GitHub-Event": "push", "X-Hub-Signature-256": _gh_sig("gh-sec", gh_body)},
+                    content=gh_body,
+                )
+                assert fo_res.status_code == 200
+                assert fo_res.json()["handled"] is True and fo_res.json()["rebuild_triggered"] is False
+        finally:
+            await index_client.aclose()
+
+        # Finding #10: create_intake_app validates index_service_url eagerly at startup
+        for bad_index_url in (
+            "ftp://index-service:8081",
+            "https://user:pass@index-service:8081",
+            "https://index-service:8081?q=1",
+            "https://index-service:8081#frag",
+            'https://index-service:8081/"bad',
+        ):
+            with pytest.raises(ValueError, match="index_service_url"):
+                create_intake_app(dispatcher=disp, index_service_url=bad_index_url)
+
+    asyncio.run(_run())

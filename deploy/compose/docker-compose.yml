@@ -101,6 +101,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
       TEMPORAL_ADDRESS: ${TEMPORAL_ADDRESS:-temporal:7233}
       TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
+      INDEX_SERVICE_URL: ${INDEX_SERVICE_URL:-http://index-service:8081}
       FACTORY_API_TOKEN: ${FACTORY_API_TOKEN:?Set FACTORY_API_TOKEN in .env}
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
       GITLAB_WEBHOOK_TOKEN: ${GITLAB_WEBHOOK_TOKEN:-}
@@ -147,12 +148,15 @@ services:
       - openai
       - --reviewer-model
       - gpt-5
+      - --k8s-index-read-secret
+      - eidos-factory-index-read-secrets
       - --index-service-url
       - http://index-service:8081
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
       TEMPORAL_ADDRESS: ${TEMPORAL_ADDRESS:-temporal:7233}
       TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
+      INDEX_SERVICE_URL: ${INDEX_SERVICE_URL:-http://index-service:8081}
       FACTORY_API_TOKEN: ${FACTORY_API_TOKEN:?Set FACTORY_API_TOKEN in .env}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       GITLAB_TOKEN: ${GITLAB_TOKEN:-}
@@ -177,20 +181,38 @@ services:
       - serve-index
       - --repo
       - /repo
+      - --snapshot-dir
+      - /snapshots
+      - --model-dir
+      - /models
+      - --api-token-env
+      - FACTORY_API_TOKEN
+      - --read-token-env
+      - INDEX_READ_TOKEN
       - --host
       - 0.0.0.0
       - --port
       - "8081"
     environment:
+      # DB-free service (DEC-INDEX-DB-FREE-ADMIN-PUSH): NEVER pass DATABASE_URL here.
       FACTORY_API_TOKEN: ${FACTORY_API_TOKEN:?Set FACTORY_API_TOKEN in .env}
+      INDEX_READ_TOKEN: ${INDEX_READ_TOKEN:-}
+      EIDOS_SEMANTIC_MODEL_DIR: /models
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GITLAB_TOKEN: ${GITLAB_TOKEN:-}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+      GITLAB_WEBHOOK_TOKEN: ${GITLAB_WEBHOOK_TOKEN:-}
     volumes:
       # Writable mount required because eidos CLI opens eidos/.cache/index.db with WAL mode.
       - ${TARGET_REPO_HOST_PATH:-../..}:/repo
+      - index-snapshots:/snapshots
+      - index-models:/models
     ports:
       - "127.0.0.1:8081:8081"
     read_only: true
     tmpfs:
       - /tmp
+      - /home/factory
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -208,6 +230,8 @@ services:
         condition: service_completed_successfully
       temporal:
         condition: service_healthy
+      index-service:
+        condition: service_started
     command:
       - eidos-factory
       - serve-console-api
@@ -221,6 +245,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
       TEMPORAL_ADDRESS: ${TEMPORAL_ADDRESS:-temporal:7233}
       TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
+      INDEX_SERVICE_URL: ${INDEX_SERVICE_URL:-http://index-service:8081}
       FACTORY_API_TOKEN: ${FACTORY_API_TOKEN:?Set FACTORY_API_TOKEN in .env}
       FACTORY_ALLOWED_SECRET_ENVS: ${FACTORY_ALLOWED_SECRET_ENVS:-}
       FACTORY_MAX_CONCURRENCY_CEILING: ${FACTORY_MAX_CONCURRENCY_CEILING:-}
@@ -265,3 +290,5 @@ services:
 
 volumes:
   postgres_data:
+  index-snapshots:
+  index-models:

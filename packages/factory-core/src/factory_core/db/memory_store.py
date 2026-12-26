@@ -25,6 +25,7 @@ from factory_core.db.types import (
     BreakerState,
     CircuitBreakerRecord,
     DeltaLockRecord,
+    DeploymentMode,
     FactorySettingsRecord,
     ForgeKind,
     HarnessConfigRecord,
@@ -52,6 +53,8 @@ from factory_core.db.types import (
     _deduplicate_lock_requests,
     _utc_now,
     _validate_breaker_args,
+    _validate_deployment_mode,
+    _validate_repo_index_bounds,
     _validate_spec_seq_args,
     agent_snapshot_dict,
     encode_factory_event,
@@ -151,7 +154,14 @@ class InMemoryFactoryStateStore:
         token_env: str | None = None,
         webhook_secret_env: str | None = None,
         api_base_url: str | None = None,
+        index_enabled: bool = True,
+        index_history_depth: int | None = None,
+        index_max_snapshots: int | None = None,
     ) -> RepoRecord:
+        _validate_repo_index_bounds(
+            index_history_depth=index_history_depth,
+            index_max_snapshots=index_max_snapshots,
+        )
         norm_slug = slug.strip("/").lower()
         async with self._guard:
             for existing in self._repos.values():
@@ -168,6 +178,9 @@ class InMemoryFactoryStateStore:
                         token_env=token_env,
                         webhook_secret_env=webhook_secret_env,
                         api_base_url=api_base_url,
+                        index_enabled=bool(index_enabled),
+                        index_history_depth=index_history_depth,
+                        index_max_snapshots=index_max_snapshots,
                         created_at=existing.created_at,
                     )
                     self._repos[existing.id] = updated
@@ -187,6 +200,9 @@ class InMemoryFactoryStateStore:
                     token_env=token_env,
                     webhook_secret_env=webhook_secret_env,
                     api_base_url=api_base_url,
+                    index_enabled=bool(index_enabled),
+                    index_history_depth=index_history_depth,
+                    index_max_snapshots=index_max_snapshots,
                 )
                 self._repos[repo_id] = rec
         self._emit_event("repo_updated", {"repo_id": rec.id, "slug": rec.slug, "enabled": rec.enabled})
@@ -1038,10 +1054,14 @@ class InMemoryFactoryStateStore:
     async def ensure_default_settings(self, **defaults: Any) -> FactorySettingsRecord:
         async with self._guard:
             if self._settings is None:
+                mode = _validate_deployment_mode(str(defaults.get("deployment_mode", "full")))
+                raw_ric = defaults.get("remote_index_config")
                 self._settings = FactorySettingsRecord(
                     id=1,
                     factory_name=str(defaults.get("factory_name", "eidos-factory")),
                     setup_completed=bool(defaults.get("setup_completed", False)),
+                    deployment_mode=mode,
+                    remote_index_config=dict(raw_ric) if isinstance(raw_ric, Mapping) else {},
                     base_ref=str(defaults.get("base_ref", "origin/main")),
                     strict_drift=bool(defaults.get("strict_drift", True)),
                     fail_on_warnings=bool(defaults.get("fail_on_warnings", True)),
@@ -1068,6 +1088,8 @@ class InMemoryFactoryStateStore:
         actor: str,
         factory_name: str | None = None,
         setup_completed: bool | None = None,
+        deployment_mode: DeploymentMode | None = None,
+        remote_index_config: Mapping[str, Any] | None = None,
         base_ref: str | None = None,
         strict_drift: bool | None = None,
         fail_on_warnings: bool | None = None,
@@ -1081,6 +1103,7 @@ class InMemoryFactoryStateStore:
         clear_holdout: bool = False,
         allowed_egress_hosts: Sequence[str] | None = None,
     ) -> FactorySettingsRecord:
+        validated_mode = _validate_deployment_mode(deployment_mode) if deployment_mode is not None else None
         async with self._guard:
             base = self._settings or FactorySettingsRecord()
             new_holdout = None if clear_holdout else (dict(holdout) if holdout is not None else base.holdout)
@@ -1088,6 +1111,10 @@ class InMemoryFactoryStateStore:
                 base,
                 factory_name=factory_name if factory_name is not None else base.factory_name,
                 setup_completed=setup_completed if setup_completed is not None else base.setup_completed,
+                deployment_mode=validated_mode if validated_mode is not None else base.deployment_mode,
+                remote_index_config=(
+                    dict(remote_index_config) if remote_index_config is not None else base.remote_index_config
+                ),
                 base_ref=base_ref if base_ref is not None else base.base_ref,
                 strict_drift=strict_drift if strict_drift is not None else base.strict_drift,
                 fail_on_warnings=fail_on_warnings if fail_on_warnings is not None else base.fail_on_warnings,
@@ -1109,7 +1136,11 @@ class InMemoryFactoryStateStore:
             self._settings = updated
         self._emit_event(
             "settings_updated",
-            {"setup_completed": updated.setup_completed, "actor": updated.updated_by},
+            {
+                "setup_completed": updated.setup_completed,
+                "deployment_mode": updated.deployment_mode,
+                "actor": updated.updated_by,
+            },
         )
         return updated
 
@@ -1128,8 +1159,17 @@ class InMemoryFactoryStateStore:
         clear_webhook_secret_env: bool = False,
         api_base_url: str | None = None,
         clear_api_base_url: bool = False,
+        index_enabled: bool | None = None,
+        index_history_depth: int | None = None,
+        clear_index_history_depth: bool = False,
+        index_max_snapshots: int | None = None,
+        clear_index_max_snapshots: bool = False,
         actor: str = "system",
     ) -> RepoRecord:
+        _validate_repo_index_bounds(
+            index_history_depth=None if clear_index_history_depth else index_history_depth,
+            index_max_snapshots=None if clear_index_max_snapshots else index_max_snapshots,
+        )
         async with self._guard:
             existing = self._repos.get(repo_id)
             if existing is None:
@@ -1150,6 +1190,17 @@ class InMemoryFactoryStateStore:
                     None
                     if clear_api_base_url
                     else (api_base_url if api_base_url is not None else existing.api_base_url)
+                ),
+                index_enabled=bool(index_enabled) if index_enabled is not None else existing.index_enabled,
+                index_history_depth=(
+                    None
+                    if clear_index_history_depth
+                    else (index_history_depth if index_history_depth is not None else existing.index_history_depth)
+                ),
+                index_max_snapshots=(
+                    None
+                    if clear_index_max_snapshots
+                    else (index_max_snapshots if index_max_snapshots is not None else existing.index_max_snapshots)
                 ),
             )
             self._repos[repo_id] = updated

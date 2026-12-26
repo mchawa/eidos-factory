@@ -98,12 +98,13 @@ export async function action({ request }: Route.ActionArgs) {
 
 export default function AuditAndConfigPage({ loaderData }: Route.ComponentProps) {
   const { audit, total, filters, serverNowMs } = loaderData;
-  const { config, overview } = useOutletContext<ConsoleOutletContext>();
+  const { config, overview, deploymentMode } = useOutletContext<ConsoleOutletContext>();
   const actionData = useActionData<{ ok?: boolean; message?: string; error?: string }>();
   const navigation = useNavigation();
   const [, setSearchParams] = useSearchParams();
   const archiveBusy = navigation.state === "submitting";
   const repos = overview?.repos ?? [];
+  const isIndexOnly = deploymentMode === "index_only";
 
   return (
     <>
@@ -114,8 +115,11 @@ export default function AuditAndConfigPage({ loaderData }: Route.ComponentProps)
         <p className="m-0 mt-1 text-[13px] text-ink-secondary">
           Append-only operational <code className="mono">audit_events</code> and sanitized
           PostgreSQL 18 settings (environment variable references only — zero secret values).{" "}
-          <Link to="/agents?tab=settings" className="text-primary hover:underline">
-            Edit settings &amp; repositories
+          <Link
+            to={isIndexOnly ? "/index" : "/agents?tab=settings"}
+            className="text-primary hover:underline"
+          >
+            {isIndexOnly ? "Manage remote index & repositories" : "Edit settings & repositories"}
           </Link>
           .
         </p>
@@ -371,64 +375,66 @@ export default function AuditAndConfigPage({ loaderData }: Route.ComponentProps)
             )}
           </Card>
 
-          <Card>
-            <CardHeader>
-              <CardTitle id="archive-maint-heading">
-                <Archive />
-                Delta Archive Maintenance
-              </CardTitle>
-            </CardHeader>
-            <CardContent>
-              <Form method="post" className="flex flex-col gap-3">
-                <FieldGroup>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <Field>
-                      <FieldLabel htmlFor="audit-archive-repo">Repository</FieldLabel>
-                      <NativeSelect
-                        id="audit-archive-repo"
-                        name="repo_id"
-                        defaultValue={String(repos[0]?.id ?? 1)}
-                      >
-                        {repos.length > 0 ? (
-                          repos.map((r) => (
-                            <option key={r.id} value={r.id}>
-                              {r.slug}
-                            </option>
-                          ))
-                        ) : (
-                          <option value="1">Primary repo (#1)</option>
-                        )}
-                      </NativeSelect>
-                    </Field>
-                    <Field>
-                      <FieldLabel htmlFor="audit-archive-keep">Keep Recent Deltas</FieldLabel>
-                      <Input
-                        id="audit-archive-keep"
-                        name="keep_recent"
-                        type="number"
-                        className="font-mono text-xs"
-                        defaultValue={15}
-                        min={1}
-                        max={500}
-                      />
-                    </Field>
+          {!isIndexOnly && (
+            <Card>
+              <CardHeader>
+                <CardTitle id="archive-maint-heading">
+                  <Archive />
+                  Delta Archive Maintenance
+                </CardTitle>
+              </CardHeader>
+              <CardContent>
+                <Form method="post" className="flex flex-col gap-3">
+                  <FieldGroup>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <Field>
+                        <FieldLabel htmlFor="audit-archive-repo">Repository</FieldLabel>
+                        <NativeSelect
+                          id="audit-archive-repo"
+                          name="repo_id"
+                          defaultValue={String(repos[0]?.id ?? 1)}
+                        >
+                          {repos.length > 0 ? (
+                            repos.map((r) => (
+                              <option key={r.id} value={r.id}>
+                                {r.slug}
+                              </option>
+                            ))
+                          ) : (
+                            <option value="1">Primary repo (#1)</option>
+                          )}
+                        </NativeSelect>
+                      </Field>
+                      <Field>
+                        <FieldLabel htmlFor="audit-archive-keep">Keep Recent Deltas</FieldLabel>
+                        <Input
+                          id="audit-archive-keep"
+                          name="keep_recent"
+                          type="number"
+                          className="font-mono text-xs"
+                          defaultValue={15}
+                          min={1}
+                          max={500}
+                        />
+                      </Field>
+                    </div>
+                  </FieldGroup>
+                  <div>
+                    <Button
+                      id="audit-trigger-archive-btn"
+                      type="submit"
+                      variant="default"
+                      size="sm"
+                      disabled={archiveBusy}
+                    >
+                      <Archive data-icon="inline-start" />
+                      {archiveBusy ? "Triggering…" : "Trigger DeltaArchiveWorkflow"}
+                    </Button>
                   </div>
-                </FieldGroup>
-                <div>
-                  <Button
-                    id="audit-trigger-archive-btn"
-                    type="submit"
-                    variant="default"
-                    size="sm"
-                    disabled={archiveBusy}
-                  >
-                    <Archive data-icon="inline-start" />
-                    {archiveBusy ? "Triggering…" : "Trigger DeltaArchiveWorkflow"}
-                  </Button>
-                </div>
-              </Form>
-            </CardContent>
-          </Card>
+                </Form>
+              </CardContent>
+            </Card>
+          )}
         </div>
       </div>
     </>

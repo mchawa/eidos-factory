@@ -40,9 +40,9 @@ flowchart TD
 
 ## Separation of Responsibilities
 
-- **Eidos (`eidos-ai`)** owns specification schemas, AST graph indexing, context slicing, conflict verification, drift/contract/invariant checking, and team memory (`MEM-*`). Every sandbox operates on its own local `eidos/.cache/index.db`, avoiding SQLite multi-writer contention.
-- **PostgreSQL** owns high-churn operational state: ticket routing, leases, retries, unique `DLT-*` / `EXP-*` ID allocation, open-PR blast-radius locks, approval contract hashes, readiness metric fields, and audit logs.
-- **Temporal** owns workflow lifecycle, retries, human-approval signals, per-provider concurrency semaphores, and wave scheduling.
+- **Eidos (`eidos-ai`)** owns specification schemas, AST graph indexing, context slicing, conflict verification, drift/contract/invariant checking, and team memory (`MEM-*`). Every developer workstation and sandbox operates on its own local `eidos/.cache/index.db`, optionally seeded fail-open from read-only compressed snapshots served by `index-service` (`GET /v1/repos/{repo_id}/index-snapshot`) alongside warm `POST /v1/embed` Harrier ONNX embeddings, avoiding SQLite multi-writer contention.
+- **PostgreSQL** owns high-churn operational state: ticket routing, leases, retries, unique `DLT-*` / `EXP-*` ID allocation, open-PR blast-radius locks, approval contract hashes, readiness metric fields, audit logs, and runtime configuration (`deployment_mode`, `remote_index_config`, per-repo index settings). `index-service` stays 100% PostgreSQL-free and receives sanitized config via `PUT /v1/admin/config`.
+- **Temporal** owns workflow lifecycle, retries, human-approval signals, per-provider concurrency semaphores, and wave scheduling (omitted entirely in standalone **Remote Index Only** mode).
 - **Gatekeeper** owns deterministic verification *outside* the agent's writable sandbox so a compromised or hallucinating worker cannot weaken checks or bypass contract approvals.
 - **Forge Broker** is the *only* component holding Git push, PR/MR, label, and status write credentials.
 
@@ -50,16 +50,16 @@ flowchart TD
 
 | Layer | Choice | License | Role & Notes |
 | :--- | :--- | :--- | :--- |
-| **Orchestrator** | `temporalio/temporal` | MIT | Massive concurrent workflows, parent/child wave orchestration, human-approval signals, sharded task queues, and replay auditability (`DEC-SYS-ORCHESTRATOR-TEMPORAL`). |
+| **Orchestrator** | `temporalio/temporal` | MIT | Massive concurrent workflows, parent/child wave orchestration, human-approval signals, sharded task queues, and replay auditability (`DEC-SYS-ORCHESTRATOR-TEMPORAL`). Optional when deploying **Remote Index Only** mode. |
 | **State & Lock Store** | PostgreSQL | Open source | Operational queue, atomic `DLT-*`/`EXP-*` sequences, cross-PR `delta_locks`, contract hash ledger, run receipts, and Phase 4 readiness metrics. |
-| **Sandbox Orchestration** | Local Docker & Kubernetes ephemeral `batch/v1` Jobs (`KubernetesSandboxRunner`, `agent-sandbox` compatible) | Apache-2.0 | `LocalDockerRunner` for single-ticket/local development; `KubernetesSandboxRunner` (`--runner k8s`) for hardened gVisor sandbox Jobs executing `/opt/eidos/bin/eidos_acp_runner.py` with per-run nonce patch extraction and declared provider + MCP `secretKeyRef` mounts (zero `envFrom`). |
+| **Sandbox Orchestration** | Local Docker & Kubernetes ephemeral `batch/v1` Jobs (`KubernetesSandboxRunner`, `agent-sandbox` compatible) | Apache-2.0 | `LocalDockerRunner` for single-ticket/local development; `KubernetesSandboxRunner` (`--runner k8s`) for hardened gVisor sandbox Jobs executing `/opt/eidos/bin/eidos_acp_runner.py` with optional read-only snapshot seeding (`eidos/.cache` excluded from patches), per-run nonce patch extraction, and declared provider + MCP + `INDEX_READ_TOKEN` `secretKeyRef` mounts (zero `envFrom`). |
 | **Kernel Isolation** | gVisor (`runsc`) *(upgrade path: Kata Containers / Firecracker)* | Open source | Userspace kernel boundary per worker pod so arbitrary builds, installs, or prompt-injected shell commands cannot exploit a shared host kernel. |
 | **Factory Config Backend** | PostgreSQL 18 (`factory_settings`, `agent_profiles`, `mcp_servers`, `allocation_rules`, `runtime_leases`) | PostgreSQL / MIT | Zero-restart live configuration in PostgreSQL 18 with revision history, rollback, and env-var-only secrets. |
 | **Agent Harness** | ACP-only dual harnesses: `aaif-goose/goose` (`v1.64.0`, Apache-2.0) and `anomalyco/opencode` (`v2.6.7`, MIT) behind `HarnessAdapter` | Apache-2.0 / MIT | Shared self-contained ACP JSON-RPC 2.0 stdio driver (`/opt/eidos/bin/eidos_acp_runner.py` in K8s) with HTTP `mcpServers` injection and deny-by-default `request_permission` enforcement; zero LLM SDK dependencies (`DEC-SYS-ACP-DUAL-HARNESS`). |
-| **Governance Substrate** | `eidos-ai==1.2.0` (`ghcr.io/mchawa/eidos-factory/worker:0.1` + vendored Eidos Agent Skills) | MIT | Context slicing, SpecDeltas, AST blast radius, contract parity, invariant bindings, drift detection, and team memory. |
+| **Governance Substrate** | `eidos-ai==1.2.0` (`"eidos-ai[semantic]==1.2.0"` isolated inside `/opt/eidos` on `index-service`) | MIT | Context slicing, SpecDeltas, AST blast radius, contract parity, invariant bindings, drift detection, team memory, read-only index snapshots, and Harrier ONNX embeddings. |
 | **Control-Plane Implementation** | Python 3.14+, `uv`, Typer, Pydantic, SQLModel, `psycopg` v3, Alembic, `orjson`, `fastyaml-rs`, Starlette, Uvicorn, httpx | MIT / Apache-2.0 (`orjson`: MPL-2.0 AND (Apache-2.0 OR MIT); `psycopg`: LGPL-3.0-only) | Aligns with `mchawa/eidos` tooling, SQLAlchemy async + Psycopg v3 default driver, Rust-backed JSON/YAML parsing, and versioned Alembic migrations. |
-| **Forge Broker** | `GitHubForgeBroker` & `GitLabForgeBroker` (this repo) | MIT | Centralizes GitHub REST v3 + GraphQL ready toggle (`X-Hub-Signature-256`) and GitLab REST v4 (`X-Gitlab-Token`) writes, push serialization, rate-limit backoff, and status aggregation. Internal bare Git remote is deferred. |
-| **Operator Console** | React Router SSR (`apps/console/`) + dedicated Starlette `apps/console-api/` | MIT | Separate full-stack operator control tower (`:3000`) and internal Ops API (`:8082`) with `HttpOnly` cookie sessions, SSE live updates, contention/bisection visualizations, and audited mutating controls. |
+| **Forge Broker** | `GitHubForgeBroker` & `GitLabForgeBroker` (this repo) | MIT | Centralizes GitHub REST v3 + GraphQL ready toggle (`X-Hub-Signature-256`) and GitLab REST v4 (`X-Gitlab-Token`) writes, push webhook verification, push serialization, rate-limit backoff, and status aggregation. Internal bare Git remote is deferred. |
+| **Operator Console** | React Router SSR (`apps/console/`) + dedicated Starlette `apps/console-api/` | MIT | Separate full-stack operator control tower (`:3000`) and internal Ops API (`:8082`) supporting both **Full Software Factory** and Temporal-free **Remote Index Only** (`/index`) modes with `HttpOnly` cookie sessions, SSE live updates, and audited mutating controls. |
 
 ## Repository Layout
 
@@ -71,16 +71,16 @@ eidos-factory/
 ├── eidos/                      # Living specifications, SpecDeltas, design tokens, policies, team memory & eidos.yaml
 ├── packages/
 │   └── factory-core/           # Shared Python core package (eidos-factory-core): cli, config, adapters,
-│                               # local/K8s runners, gatekeeper, db (0001-0004, alembic.ini), metrics, scheduler & forge_broker
+│                               # local/K8s runners, gatekeeper, db (0001-0006, alembic.ini), metrics, scheduler & forge_broker
 ├── apps/
 │   ├── intake/                 # Starlette ticket API + GitHub/GitLab webhook ASGI server (:8080) + Dockerfile
-│   ├── index-service/          # Read-only Eidos context & blast-radius HTTP service (:8081) + Dockerfile
-│   ├── console-api/            # Dedicated Console Ops API: reads, SSE & mutating controls (:8082) + Dockerfile
+│   ├── index-service/          # DB-free multi-repo snapshot, warm Harrier /v1/embed, webhook & context service (:8081) + Dockerfile
+│   ├── console-api/            # Dedicated Console Ops API: full & index-only modes, reads, SSE & controls (:8082) + Dockerfile
 │   ├── worker/                 # Temporal workflows, stage executor & worker daemon + Dockerfile & Dockerfile.sandbox
 │   └── console/                # Standalone full-stack React Router SSR Operator Console (:3000) + Dockerfile
 ├── deploy/
-│   ├── compose/                # Local / single-VPS Docker Compose stack + .env.example
-│   └── k8s/                    # Cloud-agnostic Kustomize base (incl. migrate Job & worker RBAC) + gVisor overlay
+│   ├── compose/                # Full (`docker-compose.yml`) and standalone Remote Index (`docker-compose.index.yml`) Compose stacks
+│   └── k8s/                    # Cloud-agnostic Kustomize base + `overlays/gvisor` & `overlays/index-only`
 ├── prek.toml                   # Pre-commit hook configuration
 └── tests/                      # Cross-service boundary, policy, manifest, and shared-breaker tests (unit tests live per member)
 ```

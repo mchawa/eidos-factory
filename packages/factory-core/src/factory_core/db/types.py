@@ -31,12 +31,14 @@ from factory_core.db.models import (
 )
 
 ForgeKind = Literal["github", "gitlab", "bare_git"]
+DeploymentMode = Literal["full", "index_only"]
 HarnessName = Literal["goose", "opencode"]
 AgentRole = Literal["triage", "researcher", "planner", "builder", "reviewer"]
 AllocationStage = Literal["triage", "research", "plan", "build", "review"]
 RevisionEntityKind = Literal["agent_profile", "mcp_server"]
 McpTransport = Literal["streamable_http", "sse"]
 McpRiskLevel = Literal["read_only", "mutating", "external"]
+VALID_DEPLOYMENT_MODES: frozenset[str] = frozenset({"full", "index_only"})
 VALID_HARNESS_NAMES: frozenset[str] = frozenset({"goose", "opencode"})
 VALID_AGENT_ROLES: frozenset[str] = frozenset({"triage", "researcher", "planner", "builder", "reviewer"})
 VALID_ALLOCATION_STAGES: frozenset[str] = frozenset({"triage", "research", "plan", "build", "review"})
@@ -137,6 +139,33 @@ def _validate_breaker_args(
     return key, state, rate
 
 
+def _validate_deployment_mode(mode: str) -> DeploymentMode:
+    if mode not in VALID_DEPLOYMENT_MODES:
+        raise ValueError(f"Unsupported deployment_mode: {mode!r} (expected 'full' or 'index_only').")
+    return cast(DeploymentMode, mode)
+
+
+def _validate_repo_index_bounds(
+    *,
+    index_history_depth: int | None = None,
+    index_max_snapshots: int | None = None,
+) -> None:
+    if index_history_depth is not None and (
+        isinstance(index_history_depth, bool)
+        or not isinstance(index_history_depth, int)
+        or index_history_depth < 1
+        or index_history_depth > 100_000
+    ):
+        raise ValueError("index_history_depth must be an integer between 1 and 100000.")
+    if index_max_snapshots is not None and (
+        isinstance(index_max_snapshots, bool)
+        or not isinstance(index_max_snapshots, int)
+        or index_max_snapshots < 1
+        or index_max_snapshots > 100
+    ):
+        raise ValueError("index_max_snapshots must be an integer between 1 and 100.")
+
+
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -197,6 +226,9 @@ class RepoRecord:
     token_env: str | None = None
     webhook_secret_env: str | None = None
     api_base_url: str | None = None
+    index_enabled: bool = True
+    index_history_depth: int | None = None
+    index_max_snapshots: int | None = None
     created_at: datetime = field(default_factory=_utc_now)
 
 
@@ -207,6 +239,8 @@ class FactorySettingsRecord:
     id: int = 1
     factory_name: str = "eidos-factory"
     setup_completed: bool = False
+    deployment_mode: DeploymentMode = "full"
+    remote_index_config: dict[str, Any] = field(default_factory=dict)
     base_ref: str = "origin/main"
     strict_drift: bool = True
     fail_on_warnings: bool = True
@@ -513,15 +547,23 @@ def _repo_model_to_record(row: Repo) -> RepoRecord:
         token_env=row.token_env,
         webhook_secret_env=row.webhook_secret_env,
         api_base_url=row.api_base_url,
+        index_enabled=bool(getattr(row, "index_enabled", True)),
+        index_history_depth=getattr(row, "index_history_depth", None),
+        index_max_snapshots=getattr(row, "index_max_snapshots", None),
         created_at=row.created_at or _utc_now(),
     )
 
 
 def _settings_model_to_record(row: FactorySettings) -> FactorySettingsRecord:
+    raw_mode = str(getattr(row, "deployment_mode", "full") or "full")
+    mode: DeploymentMode = "index_only" if raw_mode == "index_only" else "full"
+    raw_ric = getattr(row, "remote_index_config", None)
     return FactorySettingsRecord(
         id=int(row.id),
         factory_name=str(row.factory_name),
         setup_completed=bool(row.setup_completed),
+        deployment_mode=mode,
+        remote_index_config=dict(raw_ric) if isinstance(raw_ric, Mapping) else {},
         base_ref=str(row.base_ref),
         strict_drift=bool(row.strict_drift),
         fail_on_warnings=bool(row.fail_on_warnings),
@@ -819,6 +861,9 @@ class FactoryStateStore(Protocol):
         token_env: str | None = None,
         webhook_secret_env: str | None = None,
         api_base_url: str | None = None,
+        index_enabled: bool = True,
+        index_history_depth: int | None = None,
+        index_max_snapshots: int | None = None,
     ) -> RepoRecord:
         """Idempotently register or update a repository row in repos and return its RepoRecord."""
         ...
@@ -1198,6 +1243,8 @@ class FactoryStateStore(Protocol):
         actor: str,
         factory_name: str | None = None,
         setup_completed: bool | None = None,
+        deployment_mode: DeploymentMode | None = None,
+        remote_index_config: Mapping[str, Any] | None = None,
         base_ref: str | None = None,
         strict_drift: bool | None = None,
         fail_on_warnings: bool | None = None,
@@ -1229,6 +1276,11 @@ class FactoryStateStore(Protocol):
         clear_webhook_secret_env: bool = False,
         api_base_url: str | None = None,
         clear_api_base_url: bool = False,
+        index_enabled: bool | None = None,
+        index_history_depth: int | None = None,
+        clear_index_history_depth: bool = False,
+        index_max_snapshots: int | None = None,
+        clear_index_max_snapshots: bool = False,
         actor: str = "system",
     ) -> RepoRecord:
         """Update repository metadata/credential env refs and emit compact repo_updated notification."""

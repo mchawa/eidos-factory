@@ -19,7 +19,7 @@ contracts:
 # Container: Eidos Factory Command-Line Interface
 
 ## Architectural Boundary
-Presentation-tier Typer CLI wrapping metadata inspection, SpecDelta hashing, DB-driven serving endpoints (`serve-intake`, `serve-console-api`, `serve-worker`, `serve-index`), readiness metrics, and Alembic database migrations with idempotent first-boot seeding.
+Presentation-tier Typer CLI wrapping metadata inspection, SpecDelta hashing, DB-driven serving endpoints (`serve-intake`, `serve-console-api`, `serve-worker`, `serve-index`), one-shot snapshot builds (`build-index-snapshot`), readiness metrics, and Alembic database migrations with idempotent first-boot seeding.
 
 ## Public Surface
 - `app`
@@ -28,6 +28,7 @@ Presentation-tier Typer CLI wrapping metadata inspection, SpecDelta hashing, DB-
 - `serve_intake`
 - `serve_console_api`
 - `serve_index`
+- `build_index_snapshot`
 - `metrics_cmd`
 - `serve_worker`
 - `db_upgrade`

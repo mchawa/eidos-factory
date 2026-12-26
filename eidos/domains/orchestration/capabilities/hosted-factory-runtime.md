@@ -4,7 +4,7 @@ id: CAP-HOSTED-FACTORY-RUNTIME
 title: "Hosted Factory Runtime, Intake & Wave Merging"
 domain: DOM-ORCHESTRATION
 status: active
-version: "0.4.0"
+version: "0.5.0"
 
 business:
   personas:
@@ -24,11 +24,14 @@ technical:
     - "CMP-CORE-CONTRACTS"
     - "CMP-INTAKE-HTTP-APP"
     - "CMP-INDEX-SERVICE-CLIENT"
+    - "CMP-INDEX-SNAPSHOT-BUILDER"
+    - "CMP-INDEX-EMBEDDING-SERVER"
     - "CMP-SCHEDULER-WAVE-COORDINATOR"
     - "CMP-WORKFLOW-WAVE-MERGE"
     - "CMP-WORKFLOW-WORKER"
   contracts:
     - "CTR-FACTORY-INTAKE-API"
+    - "CTR-FACTORY-INDEX-API"
   invariants:
     - id: INV-INTAKE-AUTH-FAIL-CLOSED
       rule: "POST /v1/tickets and index-service query endpoints must reject missing/invalid Bearer tokens or unset token env vars with HTTP 401 using constant-time byte comparison."
@@ -66,8 +69,23 @@ technical:
     - id: INV-RESOLVE-STAGE-AGENT-SNAPSHOT
       rule: "resolve_stage_agent must snapshot versioned agent profiles per stage (supporting optional triage skips, wrong-role rejection, and independent reviewer routing without provider shadowing) and abort running stages on lease loss."
       test_binding: "apps/worker/tests/test_agent_allocation_runtime.py::test_resolve_stage_agent_triage_and_reviewer_routing"
+    - id: INV-INDEX-SNAPSHOT-IMMUTABLE-AND-VERIFIED
+      rule: "IndexSnapshotBuilder must export immutable SQLite index.db snapshots via online backup keyed by (repo_id, commit_sha, schema_version, embedding_schema_version), verify uncompressed and wire SHA-256 digests, enforce per-repo retention eviction, support direct GitHub/GitLab push webhook triggers, and persist admin_config.json atomically across restarts."
+      test_binding: "apps/index-service/tests/test_index_snapshots.py::test_snapshot_backup_digest_keying_and_retention"
+    - id: INV-INDEX-SNAPSHOT-NO-WORKER-WRITEBACK
+      rule: "Snapshot endpoints on CNT-FACTORY-INDEX-SERVICE must remain strictly read-only (rejecting upload/PUT/PATCH/DELETE snapshot mutations and unsafe repo_id/sha traversal), reject unauthenticated requests with 401, and reject read-only INDEX_READ_TOKEN with HTTP 403 on /rebuild and /v1/admin/config."
+      test_binding: "apps/index-service/tests/test_index_snapshots.py::test_snapshot_endpoints_reject_uploads_traversal_and_read_token_rebuild"
+    - id: INV-INDEX-EMBED-BOUNDED-AND-AUTH
+      rule: "POST /v1/embed must enforce Bearer auth (INDEX_READ_TOKEN or FACTORY_API_TOKEN), reject oversized batches, text lengths, or request bodies, honor is_query formatting returning base64 little-endian float32 vectors, and degrade gracefully with HTTP 503 when disabled or Harrier ONNX weights are unavailable."
+      test_binding: "apps/index-service/tests/test_index_embeddings.py::test_embed_endpoint_auth_batch_limits_and_fallback"
+    - id: INV-INDEX-SANDBOX-EGRESS-SCOPED
+      rule: "Kubernetes NetworkPolicies and manifests must scope worker-sandbox egress to index-service TCP 8081 only (blocking 5432/7233/8080/8082), isolate INDEX_READ_TOKEN in a dedicated non-control index_read_secret_name Secret, configure single-replica RWO PVC index-service-data (snapshots + models, limits.memory=2Gi) and standalone index-only overlays without Temporal/worker/intake, and exclude eidos/.cache from both LocalDockerRunner and KubernetesSandboxRunner patch extraction."
+      test_binding: "tests/test_deploy_manifests.py::test_index_service_and_sandbox_snapshot_isolation"
+    - id: INV-INTAKE-PUSH-REBUILD-TRIGGER
+      rule: "Intake GitHub push and GitLab Push Hook webhooks verified via ForgeBroker.verify_and_parse_push must dispatch idempotent POST /v1/repos/{repo_id}/index-snapshot/rebuild requests only for default-branch pushes on index-enabled repos and fail open when index-service is unreachable."
+      test_binding: "apps/intake/tests/test_intake.py::test_intake_push_webhook_triggers_idempotent_rebuild"
 ---
 # Capability: Hosted Factory Runtime, Intake & Wave Merging
 
 ## Job To Be Done (JTBD)
-Run `eidos-factory` as a self-hosted control plane (Docker Compose for local/single-VPS or cloud-agnostic Kustomize + gVisor on Kubernetes with dedicated migration Job and dynamic multi-repo `serve-worker --runner k8s` Deployment) with Bearer-authenticated ticket intake, GitHub/GitLab webhook dispatch, read-only Eidos context/blast-radius serving, per-provider Temporal workers, atomic PostgreSQL `runtime_leases` (`INV-RUNTIME-LEASE-CAPS`), deny-by-default ACP permissions (`INV-ACP-PERMISSION-DENY-DEFAULT`), versioned per-stage agent snapshots (`INV-RESOLVE-STAGE-AGENT-SNAPSHOT`), and wave-bisect merging.
+Run `eidos-factory` as a self-hosted control plane (Docker Compose for local/single-VPS, standalone Remote Index Only Compose/Kustomize overlays without Temporal or LLM keys, or full cloud-agnostic Kustomize + gVisor on Kubernetes with dedicated migration Job and dynamic multi-repo `serve-worker --runner k8s` Deployment) with Bearer-authenticated ticket intake, GitHub/GitLab webhook dispatch (including default-branch push index-snapshot rebuilds via `INV-INTAKE-PUSH-REBUILD-TRIGGER`), DB-free multi-repo immutable index snapshot serving and warm Harrier ONNX embeddings (`CTR-FACTORY-INDEX-API`, `INV-INDEX-SNAPSHOT-IMMUTABLE-AND-VERIFIED`, `INV-INDEX-SNAPSHOT-NO-WORKER-WRITEBACK`, `INV-INDEX-EMBED-BOUNDED-AND-AUTH`, `INV-INDEX-SANDBOX-EGRESS-SCOPED`), per-provider Temporal workers, atomic PostgreSQL `runtime_leases` (`INV-RUNTIME-LEASE-CAPS`), deny-by-default ACP permissions (`INV-ACP-PERMISSION-DENY-DEFAULT`), versioned per-stage agent snapshots (`INV-RESOLVE-STAGE-AGENT-SNAPSHOT`), and wave-bisect merging.

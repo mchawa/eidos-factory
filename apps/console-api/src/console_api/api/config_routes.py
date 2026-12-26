@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, cast
 
 from pydantic import ValidationError
@@ -17,10 +17,12 @@ from console_api.api.serializers import (
     _check_bearer_auth,
     _extract_actor,
     _is_positive_int,
+    _normalize_remote_index_config,
     _orjson_response,
     _read_bounded_json,
     _serialize_repo,
 )
+from console_api.services.clients import IndexAdminClient, IndexServiceError
 from factory_core.config.schema import (
     HoldoutSuiteConfig,
     MergePolicyConfig,
@@ -33,6 +35,7 @@ from factory_core.config.schema import (
     validate_concurrency_limit,
     validate_secret_env_name,
 )
+from factory_core.contracts.index import validate_index_service_url
 from factory_core.contracts.mcp import (
     VALID_MCP_RISK_LEVELS,
     VALID_MCP_TRANSPORTS,
@@ -51,6 +54,7 @@ from factory_core.db.repository import (
     AgentRole,
     AllocationRuleRecord,
     AllocationStage,
+    DeploymentMode,
     FactorySettingsRecord,
     FactoryStateStore,
     ForgeKind,
@@ -58,6 +62,7 @@ from factory_core.db.repository import (
     HarnessName,
     McpServerRecord,
     ProviderConfigRecord,
+    RepoRecord,
     RevisionRecord,
     TicketMode,
     match_allocation_rule,
@@ -70,6 +75,7 @@ _HEADER_NAME_RE = re.compile(r"\A[A-Za-z0-9-]{1,64}\Z")
 _READ_ONLY_ROLES: frozenset[str] = frozenset({"triage", "researcher", "reviewer"})
 _MUTATING_TOOL_KINDS: frozenset[str] = frozenset({"edit", "delete", "move", "execute"})
 _VALID_MODES: frozenset[str] = frozenset({"direct", "planned", "exploration"})
+_VALID_DEPLOYMENT_MODES: frozenset[str] = frozenset({"full", "index_only"})
 _VALID_FORGES: frozenset[str] = frozenset({"github", "gitlab", "bare_git"})
 _MAX_PROMPT_BYTES = 64 * 1024
 _MAX_STRING_LIST = 200
@@ -123,10 +129,91 @@ def _validate_clone_url(raw: str) -> str:
     return validate_clone_url(cleaned, allow_private_host=False, allow_loopback=True)
 
 
+def _validate_public_index_url(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("'public_url' must be a string or null.")
+    cleaned = raw.strip().rstrip("/")
+    if not cleaned:
+        return None
+    if len(cleaned) > 500:
+        raise ValueError("'public_url' must be a valid HTTP(S) URL (<=500 chars).")
+    try:
+        return validate_index_service_url(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"'public_url' is invalid: {exc}") from exc
+
+
+def _parse_remote_index_config(
+    raw: Any,
+    *,
+    existing: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise ValueError("'remote_index_config' must be a JSON object.")
+    merged = _normalize_remote_index_config(existing)
+    if "enable_embeddings" in raw:
+        if not isinstance(raw["enable_embeddings"], bool):
+            raise ValueError("'enable_embeddings' must be a boolean.")
+        merged["enable_embeddings"] = raw["enable_embeddings"]
+    if "history_depth" in raw and raw["history_depth"] is not None:
+        hd = raw["history_depth"]
+        if isinstance(hd, bool) or not isinstance(hd, int) or not (1 <= hd <= 100_000):
+            raise ValueError("'history_depth' must be an integer between 1 and 100000.")
+        merged["history_depth"] = hd
+    if "max_snapshots" in raw and raw["max_snapshots"] is not None:
+        ms = raw["max_snapshots"]
+        if isinstance(ms, bool) or not isinstance(ms, int) or not (1 <= ms <= 100):
+            raise ValueError("'max_snapshots' must be an integer between 1 and 100.")
+        merged["max_snapshots"] = ms
+    if "poll_interval_seconds" in raw and raw["poll_interval_seconds"] is not None:
+        pi = raw["poll_interval_seconds"]
+        if isinstance(pi, bool) or not isinstance(pi, int) or not (0 <= pi <= 86_400):
+            raise ValueError("'poll_interval_seconds' must be an integer between 0 and 86400.")
+        merged["poll_interval_seconds"] = pi
+    if "public_url" in raw:
+        merged["public_url"] = _validate_public_index_url(raw["public_url"])
+    return merged
+
+
+def _build_sanitized_index_admin_payload(
+    settings: FactorySettingsRecord | None,
+    repos: Sequence[RepoRecord],
+) -> dict[str, Any]:
+    """Build a secret-free PUT /v1/admin/config payload for DB-free CNT-FACTORY-INDEX-SERVICE."""
+    cfg = _normalize_remote_index_config(settings.remote_index_config if settings is not None else None)
+    return {
+        "enable_embeddings": cfg["enable_embeddings"],
+        "history_depth": cfg["history_depth"],
+        "max_snapshots": cfg["max_snapshots"],
+        "poll_interval_seconds": cfg["poll_interval_seconds"],
+        "repos": [
+            {
+                "repo_id": repo.id,
+                "slug": repo.slug,
+                "forge": repo.forge,
+                "default_branch": repo.default_branch,
+                "clone_url": repo.clone_url,
+                "token_env": repo.token_env,
+                "webhook_secret_env": repo.webhook_secret_env,
+                "api_base_url": repo.api_base_url,
+                "enabled": repo.enabled,
+                "index_enabled": repo.index_enabled,
+                "history_depth": repo.index_history_depth,
+                "max_snapshots": repo.index_max_snapshots,
+            }
+            for repo in sorted(repos, key=lambda r: r.id)
+        ],
+    }
+
+
 def _serialize_settings(s: FactorySettingsRecord) -> dict[str, Any]:
     return {
         "factory_name": s.factory_name,
         "setup_completed": s.setup_completed,
+        "deployment_mode": s.deployment_mode,
+        "remote_index_config": _normalize_remote_index_config(s.remote_index_config),
         "base_ref": s.base_ref,
         "strict_drift": s.strict_drift,
         "fail_on_warnings": s.fail_on_warnings,
@@ -399,6 +486,26 @@ def _parse_repo_payload(
                 out["clear_clone_url"] = True
             else:
                 out["clone_url"] = cleaned
+    if "index_enabled" in payload and payload["index_enabled"] is not None:
+        if not isinstance(payload["index_enabled"], bool):
+            raise ValueError("'index_enabled' must be a boolean.")
+        out["index_enabled"] = payload["index_enabled"]
+    if "index_history_depth" in payload:
+        raw = payload["index_history_depth"]
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            out["clear_index_history_depth"] = True
+        elif isinstance(raw, bool) or not isinstance(raw, int) or not (1 <= raw <= 100_000):
+            raise ValueError("'index_history_depth' must be an integer between 1 and 100000 or null.")
+        else:
+            out["index_history_depth"] = raw
+    if "index_max_snapshots" in payload:
+        raw = payload["index_max_snapshots"]
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            out["clear_index_max_snapshots"] = True
+        elif isinstance(raw, bool) or not isinstance(raw, int) or not (1 <= raw <= 100):
+            raise ValueError("'index_max_snapshots' must be an integer between 1 and 100 or null.")
+        else:
+            out["index_max_snapshots"] = raw
     return out
 
 
@@ -408,8 +515,29 @@ def _build_config_routes(
     api_token_env: str,
     host_env: Mapping[str, str] | None,
     max_body_bytes: int,
+    index_admin_client: IndexAdminClient | None = None,
+    default_deployment_mode: DeploymentMode = "full",
+    publish_event: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> list[Route]:
     env_source = os.environ if host_env is None else host_env
+
+    def _emit_event(event: str, payload: dict[str, Any]) -> None:
+        if publish_event is not None:
+            publish_event(event, payload)
+
+    async def _sync_index_service(*, fail_open: bool = True) -> dict[str, Any]:
+        if index_admin_client is None:
+            return {"synced": False, "configured": False, "error": None, "status": None}
+        settings = await store.get_factory_settings()
+        repos = await store.list_repos()
+        admin_payload = _build_sanitized_index_admin_payload(settings, repos)
+        try:
+            applied = await index_admin_client.push_admin_config(admin_payload)
+        except IndexServiceError as exc:
+            if not fail_open:
+                raise
+            return {"synced": False, "configured": True, "error": exc.public_message, "status": None}
+        return {"synced": True, "configured": True, "error": None, "status": applied}
 
     def _get_allowed_secret_envs() -> frozenset[str] | None:
         try:
@@ -430,7 +558,7 @@ def _build_config_routes(
         include_providers: bool = False,
         include_mcps: bool = False,
     ) -> set[str]:
-        out: set[str] = {api_token_env.upper(), "DATABASE_URL", "CONSOLE_SESSION_SECRET"}
+        out: set[str] = {api_token_env.upper(), "INDEX_READ_TOKEN", "DATABASE_URL", "CONSOLE_SESSION_SECRET"}
         for r in await store.list_repos():
             if r.token_env:
                 out.add(r.token_env.upper())
@@ -462,7 +590,7 @@ def _build_config_routes(
         return out
 
     async def _reserved_non_repo_secret_vars(*, extra_envs: Sequence[str] = ()) -> set[str]:
-        out: set[str] = {api_token_env.upper(), "DATABASE_URL", "CONSOLE_SESSION_SECRET"}
+        out: set[str] = {api_token_env.upper(), "INDEX_READ_TOKEN", "DATABASE_URL", "CONSOLE_SESSION_SECRET"}
         for p in await store.list_providers(include_disabled=True):
             out.add(p.api_key_env.upper())
         for m in await store.list_mcp_servers(include_disabled=True):
@@ -548,6 +676,8 @@ def _build_config_routes(
         return _orjson_response(
             {
                 "setup_completed": bool(settings.setup_completed) if settings is not None else False,
+                "deployment_mode": settings.deployment_mode if settings is not None else default_deployment_mode,
+                "index_service_configured": index_admin_client is not None,
                 "repo_count": len(repos),
                 "provider_count": len(providers),
                 "agent_count": len(agents),
@@ -589,6 +719,23 @@ def _build_config_routes(
             provider_data = payload.get("provider")
             chosen_model = _optional_str(payload, "model", max_len=200)
             factory_name = _optional_str(payload, "factory_name", max_len=120)
+
+            raw_mode = payload.get("deployment_mode")
+            if raw_mode is None:
+                chosen_mode: DeploymentMode = (
+                    current_settings.deployment_mode if current_settings is not None else default_deployment_mode
+                )
+            else:
+                if not isinstance(raw_mode, str) or raw_mode.strip() not in _VALID_DEPLOYMENT_MODES:
+                    raise ValueError("'deployment_mode' must be 'full' or 'index_only'.")
+                chosen_mode = cast(DeploymentMode, raw_mode.strip())
+
+            parsed_remote_index: dict[str, Any] | None = None
+            if "remote_index_config" in payload and payload["remote_index_config"] is not None:
+                parsed_remote_index = _parse_remote_index_config(
+                    payload["remote_index_config"],
+                    existing=current_settings.remote_index_config if current_settings is not None else None,
+                )
 
             parsed_provider: dict[str, Any] | None = None
             incoming_provider_env: tuple[str, ...] = ()
@@ -644,14 +791,15 @@ def _build_config_routes(
                 raise ValueError("Add at least one enabled repository to complete setup.")
 
             existing_enabled_providers = await store.list_providers(include_disabled=False)
-            will_have_enabled_provider = bool(existing_enabled_providers) or (parsed_provider is not None)
-            if not will_have_enabled_provider:
-                raise ValueError("Add at least one enabled provider to complete setup.")
-
             agents = await store.list_agent_profiles(include_disabled=True)
             agents_missing_model = [a for a in agents if a.provider_name is None or not a.model]
-            if agents_missing_model and not chosen_model:
-                raise ValueError("Provide a default 'model' so starter agents are ready to execute.")
+
+            if chosen_mode == "full":
+                will_have_enabled_provider = bool(existing_enabled_providers) or (parsed_provider is not None)
+                if not will_have_enabled_provider:
+                    raise ValueError("Add at least one enabled provider to complete setup.")
+                if agents_missing_model and not chosen_model:
+                    raise ValueError("Provide a default 'model' so starter agents are ready to execute.")
 
             created_repo = None
             if parsed_repo is not None:
@@ -664,6 +812,9 @@ def _build_config_routes(
                     token_env=parsed_repo.get("token_env"),
                     webhook_secret_env=parsed_repo.get("webhook_secret_env"),
                     api_base_url=parsed_repo.get("api_base_url"),
+                    index_enabled=parsed_repo.get("index_enabled", True),
+                    index_history_depth=parsed_repo.get("index_history_depth"),
+                    index_max_snapshots=parsed_repo.get("index_max_snapshots"),
                 )
 
             created_provider = None
@@ -677,10 +828,12 @@ def _build_config_routes(
                     actor=actor,
                 )
 
-            chosen_provider = (
-                created_provider.name if created_provider is not None else existing_enabled_providers[0].name
+            chosen_provider: str | None = (
+                created_provider.name
+                if created_provider is not None
+                else (existing_enabled_providers[0].name if existing_enabled_providers else None)
             )
-            if chosen_model:
+            if chosen_model and chosen_provider is not None:
                 for agent in agents_missing_model:
                     await store.update_agent_profile(
                         agent.id,
@@ -694,12 +847,15 @@ def _build_config_routes(
                 actor=actor,
                 factory_name=factory_name,
                 setup_completed=True,
+                deployment_mode=chosen_mode,
+                remote_index_config=parsed_remote_index,
             )
             await store.append_audit_event(
                 ticket_id=None,
                 actor=actor,
                 event_type="setup_completed",
                 payload={
+                    "deployment_mode": chosen_mode,
                     "repo_id": created_repo.id if created_repo else None,
                     "provider": chosen_provider,
                     "model": chosen_model,
@@ -709,12 +865,15 @@ def _build_config_routes(
             return _orjson_response({"error": str(exc)}, status_code=500)
         except (ValueError, KeyError) as exc:
             return _orjson_response({"error": str(exc)}, status_code=400)
+        index_sync = await _sync_index_service(fail_open=True)
+        _emit_event("remote_index_updated", {"actor": actor, "source": "setup_completed"})
         return _orjson_response(
             {
                 "setup_completed": True,
                 "settings": _serialize_settings(settings),
                 "repository": _serialize_repo(created_repo) if created_repo else None,
                 "provider": _serialize_provider(created_provider) if created_provider else None,
+                "index_sync": index_sync,
             }
         )
 
@@ -735,6 +894,7 @@ def _build_config_routes(
         if isinstance(payload, Response):
             return payload
         actor = _extract_actor(request)
+        sync_needed = False
         try:
             kwargs: dict[str, Any] = {"actor": actor}
             if "factory_name" in payload:
@@ -742,6 +902,18 @@ def _build_config_routes(
                 if not isinstance(v, str) or not v.strip() or len(v.strip()) > 120:
                     raise ValueError("'factory_name' must be a non-empty string (<=120 chars).")
                 kwargs["factory_name"] = v.strip()
+            if "deployment_mode" in payload:
+                dm = payload["deployment_mode"]
+                if not isinstance(dm, str) or dm.strip() not in _VALID_DEPLOYMENT_MODES:
+                    raise ValueError("'deployment_mode' must be 'full' or 'index_only'.")
+                kwargs["deployment_mode"] = cast(DeploymentMode, dm.strip())
+            if "remote_index_config" in payload:
+                existing_for_ri = await store.get_factory_settings()
+                kwargs["remote_index_config"] = _parse_remote_index_config(
+                    payload["remote_index_config"],
+                    existing=existing_for_ri.remote_index_config if existing_for_ri else None,
+                )
+                sync_needed = True
             if "base_ref" in payload:
                 v = payload["base_ref"]
                 if not isinstance(v, str) or not v.strip() or len(v.strip()) > 120:
@@ -796,6 +968,9 @@ def _build_config_routes(
             )
         except (ValueError, ValidationError) as exc:
             return _orjson_response({"error": str(exc)}, status_code=400)
+        if sync_needed:
+            await _sync_index_service(fail_open=True)
+            _emit_event("remote_index_updated", {"actor": actor, "source": "settings_updated"})
         return _orjson_response(_serialize_settings(updated))
 
     # --- Repos CRUD ---
@@ -834,17 +1009,28 @@ def _build_config_routes(
                 token_env=parsed.get("token_env"),
                 webhook_secret_env=parsed.get("webhook_secret_env"),
                 api_base_url=parsed.get("api_base_url"),
+                index_enabled=parsed.get("index_enabled", True),
+                index_history_depth=parsed.get("index_history_depth"),
+                index_max_snapshots=parsed.get("index_max_snapshots"),
             )
             await store.append_audit_event(
                 ticket_id=None,
                 actor=actor,
                 event_type="repo_upserted",
-                payload={"repo_id": rec.id, "slug": rec.slug, "forge": rec.forge, "enabled": rec.enabled},
+                payload={
+                    "repo_id": rec.id,
+                    "slug": rec.slug,
+                    "forge": rec.forge,
+                    "enabled": rec.enabled,
+                    "index_enabled": rec.index_enabled,
+                },
             )
         except _EnvConfigError as exc:
             return _orjson_response({"error": str(exc)}, status_code=500)
         except ValueError as exc:
             return _orjson_response({"error": str(exc)}, status_code=400)
+        await _sync_index_service(fail_open=True)
+        _emit_event("remote_index_updated", {"actor": actor, "repo_id": rec.id, "source": "repo_created"})
         return _orjson_response(_serialize_repo(rec), status_code=201)
 
     async def update_repo_endpoint(request: Request) -> Response:
@@ -878,13 +1064,23 @@ def _build_config_routes(
                 clear_webhook_secret_env=bool(parsed.get("clear_webhook_secret_env", False)),
                 api_base_url=parsed.get("api_base_url"),
                 clear_api_base_url=bool(parsed.get("clear_api_base_url", False)),
+                index_enabled=parsed.get("index_enabled"),
+                index_history_depth=parsed.get("index_history_depth"),
+                clear_index_history_depth=bool(parsed.get("clear_index_history_depth", False)),
+                index_max_snapshots=parsed.get("index_max_snapshots"),
+                clear_index_max_snapshots=bool(parsed.get("clear_index_max_snapshots", False)),
                 actor=actor,
             )
             await store.append_audit_event(
                 ticket_id=None,
                 actor=actor,
                 event_type="repo_updated",
-                payload={"repo_id": rec.id, "slug": rec.slug, "enabled": rec.enabled},
+                payload={
+                    "repo_id": rec.id,
+                    "slug": rec.slug,
+                    "enabled": rec.enabled,
+                    "index_enabled": rec.index_enabled,
+                },
             )
         except _EnvConfigError as exc:
             return _orjson_response({"error": str(exc)}, status_code=500)
@@ -892,6 +1088,8 @@ def _build_config_routes(
             return _orjson_response({"error": str(exc)}, status_code=404)
         except ValueError as exc:
             return _orjson_response({"error": str(exc)}, status_code=400)
+        await _sync_index_service(fail_open=True)
+        _emit_event("remote_index_updated", {"actor": actor, "repo_id": rec.id, "source": "repo_updated"})
         return _orjson_response(_serialize_repo(rec))
 
     async def delete_repo_endpoint(request: Request) -> Response:
@@ -914,7 +1112,189 @@ def _build_config_routes(
             event_type="repo_deleted",
             payload={"repo_id": repo_id},
         )
+        await _sync_index_service(fail_open=True)
+        _emit_event("remote_index_updated", {"actor": actor, "repo_id": repo_id, "source": "repo_deleted"})
         return _orjson_response({"deleted": True, "repo_id": repo_id})
+
+    # --- Remote Index control routes ---
+
+    async def get_remote_index_endpoint(request: Request) -> Response:
+        if not _check_bearer_auth(request, token_env=api_token_env, host_env=host_env):
+            return _orjson_response({"error": "Unauthorized"}, status_code=401)
+        settings = await store.get_factory_settings()
+        repos = await store.list_repos()
+        live: dict[str, Any] | None = None
+        live_error: str | None = None
+        if index_admin_client is not None:
+            try:
+                live = await index_admin_client.get_admin_config()
+            except IndexServiceError as exc:
+                live_error = exc.public_message
+
+        live_by_repo_id: dict[int, dict[str, Any]] = {}
+        if isinstance(live, Mapping):
+            raw_statuses = live.get("repo_statuses")
+            if isinstance(raw_statuses, list):
+                for entry in raw_statuses:
+                    if isinstance(entry, Mapping) and isinstance(entry.get("repo_id"), int):
+                        live_by_repo_id[int(entry["repo_id"])] = dict(entry)
+
+        merged_repos: list[dict[str, Any]] = []
+        for repo in repos:
+            row = _serialize_repo(repo)
+            st = live_by_repo_id.get(repo.id)
+            row["snapshot"] = (
+                {
+                    "latest_sha": st.get("latest_sha"),
+                    "latest_built_at": st.get("latest_built_at"),
+                    "snapshot_count": int(st.get("snapshot_count") or 0),
+                    "schema_version": st.get("schema_version"),
+                    "embedding_schema_version": st.get("embedding_schema_version"),
+                    "has_embeddings": bool(st.get("has_embeddings", False)),
+                    "embedding_warning": st.get("embedding_warning"),
+                    "rebuilding": bool(st.get("rebuilding", False)),
+                    "last_error": st.get("last_error"),
+                }
+                if st is not None
+                else None
+            )
+            merged_repos.append(row)
+
+        return _orjson_response(
+            {
+                "deployment_mode": settings.deployment_mode if settings is not None else default_deployment_mode,
+                "index_service_configured": index_admin_client is not None,
+                "index_service_reachable": live is not None,
+                "index_service_error": live_error,
+                "settings": _normalize_remote_index_config(
+                    settings.remote_index_config if settings is not None else None
+                ),
+                "embeddings": (
+                    live.get("embeddings")
+                    if isinstance(live, Mapping) and isinstance(live.get("embeddings"), Mapping)
+                    else {"enabled": False, "ready": False}
+                ),
+                "model_dir": live.get("model_dir") if isinstance(live, Mapping) else None,
+                "repos": merged_repos,
+            }
+        )
+
+    async def put_remote_index_settings_endpoint(request: Request) -> Response:
+        if not _check_bearer_auth(request, token_env=api_token_env, host_env=host_env):
+            return _orjson_response({"error": "Unauthorized"}, status_code=401)
+        payload = await _read_bounded_json(request, max_bytes=max_body_bytes)
+        if isinstance(payload, Response):
+            return payload
+        actor = _extract_actor(request)
+        try:
+            current = await store.get_factory_settings()
+            next_mode: DeploymentMode | None = None
+            if "deployment_mode" in payload and payload["deployment_mode"] is not None:
+                dm = payload["deployment_mode"]
+                if not isinstance(dm, str) or dm.strip() not in _VALID_DEPLOYMENT_MODES:
+                    raise ValueError("'deployment_mode' must be 'full' or 'index_only'.")
+                next_mode = cast(DeploymentMode, dm.strip())
+            parsed_cfg = _parse_remote_index_config(
+                payload,
+                existing=current.remote_index_config if current is not None else None,
+            )
+            updated = await store.update_factory_settings(
+                actor=actor,
+                deployment_mode=next_mode,
+                remote_index_config=parsed_cfg,
+            )
+            await store.append_audit_event(
+                ticket_id=None,
+                actor=actor,
+                event_type="remote_index_settings_updated",
+                payload={
+                    "deployment_mode": updated.deployment_mode,
+                    "enable_embeddings": parsed_cfg["enable_embeddings"],
+                    "history_depth": parsed_cfg["history_depth"],
+                    "max_snapshots": parsed_cfg["max_snapshots"],
+                    "poll_interval_seconds": parsed_cfg["poll_interval_seconds"],
+                    "public_url": parsed_cfg["public_url"],
+                },
+            )
+        except ValueError as exc:
+            return _orjson_response({"error": str(exc)}, status_code=400)
+        sync_result = await _sync_index_service(fail_open=True)
+        _emit_event("remote_index_updated", {"actor": actor, "source": "remote_index_settings_updated"})
+        return _orjson_response(
+            {
+                "deployment_mode": updated.deployment_mode,
+                "settings": _normalize_remote_index_config(updated.remote_index_config),
+                "sync": sync_result,
+            }
+        )
+
+    async def sync_remote_index_endpoint(request: Request) -> Response:
+        if not _check_bearer_auth(request, token_env=api_token_env, host_env=host_env):
+            return _orjson_response({"error": "Unauthorized"}, status_code=401)
+        if index_admin_client is None:
+            return _orjson_response({"error": "Index service admin client is not configured."}, status_code=503)
+        actor = _extract_actor(request)
+        try:
+            sync_result = await _sync_index_service(fail_open=False)
+        except IndexServiceError as exc:
+            return _orjson_response({"error": exc.public_message}, status_code=exc.status_code)
+        await store.append_audit_event(
+            ticket_id=None,
+            actor=actor,
+            event_type="remote_index_config_synced",
+            payload={"synced": True},
+        )
+        _emit_event("remote_index_updated", {"actor": actor, "source": "manual_sync"})
+        return _orjson_response({"synced": True, "status": sync_result["status"]})
+
+    async def rebuild_remote_index_repo_endpoint(request: Request) -> Response:
+        if not _check_bearer_auth(request, token_env=api_token_env, host_env=host_env):
+            return _orjson_response({"error": "Unauthorized"}, status_code=401)
+        try:
+            repo_id = _parse_id_path(request, "repo_id")
+        except ValueError:
+            return _orjson_response({"error": "Invalid repo_id."}, status_code=400)
+        repo = await store.get_repo(repo_id)
+        if repo is None:
+            return _orjson_response({"error": f"Repository {repo_id} not found."}, status_code=404)
+        if index_admin_client is None:
+            return _orjson_response({"error": "Index service admin client is not configured."}, status_code=503)
+        payload = await _read_bounded_json(request, max_bytes=max_body_bytes)
+        if isinstance(payload, Response):
+            return payload
+        sha = payload.get("sha")
+        branch = payload.get("branch")
+        wait = payload.get("wait", False)
+        if sha is not None and (not isinstance(sha, str) or not sha.strip()):
+            return _orjson_response({"error": "'sha' must be a non-empty string."}, status_code=400)
+        if branch is not None and (not isinstance(branch, str) or not branch.strip()):
+            return _orjson_response({"error": "'branch' must be a non-empty string."}, status_code=400)
+        if not isinstance(wait, bool):
+            return _orjson_response({"error": "'wait' must be a boolean."}, status_code=400)
+        actor = _extract_actor(request)
+        try:
+            result = await index_admin_client.trigger_rebuild(
+                repo_id,
+                sha=sha.strip() if isinstance(sha, str) else None,
+                branch=branch.strip() if isinstance(branch, str) else None,
+                wait=wait,
+            )
+        except IndexServiceError as exc:
+            return _orjson_response({"error": exc.public_message}, status_code=exc.status_code)
+        await store.append_audit_event(
+            ticket_id=None,
+            actor=actor,
+            event_type="remote_index_rebuild_triggered",
+            payload={
+                "repo_id": repo.id,
+                "slug": repo.slug,
+                "sha": sha.strip() if isinstance(sha, str) else None,
+                "branch": branch.strip() if isinstance(branch, str) else None,
+                "status": result.get("status"),
+            },
+        )
+        _emit_event("remote_index_updated", {"actor": actor, "repo_id": repo.id, "source": "manual_rebuild"})
+        return _orjson_response(result, status_code=200 if result.get("status") == "built" else 202)
 
     # --- Providers CRUD ---
 
@@ -1861,6 +2241,10 @@ def _build_config_routes(
         Route("/v1/repos", create_repo_endpoint, methods=["POST"]),
         Route("/v1/repos/{repo_id:int}", update_repo_endpoint, methods=["PUT"]),
         Route("/v1/repos/{repo_id:int}", delete_repo_endpoint, methods=["DELETE"]),
+        Route("/v1/remote-index", get_remote_index_endpoint, methods=["GET"]),
+        Route("/v1/remote-index/settings", put_remote_index_settings_endpoint, methods=["PUT"]),
+        Route("/v1/remote-index/sync", sync_remote_index_endpoint, methods=["POST"]),
+        Route("/v1/remote-index/repos/{repo_id:int}/rebuild", rebuild_remote_index_repo_endpoint, methods=["POST"]),
         Route("/v1/providers", list_providers_endpoint, methods=["GET"]),
         Route("/v1/providers", create_provider_endpoint, methods=["POST"]),
         Route("/v1/providers/{name}", update_provider_endpoint, methods=["PUT"]),

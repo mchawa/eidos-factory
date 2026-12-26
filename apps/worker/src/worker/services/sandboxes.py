@@ -427,6 +427,7 @@ class SandboxRunnerProtocol(Protocol):
         allowed_builtins: Sequence[str] = (),
         allowed_tool_kinds: Sequence[str] = (),
         mcp_servers: Sequence[McpServerSpec] = (),
+        repo_id: int | None = None,
     ) -> StageRunOutput: ...
 
 
@@ -468,6 +469,7 @@ class LocalDockerSandboxRunner:
         read_only: bool,
         harness_name: str = "goose",
         cancel_event: Any = None,
+        repo_id: int | None = None,
     ) -> StageRunOutput:
         run_dir: Path | None = None
         if self._runner is None:
@@ -475,7 +477,10 @@ class LocalDockerSandboxRunner:
                 run_dir = self._docker_config.artifact_dir / uuid.uuid4().hex
             else:
                 run_dir = Path(tempfile.mkdtemp(prefix="eidos-factory-run-"))
-            cfg = self._docker_config.model_copy(update={"base_ref": base_ref, "artifact_dir": run_dir})
+            updates: dict[str, Any] = {"base_ref": base_ref, "artifact_dir": run_dir}
+            if repo_id is not None:
+                updates["index_repo_id"] = repo_id
+            cfg = self._docker_config.model_copy(update=updates)
             active_adapter = (
                 self._adapter
                 if getattr(self._adapter, "name", "") == harness_name
@@ -531,6 +536,7 @@ class LocalDockerSandboxRunner:
         allowed_builtins: Sequence[str] = (),
         allowed_tool_kinds: Sequence[str] = (),
         mcp_servers: Sequence[McpServerSpec] = (),
+        repo_id: int | None = None,
     ) -> StageRunOutput:
         request = AdapterRequest(
             prompt=f"[role={role}]\n{prompt}",
@@ -557,6 +563,7 @@ class LocalDockerSandboxRunner:
                 read_only=read_only,
                 harness_name=harness_name,
                 cancel_event=cancel_event,
+                repo_id=repo_id,
             )
         )
         try:
@@ -606,6 +613,7 @@ class KubernetesStageSandboxRunner:
         allowed_builtins: Sequence[str] = (),
         allowed_tool_kinds: Sequence[str] = (),
         mcp_servers: Sequence[McpServerSpec] = (),
+        repo_id: int | None = None,
     ) -> StageRunOutput:
         request = AdapterRequest(
             prompt=f"[role={role}]\n{prompt}",
@@ -623,10 +631,15 @@ class KubernetesStageSandboxRunner:
         active_runner = self._runner
         temp_runner: KubernetesSandboxRunner | None = None
         if self._injected_runner is None and getattr(self._adapter, "name", "") != harness_name:
-            temp_runner = KubernetesSandboxRunner(adapter=get_harness_adapter(harness_name), config=self._k8s_config)
+            per_run_cfg = (
+                self._k8s_config.model_copy(update={"index_repo_id": repo_id})
+                if self._k8s_config is not None and repo_id is not None
+                else self._k8s_config
+            )
+            temp_runner = KubernetesSandboxRunner(adapter=get_harness_adapter(harness_name), config=per_run_cfg)
             active_runner = temp_runner
         try:
-            result = await active_runner.run(request, base_ref=base_ref)
+            result = await active_runner.run(request, base_ref=base_ref, index_repo_id=repo_id)
         finally:
             if temp_runner is not None:
                 await temp_runner.aclose()

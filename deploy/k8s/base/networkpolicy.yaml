@@ -1,4 +1,5 @@
-# Default-deny egress from worker sandboxes except DNS and outbound HTTPS (443) to model provider APIs.
+# Default-deny egress from worker sandboxes except DNS, outbound HTTPS (443) to model provider APIs,
+# and scoped TCP 8081 to read-only index-service (never PostgreSQL 5432, Temporal 7233, intake 8080, or console-api 8082).
 # Pair with Cilium/Calico FQDN policies or cluster egress proxy to restrict 443 to configured provider hosts.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -44,6 +45,13 @@ spec:
       ports:
         - protocol: TCP
           port: 443
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: index-service
+      ports:
+        - protocol: TCP
+          port: 8081
 ---
 # Restrict PostgreSQL (5432) and Temporal (7233) access to intake, console-api, orchestrator, worker, and migration pods only.
 apiVersion: networking.k8s.io/v1
@@ -174,11 +182,15 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/component: worker
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: worker-sandbox
       ports:
         - protocol: TCP
           port: 8081
 ---
-# Allow index-service DNS and outbound HTTPS (443) for clone-repo initContainer only (blocking internal/metadata CIDRs).
+# Allow index-service DNS and outbound HTTPS (443) for multi-repo Git mirror cloning and optional Harrier ONNX weights only
+# (blocking internal/metadata CIDRs and PostgreSQL TCP 5432 so index-service remains strictly DB-free).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

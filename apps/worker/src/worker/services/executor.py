@@ -545,6 +545,7 @@ class FactoryStageExecutor:
         timeout_seconds: int,
         max_turns: int,
         agent_spec: ResolvedAgentSpec | None,
+        repo_id: int | None = None,
     ) -> tuple[StageRunOutput, str, dict[str, Any] | None]:
         harness_name = (
             agent_spec.harness_name if agent_spec is not None else (self._config.worker_defaults.harness or "goose")
@@ -571,6 +572,7 @@ class FactoryStageExecutor:
                 allowed_builtins=allowed_builtins,
                 allowed_tool_kinds=allowed_tool_kinds,
                 mcp_servers=mcp_specs,
+                repo_id=repo_id,
             )
 
         if self._state_store is None or agent_spec is None:
@@ -680,6 +682,7 @@ class FactoryStageExecutor:
                 timeout_seconds=agent_spec.default_timeout_seconds,
                 max_turns=agent_spec.max_turns_per_stage,
                 agent_spec=agent_spec,
+                repo_id=repo_id,
             )
         if self._state_store is not None:
             await self._state_store.record_worker_run(
@@ -792,6 +795,7 @@ class FactoryStageExecutor:
                 timeout_seconds=self._config.x_eidos.runners.default_timeout_seconds,
                 max_turns=self._config.x_eidos.runners.max_turns_per_stage,
                 agent_spec=agent_spec,
+                repo_id=repo_id,
             )
         if self._state_store is not None:
             await self._state_store.record_worker_run(
@@ -856,6 +860,7 @@ class FactoryStageExecutor:
                 timeout_seconds=self._config.x_eidos.runners.default_timeout_seconds,
                 max_turns=self._config.x_eidos.runners.max_turns_per_stage,
                 agent_spec=agent_spec,
+                repo_id=repo_id,
             )
             if self._state_store is not None:
                 await self._state_store.record_worker_run(
@@ -1135,6 +1140,7 @@ class FactoryStageExecutor:
                     timeout_seconds=self._config.x_eidos.runners.default_timeout_seconds,
                     max_turns=self._config.x_eidos.runners.max_turns_per_stage,
                     agent_spec=agent_spec,
+                    repo_id=repo_id,
                 )
             except (RuntimeError, ValueError) as exc:
                 return await _fail(f"Builder execution/extraction failed: {exc}")
@@ -1374,6 +1380,7 @@ class FactoryStageExecutor:
                     timeout_seconds=self._config.x_eidos.runners.default_timeout_seconds,
                     max_turns=self._config.x_eidos.runners.max_turns_per_stage,
                     agent_spec=agent_spec,
+                    repo_id=repo_id,
                 )
             finally:
                 if review_repo is not None:

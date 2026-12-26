@@ -18,6 +18,56 @@ export type TicketState =
 
 export type BreakerState = "closed" | "open" | "half_open";
 export type WaveBatchState = "assembling" | "testing" | "bisecting" | "merged" | "aborted";
+export type DeploymentMode = "full" | "index_only";
+
+export interface RemoteIndexConfig {
+  enable_embeddings: boolean;
+  history_depth: number;
+  max_snapshots: number;
+  poll_interval_seconds: number;
+  public_url: string | null;
+}
+
+export interface RepoSnapshotStatus {
+  latest_sha: string | null;
+  latest_built_at: string | null;
+  snapshot_count: number;
+  schema_version: string | null;
+  embedding_schema_version: string | null;
+  has_embeddings: boolean;
+  embedding_warning: string | null;
+  rebuilding: boolean;
+  last_error: string | null;
+}
+
+export interface RemoteIndexEmbeddingsStatus {
+  enabled: boolean;
+  ready: boolean;
+  model_id?: string | null;
+  embedding_dim?: number | null;
+  model_dir?: string | null;
+  last_error?: string | null;
+}
+
+export interface RemoteIndexSyncResult {
+  synced: boolean;
+  configured?: boolean;
+  error?: string | null;
+  status?: Record<string, unknown> | null;
+}
+
+export interface RemoteIndexSettingsUpdateResponse {
+  deployment_mode: DeploymentMode;
+  settings: RemoteIndexConfig;
+  sync: RemoteIndexSyncResult;
+}
+
+export interface RemoteIndexRebuildResponse {
+  status: string;
+  repo_id: number;
+  requested_sha: string | null;
+  manifest: Record<string, unknown> | null;
+}
 
 export interface RepoSummary {
   id: number;
@@ -25,6 +75,9 @@ export interface RepoSummary {
   forge: "github" | "gitlab" | "bare_git";
   default_branch: string;
   indexed_main_sha: string | null;
+  index_enabled?: boolean;
+  index_history_depth?: number | null;
+  index_max_snapshots?: number | null;
   created_at: string;
 }
 
@@ -51,6 +104,8 @@ export interface FunnelStep {
 
 export interface OverviewPayload {
   factory_name: string;
+  deployment_mode?: DeploymentMode;
+  index_service_configured?: boolean;
   repo_id: number | null;
   repos: RepoSummary[];
   total_tickets: number;
@@ -366,6 +421,8 @@ export const STAGE_TO_AGENT_ROLE: Record<AllocationStage, AgentRole> = {
 
 export interface SetupStatusPayload {
   setup_completed: boolean;
+  deployment_mode?: DeploymentMode;
+  index_service_configured?: boolean;
   repo_count: number;
   provider_count: number;
   agent_count: number;
@@ -382,6 +439,8 @@ export interface AllowedSecretsPayload {
 export interface FactorySettingsRecord {
   factory_name: string;
   setup_completed: boolean;
+  deployment_mode?: DeploymentMode;
+  remote_index_config?: RemoteIndexConfig;
   base_ref: string;
   strict_drift: boolean;
   fail_on_warnings: boolean;
@@ -418,7 +477,30 @@ export interface ManagedRepoRecord {
   api_base_url: string | null;
   enabled: boolean;
   indexed_main_sha: string | null;
+  index_enabled?: boolean;
+  index_history_depth?: number | null;
+  index_max_snapshots?: number | null;
   created_at: string;
+}
+
+export type RepoRecord = ManagedRepoRecord;
+
+export interface RemoteIndexRepoItem extends ManagedRepoRecord {
+  index_enabled: boolean;
+  index_history_depth: number | null;
+  index_max_snapshots: number | null;
+  snapshot: RepoSnapshotStatus | null;
+}
+
+export interface RemoteIndexPayload {
+  deployment_mode: DeploymentMode;
+  index_service_configured: boolean;
+  index_service_reachable: boolean;
+  index_service_error: string | null;
+  settings: RemoteIndexConfig;
+  embeddings: RemoteIndexEmbeddingsStatus;
+  model_dir: string | null;
+  repos: RemoteIndexRepoItem[];
 }
 
 export interface ProviderRecord {

@@ -561,3 +561,283 @@ def test_k8s_sandbox_runner_deadline_exceeded_seed_and_fail_closed_logs(tmp_path
 
     asyncio.run(_run_fail())
     assert any("/configmaps/eidos-seed-" in p for p in cm_cleanup)
+
+
+def test_k8s_streaming_seed_index_snapshot_script_and_per_run_repo_id(tmp_path: Path) -> None:
+    """Cover Findings #13 & #27 (streaming K8s snapshot seeding + ZstdError fail-open) and Finding #7 (per-run repo_id)."""
+    import gzip
+    import hashlib
+    import http.server
+    import sys
+    import threading
+    import urllib.parse
+    from typing import Any
+
+    from compression import zstd
+
+    # Build a K8s Job manifest with index_service_url + index_repo_id and extract the real initContainer Python script.
+    req = AdapterRequest(
+        prompt="Run with remote index",
+        workspace=tmp_path,
+        provider="anthropic",
+        model="claude-sonnet-4-6",
+        api_key_env="ANTHROPIC_API_KEY",
+    )
+    idx_cfg = K8sRunConfig(
+        index_service_url="http://index-service.local:8081",
+        index_read_secret_name="eidos-index-read-secret",
+        index_repo_id=7,
+    )
+    manifest = build_k8s_job_manifest(
+        req,
+        config=idx_cfg,
+        job_name="eidos-sandbox-idx1",
+        patch_nonce="0123456789abcdef0123456789abcdef",
+        clone_base_sha="a" * 40,
+    )
+    inits = manifest["spec"]["template"]["spec"]["initContainers"]
+    seed_init = next(c for c in inits if c["name"] == "seed-index-snapshot")
+    raw_script = seed_init["command"][2]
+    assert "ZstdDecompressor" in raw_script and "ZstdError" in raw_script
+    assert "t.write_bytes(bytes(out))" not in raw_script
+
+    # Execute the generated streaming script against a real local HTTP server for zstd, gzip, and all failure modes.
+    sqlite_payload = b"SQLite format 3\x00" + (b"0123456789abcdef" * 20_000)  # >320 KiB to test multi-chunk streaming
+    expected_sha256 = hashlib.sha256(sqlite_payload).hexdigest()
+    zstd_bytes = zstd.compress(sqlite_payload)
+    zstd_wire_sha = hashlib.sha256(zstd_bytes).hexdigest()
+    gzip_bytes = gzip.compress(sqlite_payload)
+    gzip_wire_sha = hashlib.sha256(gzip_bytes).hexdigest()
+
+    state: dict[str, Any] = {"mode": "zstd", "requests": []}
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            sha_param = urllib.parse.parse_qs(parsed.query).get("sha", [""])[0]
+            state["requests"].append((parsed.path, sha_param, self.headers.get("Authorization")))
+            mode = state["mode"]
+            if mode == "zstd":
+                self._send(
+                    200,
+                    zstd_bytes,
+                    {
+                        "X-Eidos-Snapshot-Encoding": "zstd",
+                        "X-Eidos-Snapshot-SHA256": expected_sha256,
+                        "X-Eidos-Snapshot-Wire-SHA256": zstd_wire_sha,
+                    },
+                )
+            elif mode == "gzip_fallback":
+                if sha_param != "latest":
+                    self._send(404, b"miss", {})
+                    return
+                self._send(
+                    200,
+                    gzip_bytes,
+                    {
+                        "X-Eidos-Snapshot-Encoding": "gzip",
+                        "X-Eidos-Snapshot-SHA256": expected_sha256,
+                        "X-Eidos-Snapshot-Wire-SHA256": gzip_wire_sha,
+                    },
+                )
+            elif mode == "corrupt_zstd":
+                self._send(
+                    200,
+                    b"not valid zstd frame",
+                    {"X-Eidos-Snapshot-Encoding": "zstd", "X-Eidos-Snapshot-SHA256": expected_sha256},
+                )
+            elif mode == "truncated_zstd":
+                self._send(
+                    200,
+                    zstd_bytes[:8],
+                    {"X-Eidos-Snapshot-Encoding": "zstd", "X-Eidos-Snapshot-SHA256": expected_sha256},
+                )
+            elif mode == "corrupt_gzip":
+                self._send(
+                    200,
+                    b"not valid gzip data",
+                    {"X-Eidos-Snapshot-Encoding": "gzip", "X-Eidos-Snapshot-SHA256": expected_sha256},
+                )
+            elif mode == "sha_mismatch":
+                self._send(
+                    200,
+                    zstd_bytes,
+                    {"X-Eidos-Snapshot-Encoding": "zstd", "X-Eidos-Snapshot-SHA256": "0" * 64},
+                )
+            elif mode == "wire_mismatch":
+                self._send(
+                    200,
+                    zstd_bytes,
+                    {
+                        "X-Eidos-Snapshot-Encoding": "zstd",
+                        "X-Eidos-Snapshot-SHA256": expected_sha256,
+                        "X-Eidos-Snapshot-Wire-SHA256": "f" * 64,
+                    },
+                )
+            elif mode == "not_sqlite":
+                bad_data = b"NOT SQLITE" * 100
+                self._send(
+                    200,
+                    zstd.compress(bad_data),
+                    {
+                        "X-Eidos-Snapshot-Encoding": "zstd",
+                        "X-Eidos-Snapshot-SHA256": hashlib.sha256(bad_data).hexdigest(),
+                    },
+                )
+            else:
+                self._send(500, b"err", {})
+
+        def _send(self, code: int, body: bytes, hdrs: dict[str, str]) -> None:
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in hdrs.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{port}"
+
+    def _exec_seed(cache_dir: Path, *, max_bytes: int | None = None) -> subprocess.CompletedProcess[str]:
+        script = raw_script.replace("'/workspace/eidos/.cache'", repr(str(cache_dir)))
+        if max_bytes is not None:
+            script = script.replace("MAX = 536870912", f"MAX = {max_bytes}")
+        env = {
+            "EIDOS_FACTORY_URL": base_url,
+            "EIDOS_INDEX_REPO_ID": "7",
+            "EIDOS_INDEX_SHA": "a" * 40,
+            "EIDOS_FACTORY_INDEX_TOKEN": "read-tok-k8s",
+        }
+        return subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=15)
+
+    try:
+        # 1. Valid multi-chunk zstd streams directly to disk
+        c_zstd = tmp_path / "cache_zstd"
+        p1 = _exec_seed(c_zstd)
+        assert p1.returncode == 0, p1.stderr
+        assert (c_zstd / "index.db").read_bytes() == sqlite_payload
+        assert not (c_zstd / ".index.db.tmp").exists()
+        assert state["requests"][-1] == ("/v1/repos/7/index-snapshot", "a" * 40, "Bearer read-tok-k8s")
+
+        # 2. Valid multi-chunk gzip with 404->latest fallback
+        state["mode"] = "gzip_fallback"
+        c_gzip = tmp_path / "cache_gzip"
+        p2 = _exec_seed(c_gzip)
+        assert p2.returncode == 0, p2.stderr
+        assert (c_gzip / "index.db").read_bytes() == sqlite_payload
+        assert not (c_gzip / ".index.db.tmp").exists()
+
+        # 3. Corrupt zstd (ZstdError), truncated zstd, corrupt gzip, SHA/wire/magic/HTTP errors all fail open & clean .tmp
+        for fail_mode in (
+            "corrupt_zstd",
+            "truncated_zstd",
+            "corrupt_gzip",
+            "sha_mismatch",
+            "wire_mismatch",
+            "not_sqlite",
+            "http_500",
+        ):
+            state["mode"] = fail_mode
+            c_fail = tmp_path / f"cache_{fail_mode}"
+            pf = _exec_seed(c_fail)
+            assert pf.returncode == 0, (fail_mode, pf.stderr)
+            assert not (c_fail / "index.db").exists()
+            assert not (c_fail / ".index.db.tmp").exists()
+
+        # 4. Oversized uncompressed stream aborted cleanly without writing index.db or leaving .tmp
+        state["mode"] = "zstd"
+        c_big = tmp_path / "cache_oversized"
+        pb = _exec_seed(c_big, max_bytes=100_000)
+        assert pb.returncode == 0, pb.stderr
+        assert not (c_big / "index.db").exists()
+        assert not (c_big / ".index.db.tmp").exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # Finding #7: Multi-repo KubernetesStageSandboxRunner (index_repo_id=None on base config) propagates per-ticket repo_id
+    repo = _init_repo(tmp_path / "k8s_repo")
+    seen_job_repo_ids: list[str] = []
+    captured_nonce = {"val": ""}
+
+    def _k8s_multi_repo_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "POST" and path.endswith("/configmaps"):
+            return httpx.Response(201, json={"metadata": orjson.loads(request.content)["metadata"]})
+        if request.method == "POST" and path.endswith("/jobs"):
+            body = orjson.loads(request.content)
+            inits_list = body["spec"]["template"]["spec"].get("initContainers", [])
+            idx_init = next(c for c in inits_list if c["name"] == "seed-index-snapshot")
+            env_map = {e["name"]: e.get("value") for e in idx_init["env"]}
+            seen_job_repo_ids.append(str(env_map["EIDOS_INDEX_REPO_ID"]))
+            script = body["spec"]["template"]["spec"]["containers"][0]["command"][2]
+            prefix = "---EIDOS-FACTORY-STDOUT-BEGIN-"
+            start = script.index(prefix) + len(prefix)
+            captured_nonce["val"] = script[start : start + 32]
+            return httpx.Response(201, json={"metadata": body["metadata"]})
+        if request.method == "GET" and "/jobs/" in path:
+            return httpx.Response(200, json={"status": {"succeeded": 1}})
+        if request.method == "GET" and path.endswith("/pods"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "metadata": {"name": "pod-multi"},
+                            "status": {
+                                "containerStatuses": [{"name": "worker", "state": {"terminated": {"exitCode": 0}}}]
+                            },
+                        }
+                    ]
+                },
+            )
+        if request.method == "GET" and path.endswith("/log"):
+            n = captured_nonce["val"]
+            return httpx.Response(
+                200,
+                text=(
+                    f"---EIDOS-FACTORY-STDOUT-BEGIN-{n}---\nok\n---EIDOS-FACTORY-STDOUT-END-{n}---\n"
+                    f"---EIDOS-FACTORY-STDERR-BEGIN-{n}---\n---EIDOS-FACTORY-STDERR-END-{n}---\n"
+                ),
+            )
+        if request.method == "DELETE":
+            return httpx.Response(200, json={"status": "Success"})
+        return httpx.Response(404)
+
+    multi_cfg = K8sRunConfig(
+        api_server_url="https://kubernetes.default.svc",
+        bearer_token="sa-tok",
+        poll_interval_seconds=0.01,
+        index_service_url="http://index-service:8081",
+        index_repo_id=None,
+    )
+
+    async def _run_multi() -> None:
+        async with KubernetesSandboxRunner(
+            config=multi_cfg, transport=httpx.MockTransport(_k8s_multi_repo_handler)
+        ) as k8s_runner:
+            stage_runner = KubernetesStageSandboxRunner(k8s_config=multi_cfg, runner=k8s_runner)
+            for rid in (42, 99):
+                out = await stage_runner.run_stage(
+                    role="reviewer",
+                    prompt="Review",
+                    repo_path=repo,
+                    base_ref="HEAD",
+                    provider="anthropic",
+                    model="claude-sonnet-4-6",
+                    api_key_env="ANTHROPIC_API_KEY",
+                    read_only=True,
+                    timeout_seconds=60,
+                    max_turns=5,
+                    repo_id=rid,
+                )
+                assert out.exit_code == 0
+
+    asyncio.run(_run_multi())
+    assert seen_job_repo_ids == ["42", "99"]

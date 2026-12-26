@@ -7,6 +7,7 @@ import type {
   AuditEventItem,
   BlastRadiusPreviewPayload,
   CircuitBreakerSnapshot,
+  DeploymentMode,
   FactorySettingsRecord,
   HarnessRecord,
   LockGraphPayload,
@@ -17,6 +18,11 @@ import type {
   OverviewPayload,
   ProviderRecord,
   ReadinessPayload,
+  RemoteIndexConfig,
+  RemoteIndexPayload,
+  RemoteIndexRebuildResponse,
+  RemoteIndexSettingsUpdateResponse,
+  RemoteIndexSyncResult,
   RevisionRecord,
   SanitizedConfigPayload,
   SetupStatusPayload,
@@ -27,6 +33,21 @@ import type {
   WaveBatchItem,
   WaveTriggerReceipt,
 } from "./types";
+
+export interface RepoMutationInput {
+  slug?: string;
+  forge?: "github" | "gitlab" | "bare_git";
+  default_branch?: string;
+  clone_url?: string | null;
+  token_env?: string | null;
+  webhook_secret_env?: string | null;
+  api_base_url?: string | null;
+  enabled?: boolean;
+  index_enabled?: boolean;
+  index_history_depth?: number | null;
+  index_max_snapshots?: number | null;
+  [key: string]: unknown;
+}
 
 export class ConsoleApiError extends Error {
   readonly status: number;
@@ -325,7 +346,9 @@ export class ConsoleApiClient {
 
   completeSetup(input: {
     factory_name?: string;
-    model: string;
+    deployment_mode?: DeploymentMode;
+    model?: string | null;
+    remote_index_config?: Partial<RemoteIndexConfig>;
     repository?: {
       slug: string;
       forge: "github" | "gitlab" | "bare_git";
@@ -334,6 +357,9 @@ export class ConsoleApiClient {
       token_env?: string | null;
       webhook_secret_env?: string | null;
       api_base_url?: string | null;
+      index_enabled?: boolean;
+      index_history_depth?: number | null;
+      index_max_snapshots?: number | null;
     };
     provider?: {
       name: string;
@@ -341,7 +367,13 @@ export class ConsoleApiClient {
       max_concurrent_runs: number;
       backoff_max_retries: number;
     };
-  }): Promise<{ setup_completed: boolean; settings: FactorySettingsRecord }> {
+  }): Promise<{
+    setup_completed: boolean;
+    settings: FactorySettingsRecord;
+    repository?: ManagedRepoRecord | null;
+    provider?: ProviderRecord | null;
+    index_sync?: RemoteIndexSyncResult;
+  }> {
     return this.requestJson("/v1/setup/complete", {
       method: "POST",
       body: JSON.stringify(input),
@@ -367,14 +399,14 @@ export class ConsoleApiClient {
     return this.requestJson<{ items: ManagedRepoRecord[] }>("/v1/repos");
   }
 
-  createRepo(input: Record<string, unknown>): Promise<ManagedRepoRecord> {
+  createRepo(input: RepoMutationInput): Promise<ManagedRepoRecord> {
     return this.requestJson<ManagedRepoRecord>("/v1/repos", {
       method: "POST",
       body: JSON.stringify(input),
     });
   }
 
-  updateRepo(repoId: number, input: Record<string, unknown>): Promise<ManagedRepoRecord> {
+  updateRepo(repoId: number, input: RepoMutationInput): Promise<ManagedRepoRecord> {
     return this.requestJson<ManagedRepoRecord>(`/v1/repos/${repoId}`, {
       method: "PUT",
       body: JSON.stringify(input),
@@ -383,6 +415,36 @@ export class ConsoleApiClient {
 
   deleteRepo(repoId: number): Promise<{ deleted: boolean; repo_id: number }> {
     return this.requestJson(`/v1/repos/${repoId}`, { method: "DELETE" });
+  }
+
+  getRemoteIndex(): Promise<RemoteIndexPayload> {
+    return this.requestJson<RemoteIndexPayload>("/v1/remote-index");
+  }
+
+  updateRemoteIndexSettings(
+    payload: Partial<RemoteIndexConfig> & { deployment_mode?: DeploymentMode },
+  ): Promise<RemoteIndexSettingsUpdateResponse> {
+    return this.requestJson<RemoteIndexSettingsUpdateResponse>("/v1/remote-index/settings", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  syncRemoteIndex(): Promise<RemoteIndexSyncResult> {
+    return this.requestJson<RemoteIndexSyncResult>("/v1/remote-index/sync", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
+  rebuildRemoteIndexRepo(
+    repoId: number,
+    payload: { sha?: string; branch?: string; wait?: boolean } = {},
+  ): Promise<RemoteIndexRebuildResponse> {
+    return this.requestJson<RemoteIndexRebuildResponse>(`/v1/remote-index/repos/${repoId}/rebuild`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
   }
 
   listProviders(): Promise<{ items: ProviderRecord[] }> {

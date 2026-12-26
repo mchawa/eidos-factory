@@ -1,18 +1,18 @@
 ---
 type: delta/mutation
 id: DLT-2026-014-CENTRALIZE-REPO-5532
-title: "Centralize Repo Index Snapshots and Remote Harrier Embeddings"
-status: proposed
+title: "Centralize Repo Index Snapshots, Remote Harrier Embeddings, and Standalone Remote Index Mode"
+status: applied
 vcs:
   branch: main
-  base_commit: "bb2e436a5041f070cebe3cfe754a20fabdd3aaa7"
+  base_commit: "67c4ddcd02efe21ca573afedb29069dfaad76d21"
 intent:
   kind: feature
-  motivation: "Build canonical derived Eidos index snapshots (including Harrier ONNX spec_embeddings) once per (repo_id, commit_sha) in eidos-factory, distribute read-only snapshots to both developer laptops and worker sandboxes (manual `eidos index pull` plus automatic cold/stale seeding), and host a warm POST /v1/embed endpoint backed by an isolated eidos-ai[semantic] worker subprocess so neither devs nor sandboxes need local ONNX runtimes or ~716 MB (~682 MiB) of model weights."
+  motivation: "Build canonical derived Eidos index snapshots (including Harrier ONNX spec_embeddings) once per (repo_id, commit_sha) across multiple repositories in eidos-factory, distribute read-only snapshots to both developer laptops and worker sandboxes, host a warm POST /v1/embed endpoint via an isolated /opt/eidos stdio worker subprocess, support direct GitHub/GitLab push webhooks and optional polling on index-service, and offer a first-class UI-configured 'Remote Index Only' deployment mode (zero Temporal, zero workers, zero LLM keys) alongside Full Software Factory mode."
 mutations:
   - operation: modify
     target: SYS-EIDOS-FACTORY
-    details: "Clarify DEC-SYS-SEPARATE-EXECUTION-PLANE to permit optional, fail-open remote index snapshot seeding and self-hosted deterministic embedding calls between mchawa/eidos clients and CNT-FACTORY-INDEX-SERVICE while keeping living-spec governance decoupled from LLM runtimes."
+    details: "Clarify DEC-SYS-SEPARATE-EXECUTION-PLANE to permit optional fail-open remote index snapshot seeding and self-hosted deterministic embedding calls between mchawa/eidos clients and CNT-FACTORY-INDEX-SERVICE, and document standalone Remote Index Only deployment mode (zero Temporal/workers/LLM keys)."
     expect:
       frontmatter:
         decisions.id:
@@ -21,9 +21,38 @@ mutations:
         contains:
           - "snapshot"
           - "embedding"
+          - "Remote Index Only"
+  - operation: modify
+    target: CNT-FACTORY-DB
+    details: "Add Alembic revision 0006 wrapping migrations/006_remote_index_config.sql (factory_settings.deployment_mode, factory_settings.remote_index_config JSONB, repos.index_enabled, repos.index_history_depth, repos.index_max_snapshots); update DEC-DB-ALEMBIC-SQL-SINGLE-SOURCE (001 through 006) and export DeploymentMode."
+    expect:
+      frontmatter:
+        decisions.id:
+          - "DEC-DB-ALEMBIC-SQL-SINGLE-SOURCE"
+      body:
+        contains:
+          - "006_remote_index_config.sql"
+          - "DeploymentMode"
+  - operation: modify
+    target: CMP-DB-MODELS
+    details: "Update FactorySettings (deployment_mode, remote_index_config) and Repo (index_enabled, index_history_depth, index_max_snapshots) SQLModel table models in packages/factory-core/src/factory_core/db/models.py mirroring migrations/006_remote_index_config.sql."
+    expect:
+      body:
+        contains:
+          - "006_remote_index_config.sql"
+          - "deployment_mode"
+  - operation: modify
+    target: CMP-DB-REPOSITORY
+    details: "Add DeploymentMode and remote index fields to FactorySettingsRecord, RepoRecord, update_factory_settings, register_repo, and update_repo across packages/factory-core/src/factory_core/db/{types,memory_store,postgres_store,repository}.py."
+    expect:
+      body:
+        contains:
+          - "DeploymentMode"
+          - "remote_index_config"
+          - "index_enabled"
   - operation: modify
     target: CNT-FACTORY-INDEX-SERVICE
-    details: "Upgrade CNT-FACTORY-INDEX-SERVICE to build/serve immutable base index snapshots (compression.zstd + gzip fallback, optional S3-compatible SnapshotStore hook) and warm Harrier ONNX embeddings via an isolated /opt/eidos eidos-ai[semantic] stdio helper subprocess; declare contracts.provides: [CTR-FACTORY-INDEX-API] and record DEC-INDEX-SNAPSHOT-PLUS-REMOTE-EMBED, DEC-INDEX-REMOTE-DOC-EMBED-DEFAULT, DEC-INDEX-SPLIT-READ-TOKEN, and DEC-INDEX-ISOLATED-EMBED-SUBPROCESS (with rejected_alternatives)."
+    details: "Upgrade CNT-FACTORY-INDEX-SERVICE into a DB-free multi-repo snapshot builder/server and warm Harrier ONNX embedding server (providing CTR-FACTORY-INDEX-API) supporting direct GitHub/GitLab push webhooks, PUT /v1/admin/config sync persisted to /snapshots, optional background Git polling, and headless CLI/file config; record DEC-INDEX-SNAPSHOT-PLUS-REMOTE-EMBED, DEC-INDEX-REMOTE-DOC-EMBED-DEFAULT, DEC-INDEX-SPLIT-READ-TOKEN, DEC-INDEX-ISOLATED-EMBED-SUBPROCESS, and DEC-INDEX-DB-FREE-ADMIN-PUSH (with rejected_alternatives)."
     expect:
       frontmatter:
         contracts.provides:
@@ -33,15 +62,17 @@ mutations:
           - "DEC-INDEX-REMOTE-DOC-EMBED-DEFAULT"
           - "DEC-INDEX-SPLIT-READ-TOKEN"
           - "DEC-INDEX-ISOLATED-EMBED-SUBPROCESS"
+          - "DEC-INDEX-DB-FREE-ADMIN-PUSH"
       body:
         contains:
           - "SnapshotStore"
           - "EmbeddingServer"
           - "INDEX_READ_TOKEN"
           - "eidos-ai[semantic]"
+          - "/v1/admin/config"
   - operation: add
     target: CMP-INDEX-SNAPSHOT-BUILDER
-    details: "Add snapshot builder and store component in apps/index-service/src/index_service/services/snapshots.py managing configurable-depth git mirror refreshes, bounded LRU per-SHA worktree checkouts, eidos index sync --no-semantic (followed by eidos index semantic sync --model-dir <PATH> when embeddings are enabled, allowlisting EIDOS_SEMANTIC_MODEL_DIR if set), SQLite online backup export, stdlib compression.zstd / gzip compression, uncompressed + wire SHA-256 manifests, atomic publish keyed by (repo_id, commit_sha, schema_version, embedding_schema_version), and retention/LRU eviction."
+    details: "Add multi-repo snapshot builder, store, config persistence, and background poller component in apps/index-service/src/index_service/services/snapshots.py managing configurable-depth git mirrors, bounded LRU per-SHA worktree checkouts, eidos index sync --no-semantic (+ eidos index semantic sync --model-dir when embeddings enabled), SQLite online backup export, stdlib compression.zstd / gzip compression, uncompressed + wire SHA-256 manifests, atomic publish keyed by (repo_id, commit_sha, schema_version, embedding_schema_version), retention/LRU eviction, atomic admin_config.json reload, and optional git ls-remote polling."
     expect:
       frontmatter:
         container: "CNT-FACTORY-INDEX-SERVICE"
@@ -52,9 +83,10 @@ mutations:
           - "FilesystemSnapshotStore"
           - "IndexSnapshotBuilder"
           - "SnapshotManifest"
+          - "RepoIndexConfig"
   - operation: add
     target: CMP-INDEX-EMBEDDING-SERVER
-    details: "Add warm Harrier ONNX embedding server component in apps/index-service/src/index_service/services/embeddings.py managing a persistent stdio JSON-lines worker subprocess launched from the isolated /opt/eidos eidos-ai[semantic] tool venv (shell=False, _minimal_index_env), keeping apps/index-service/pyproject.toml and uv.lock free of huggingface-hub/tokenizers/onnxruntime (preserving INV-POL-ZERO-LLM-SDKS) with bounded batch/text-length limits, concurrency semaphore, is_query=true|false formatting, and graceful 503 when disabled or weights are unavailable."
+    details: "Add warm Harrier ONNX embedding server component in apps/index-service/src/index_service/services/embeddings.py managing a single shared persistent stdio JSON-lines worker subprocess launched from /opt/eidos (eidos index embed-worker --model-dir <PATH>, shell=False, _minimal_index_env), keeping apps/index-service/pyproject.toml and uv.lock free of huggingface-hub/tokenizers/onnxruntime (preserving INV-POL-ZERO-LLM-SDKS) with bounded batch/text-length limits, concurrency semaphore, is_query=true|false formatting, and graceful 503 when disabled or weights are unavailable."
     expect:
       frontmatter:
         container: "CNT-FACTORY-INDEX-SERVICE"
@@ -66,7 +98,7 @@ mutations:
           - "is_query"
   - operation: modify
     target: CMP-INDEX-SERVICE-CLIENT
-    details: "Extend ReadOnlyIndexService (apps/index-service/src/index_service/services/service.py) and build_index_http_app (apps/index-service/src/index_service/api/app.py) to route /v1/context and /v1/blast-radius against bounded LRU (repo_id, sha) worktree checkouts (404 when evicted), enforce split auth (INDEX_READ_TOKEN accepted on read/snapshot/embed endpoints and rejected with 403 on /rebuild; FACTORY_API_TOKEN accepted on control-plane endpoints including /rebuild), and expose GET /v1/repos/{repo_id}/index-snapshot, POST /v1/repos/{repo_id}/index-snapshot/rebuild, and POST /v1/embed (strictly zero upload/writeback routes)."
+    details: "Extend ReadOnlyIndexService (apps/index-service/src/index_service/services/service.py) and build_index_http_app (apps/index-service/src/index_service/api/app.py) to route /v1/context and /v1/blast-radius against multi-repo bounded LRU (repo_id, sha) worktree checkouts, enforce split auth (INDEX_READ_TOKEN on read/repos/snapshot/embed, rejected 403 on /rebuild and /v1/admin/config; FACTORY_API_TOKEN on all API routes), expose GET /v1/repos, GET /v1/repos/{repo_id}/index-snapshot, POST /v1/repos/{repo_id}/index-snapshot/rebuild, POST /v1/embed, GET/PUT /v1/admin/config, and direct POST /webhooks/github + POST /webhooks/gitlab push webhook routes reusing ForgeBroker.verify_and_parse_push."
     expect:
       body:
         contains:
@@ -74,9 +106,11 @@ mutations:
           - "INDEX_READ_TOKEN"
           - "/v1/repos/{repo_id}/index-snapshot"
           - "/v1/embed"
+          - "/v1/admin/config"
+          - "/webhooks/github"
   - operation: add
     target: CTR-FACTORY-INDEX-API
-    details: "Define OpenAPI 3.1 contract (0.1.0) in apps/index-service/src/index_service/api/openapi.yaml covering /healthz, /v1/context, /v1/blast-radius, GET /v1/repos/{repo_id}/index-snapshot, POST /v1/repos/{repo_id}/index-snapshot/rebuild, and POST /v1/embed with integer repo_id (repos.id), little-endian L2-normalized float32 embedding_b64, uncompressed + wire SHA-256 headers, rebuild queue caps (429), and split INDEX_READ_TOKEN vs FACTORY_API_TOKEN auth."
+    details: "Define OpenAPI 3.1 contract (0.1.0) in apps/index-service/src/index_service/api/openapi.yaml covering /healthz, GET /v1/repos, POST /v1/context, POST /v1/blast-radius, GET /v1/repos/{repo_id}/index-snapshot, POST /v1/repos/{repo_id}/index-snapshot/rebuild, POST /v1/embed, GET/PUT /v1/admin/config, POST /webhooks/github, and POST /webhooks/gitlab with split INDEX_READ_TOKEN vs FACTORY_API_TOKEN auth."
     expect:
       frontmatter:
         version: "0.1.0"
@@ -88,6 +122,9 @@ mutations:
           - "/v1/repos/{repo_id}/index-snapshot"
           - "/v1/repos/{repo_id}/index-snapshot/rebuild"
           - "/v1/embed"
+          - "/v1/admin/config"
+          - "/webhooks/github"
+          - "/webhooks/gitlab"
           - "INDEX_READ_TOKEN"
           - "X-Eidos-Snapshot-Wire-Sha256"
   - operation: modify
@@ -99,7 +136,7 @@ mutations:
           - "PushEvent"
   - operation: modify
     target: CMP-FORGE-BROKER-PROTOCOL
-    details: "Add PushEvent dataclass and verify_and_parse_push method to ForgeBroker protocol (ignoring tag refs and all-zero branch-deletion SHAs)."
+    details: "Add PushEvent model and verify_and_parse_push method to ForgeBroker protocol (ignoring tag refs and all-zero branch-deletion SHAs)."
     expect:
       body:
         contains:
@@ -107,14 +144,14 @@ mutations:
           - "verify_and_parse_push"
   - operation: modify
     target: CMP-FORGE-BROKER-GITHUB
-    details: "Implement verify_and_parse_push on GitHubForgeBroker verifying X-Hub-Signature-256 and parsing GitHub push events (branch refs only, ignoring refs/tags/* and all-zero deletion SHAs, extracting commit SHA and repository full_name)."
+    details: "Implement verify_and_parse_push on GitHubForgeBroker verifying X-Hub-Signature-256 and parsing GitHub push events (branch refs only, ignoring refs/tags/* and all-zero deletion SHAs, extracting commit SHA, branch, and repository full_name)."
     expect:
       body:
         contains:
           - "verify_and_parse_push"
   - operation: modify
     target: CMP-FORGE-BROKER-GITLAB
-    details: "Implement verify_and_parse_push on GitLabForgeBroker verifying X-Gitlab-Token, requiring object_kind == 'push' and X-Gitlab-Event: Push Hook (ignoring refs/tags/* and all-zero deletion SHAs, extracting after/checkout_sha and project path_with_namespace)."
+    details: "Implement verify_and_parse_push on GitLabForgeBroker verifying X-Gitlab-Token, requiring object_kind == 'push' and X-Gitlab-Event: Push Hook (ignoring refs/tags/* and all-zero deletion SHAs, extracting after/checkout_sha, branch, and project path_with_namespace)."
     expect:
       body:
         contains:
@@ -128,7 +165,7 @@ mutations:
           - "build_index_snapshot"
   - operation: modify
     target: CMP-FACTORY-CLI-APP
-    details: "Extend serve-index with --repo-id, --repo-clone-url, --git-token-env, --snapshot-dir, --enable-embeddings, --model-dir, --history-depth, --max-snapshots, --read-token-env, and --max-rebuild-queue; extend serve-intake with --index-service-url; extend dynamic multi-repo serve-worker (--repo optional) with --index-read-token-env (default INDEX_READ_TOKEN, for --runner local-docker) and --k8s-index-read-secret (wiring K8sRunConfig / LocalDockerRunner via sandboxes.py alongside existing --index-service-url); and add build-index-snapshot command for CI/CronJob/manual builds."
+    details: "Extend serve-index (--repo optional, --repos-config, --repo-id, --repo-slug, --repo-clone-url, --default-branch, --forge, --git-token-env, --webhook-secret-env, --snapshot-dir, --enable-embeddings, --model-dir, --history-depth, --max-snapshots, --read-token-env, --max-rebuild-queue, --poll-interval-seconds); extend serve-console-api with --mode full|index-only (skipping Temporal in index-only mode); extend serve-intake with --index-service-url; extend serve-worker with --index-read-token-env and --k8s-index-read-secret; and add build-index-snapshot command."
     expect:
       body:
         contains:
@@ -137,9 +174,10 @@ mutations:
           - "build_index_snapshot"
           - "--read-token-env"
           - "--index-read-token-env"
+          - "--mode"
   - operation: modify
     target: CTR-FACTORY-CLI
-    details: "Bump CTR-FACTORY-CLI to 0.15.0 (sequenced after DLT-2026-021's 0.14.0) documenting serve-index snapshot/embedding/auth/git flags, serve-intake --index-service-url, serve-worker --index-read-token-env / --k8s-index-read-secret, and build-index-snapshot command."
+    details: "Bump CTR-FACTORY-CLI to 0.15.0 documenting serve-index multi-repo/snapshot/embedding/webhook/polling flags, serve-console-api --mode, serve-intake --index-service-url, serve-worker --index-read-token-env / --k8s-index-read-secret, and build-index-snapshot command."
     expect:
       frontmatter:
         version: "0.15.0"
@@ -150,12 +188,14 @@ mutations:
           - "--enable-embeddings"
           - "--history-depth"
           - "--read-token-env"
+          - "--poll-interval-seconds"
+          - "--mode"
           - "--index-service-url"
           - "--index-read-token-env"
           - "--k8s-index-read-secret"
   - operation: modify
     target: CMP-RUNNER-LOCAL-DOCKER
-    details: "Support optional pre-run read-only snapshot seeding into the detached clone's eidos/.cache/index.db (uncompressed SHA-256 verified, fail-open fallback), explicitly skip eidos/.cache/ in _sync_sandbox_worktree_to_host_clone so cached SQLite files never enter patch.diff, inject EIDOS_FACTORY_URL / read-only EIDOS_FACTORY_INDEX_TOKEN directly in _write_env_file (never via AdapterRequest.extra_env, keeping *_TOKEN forbidden in config/schema.py, and never FACTORY_API_TOKEN), and include EIDOS_FACTORY_INDEX_TOKEN in _redact_secrets_from_log / run_acp_fn secret redaction alongside cooperative cancel_event and ACP runner handling."
+    details: "Support optional pre-run read-only snapshot seeding into the detached clone's eidos/.cache/index.db (uncompressed SHA-256 verified, fail-open fallback), explicitly skip eidos/.cache/ in _sync_sandbox_worktree_to_host_clone, inject EIDOS_FACTORY_URL / read-only EIDOS_FACTORY_INDEX_TOKEN directly in _write_env_file (never via AdapterRequest.extra_env or FACTORY_API_TOKEN), and include EIDOS_FACTORY_INDEX_TOKEN in _redact_secrets_from_log / run_acp_fn redaction."
     expect:
       body:
         contains:
@@ -165,7 +205,7 @@ mutations:
           - "eidos/.cache"
   - operation: modify
     target: CMP-RUNNER-K8S
-    details: "Support optional initContainer read-only snapshot pull into /workspace/eidos/.cache/index.db (SHA-256 verified, fail-open fallback), exclude eidos/.cache and eidos/.cache/** from both git ls-files and git diff in main_script so cached SQLite files/sidecars never enter /tmp/patch.diff, validate index_read_secret_name with _DNS_SUBDOMAIN_RE and 'control' rejection in both K8sRunConfig and build_k8s_job_manifest, inject optional EIDOS_FACTORY_URL / EIDOS_FACTORY_INDEX_TOKEN directly via explicit secretKeyRef referencing that non-control Secret, and add EIDOS_FACTORY_INDEX_TOKEN to request.json secret_env_keys inside KubernetesSandboxRunner.run() for eidos_acp_runner.py redaction (never via AdapterRequest.extra_env, never envFrom, never control-plane Secrets, never FACTORY_API_TOKEN), preserving INV-DEPLOY-ISOLATION."
+    details: "Support optional initContainer read-only snapshot pull into /workspace/eidos/.cache/index.db (SHA-256 verified, fail-open), exclude eidos/.cache and eidos/.cache/** from both git ls-files and git diff in main_script, validate index_read_secret_name with _DNS_SUBDOMAIN_RE and 'control' rejection in both K8sRunConfig and build_k8s_job_manifest, inject EIDOS_FACTORY_URL / EIDOS_FACTORY_INDEX_TOKEN via explicit secretKeyRef referencing that dedicated non-control Secret, and add EIDOS_FACTORY_INDEX_TOKEN to request.json secret_env_keys (never envFrom, never control Secrets, never FACTORY_API_TOKEN)."
     expect:
       body:
         contains:
@@ -177,7 +217,7 @@ mutations:
           - "index_read_secret_name"
   - operation: modify
     target: CMP-INTAKE-HTTP-APP
-    details: "Wire optional index_service_url into create_intake_app using a dynamic PostgreSQL repo resolver (extending _resolve_dynamic_broker or adding a sibling helper returning RepoRecord so GitLab Push Hook webhooks never 404 when allowed_approvers is empty) and handle verified GitHub push and GitLab Push Hook events (via ForgeBroker.verify_and_parse_push) on the repository's configured default_branch to dispatch an idempotent, non-blocking POST /v1/repos/{repo_id}/index-snapshot/rebuild request using FACTORY_API_TOKEN (fail-open warning log on index-service unavailability)."
+    details: "Wire optional index_service_url into create_intake_app using dynamic PostgreSQL RepoRecord lookup (allowing GitLab Push Hook without requiring non-empty allowed_approvers) and handle verified default-branch GitHub push and GitLab Push Hook events via ForgeBroker.verify_and_parse_push to dispatch idempotent non-blocking POST /v1/repos/{repo_id}/index-snapshot/rebuild requests using FACTORY_API_TOKEN (fail-open on index-service unavailability)."
     expect:
       body:
         contains:
@@ -186,7 +226,7 @@ mutations:
           - "Push Hook"
   - operation: modify
     target: CTR-FACTORY-INTAKE-API
-    details: "Bump CTR-FACTORY-INTAKE-API to 0.6.0 (sequenced after DLT-2026-020's 0.5.0) documenting default-branch GitHub push and GitLab Push Hook webhook triggering of idempotent index snapshot rebuilds (declaring X-Gitlab-Event in apps/intake/src/intake/api/openapi.yaml)."
+    details: "Bump CTR-FACTORY-INTAKE-API to 0.6.0 documenting default-branch GitHub push and GitLab Push Hook webhook triggering of idempotent index snapshot rebuilds (declaring X-Gitlab-Event in apps/intake/src/intake/api/openapi.yaml)."
     expect:
       frontmatter:
         version: "0.6.0"
@@ -196,8 +236,94 @@ mutations:
           - "Push Hook"
           - "index-snapshot/rebuild"
   - operation: modify
+    target: CNT-FACTORY-CONSOLE-API
+    details: "Support Temporal-optional Remote Index Only mode (IndexOnlyConsoleController), IndexAdminClient / HttpIndexAdminClient syncing PostgreSQL repo and remote_index_config changes to DB-free index-service via PUT /v1/admin/config, and /v1/remote-index/* status/settings/sync/rebuild routes."
+    expect:
+      body:
+        contains:
+          - "IndexOnlyConsoleController"
+          - "HttpIndexAdminClient"
+          - "/v1/remote-index"
+  - operation: modify
+    target: CMP-CONSOLE-API-APP
+    details: "Add IndexOnlyConsoleController, IndexAdminClient, and HttpIndexAdminClient in apps/console-api/src/console_api/services/clients.py; extend create_console_api_app and config_routes.py with deployment_mode='index_only' setup flow (no provider/model required), per-repo index settings + automatic PUT /v1/admin/config sync to index-service, GET /v1/remote-index, PUT /v1/remote-index/settings, POST /v1/remote-index/sync, POST /v1/remote-index/repos/{repo_id}/rebuild, audited mutations, and remote_index_updated SSE notifications."
+    expect:
+      body:
+        contains:
+          - "IndexOnlyConsoleController"
+          - "HttpIndexAdminClient"
+          - "/v1/remote-index"
+          - "index_only"
+  - operation: modify
+    target: CTR-FACTORY-CONSOLE-API
+    details: "Bump CTR-FACTORY-CONSOLE-API to 0.4.0 documenting GET /v1/remote-index, PUT /v1/remote-index/settings, POST /v1/remote-index/sync, POST /v1/remote-index/repos/{repo_id}/rebuild, deployment_mode in /v1/setup/* and /v1/settings, and per-repo index fields in /v1/repos*."
+    expect:
+      frontmatter:
+        version: "0.4.0"
+      body:
+        contains:
+          - "/v1/remote-index"
+          - "/v1/remote-index/settings"
+          - "/v1/remote-index/sync"
+          - "/v1/remote-index/repos/{repo_id}/rebuild"
+          - "deployment_mode"
+  - operation: modify
+    target: CNT-FACTORY-CONSOLE-WEB
+    details: "Add /index route (SCR-REMOTE-INDEX) for multi-repo Remote Index management, live snapshot status, Rebuild Now, global/per-repo index settings, and copyable developer eidos CLI snippets; update /setup (SCR-SETUP-WIZARD) with Remote Index Only vs Full Software Factory mode selector; adapt navigation for index_only mode; add remote_index_updated to SSE_MUTATION_EVENTS."
+    expect:
+      body:
+        contains:
+          - "SCR-REMOTE-INDEX"
+          - "/index"
+          - "remote_index_updated"
+  - operation: modify
+    target: CLT-FACTORY-CONSOLE
+    details: "Bump CLT-FACTORY-CONSOLE to 0.3.0 registering SCR-REMOTE-INDEX in screens."
+    expect:
+      frontmatter:
+        version: "0.3.0"
+        screens:
+          - "SCR-REMOTE-INDEX"
+  - operation: modify
+    target: SCR-SETUP-WIZARD
+    details: "Update SCR-SETUP-WIZARD (/setup) to select deployment_mode ('Remote Index Only' vs 'Full Software Factory'), skipping LLM provider/model fields when index_only is chosen and redirecting to /index."
+    expect:
+      body:
+        contains:
+          - "index_only"
+          - "Remote Index Only"
+  - operation: add
+    target: SCR-REMOTE-INDEX
+    details: "Add Operator Console screen spec at eidos/design/clients/factory-console/screens/remote-index.md (route /index, version 0.1.0) covering multi-repo index management, global/per-repo settings, live snapshot table, Rebuild Now, and copyable developer eidos CLI config snippets."
+    expect:
+      frontmatter:
+        version: "0.1.0"
+        route: "/index"
+      body:
+        contains:
+          - "Rebuild Now"
+          - "eidos index pull"
+          - "INDEX_READ_TOKEN"
+  - operation: modify
+    target: CAP-OPERATOR-CONSOLE
+    details: "Bump CAP-OPERATOR-CONSOLE to 0.4.0 adding SCR-REMOTE-INDEX and binding INV-CONSOLE-REMOTE-INDEX-MODE-AND-SYNC."
+    expect:
+      frontmatter:
+        version: "0.4.0"
+        experience.screens:
+          - "SCR-REMOTE-INDEX"
+        technical.invariants.id:
+          - "INV-CONSOLE-REMOTE-INDEX-MODE-AND-SYNC"
+  - operation: add
+    target: INV-CONSOLE-REMOTE-INDEX-MODE-AND-SYNC
+    details: "Bind UI-configured Remote Index Only mode (zero Temporal/provider/model required on setup), DB-free index-service PUT /v1/admin/config sync (env-var refs only, rejecting INDEX_READ_TOKEN 403), /v1/remote-index/* audit logging, and Console /index + /setup mode routing."
+    expect:
+      frontmatter:
+        rule: "index_only"
+        test_binding: "apps/console-api/tests/test_remote_index_api.py::test_remote_index_only_mode_setup_sync_and_rebuild"
+  - operation: modify
     target: CAP-HOSTED-FACTORY-RUNTIME
-    details: "Bump CAP-HOSTED-FACTORY-RUNTIME to 0.5.0 (sequenced after DLT-2026-021's 0.4.0) registering CMP-INDEX-SNAPSHOT-BUILDER, CMP-INDEX-EMBEDDING-SERVER, CTR-FACTORY-INDEX-API, and the five new index snapshot/embedding/push invariants."
+    details: "Bump CAP-HOSTED-FACTORY-RUNTIME to 0.5.0 registering CMP-INDEX-SNAPSHOT-BUILDER, CMP-INDEX-EMBEDDING-SERVER, CTR-FACTORY-INDEX-API, and the five new index snapshot/embedding/push/isolation invariants."
     expect:
       frontmatter:
         version: "0.5.0"
@@ -214,14 +340,14 @@ mutations:
           - "INV-INTAKE-PUSH-REBUILD-TRIGGER"
   - operation: add
     target: INV-INDEX-SNAPSHOT-IMMUTABLE-AND-VERIFIED
-    details: "Bind immutable snapshot backup export, (repo_id, commit_sha, schema_version, embedding_schema_version) keying, uncompressed + wire SHA-256 verification, and retention eviction invariant."
+    details: "Bind immutable multi-repo snapshot backup export, (repo_id, commit_sha, schema_version, embedding_schema_version) keying, uncompressed + wire SHA-256 verification, retention eviction, direct GitHub/GitLab push webhook trigger on index-service, and admin_config.json restart persistence."
     expect:
       frontmatter:
         rule: "SHA-256"
         test_binding: "apps/index-service/tests/test_index_snapshots.py::test_snapshot_backup_digest_keying_and_retention"
   - operation: add
     target: INV-INDEX-SNAPSHOT-NO-WORKER-WRITEBACK
-    details: "Bind read-only snapshot serving and split-token invariant rejecting upload/PUT/PATCH/DELETE mutations, unsafe repo_id/sha traversal, INDEX_READ_TOKEN on /rebuild (403), and unauthenticated access (401)."
+    details: "Bind read-only snapshot serving and split-token invariant rejecting upload/PUT/PATCH/DELETE snapshot mutations, unsafe repo_id/sha traversal, INDEX_READ_TOKEN on /rebuild and /v1/admin/config (403), and unauthenticated access (401)."
     expect:
       frontmatter:
         rule: "INDEX_READ_TOKEN"
@@ -235,7 +361,7 @@ mutations:
         test_binding: "apps/index-service/tests/test_index_embeddings.py::test_embed_endpoint_auth_batch_limits_and_fallback"
   - operation: add
     target: INV-INDEX-SANDBOX-EGRESS-SCOPED
-    details: "Bind Kubernetes NetworkPolicy and manifest isolation allowing worker-sandbox egress to index-service TCP 8081 only (never 5432/7233/8080/8082), dedicated non-control index_read_secret_name Secret, non-depth-1 configurable history depth, model-weight mount/limits, and eidos/.cache exclusion from both LocalDockerRunner and KubernetesSandboxRunner patch extraction."
+    details: "Bind Kubernetes NetworkPolicy and manifest isolation allowing worker-sandbox egress to index-service TCP 8081 only (never 5432/7233/8080/8082), dedicated non-control index_read_secret_name Secret, single RWO PVC index-service-data (subPath snapshots + models, replicas=1, limits.memory=2Gi), standalone index-only Compose + K8s overlay excluding Temporal/worker/intake, and eidos/.cache exclusion from both LocalDockerRunner and KubernetesSandboxRunner patch extraction."
     expect:
       frontmatter:
         rule: "8081"
@@ -248,90 +374,66 @@ mutations:
         rule: "verify_and_parse_push"
         test_binding: "apps/intake/tests/test_intake.py::test_intake_push_webhook_triggers_idempotent_rebuild"
 ---
-# SpecDelta: Centralize Repo Index Snapshots and Remote Harrier Embeddings
+# SpecDelta: Centralize Repo Index Snapshots, Remote Harrier Embeddings, and Standalone Remote Index Mode
 
 ## Problem Statement
-Today `apps/index-service` runs read-only `eidos context` and `eidos index blast-radius` queries against a single static `--repo /repo` checkout cloned with `--depth 1` (`replicas: 2`, independent `emptyDir` mounts, no refresh on push, no `repo_id`/`commit_sha` keying, no snapshot or embedding API, and `REPO_CLONE_URL`/`GIT_AUTH_TOKEN` passed only to the `clone-repo` initContainer). Consequently:
-1. Every developer laptop and worker sandbox must rebuild `eidos/.cache/index.db` cold from scratch.
-2. Semantic retrieval (`spec_embeddings` + query encoding via Harrier ONNX) forces every developer laptop and sandbox to install `eidos-ai[semantic]` and download ~715.6 MB decimal (~682 MiB) of quantized model weights (`HARRIER_ARTIFACT_MANIFEST`: `model_quantized.onnx_data` 706,117,632 B + `tokenizer.json` 9,117,473 B + `model_quantized.onnx` 393,942 B + JSON configs), incurring 452–1,070 ms cold session startup and ~550 MB RSS per process.
-3. Shallow `--depth 1` clones in `deploy/k8s/base/index-service.yaml` omit history required for `git_cochange_*` and `memory_freshness_cache`.
-4. Separate `index-service` replicas with independent `emptyDir` mounts can drift onto different `main` commits depending on pod start time.
+Today `apps/index-service` runs read-only `eidos context` and `eidos index blast-radius` queries against a single static `--repo /repo` checkout cloned with `--depth 1` (`replicas: 2`, independent `emptyDir` mounts, no refresh on push, no multi-repo support, no `repo_id`/`commit_sha` keying, no snapshot or embedding API). Meanwhile, teams who want to run centralized Eidos remote index snapshots + warm Harrier ONNX embeddings across multiple repositories without running Temporal, coding-agent workers, or LLM API keys have no standalone UI-configured deployment mode.
 
 ## Decisions Summary (Recorded on `CNT-FACTORY-INDEX-SERVICE` upon Apply)
-To avoid `DUPLICATE_DECISION` during `eidos delta verify`, the four formal `decisions:` entries (including `rejected_alternatives`) live exclusively on `CNT-FACTORY-INDEX-SERVICE` when implemented:
-- **`DEC-INDEX-SNAPSHOT-PLUS-REMOTE-EMBED`**: Immutable base `index.db` snapshots (Option 3) built once per `(repo_id, commit_sha, schema_version, embedding_schema_version)` plus warm `POST /v1/embed`. Both developers and workers pull read-only copies locally (manual `eidos index pull` **and** automatic cold/stale seeding when configured) with offline BM25 fallback.
-- **`DEC-INDEX-REMOTE-DOC-EMBED-DEFAULT`**: `POST /v1/embed` accepts `is_query: true|false` from day one under strict batch/byte caps. Clients always embed queries remotely when configured and default to bounded inline remote doc embedding for locally edited specs (capped at `context.semantic.max_inline_refresh`, default `10`), with `context.semantic.remote_embed_docs: false` opt-out for query-only repos.
-- **`DEC-INDEX-SPLIT-READ-TOKEN`**: Split a dedicated read-only `INDEX_READ_TOKEN` (stored in a non-control Secret, e.g., `eidos-factory-index-read-secrets`, never `FACTORY_API_TOKEN`) from `FACTORY_API_TOKEN` in **Phase 1**. `INDEX_READ_TOKEN` grants `GET /v1/repos/{repo_id}/index-snapshot`, `POST /v1/embed`, `POST /v1/context`, and `POST /v1/blast-radius`, and is rejected with HTTP `403` on `POST /v1/repos/{repo_id}/index-snapshot/rebuild` (and cannot authenticate `intake:8080` or `console-api:8082`). Per-developer OIDC/SSO is layered by `DLT-2026-016`.
-- **`DEC-INDEX-ISOLATED-EMBED-SUBPROCESS`**: Install `eidos-ai[semantic]` solely in the isolated `/opt/eidos` CLI tool venv inside `apps/index-service/Dockerfile` and drive a persistent stdio JSON-lines helper (`eidos index embed-worker`, `shell=False`, `_minimal_index_env`) from `CMP-INDEX-EMBEDDING-SERVER`. This keeps `apps/index-service/pyproject.toml` and `uv.lock` completely free of `onnxruntime`, `tokenizers`, and `tokenizers`'s mandatory transitive dependency `huggingface-hub` — preserving `INV-POL-ZERO-LLM-SDKS` strictly without duplicating Harrier ONNX tokenization logic. *(Note explicitly that `/opt/eidos` contains `huggingface-hub` strictly as an unused transitive dependency of `tokenizers>=0.20.0,<2.0`; neither `eidos` nor `index_service`/`factory_core` imports it, and model downloads use pinned SHA-256 verification.)*
+To avoid `DUPLICATE_DECISION` during `eidos delta verify`, formal `decisions:` entries (including `rejected_alternatives`) live exclusively on `CNT-FACTORY-INDEX-SERVICE` when implemented:
+- **`DEC-INDEX-SNAPSHOT-PLUS-REMOTE-EMBED`**: Immutable base `index.db` snapshots built once per `(repo_id, commit_sha, schema_version, embedding_schema_version)` plus warm `POST /v1/embed`. Developers and workers pull read-only copies locally (`eidos index pull` + cold auto-seed) with offline BM25 fallback.
+- **`DEC-INDEX-REMOTE-DOC-EMBED-DEFAULT`**: `POST /v1/embed` accepts `is_query: true|false` under strict batch/byte caps; upstream `eidos` defaults to query-only remote embeddings (`remote_embed_docs: false`) with opt-in bounded inline doc refresh (`remote_embed_docs: true`, capped at `max_inline_refresh`).
+- **`DEC-INDEX-SPLIT-READ-TOKEN`**: Split a dedicated read-only `INDEX_READ_TOKEN` (stored in non-control Secret `eidos-factory-index-read-secrets`, never `FACTORY_API_TOKEN`) from `FACTORY_API_TOKEN`. `INDEX_READ_TOKEN` grants `GET /v1/repos`, `GET /v1/repos/{repo_id}/index-snapshot`, `POST /v1/embed`, `POST /v1/context`, and `POST /v1/blast-radius`, and is rejected with HTTP `403` on `/rebuild` and `/v1/admin/config`.
+- **`DEC-INDEX-ISOLATED-EMBED-SUBPROCESS`**: Install `"eidos-ai[semantic]==1.2.0"` solely in `/opt/eidos` inside `apps/index-service/Dockerfile` and drive one shared persistent stdio JSON-lines worker (`eidos index embed-worker --model-dir <PATH>`, `shell=False`, `_minimal_index_env`) across all repositories, keeping `apps/index-service/pyproject.toml` and `uv.lock` completely free of ML SDK dependencies (`INV-POL-ZERO-LLM-SDKS`).
+- **`DEC-INDEX-DB-FREE-ADMIN-PUSH`**: Keep `index-service` 100% PostgreSQL-free (zero `DATABASE_URL`, port `5432` blocked in K8s `NetworkPolicy`). In UI-configured deployments (both **Remote Index Only** and **Full Factory**), `console-api` stores multi-repo and remote-index settings in PostgreSQL 18 (migration `0006`) and pushes sanitized config (env-var references only, zero raw secrets) to `index-service` via `PUT /v1/admin/config` (`FACTORY_API_TOKEN` only), which `index-service` persists atomically to `<snapshot_dir>/admin_config.json` for restart recovery. Headless `--repos-config` / single-repo flags also work without PostgreSQL or UI.
 
 ## Proposed Specification Changes
-1. **New OpenAPI Contract (`CTR-FACTORY-INDEX-API` `0.1.0`)**:
-   - Path parameter `repo_id`: positive integer (`int64`, matching PostgreSQL `repos.id` — avoids `/` slug ambiguity inside single-segment URL paths).
-   - `GET /healthz` — liveness plus snapshot/embedding readiness metadata (`latest_sha` per `repo_id`, `embeddings_ready`, `schema_version`, `embedding_schema_version`).
-   - `POST /v1/context` & `POST /v1/blast-radius` — read-only queries accepting `INDEX_READ_TOKEN` or `FACTORY_API_TOKEN`, extended with optional `repo_id` and `sha` parameters routed against bounded LRU `git worktree` checkouts matching retained snapshots (`404` when `sha` is evicted or unknown).
-   - `GET /v1/repos/{repo_id}/index-snapshot?sha=<commit|latest>&encoding=<zstd|gzip>` — accepts `INDEX_READ_TOKEN` or `FACTORY_API_TOKEN`. Returns immutable snapshot stream with `X-Eidos-Commit-Sha`, `X-Eidos-Schema-Version`, `X-Eidos-Embedding-Schema-Version`, `X-Eidos-Snapshot-Sha256` (SHA-256 of **uncompressed** `index.db` bytes), `X-Eidos-Snapshot-Wire-Sha256` (SHA-256 of **compressed wire bytes**, immune to HTTP client auto-decompression), and explicit `Content-Type` + `X-Eidos-Snapshot-Encoding: zstd|gzip` (avoiding transparent `Content-Encoding` mismatch on HTTP clients). Defaults to `zstd` (Python 3.14 stdlib `compression.zstd`) with `gzip` fallback for Python `<3.14` clients. Returns `404` when unknown, `400` on invalid `repo_id`/`sha`. Zero `PUT`/`POST`/`DELETE` upload routes exist.
-   - `POST /v1/repos/{repo_id}/index-snapshot/rebuild` — requires `FACTORY_API_TOKEN` exclusively (`INDEX_READ_TOKEN` rejected with `403`, missing/invalid token rejected with `401`). Accepts optional `{ "commit_sha": "..." }` (defaults to fetching remote `HEAD`). Idempotent/deduplicated per `(repo_id, commit_sha)`; returns `202` when queued, `200` if already built, and `429` when bounded rebuild queue (`max_rebuild_queue`, default `4`) is full.
-   - `POST /v1/embed` — accepts `INDEX_READ_TOKEN` or `FACTORY_API_TOKEN`. Accepts `{ "texts": [...], "is_query": true|false }`, enforcing `max_batch_size` (default `16`), `max_text_chars` (default `16384`), and `max_body_bytes` (default `256 KiB` -> `413`). Returns `{ "model_id": "...", "embedding_dim": ..., "embeddings_b64": [...] }` where each item is base64-encoded little-endian L2-normalized `float32` vector bytes matching `eidos`'s `pack_embedding_f32`. Returns `503` when embeddings are disabled, worker is starting, or ONNX weights are absent so clients deterministically fall back to BM25.
-2. **Snapshot Builder & Store (`CMP-INDEX-SNAPSHOT-BUILDER`)**:
-   - Maintains a bare/mirror Git checkout using configured `REPO_CLONE_URL` / `GIT_AUTH_TOKEN` (passed to the `index-service` runtime container, not only `initContainer`) with configurable `--history-depth` (default `500`, matching `eidos` `cochange.window_commits`).
-   - Maintains bounded LRU `git worktree` checkouts (capped at `max_snapshots`, default `5`) so `/v1/context` and `/v1/blast-radius` execute accurately against historical retained SHAs.
-   - Runs `eidos index sync --no-semantic` first, and when `--enable-embeddings` is set runs `eidos index semantic sync --model-dir <PATH>` (avoiding double semantic sync since `eidos index sync` defaults to `--semantic`), using `shell=False` and `_minimal_index_env` (allowlisting `EIDOS_SEMANTIC_MODEL_DIR` if used).
-   - Exports a consistent SQLite snapshot via `sqlite3.Connection.backup()` (never raw-copying active `-wal`/`-shm` sidecars), computes uncompressed + compressed SHA-256 digests, writes `SnapshotManifest` (`repo_id`, `commit_sha`, `schema_version`, `embedding_schema_version`, `model_id`, `sha256`, `zstd_wire_sha256`, `gzip_wire_sha256`, `byte_size`, `created_at`), and publishes atomically via temp file + rename.
-   - Defines `SnapshotStore` protocol with `FilesystemSnapshotStore` (default for Compose / single-node PVC) and clean seam for an S3-compatible object store in multi-replica K8s. Enforces per-repo retention (`max_snapshots`, default `5`) + LRU eviction.
-3. **Warm Embedding Server (`CMP-INDEX-EMBEDDING-SERVER`)**:
-   - Spawns a persistent stdio JSON-lines worker (`eidos index embed-worker --model-dir <PATH>`) from the isolated `/opt/eidos` tool venv (`shell=False`, `_minimal_index_env`), serialized via `asyncio.Semaphore` with crash-restart backoff and graceful `503` when disabled or weights are absent.
-   - Requires zero ML dependencies in `apps/index-service/pyproject.toml` or `uv.lock` (`INV-POL-ZERO-LLM-SDKS` preserved verbatim).
-4. **ForgeBroker & Intake Push Trigger (`CMP-FORGE-BROKER-*`, `CMP-INTAKE-HTTP-APP`, `CTR-FACTORY-INTAKE-API` `0.6.0`)**:
-   - Add `PushEvent` and `verify_and_parse_push` to `ForgeBroker` protocol, `GitHubForgeBroker` (`X-Hub-Signature-256`, `push`), and `GitLabForgeBroker` (`X-Gitlab-Token`, requiring both `object_kind == "push"` **and** `X-Gitlab-Event: Push Hook`, declaring `X-Gitlab-Event` in `apps/intake/src/intake/api/openapi.yaml` and `CTR-FACTORY-INTAKE-API` `0.6.0`), ignoring tag refs (`refs/tags/*`) and all-zero branch-deletion SHAs (`0000...`).
-   - Extend `create_intake_app` and `serve-intake --index-service-url` (extending `_resolve_dynamic_broker` or adding a sibling helper returning the matched `RepoRecord` with `id` and `default_branch`, and ensuring GitLab `Push Hook` events do not 404 when `allowed_approvers` is empty) to dispatch idempotent, non-blocking `POST /v1/repos/{repo_id}/index-snapshot/rebuild` requests using `FACTORY_API_TOKEN`; failures log a warning and return `202`/`200` (fail-open).
-5. **Runner & Deployment Topology (`CMP-RUNNER-LOCAL-DOCKER`, `CMP-RUNNER-K8S`, K8s/Compose)**:
-   - `LocalDockerRunner`: optional read-only snapshot pull into detached clone `eidos/.cache/index.db` (verifying uncompressed `X-Eidos-Snapshot-Sha256`, fail-open fallback), **explicitly exclude `eidos/.cache/` inside `_sync_sandbox_worktree_to_host_clone`** so a target repo lacking `eidos/.cache/` in `.gitignore` never leaks SQLite cache bytes into `patch.diff`, inject `EIDOS_FACTORY_URL` + read-only `EIDOS_FACTORY_INDEX_TOKEN` directly inside `_write_env_file` (never via `AdapterRequest.extra_env`, preserving `*_TOKEN` in `config/schema.py`), and redact `EIDOS_FACTORY_INDEX_TOKEN` via `_redact_secrets_from_log` and `run_acp_fn` (`secret_values`/`secret_env_keys`).
-   - `KubernetesSandboxRunner`: optional `initContainer` read-only snapshot pull into `/workspace/eidos/.cache/index.db`, **exclude `eidos/.cache` and `eidos/.cache/**` from both `git ls-files` and `git diff` in `main_script`** (preventing binary SQLite files/sidecars from blowing past `max_log_bytes` or failing Stage 2 UTF-8 patch validation), validate `index_read_secret_name` with `_DNS_SUBDOMAIN_RE` and `"control"` rejection in both `K8sRunConfig` and `build_k8s_job_manifest`, inject optional `EIDOS_FACTORY_URL` / `EIDOS_FACTORY_INDEX_TOKEN` directly via explicit `secretKeyRef` referencing that dedicated non-control Secret, and include `EIDOS_FACTORY_INDEX_TOKEN` in `request.json`'s `secret_env_keys` inside `KubernetesSandboxRunner.run()` for `/opt/eidos/bin/eidos_acp_runner.py` output redaction (never via `AdapterRequest.extra_env`, never `envFrom`, never control-plane Secrets, never `FACTORY_API_TOKEN`).
-   - Kubernetes `index-service.yaml` & `worker.yaml`: use `replicas: 1` on `index-service` with a `ReadWriteOnce` PVC for `/snapshots` and `/models` (documenting `ReadWriteMany` or S3-compatible `SnapshotStore` overlay for `replicas >= 2`), add explicit `sizeLimit` on `repo-mirror`, `tmp`, and writable `/home/factory` (if caches touch `$HOME`) `emptyDir` volumes, provision Harrier weights (`~716 MB` decimal / `~682 MiB`) via initContainer or mounted PVC under `--model-dir` (compatible with `readOnlyRootFilesystem: true`), pass `REPO_CLONE_URL` / optional `GIT_AUTH_TOKEN` / `INDEX_READ_TOKEN` / `FACTORY_API_TOKEN` to the runtime container, raise `limits.memory` to `>=2Gi` with explicit `ephemeral-storage` limit, and wire `--index-read-token-env` (for `--runner local-docker`, default `INDEX_READ_TOKEN`) and `--k8s-index-read-secret` alongside existing `--index-service-url` in `deploy/k8s/base/worker.yaml` (note `serve-worker` runs dynamically multi-repo with `--repo` optional per `DLT-2026-021`).
-   - Kubernetes `networkpolicy.yaml`: add explicit `index-service:8081` TCP egress rule to `worker-sandbox-egress` and `worker-sandbox` peer to `index-service-ingress` (keeping `5432`/`7233`/`8080`/`8082` blocked); note extending `index-service-egress` when using private Git or S3-compatible endpoints.
-   - Docker Compose (`deploy/compose/docker-compose.yml` running `postgres:18-alpine`, `migrate` executing `db-upgrade`, `temporal`, `temporal-ui` on `:8233`, `intake` on `:8080`, `index-service` on `:8081`, `console-api` on `:8082`, `console` on `:3000`): add optional `INDEX_READ_TOKEN`, `REPO_CLONE_URL`, and `INDEX_ENABLE_EMBEDDINGS` env vars and `.env.example` entries.
-6. **CLI & Invariants (`CNT-FACTORY-CLI`, `CMP-FACTORY-CLI-APP`, `CTR-FACTORY-CLI` `0.15.0`, `CAP-HOSTED-FACTORY-RUNTIME` `0.5.0`)**:
-   - Extend `serve-index`, `serve-intake`, and `serve-worker`, add `build-index-snapshot`, and bind all five new `INV-*` invariants.
+1. **Migration `0006` (`CNT-FACTORY-DB`, `CMP-DB-MODELS`, `CMP-DB-REPOSITORY`)**:
+   - `migrations/006_remote_index_config.sql` + Alembic `0006_remote_index_config.py` (head after `0005`): add `factory_settings.deployment_mode` (`'full' | 'index_only'`), `factory_settings.remote_index_config JSONB`, and `repos.{index_enabled, index_history_depth, index_max_snapshots}`.
+2. **DB-Free Multi-Repo `index-service` (`CNT-FACTORY-INDEX-SERVICE`, `CMP-INDEX-SNAPSHOT-BUILDER`, `CMP-INDEX-EMBEDDING-SERVER`, `CMP-INDEX-SERVICE-CLIENT`, `CTR-FACTORY-INDEX-API` `0.1.0`)**:
+   - Multi-repo bare/mirror checkouts with configurable `history_depth` (default `500`), bounded LRU per-SHA `git worktree` checkouts, `eidos index sync --no-semantic` (+ `eidos index semantic sync --model-dir <PATH>` when enabled), SQLite online `backup()`, `compression.zstd` / `gzip`, uncompressed + wire SHA-256 digests, atomic publish, retention/LRU eviction, atomic `admin_config.json` reload, and optional background `git ls-remote` polling (`--poll-interval-seconds`).
+   - Single warm shared `eidos index embed-worker --model-dir <PATH>` subprocess serving `POST /v1/embed` (`is_query`, `max_batch_size=16`, `max_text_chars=16384`, `max_body_bytes=256 KiB`, `503` when disabled/missing weights).
+   - Direct push webhook routes `POST /webhooks/github` and `POST /webhooks/gitlab` reusing `ForgeBroker.verify_and_parse_push` (per-repo `webhook_secret_env` env refs, default-branch filtering, idempotent rebuild queueing).
+   - Split auth: `INDEX_READ_TOKEN` allowed on `GET /v1/repos`, `GET /v1/repos/{repo_id}/index-snapshot`, `POST /v1/embed`, `POST /v1/context`, `POST /v1/blast-radius` and rejected `403` on `/rebuild` and `/v1/admin/config`; zero upload/writeback snapshot routes.
+3. **ForgeBroker & Intake Push Trigger (`CNT-FACTORY-FORGE-BROKER`, `CMP-FORGE-BROKER-*`, `CMP-INTAKE-HTTP-APP`, `CTR-FACTORY-INTAKE-API` `0.6.0`)**:
+   - Add `PushEvent` and `verify_and_parse_push` across GitHub (`X-Hub-Signature-256`, `push`) and GitLab (`X-Gitlab-Token`, `X-Gitlab-Event: Push Hook`, `object_kind == 'push'`), ignoring `refs/tags/*` and all-zero deletion SHAs.
+   - Wire fail-open default-branch push rebuild dispatch from `apps/intake` (`serve-intake --index-service-url`) to `index-service` using `FACTORY_API_TOKEN`.
+4. **Console API & Console Web UI-Configured Remote Index Mode (`CNT-FACTORY-CONSOLE-API`, `CMP-CONSOLE-API-APP`, `CTR-FACTORY-CONSOLE-API` `0.4.0`, `CNT-FACTORY-CONSOLE-WEB`, `CLT-FACTORY-CONSOLE` `0.3.0`, `SCR-SETUP-WIZARD`, `SCR-REMOTE-INDEX`, `CAP-OPERATOR-CONSOLE` `0.4.0`)**:
+   - `serve-console-api --mode full|index-only`: in `index-only`, boots without connecting to Temporal using `IndexOnlyConsoleController` (returning `503` on ticket/wave workflow mutations).
+   - `HttpIndexAdminClient` pushes sanitized repo/index config to `index-service` via `PUT /v1/admin/config` on startup, setup completion, repo CRUD, and `/v1/remote-index/*` endpoints.
+   - `/setup` lets operators choose **Remote Index Only** (skipping LLM provider/API-key/model, redirecting to `/index`) or **Full Software Factory**.
+   - `/index` (`SCR-REMOTE-INDEX`) manages multiple repos, global/per-repo index settings, live snapshot status/SHAs, one-click **"Rebuild Now"**, **"Sync Now"**, and copyable developer `eidos/eidos.yaml` + `eidos index pull` snippets.
+5. **Runners, Standalone Deploy Manifests & Docs (`CMP-RUNNER-LOCAL-DOCKER`, `CMP-RUNNER-K8S`, `CNT-FACTORY-CLI`, `CMP-FACTORY-CLI-APP`, `CTR-FACTORY-CLI` `0.15.0`)**:
+   - `LocalDockerRunner` & `KubernetesSandboxRunner`: optional read-only snapshot seeding, `eidos/.cache` exclusion from patch extraction, `EIDOS_FACTORY_URL`/`EIDOS_FACTORY_INDEX_TOKEN` injection & log redaction (dedicated non-control `index_read_secret_name` Secret on K8s).
+   - Kubernetes `deploy/k8s/base/index-service.yaml`: `replicas: 1` (`Recreate`), single `ReadWriteOnce` PVC `index-service-data` (`10Gi`, `subPath: snapshots` and `subPath: models`), `limits.memory: 2Gi`, `sizeLimit` on `emptyDir` mounts, split `eidos-factory-index-read-secrets` Secret; `networkpolicy.yaml` adds `worker-sandbox -> index-service:8081` only.
+   - Standalone manifests: `deploy/compose/docker-compose.index.yml` + `.env.index.example` (`postgres`, `migrate`, `index-service`, `console-api --mode index-only`, `console` — zero Temporal/intake/worker/LLM keys), `deploy/k8s/overlays/index-only/`, and `docs/src/how-to/deploy-index-standalone.md`.
 
-## Cross-Repo Contract: Required Companion SpecDelta in `mchawa/eidos`
-This SpecDelta governs `eidos-factory` only; upstream `mchawa/eidos` entity IDs are excluded from `mutations:` so `eidos-factory`'s `eidos delta verify` resolves strictly against `eidos-factory/eidos/`. A companion SpecDelta in `mchawa/eidos` should implement:
-1. **Optional Remote Config**: `context.index.remote_url` (or `EIDOS_FACTORY_URL`), `context.semantic.remote_embed_url` (defaulting to `<remote_url>/v1/embed`), `context.semantic.remote_embed_docs` (default `true`, bounded by `max_inline_refresh`), and `EIDOS_FACTORY_INDEX_TOKEN` env var (dedicated read-only token, never stored in `eidos.yaml` or Git).
-2. **Snapshot Pull + Auto-Seed**: Explicit `eidos index pull [--sha SHA]` **plus** automatic cold/stale seeding when `remote_url` is configured and `eidos/.cache/index.db` is missing (or older than `main` merge-base). Negotiates `encoding=zstd` (Python `>=3.14` stdlib `compression.zstd`) or `encoding=gzip` (Python `<3.14`), verifies `X-Eidos-Snapshot-Wire-Sha256` and uncompressed `X-Eidos-Snapshot-Sha256`, checks `SCHEMA_VERSION` / `EMBEDDING_SCHEMA_VERSION` compatibility, swaps atomically under `index.db.lock`, and falls back silently to local rebuild when offline/unreachable.
-3. **Content-Hash Warm-Start (`public_surface_cache`)**: Add a `sha256` column/check to `public_surface_cache` so unpacked snapshots whose timestamps differ from a fresh clone avoid re-parsing unchanged source files (`spec_embeddings` is already reused via `content_sha256`).
-4. **Model-Dir Override, Remote Embedding Client & Stdio Worker**: Add `--model-dir <PATH>` / `EIDOS_SEMANTIC_MODEL_DIR` override, `eidos index embed-worker --model-dir <PATH>` (persistent stdio JSON-lines loop for `is_query=true|false`, emitting base64 little-endian `float32` via `pack_embedding_f32`), and optional HTTP client hook inside `encode_semantic_query`, `sync_spec_embeddings` (capped at `max_inline_refresh`), and `memory/overlaps.py`, strictly falling back to FTS5 BM25 on timeout, `503`, or network failure.
-5. **Policy Alignment**: Update `mchawa/eidos`'s `POL-ZERO-AI-CALL-DEPENDENCY` wording to clarify that an optional, user-configured self-hosted deterministic Harrier ONNX endpoint is permitted while third-party LLM/AI APIs remain prohibited.
+## Cross-Repo Companion PR (`mchawa/eidos`)
+Implemented in parallel via companion SpecDelta `DLT-2026-244-SUPPORT-REMOTE-E18E` on `mchawa/eidos` (`feat/remote-index-snapshots-and-embed`). Dockerfiles retain the released PyPI pin `eidos-ai==1.2.0` (`"eidos-ai[semantic]==1.2.0"` in `apps/index-service/Dockerfile`) until the companion `mchawa/eidos` PR merges and releases, keeping `compose-smoke` CI green immediately.
 
 ## Security & Trust Boundary
-- **Split Read vs Control Token (`DEC-INDEX-SPLIT-READ-TOKEN`)**: `FACTORY_API_TOKEN` is never forwarded to developer laptops or worker sandboxes (preserving `FORBIDDEN_SANDBOX_ENV_KEYS` / `*_TOKEN` in `config/schema.py`, `"control"` rejection in `k8s_runner.py`, and `secret_refs` checks in `tests/test_deploy_manifests.py`). Read-only `INDEX_READ_TOKEN` lives in a dedicated non-control Secret, receives HTTP `403` on `/rebuild`, and cannot authenticate `intake:8080` or `console-api:8082`.
-- **Zero Worker Writeback**: Sandboxes only pull read-only snapshots (`GET`); no upload/writeback routes exist.
-- **Digest & Path Safety**: Strict allowlist regexes validate `repo_id` (positive `int64`) and `commit_sha` (hex) before filesystem/store access; both wire and uncompressed SHA-256 digests are verified; `eidos` CLI subprocesses receive `_minimal_index_env` only.
-- **Zero LLM SDKs (`POL-ZERO-LLM-SDKS`)**: `apps/index-service/pyproject.toml` and `uv.lock` contain zero `onnxruntime`, `tokenizers`, `huggingface-hub`, or LLM SDK dependencies; `eidos-ai[semantic]` is isolated in `/opt/eidos` inside `apps/index-service/Dockerfile`.
-- **Service Isolation (`INV-ARCH-NO-CROSS-SERVICE-IMPORTS`)**: Zero sibling app imports across `apps/{intake,index-service,console-api,worker}`.
+- **Split Read vs Control Token (`DEC-INDEX-SPLIT-READ-TOKEN`)**: `FACTORY_API_TOKEN` is never given to developer laptops or worker sandboxes. Read-only `INDEX_READ_TOKEN` lives in a dedicated non-control Secret, gets `403` on `/rebuild` and `/v1/admin/config`, and cannot authenticate `intake:8080` or `console-api:8082`.
+- **DB-Free Index Service**: `index-service` never receives `DATABASE_URL` and remains blocked from PostgreSQL `5432` in K8s `NetworkPolicy`.
+- **Zero Worker Writeback & Zero Raw Secrets**: Snapshots are strictly read-only (`GET`); `admin_config.json` and PostgreSQL store env-var names only (never raw Git tokens or webhook secrets).
+- **Zero LLM SDKs (`POL-ZERO-LLM-SDKS`)** and **Zero Cross-Service Imports (`INV-ARCH-NO-CROSS-SERVICE-IMPORTS`)**.
 
 ## Sequencing & Dependencies
-- **`DLT-2026-013`, `DLT-2026-018`, `DLT-2026-019`, `DLT-2026-020`, `DLT-2026-021`, `DLT-2026-022`**: Already applied on `main` (`bb2e436`).
-- **Sequencing with remaining proposed deltas**: Apply **`DLT-2026-014` first** (before `DLT-2026-016` and `DLT-2026-017`): `CTR-FACTORY-CLI` `0.15.0`, `CTR-FACTORY-INTAKE-API` `0.6.0`, `CAP-HOSTED-FACTORY-RUNTIME` `0.5.0`, `CTR-FACTORY-INDEX-API` `0.1.0`.
-- **Eidos CLI Version Pin Rollout**: Once the companion `mchawa/eidos` release ships, bump the uniform `eidos-ai==1.2.0` pin together across `apps/index-service/Dockerfile` (with `[semantic]` extra), `apps/intake/Dockerfile`, `apps/console-api/Dockerfile`, `apps/worker/Dockerfile`, `apps/worker/Dockerfile.sandbox`, `.agents/environment.json`, `.devcontainer/post-create.sh`, `.github/workflows/eidos-drift.yml`, and assertions in `tests/test_deploy_manifests.py`.
+- **Apply `DLT-2026-014` first** (before `DLT-2026-016` and `DLT-2026-017`): migration `0006`, `CTR-FACTORY-CLI` `0.15.0`, `CTR-FACTORY-INTAKE-API` `0.6.0`, `CTR-FACTORY-CONSOLE-API` `0.4.0`, `CLT-FACTORY-CONSOLE` `0.3.0`, `CAP-OPERATOR-CONSOLE` `0.4.0`, `CAP-HOSTED-FACTORY-RUNTIME` `0.5.0`, `CTR-FACTORY-INDEX-API` `0.1.0`.
+- `DLT-2026-016` chains after `DLT-2026-014` (`CTR-FACTORY-CONSOLE-API` `0.5.0`, `CLT-FACTORY-CONSOLE` `0.4.0`, `CAP-OPERATOR-CONSOLE` `0.5.0`), and `DLT-2026-017` chains after both (migration `0007_scheduled_jobs.sql`, `CTR-FACTORY-CONSOLE-API` `0.6.0`, `CLT-FACTORY-CONSOLE` `0.5.0`, `CAP-OPERATOR-CONSOLE` `0.6.0`).
 
 ## Non-Goals
 - No live remote SQLite/PostgreSQL replacement for local `eidos/.cache/index.db`.
 - No snapshot upload/writeback from developer laptops or worker sandboxes into `eidos-factory`.
-- No per-branch or uncommitted working-tree indexing inside `eidos-factory` (handled locally via incremental dirty sync).
 - No OIDC/SSO per-developer token issuance in this delta (layered by `DLT-2026-016`).
-- No LLM gateway proxy (`DEC-SYS-NO-AI-GATEWAY`) or `transformers`/`huggingface-hub` inside `eidos-factory` workspace `pyproject.toml`/`uv.lock` (`POL-ZERO-LLM-SDKS`).
-- No modification to `packages/factory-core/src/factory_core/db/` or PostgreSQL schema migrations (`CNT-FACTORY-DB` remains queue/config/operational state only).
+- No LLM gateway proxy (`DEC-SYS-NO-AI-GATEWAY`) or ML SDK packages in `eidos-factory` workspace `pyproject.toml`/`uv.lock` (`POL-ZERO-LLM-SDKS`).
 
 ## Implementation Plan
-1. **Snapshot Builder & Store (`CMP-INDEX-SNAPSHOT-BUILDER`)**: Implement `apps/index-service/src/index_service/services/snapshots.py` (`SnapshotManifest`, `SnapshotStore`, `FilesystemSnapshotStore`, `IndexSnapshotBuilder`) with configurable history depth, bounded LRU `git worktree` checkouts, `eidos index sync --no-semantic` followed by `eidos index semantic sync --model-dir <PATH>` when embeddings are enabled (allowlisting `EIDOS_SEMANTIC_MODEL_DIR` if used), SQLite `backup()`, stdlib `compression.zstd` + `gzip`, uncompressed + wire SHA-256 digests, atomic publish, and retention/LRU eviction.
-2. **Isolated Embedding Server (`CMP-INDEX-EMBEDDING-SERVER`)**: Implement `apps/index-service/src/index_service/services/embeddings.py` (`EmbeddingServer`, `EmbeddingServerError`) managing the persistent stdio `eidos index embed-worker` subprocess from `/opt/eidos` (`shell=False`, `_minimal_index_env`), bounded batch/text/body caps, `is_query=true|false`, concurrency semaphore, crash-restart backoff, and graceful `503`.
-3. **HTTP API, OpenAPI Contract & Image (`CMP-INDEX-SERVICE-CLIENT`, `CTR-FACTORY-INDEX-API`, `CNT-FACTORY-INDEX-SERVICE`)**: Update `apps/index-service/src/index_service/services/service.py` and `apps/index-service/src/index_service/api/app.py`, author `apps/index-service/src/index_service/api/openapi.yaml` (`0.1.0`), and export symbols from `apps/index-service/src/index_service/__init__.py` (covered via parent `CNT-FACTORY-INDEX-SERVICE`). Update `apps/index-service/Dockerfile` (covered via parent `CNT-FACTORY-INDEX-SERVICE`) to install `"eidos-ai[semantic]==<ver>"` (shell-quoted) in `/opt/eidos` — **do not** add `eidos-ai[semantic]` to `apps/index-service/pyproject.toml` or `uv.lock`.
-4. **ForgeBroker & Intake Push Trigger (`CNT-FACTORY-FORGE-BROKER`, `CMP-FORGE-BROKER-PROTOCOL`, `CMP-FORGE-BROKER-GITHUB`, `CMP-FORGE-BROKER-GITLAB`, `CMP-INTAKE-HTTP-APP`, `CTR-FACTORY-INTAKE-API`)**: Add `PushEvent` and `verify_and_parse_push` under `packages/factory-core/src/factory_core/forge_broker/{base,github,gitlab}.py` and export `PushEvent` in `__init__.py` (updating `CNT-FACTORY-FORGE-BROKER` `## Public Surface`). Wire default-branch push / `Push Hook` dispatch into `apps/intake/src/intake/api/app.py` (reusing DB `RepoRecord` lookup) and `apps/intake/src/intake/api/openapi.yaml` (`0.6.0`, declaring `X-Gitlab-Event`; `CNT-FACTORY-INTAKE` covered via `CMP-INTAKE-HTTP-APP` and `CTR-FACTORY-INTAKE-API`).
-5. **CLI Wiring (`CNT-FACTORY-CLI`, `CMP-FACTORY-CLI-APP`, `CTR-FACTORY-CLI`)**: Update `packages/factory-core/src/factory_core/cli.py` to extend `serve-index` (`--repo-id`, `--repo-clone-url`, `--git-token-env`, `--snapshot-dir`, `--enable-embeddings`, `--model-dir`, `--history-depth`, `--max-snapshots`, `--read-token-env`, `--max-rebuild-queue`), extend `serve-intake` (`--index-service-url`), extend dynamic multi-repo `serve-worker` (`--index-read-token-env`, `--k8s-index-read-secret`, forwarding into `K8sRunConfig`/`LocalDockerRunner` via `apps/worker/src/worker/services/sandboxes.py` — update `CMP-WORKFLOW-WORKER` or parent `CNT-FACTORY-WORKFLOWS` if constructor signatures change), and add `build_index_snapshot` / `build-index-snapshot` (updating `CNT-FACTORY-CLI` `## Public Surface`).
-6. **Sandbox Runners & Deployment Manifests (`CMP-RUNNER-LOCAL-DOCKER`, `CMP-RUNNER-K8S`)**: Update `packages/factory-core/src/factory_core/runner/docker_runner.py` (skipping `eidos/.cache/` in `_sync_sandbox_worktree_to_host_clone`, injecting `EIDOS_FACTORY_URL`/`EIDOS_FACTORY_INDEX_TOKEN` directly in `_write_env_file`, preserving `cancel_event`, and redacting `EIDOS_FACTORY_INDEX_TOKEN` via `_redact_secrets_from_log` and `run_acp_fn`) and `packages/factory-core/src/factory_core/runner/k8s_runner.py` (excluding `eidos/.cache` and `eidos/.cache/**` from both `git ls-files` and `git diff` in `main_script`, validating `index_read_secret_name` with `_DNS_SUBDOMAIN_RE` and `"control"` rejection in both `K8sRunConfig` and `build_k8s_job_manifest`, direct `secretKeyRef`, adding `EIDOS_FACTORY_INDEX_TOKEN` to `secret_env_keys` inside `KubernetesSandboxRunner.run()` for `eidos_acp_runner.py` redaction, never via `AdapterRequest.extra_env`; `CNT-FACTORY-RUNNER` covered via both components). Update `deploy/k8s/base/{index-service,worker,intake,configmap,secret.example,worker-sandbox-template,networkpolicy}.yaml`, `deploy/compose/docker-compose.yml`, and `deploy/compose/.env.example`, plus coordinated `eidos-ai` version bumps across all 5 Python Dockerfiles, `.agents/environment.json`, `.devcontainer/post-create.sh`, and `.github/workflows/eidos-drift.yml` (adapting `tests/test_deploy_manifests.py` literal `"eidos-ai==1.2.0"` assertions for `"eidos-ai[semantic]==<ver>"`).
-7. **Specs, Tests & Gates (`SYS-EIDOS-FACTORY`, `CAP-HOSTED-FACTORY-RUNTIME`, `INV-*`)**:
-   - Update `eidos/system.md`, `eidos/architecture/containers/factory-index-service.md` (with the four `DEC-INDEX-*` decisions), and `eidos/domains/orchestration/capabilities/hosted-factory-runtime.md` (`0.5.0`).
-   - Add `apps/index-service/tests/test_index_snapshots.py::test_snapshot_backup_digest_keying_and_retention` (`INV-INDEX-SNAPSHOT-IMMUTABLE-AND-VERIFIED`) and `apps/index-service/tests/test_index_snapshots.py::test_snapshot_endpoints_reject_uploads_traversal_and_read_token_rebuild` (`INV-INDEX-SNAPSHOT-NO-WORKER-WRITEBACK`).
-   - Add `apps/index-service/tests/test_index_embeddings.py::test_embed_endpoint_auth_batch_limits_and_fallback` (`INV-INDEX-EMBED-BOUNDED-AND-AUTH`).
-   - Add `apps/intake/tests/test_intake.py::test_intake_push_webhook_triggers_idempotent_rebuild` (`INV-INTAKE-PUSH-REBUILD-TRIGGER`).
-   - Update `tests/test_deploy_manifests.py` (`idx_allowed`, `secret_refs`, `eidos-ai` pin assertions) and add `tests/test_deploy_manifests.py::test_index_service_and_sandbox_snapshot_isolation` (`INV-INDEX-SANDBOX-EGRESS-SCOPED`), keeping `tests/test_policy_zero_llm_sdks.py` (`INV-POL-ZERO-LLM-SDKS`) and `tests/test_no_cross_service_imports.py` (`INV-ARCH-NO-CROSS-SERVICE-IMPORTS`) green and preserving `>=90%` coverage.
-   - Run `eidos delta verify DLT-2026-014`, fresh adversarial diff review, `eidos delta apply DLT-2026-014`, and final `eidos drift --uncommitted --json`.
+1. **Migration `0006` & DB Layer (`CNT-FACTORY-DB`, `CMP-DB-MODELS`, `CMP-DB-REPOSITORY`)**: Author `migrations/006_remote_index_config.sql`, `alembic/versions/0006_remote_index_config.py` (covered via parent `CNT-FACTORY-DB`), update `models.py`, `types.py`, `memory_store.py`, `postgres_store.py`, `__init__.py`, and `packages/factory-core/tests/test_migrations.py`.
+2. **ForgeBroker Push Parsing (`CNT-FACTORY-FORGE-BROKER`, `CMP-FORGE-BROKER-{PROTOCOL,GITHUB,GITLAB}`)**: Add `PushEvent` and `verify_and_parse_push` across `forge_broker/{base,github,gitlab,__init__}.py`.
+3. **DB-Free Multi-Repo `index-service` (`CNT-FACTORY-INDEX-SERVICE`, `CMP-INDEX-SNAPSHOT-BUILDER`, `CMP-INDEX-EMBEDDING-SERVER`, `CMP-INDEX-SERVICE-CLIENT`, `CTR-FACTORY-INDEX-API`)**: Implement `services/snapshots.py`, `services/embeddings.py`, update `services/service.py`, `api/app.py`, `__init__.py` (covered via parent `CNT-FACTORY-INDEX-SERVICE`), author `api/openapi.yaml` (`0.1.0`), and update `apps/index-service/Dockerfile` (`"eidos-ai[semantic]==1.2.0"` in `/opt/eidos`, covered via parent `CNT-FACTORY-INDEX-SERVICE`).
+4. **Intake Push Trigger (`CMP-INTAKE-HTTP-APP`, `CTR-FACTORY-INTAKE-API`)**: Wire optional `index_service_url` into `apps/intake/src/intake/api/app.py` (allowing GitLab `Push Hook` without `allowed_approvers`) and update `apps/intake/src/intake/api/openapi.yaml` (`0.6.0`; `CNT-FACTORY-INTAKE` covered via `CMP-INTAKE-HTTP-APP` and `CTR-FACTORY-INTAKE-API`).
+5. **CLI & Sandbox Runners (`CNT-FACTORY-CLI`, `CMP-FACTORY-CLI-APP`, `CTR-FACTORY-CLI`, `CMP-RUNNER-LOCAL-DOCKER`, `CMP-RUNNER-K8S`)**: Update `cli.py` (`serve-index`, `serve-console-api --mode`, `serve-intake --index-service-url`, `serve-worker --index-read-token-env/--k8s-index-read-secret`, `build-index-snapshot`), `docker_runner.py`, `k8s_runner.py` (`CNT-FACTORY-RUNNER` covered via both components), and `apps/worker/src/worker/services/sandboxes.py` (body-only; no spec mutation).
+6. **Console API & Console Web (`CNT-FACTORY-CONSOLE-API`, `CMP-CONSOLE-API-APP`, `CTR-FACTORY-CONSOLE-API`, `CNT-FACTORY-CONSOLE-WEB`, `CLT-FACTORY-CONSOLE`, `SCR-SETUP-WIZARD`, `SCR-REMOTE-INDEX`)**: Implement `IndexOnlyConsoleController`, `IndexAdminClient`/`HttpIndexAdminClient`, `/v1/remote-index/*` routes, `deployment_mode` setup & settings, and automatic `PUT /v1/admin/config` sync in `console_api`; implement `/index` (`apps/console/app/routes/remote-index.tsx`), `/setup` mode selector, `console-layout.tsx`, `routes.ts`, `api.server.ts`, `types.ts`.
+7. **Deployment Manifests, Docs, Specs & Verification (`SYS-EIDOS-FACTORY`, `CAP-HOSTED-FACTORY-RUNTIME`, `CAP-OPERATOR-CONSOLE`, `INV-*`)**:
+   - Update `deploy/k8s/base/{index-service,worker,intake,configmap,secret.example,worker-sandbox-template,networkpolicy}.yaml`, `deploy/compose/docker-compose.yml` + `.env.example`; add `deploy/compose/docker-compose.index.yml` + `.env.index.example`, `deploy/k8s/overlays/index-only/`, and `docs/src/how-to/deploy-index-standalone.md` (wired in `docs/zensical.toml`).
+   - Update all targeted living specs and bind all 6 new `INV-*` invariants; run live cross-repo E2E verification against `mchawa/eidos`, full test/coverage/lint/type/console/docs gates, `eidos delta verify DLT-2026-014`, fresh adversarial diff review, `eidos delta apply DLT-2026-014`, and final `eidos drift --uncommitted --strict --fail-on-warnings --json`.

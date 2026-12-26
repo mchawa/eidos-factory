@@ -1,0 +1,154 @@
+# Standalone Remote Index Only Docker Compose stack (DLT-2026-014):
+# Runs ONLY postgres, migrate, index-service, console-api (--mode index-only), and console.
+# Zero Temporal, zero Temporal UI, zero intake, zero coding-agent workers, and zero LLM API keys.
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-eidos}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.index}
+      POSTGRES_DB: ${POSTGRES_DB:-eidos_factory}
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-eidos} -d ${POSTGRES_DB:-eidos_factory}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  migrate:
+    build:
+      context: ../..
+      dockerfile: apps/console-api/Dockerfile
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command:
+      - eidos-factory
+      - db-upgrade
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env.index}
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  index-service:
+    build:
+      context: ../..
+      dockerfile: apps/index-service/Dockerfile
+    restart: unless-stopped
+    command:
+      - eidos-factory
+      - serve-index
+      - --snapshot-dir
+      - /snapshots
+      - --model-dir
+      - /models
+      - --api-token-env
+      - FACTORY_API_TOKEN
+      - --read-token-env
+      - INDEX_READ_TOKEN
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8081"
+    environment:
+      # DB-free service (DEC-INDEX-DB-FREE-ADMIN-PUSH): NEVER pass DATABASE_URL here.
+      FACTORY_API_TOKEN: ${FACTORY_API_TOKEN:?Set FACTORY_API_TOKEN in .env.index}
+      INDEX_READ_TOKEN: ${INDEX_READ_TOKEN:?Set INDEX_READ_TOKEN in .env.index}
+      EIDOS_SEMANTIC_MODEL_DIR: /models
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GITLAB_TOKEN: ${GITLAB_TOKEN:-}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+      GITLAB_WEBHOOK_TOKEN: ${GITLAB_WEBHOOK_TOKEN:-}
+    volumes:
+      - index-snapshots:/snapshots
+      - index-models:/models
+    ports:
+      - "127.0.0.1:8081:8081"
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /home/factory
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  console-api:
+    build:
+      context: ../..
+      dockerfile: apps/console-api/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      index-service:
+        condition: service_started
+    command:
+      - eidos-factory
+      - serve-console-api
+      - --mode
+      - index-only
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8082"
+      - --index-service-url
+      - http://index-service:8081
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env.index}
+      FACTORY_DEPLOYMENT_MODE: index_only
+      INDEX_SERVICE_URL: ${INDEX_SERVICE_URL:-http://index-service:8081}
+      FACTORY_API_TOKEN: ${FACTORY_API_TOKEN:?Set FACTORY_API_TOKEN in .env.index}
+      FACTORY_ALLOWED_SECRET_ENVS: ${FACTORY_ALLOWED_SECRET_ENVS:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GITLAB_TOKEN: ${GITLAB_TOKEN:-}
+    ports:
+      - "127.0.0.1:8082:8082"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  console:
+    build:
+      context: ../..
+      dockerfile: apps/console/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      console-api:
+        condition: service_started
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      CONSOLE_API_URL: http://console-api:8082
+      FACTORY_API_TOKEN: ${FACTORY_API_TOKEN:?Set FACTORY_API_TOKEN in .env.index}
+      CONSOLE_SESSION_SECRET: ${CONSOLE_SESSION_SECRET:?Set CONSOLE_SESSION_SECRET in .env.index}
+      CONSOLE_COOKIE_SECURE: ${CONSOLE_COOKIE_SECURE:-false}
+      EIDOS_PORTAL_URL: ${EIDOS_PORTAL_URL:-}
+    ports:
+      - "127.0.0.1:3000:3000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  postgres_data:
+  index-snapshots:
+  index-models:

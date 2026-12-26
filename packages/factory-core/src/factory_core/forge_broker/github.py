@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 from urllib.parse import quote
@@ -23,6 +24,7 @@ from factory_core.forge_broker.base import (
     MergeMethod,
     PRClosedEvent,
     PullRequestRef,
+    PushEvent,
     encode_ref_segment,
     has_unquoted_command_line,
     normalize_repo_file_path,
@@ -35,6 +37,7 @@ from factory_core.forge_broker.base import (
 
 DEFAULT_GITHUB_API_URL = "https://api.github.com"
 _GITHUB_MAINTAINER_ASSOCIATIONS: frozenset[str] = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+_GIT_SHA_RE = re.compile(r"\A[0-9a-f]{7,64}\Z")
 
 
 def _header_get(headers: Mapping[str, str], name: str) -> str:
@@ -336,6 +339,43 @@ class GitHubForgeBroker:
             pr_number=number,
             merged=pr.get("merged") is True,
             branch=branch,
+        )
+
+    def verify_and_parse_push(
+        self,
+        *,
+        headers: Mapping[str, str],
+        raw_body: bytes,
+    ) -> PushEvent | None:
+        """Verify X-Hub-Signature-256 and parse GitHub branch push events (ignoring tags and deletions)."""
+        parsed = self._verify_webhook_and_parse(headers=headers, raw_body=raw_body)
+        if parsed is None:
+            return None
+        event, payload = parsed
+        if event != "push" or payload.get("deleted") is True:
+            return None
+        ref = payload.get("ref")
+        if not isinstance(ref, str) or not ref.startswith("refs/heads/"):
+            return None
+        branch = ref[len("refs/heads/") :].strip()
+        if not branch:
+            return None
+        raw_sha = payload.get("after")
+        if not isinstance(raw_sha, str):
+            return None
+        commit_sha = raw_sha.strip().lower()
+        if not _GIT_SHA_RE.fullmatch(commit_sha) or set(commit_sha) == {"0"}:
+            return None
+        repo_obj = payload.get("repository")
+        full_name = repo_obj.get("full_name") if isinstance(repo_obj, Mapping) else None
+        if not isinstance(full_name, str) or not full_name.strip("/"):
+            return None
+        return PushEvent(
+            forge="github",
+            repo_slug=full_name.strip("/").lower(),
+            ref=ref,
+            branch=branch,
+            commit_sha=commit_sha,
         )
 
     async def get_pr_head_sha(self, pr_number: int) -> str:

@@ -22,6 +22,7 @@ from factory_core.forge_broker.base import (
     MergeMethod,
     PRClosedEvent,
     PullRequestRef,
+    PushEvent,
     encode_project_path,
     encode_ref_segment,
     has_unquoted_command_line,
@@ -36,6 +37,7 @@ from factory_core.forge_broker.base import (
 DEFAULT_GITLAB_API_URL = "https://gitlab.com/api/v4"
 _GITLAB_BOT_USERNAME_RE = re.compile(r"\A(?:project|group)_\d+_bot(?:[0-9]+|_[0-9a-f]+)?\Z", re.IGNORECASE)
 _GITLAB_DRAFT_PREFIX_RE = re.compile(r"\A(?:(?:\[draft\]|\(draft\)|draft:|draft(?=\s))\s*)+", re.IGNORECASE)
+_GIT_SHA_RE = re.compile(r"\A[0-9a-f]{7,64}\Z")
 _GITLAB_STATUS_MAP: dict[str, str] = {
     "pending": "pending",
     "success": "success",
@@ -365,6 +367,51 @@ class GitLabForgeBroker:
             pr_number=iid,
             merged=(action == "merge" or state == "merged"),
             branch=branch,
+        )
+
+    def verify_and_parse_push(
+        self,
+        *,
+        headers: Mapping[str, str],
+        raw_body: bytes,
+    ) -> PushEvent | None:
+        """Verify X-Gitlab-Token and parse GitLab Push Hook branch push events (ignoring tags and deletions)."""
+        payload = self._verify_webhook_and_parse(headers=headers, raw_body=raw_body)
+        if payload is None:
+            return None
+        if payload.get("object_kind") != "push":
+            return None
+        if _header_get(headers, "X-Gitlab-Event").strip().lower() != "push hook":
+            return None
+        ref = payload.get("ref")
+        if not isinstance(ref, str) or not ref.startswith("refs/heads/"):
+            return None
+        branch = ref[len("refs/heads/") :].strip()
+        if not branch:
+            return None
+        raw_after = payload.get("after")
+        if isinstance(raw_after, str) and raw_after.strip():
+            after_clean = raw_after.strip().lower()
+            if set(after_clean) == {"0"}:
+                return None
+            raw_sha: Any = after_clean
+        else:
+            raw_sha = payload.get("checkout_sha")
+        if not isinstance(raw_sha, str):
+            return None
+        commit_sha = raw_sha.strip().lower()
+        if not _GIT_SHA_RE.fullmatch(commit_sha) or set(commit_sha) == {"0"}:
+            return None
+        project = payload.get("project")
+        path_with_ns = project.get("path_with_namespace") if isinstance(project, Mapping) else None
+        if not isinstance(path_with_ns, str) or not path_with_ns.strip("/"):
+            return None
+        return PushEvent(
+            forge="gitlab",
+            repo_slug=path_with_ns.strip("/").lower(),
+            ref=ref,
+            branch=branch,
+            commit_sha=commit_sha,
         )
 
     async def get_pr_head_sha(self, pr_number: int) -> str:

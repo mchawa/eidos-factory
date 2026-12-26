@@ -13,3 +13,4 @@ docs/site
 eidos/.cache
 .companion_repos
 deploy/compose/.env
+deploy/compose/.env.index

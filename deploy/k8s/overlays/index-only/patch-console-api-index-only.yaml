@@ -1,0 +1,23 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: console-api
+spec:
+  template:
+    spec:
+      containers:
+        - name: console-api
+          args:
+            - "eidos-factory"
+            - "serve-console-api"
+            - "--mode"
+            - "index-only"
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - "8082"
+            - "--index-service-url"
+            - "http://index-service:8081"
+          env:
+            - name: FACTORY_DEPLOYMENT_MODE
+              value: "index_only"

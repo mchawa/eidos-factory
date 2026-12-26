@@ -9,7 +9,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Link, useFetcher, useOutletContext, useSearchParams } from "react-router";
+import { Link, redirect, useFetcher, useOutletContext, useSearchParams } from "react-router";
 
 import type { ConsoleOutletContext } from "./console-layout";
 import type { Route } from "./+types/mission-control";
@@ -61,6 +61,15 @@ export const meta: Route.MetaFunction = () => [
 
 export async function loader({ request }: Route.LoaderArgs) {
   const session = await requireOperatorSession(request);
+  const client = createConsoleApiClient({ actor: session.actor });
+  const setupStatus = await client.getSetupStatus();
+  if (!setupStatus.setup_completed) {
+    throw redirect("/setup");
+  }
+  if (setupStatus.deployment_mode === "index_only") {
+    throw redirect("/index");
+  }
+
   const url = new URL(request.url);
   const rawConcurrency = parseIntStrict(url.searchParams.get("concurrency"), {
     min: 5,
@@ -78,7 +87,6 @@ export async function loader({ request }: Route.LoaderArgs) {
       defaultValue: 20,
     }) ?? 20;
 
-  const client = createConsoleApiClient({ actor: session.actor });
   const [readiness, recentAudit] = await Promise.all([
     client.getReadiness({ currentConcurrency, minSamples }),
     client.listAuditEvents({ limit: 8 }),

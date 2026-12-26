@@ -15,9 +15,10 @@ domain: DOM-ORCHESTRATION
 # Component: Factory State Store & PostgreSQL Repository
 
 ## Responsibility
-Provides the modular `FactoryStateStore` persistence layer split across `types.py`, `memory_store.py`, `postgres_store.py`, `repository.py`, and `seed.py` (embedded starter prompts as Python string constants and idempotent `seed_factory_defaults` — zero runtime `workers/` reads). Covers PostgreSQL 18 settings, repository CRUD, provider/harness CRUD, HTTP-only MCP servers & versioned agents with immutable `agent_profile_revisions` rollback/audit/compact `pg_notify`, priority `allocation_rules` matching (`match_allocation_rule`), atomic `runtime_leases` concurrency gating (`acquire_runtime_lease`, `heartbeat_runtime_lease`, `release_runtime_lease` using sorted `global -> provider -> agent` advisory locks), `worker_runs` snapshot persistence (`agent_profile_id`, `agent_version`, `mcp_snapshot`), ticket/lock/run/wave/artifact lifecycle, and persistent circuit-breaker state.
+Provides the modular `FactoryStateStore` persistence layer split across `types.py`, `memory_store.py`, `postgres_store.py`, `repository.py`, and `seed.py` (embedded starter prompts as Python string constants and idempotent `seed_factory_defaults` — zero runtime `workers/` reads). Covers PostgreSQL 18 settings (`FactorySettingsRecord` and `update_factory_settings` including `DeploymentMode` `'full' | 'index_only'` and `remote_index_config` JSONB), repository CRUD (`RepoRecord`, `register_repo`, and `update_repo` including per-repo `index_enabled`, `index_history_depth`, and `index_max_snapshots` overrides), provider/harness CRUD, HTTP-only MCP servers & versioned agents with immutable `agent_profile_revisions` rollback/audit/compact `pg_notify`, priority `allocation_rules` matching (`match_allocation_rule`), atomic `runtime_leases` concurrency gating (`acquire_runtime_lease`, `heartbeat_runtime_lease`, `release_runtime_lease` using sorted `global -> provider -> agent` advisory locks), `worker_runs` snapshot persistence (`agent_profile_id`, `agent_version`, `mcp_snapshot`), ticket/lock/run/wave/artifact lifecycle, and persistent circuit-breaker state.
 
 ## Public Surface
+- `DeploymentMode`
 - `FactoryStateStore`
 - `InMemoryFactoryStateStore`
 - `PostgresFactoryStateStore`

@@ -1,4 +1,4 @@
-"""SQLModel table definitions mirroring the PostgreSQL schema (migrations 001 through 005)."""
+"""SQLModel table definitions mirroring the PostgreSQL schema (migrations 001 through 006)."""
 
 from __future__ import annotations
 
@@ -32,6 +32,14 @@ class Repo(SQLModel, table=True):
     __table_args__ = (
         UniqueConstraint("slug", name="repos_slug_key"),
         CheckConstraint("forge IN ('github', 'gitlab', 'bare_git')", name="repos_forge_check"),
+        CheckConstraint(
+            "index_history_depth IS NULL OR (index_history_depth >= 1 AND index_history_depth <= 100000)",
+            name="repos_index_history_depth_check",
+        ),
+        CheckConstraint(
+            "index_max_snapshots IS NULL OR (index_max_snapshots >= 1 AND index_max_snapshots <= 100)",
+            name="repos_index_max_snapshots_check",
+        ),
     )
 
     id: int | None = Field(default=None, sa_column=Column(BigInteger(), primary_key=True, autoincrement=True))
@@ -45,6 +53,9 @@ class Repo(SQLModel, table=True):
     token_env: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
     webhook_secret_env: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
     api_base_url: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    index_enabled: bool = Field(default=True, sa_column=Column(Boolean(), nullable=False, server_default=text("true")))
+    index_history_depth: int | None = Field(default=None, sa_column=Column(Integer(), nullable=True))
+    index_max_snapshots: int | None = Field(default=None, sa_column=Column(Integer(), nullable=True))
     created_at: datetime | None = Field(
         default=None,
         sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
@@ -341,6 +352,7 @@ class FactorySettings(SQLModel, table=True):
     __table_args__ = (
         PrimaryKeyConstraint("id", name="factory_settings_pkey"),
         CheckConstraint("id = 1", name="factory_settings_id_check"),
+        CheckConstraint("deployment_mode IN ('full', 'index_only')", name="factory_settings_deployment_mode_check"),
     )
 
     id: int = Field(default=1, sa_column=Column(Integer(), nullable=False, server_default=text("1")))
@@ -351,6 +363,14 @@ class FactorySettings(SQLModel, table=True):
     setup_completed: bool = Field(
         default=False,
         sa_column=Column(Boolean(), nullable=False, server_default=text("false")),
+    )
+    deployment_mode: str = Field(
+        default="full",
+        sa_column=Column(Text(), nullable=False, server_default=text("'full'")),
+    )
+    remote_index_config: dict[str, Any] = Field(
+        default_factory=dict,
+        sa_column=Column(JSONB(), nullable=False, server_default=text("'{}'::jsonb")),
     )
     base_ref: str = Field(
         default="origin/main",

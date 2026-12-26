@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import gzip
 import hashlib
+import io
+import logging
 import os
 import re
 import shutil
@@ -11,24 +14,34 @@ import stat
 import subprocess
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
+import zlib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
 import orjson
+from compression import zstd
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from factory_core.adapters.acp import parse_acp_usage
 from factory_core.adapters.base import AdapterRequest, AdapterResult, AdapterUsage, HarnessAdapter
+from factory_core.config.schema import FORBIDDEN_SANDBOX_ENV_KEYS, FORBIDDEN_SANDBOX_ENV_PREFIXES
 
+_logger = logging.getLogger(__name__)
 _IMAGE_REF_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:/@-]*\Z")
 _RESOURCE_RE = re.compile(r"\A[0-9]+(?:\.[0-9]+)?[kmgKMG]?\Z")
 _NETWORK_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 _RUN_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _HEX_SHA_RE = re.compile(r"\A[0-9a-fA-F]{40,64}\Z")
+_SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_ENV_KEY_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 _USER_SPEC_RE = re.compile(r"\A[0-9]+(?::[0-9]+)?\Z")
 _HOST_GIT_TIMEOUT_SECONDS = 60
+_MAX_SNAPSHOT_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
 
 # Defense-in-depth flags preventing host `git` from executing untrusted hooks/fsmonitor/textconv/ext-diff.
 _SAFE_GIT_CONFIG_FLAGS: tuple[str, ...] = (
@@ -60,6 +73,18 @@ def _minimal_git_env() -> dict[str, str]:
     return env
 
 
+def _validate_index_http_url(value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("index_service_url must be a valid HTTP(S) URL without control characters.")
+    if "@" in cleaned or any(ch in cleaned for ch in ("?", "#", ";", "\\")):
+        raise ValueError("index_service_url must not contain credentials, query strings, or fragments.")
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError("index_service_url must use http:// or https:// with a hostname.")
+    return cleaned.rstrip("/")
+
+
 class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -77,6 +102,9 @@ class DockerRunConfig(_StrictModel):
     tmpfs_size: str = Field(default="512m", min_length=1)
     user: str | None = Field(default=None)
     artifact_dir: Path | None = None
+    index_service_url: str | None = Field(default=None)
+    index_read_token_env: str = Field(default="INDEX_READ_TOKEN", min_length=1)
+    index_repo_id: int | None = Field(default=None, ge=1)
 
     @field_validator("image")
     @classmethod
@@ -115,6 +143,30 @@ class DockerRunConfig(_StrictModel):
         if not _USER_SPEC_RE.match(value):
             raise ValueError(f"Invalid numeric Docker --user spec: '{value}'.")
         return value
+
+    @field_validator("index_service_url")
+    @classmethod
+    def _validate_index_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_index_http_url(value)
+
+    @field_validator("index_read_token_env")
+    @classmethod
+    def _validate_index_read_token_env(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not _ENV_KEY_RE.fullmatch(cleaned):
+            raise ValueError(f"Invalid index_read_token_env '{value}'.")
+        upper = cleaned.upper()
+        if (
+            upper == "FACTORY_API_TOKEN"
+            or upper in FORBIDDEN_SANDBOX_ENV_KEYS
+            or upper.startswith(FORBIDDEN_SANDBOX_ENV_PREFIXES)
+        ):
+            raise ValueError(
+                f"Worker sandboxes must never receive control-plane/host secret '{cleaned}'; use INDEX_READ_TOKEN."
+            )
+        return cleaned
 
 
 class SandboxRunPlan(_StrictModel):
@@ -354,6 +406,8 @@ def _sync_sandbox_worktree_to_host_clone(sandbox_dir: Path, host_clone_dir: Path
             if rel_dir == Path(".") and dname == ".git":
                 continue
             rel_sub = (rel_dir / dname).as_posix()
+            if rel_sub == "eidos/.cache":
+                continue
             if dname.lower() == ".git":
                 raise RuntimeError(f"Sandbox created forbidden nested .git directory: '{rel_sub}'.")
             src_dir = current_path / dname
@@ -371,6 +425,8 @@ def _sync_sandbox_worktree_to_host_clone(sandbox_dir: Path, host_clone_dir: Path
             if rel_dir == Path(".") and fname == ".git":
                 continue
             rel_file = (rel_dir / fname).as_posix()
+            if rel_file == "eidos/.cache" or rel_file.startswith("eidos/.cache/"):
+                continue
             if fname.lower() == ".git":
                 raise RuntimeError(f"Sandbox created forbidden nested .git entry: '{rel_file}'.")
             src_file = current_path / fname
@@ -391,6 +447,96 @@ def _sync_sandbox_worktree_to_host_clone(sandbox_dir: Path, host_clone_dir: Path
                 os.chmod(dst_file, 0o755 if (fstat.st_mode & 0o111) else 0o644)
             finally:
                 os.close(src_fd)
+
+
+def _seed_remote_snapshot_to_workspace(
+    workspace_dir: Path,
+    *,
+    index_service_url: str,
+    repo_id: int,
+    base_sha: str,
+    read_token: str = "",
+    timeout_seconds: float = 15.0,
+) -> bool:
+    """Fail-open pull of a verified read-only index.db snapshot into workspace_dir/eidos/.cache/index.db."""
+    base = _validate_index_http_url(index_service_url)
+    headers = {"Accept": "application/octet-stream"}
+    if read_token:
+        headers["Authorization"] = f"Bearer {read_token}"
+
+    for target_sha in (base_sha, "latest"):
+        qs = urllib.parse.urlencode({"sha": target_sha, "encoding": "zstd"})
+        url = f"{base}/v1/repos/{repo_id}/index-snapshot?{qs}"
+        req = urllib.request.Request(url, headers=headers, method="GET")  # noqa: S310 -- validated http(s) URL
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:  # noqa: S310 -- validated http(s) URL
+                resp_headers = {str(k).lower(): str(v).strip() for k, v in resp.headers.items()}
+                wire_bytes = resp.read(_MAX_SNAPSHOT_UNCOMPRESSED_BYTES + 1)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404 and target_sha != "latest":
+                continue
+            _logger.debug("Fail-open skipping remote snapshot seed (HTTP %s from %s).", exc.code, url)
+            return False
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+            _logger.debug("Fail-open skipping remote snapshot seed (%s): %s", url, exc)
+            return False
+
+        if len(wire_bytes) > _MAX_SNAPSHOT_UNCOMPRESSED_BYTES:
+            return False
+        expected_wire = resp_headers.get("x-eidos-snapshot-wire-sha256", "").lower()
+        if expected_wire and hashlib.sha256(wire_bytes).hexdigest() != expected_wire:
+            _logger.warning("Rejecting remote snapshot seed due to wire SHA-256 mismatch.")
+            return False
+        expected_sha = resp_headers.get("x-eidos-snapshot-sha256", "").lower()
+        if not _SHA256_RE.fullmatch(expected_sha):
+            return False
+
+        encoding = resp_headers.get("x-eidos-snapshot-encoding", "zstd").lower()
+        out = bytearray()
+        hasher = hashlib.sha256()
+        try:
+            if encoding == "zstd":
+                with zstd.open(io.BytesIO(wire_bytes), "rb") as stream:
+                    while True:
+                        chunk = stream.read(262_144)
+                        if not chunk:
+                            break
+                        if len(out) + len(chunk) > _MAX_SNAPSHOT_UNCOMPRESSED_BYTES:
+                            return False
+                        out.extend(chunk)
+                        hasher.update(chunk)
+            elif encoding == "gzip":
+                with gzip.GzipFile(fileobj=io.BytesIO(wire_bytes), mode="rb") as stream:
+                    while True:
+                        chunk = stream.read(262_144)
+                        if not chunk:
+                            break
+                        if len(out) + len(chunk) > _MAX_SNAPSHOT_UNCOMPRESSED_BYTES:
+                            return False
+                        out.extend(chunk)
+                        hasher.update(chunk)
+            else:
+                return False
+        except (OSError, EOFError, zlib.error, zstd.ZstdError, ValueError):
+            return False
+
+        if hasher.hexdigest() != expected_sha or not bytes(out[:16]).startswith(b"SQLite format 3\x00"):
+            _logger.warning("Rejecting remote snapshot seed due to uncompressed SHA-256 or SQLite header mismatch.")
+            return False
+
+        cache_dir = workspace_dir / "eidos" / ".cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        target_db = cache_dir / "index.db"
+        tmp_db = cache_dir / f".index.db.{os.getpid()}.tmp"
+        try:
+            tmp_db.write_bytes(bytes(out))
+            os.replace(tmp_db, target_db)
+            return True
+        except OSError:
+            with contextlib.suppress(OSError):
+                tmp_db.unlink(missing_ok=True)
+            return False
+    return False
 
 
 def extract_git_patch(workspace_dir: Path, base_sha: str) -> tuple[str, list[str]]:
@@ -486,6 +632,15 @@ class LocalDockerRunner:
         self.adapter = adapter
         self.config = config or DockerRunConfig()
 
+    def _build_index_env(self, host_env: Mapping[str, str]) -> tuple[dict[str, str], str]:
+        if not self.config.index_service_url:
+            return {}, ""
+        index_env: dict[str, str] = {"EIDOS_FACTORY_URL": self.config.index_service_url}
+        read_token = str(host_env.get(self.config.index_read_token_env, "")).strip()
+        if read_token:
+            index_env["EIDOS_FACTORY_INDEX_TOKEN"] = read_token
+        return index_env, read_token
+
     def plan_run(
         self,
         request: AdapterRequest,
@@ -496,7 +651,9 @@ class LocalDockerRunner:
         """Build a dry-run execution plan without invoking Docker or touching Git."""
         effective_host_env = os.environ if host_env is None else host_env
         resolved_run_id = run_id or uuid.uuid4().hex[:12]
-        harness_env = self.adapter.build_env(request, effective_host_env)
+        harness_env = dict(self.adapter.build_env(request, effective_host_env))
+        index_env, _ = self._build_index_env(effective_host_env)
+        harness_env.update(index_env)
         harness_cmd = self.adapter.build_command(request)
         forwarded_keys = sorted(k for k in harness_env if k not in ("PATH", "HOME", "TMPDIR", "LANG", "TERM"))
         docker_cmd = build_docker_command(
@@ -531,14 +688,16 @@ class LocalDockerRunner:
         repo_path = request.workspace.resolve()
         base_sha = _resolve_base_sha(repo_path, self.config.base_ref)
 
-        harness_env = self.adapter.build_env(request, effective_host_env)
+        harness_env = dict(self.adapter.build_env(request, effective_host_env))
+        index_env, index_read_token = self._build_index_env(effective_host_env)
+        container_env = {**harness_env, **index_env}
         harness_cmd = self.adapter.build_command(request)
-        forwarded_keys = sorted(k for k in harness_env if k not in ("PATH", "HOME", "TMPDIR", "LANG", "TERM"))
-        secret_keys = {request.api_key_env, "GOOGLE_API_KEY"}
+        forwarded_keys = sorted(k for k in container_env if k not in ("PATH", "HOME", "TMPDIR", "LANG", "TERM"))
+        secret_keys = {request.api_key_env, "GOOGLE_API_KEY", "EIDOS_FACTORY_INDEX_TOKEN"}
         for srv in request.mcp_servers:
             if srv.auth_token_env:
                 secret_keys.add(srv.auth_token_env)
-        secret_values = [harness_env[k] for k in forwarded_keys if k in harness_env and k in secret_keys]
+        secret_values = [container_env[k] for k in forwarded_keys if k in container_env and k in secret_keys]
 
         artifact_root = (
             self.config.artifact_dir.resolve()
@@ -597,7 +756,15 @@ class LocalDockerRunner:
             # Maintain a clean host-owned clone outside the container mount so host git never touches sandbox .git/.
             prepare_isolated_clone(repo_path, base_sha, host_clone_dir)
             shutil.copytree(host_clone_dir, sandbox_ws_dir, symlinks=False)
-            _write_env_file(env_file_path, harness_env, forwarded_keys)
+            if self.config.index_service_url and self.config.index_repo_id is not None:
+                _seed_remote_snapshot_to_workspace(
+                    sandbox_ws_dir,
+                    index_service_url=self.config.index_service_url,
+                    repo_id=self.config.index_repo_id,
+                    base_sha=base_sha,
+                    read_token=index_read_token,
+                )
+            _write_env_file(env_file_path, container_env, forwarded_keys)
 
             docker_cmd = build_docker_command(
                 run_id=resolved_run_id,
@@ -622,7 +789,7 @@ class LocalDockerRunner:
                     docker_env,
                     cwd=temp_root,
                     session_cwd="/workspace",
-                    secret_env=harness_env,
+                    secret_env=container_env,
                     on_timeout=_stop_and_remove_container,
                     cancel_event=cancel_event,
                 ),

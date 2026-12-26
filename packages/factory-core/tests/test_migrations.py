@@ -76,20 +76,20 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert node.module.split(".")[0] not in {"json", "yaml", "asyncpg"}, py_file
 
-    # 3. Single linear Alembic head covering 0001 -> 0002 -> 0003 -> 0004 -> 0005
+    # 3. Single linear Alembic head covering 0001 -> 0002 -> 0003 -> 0004 -> 0005 -> 0006
     import subprocess
 
     from alembic.config import Config
 
     cfg = build_alembic_config()
     scripts = ScriptDirectory.from_config(cfg)
-    assert scripts.get_heads() == ["0005"]
-    assert [rev.revision for rev in scripts.walk_revisions()] == ["0005", "0004", "0003", "0002", "0001"]
+    assert scripts.get_heads() == ["0006"]
+    assert [rev.revision for rev in scripts.walk_revisions()] == ["0006", "0005", "0004", "0003", "0002", "0001"]
 
     ini_path = REPO_ROOT / "packages/factory-core/alembic.ini"
     ini_scripts = ScriptDirectory.from_config(Config(str(ini_path)))
-    assert ini_scripts.get_heads() == ["0005"]
-    assert [rev.revision for rev in ini_scripts.walk_revisions()] == ["0005", "0004", "0003", "0002", "0001"]
+    assert ini_scripts.get_heads() == ["0006"]
+    assert [rev.revision for rev in ini_scripts.walk_revisions()] == ["0006", "0005", "0004", "0003", "0002", "0001"]
     heads_proc = subprocess.run(
         [sys.executable, "-m", "alembic", "-c", "packages/factory-core/alembic.ini", "heads"],
         cwd=REPO_ROOT,
@@ -98,7 +98,7 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
         check=False,
     )
     assert heads_proc.returncode == 0, heads_proc.stderr
-    assert "0005" in heads_proc.stdout
+    assert "0006" in heads_proc.stdout
 
     # 4. Offline PostgreSQL upgrade/downgrade SQL emission contains full schema and reversibility
     upgrade_buf = io.StringIO()
@@ -142,6 +142,11 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
         "agent_profile_id",
         "agent_version",
         "mcp_snapshot",
+        "deployment_mode",
+        "remote_index_config",
+        "index_enabled",
+        "index_history_depth",
+        "index_max_snapshots",
     ):
         assert f"ADD COLUMN IF NOT EXISTS {col_name}" in upgrade_sql
     for idx_name in (
@@ -163,8 +168,18 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
     assert set(SQLModel.metadata.tables) == set(expected_tables)
     altered_cols = {
         "tickets": {"gate_passed_at", "merged_at", "missed_conflict", "reverted", "draft_head_sha"},
-        "repos": {"enabled", "clone_url", "token_env", "webhook_secret_env", "api_base_url"},
+        "repos": {
+            "enabled",
+            "clone_url",
+            "token_env",
+            "webhook_secret_env",
+            "api_base_url",
+            "index_enabled",
+            "index_history_depth",
+            "index_max_snapshots",
+        },
         "worker_runs": {"agent_profile_id", "agent_version", "mcp_snapshot"},
+        "factory_settings": {"deployment_mode", "remote_index_config"},
     }
     for table_name in expected_tables:
         match = re.search(rf"CREATE TABLE (?:IF NOT EXISTS )?{table_name}\s*\((.*?)\n\);", upgrade_sql, re.DOTALL)
@@ -196,7 +211,12 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
     assert "idx_staged_artifacts_repo_ticket" in artifact_indexes
 
     expected_constraints = {
-        "repos": {"repos_slug_key", "repos_forge_check"},
+        "repos": {
+            "repos_slug_key",
+            "repos_forge_check",
+            "repos_index_history_depth_check",
+            "repos_index_max_snapshots_check",
+        },
         "spec_allocations": {"spec_allocations_pkey", "spec_allocations_prefix_check"},
         "tickets": {
             "tickets_repo_id_external_forge_external_issue_id_key",
@@ -217,7 +237,11 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
             "circuit_breaker_state_state_check",
             "circuit_breaker_state_failure_rate_check",
         },
-        "factory_settings": {"factory_settings_pkey", "factory_settings_id_check"},
+        "factory_settings": {
+            "factory_settings_pkey",
+            "factory_settings_id_check",
+            "factory_settings_deployment_mode_check",
+        },
         "provider_configs": {
             "provider_configs_pkey",
             "provider_configs_max_concurrent_runs_check",
@@ -256,8 +280,11 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
 
     downgrade_buf = io.StringIO()
     with redirect_stdout(downgrade_buf):
-        run_downgrade("0005:base", sql=True)
+        run_downgrade("0006:base", sql=True)
     downgrade_sql = downgrade_buf.getvalue()
+    assert "DROP COLUMN IF EXISTS deployment_mode" in downgrade_sql
+    assert "DROP COLUMN IF EXISTS remote_index_config" in downgrade_sql
+    assert "DROP COLUMN IF EXISTS index_enabled" in downgrade_sql
     assert "DROP TABLE IF EXISTS runtime_leases" in downgrade_sql
     assert "DROP TABLE IF EXISTS factory_settings" in downgrade_sql
     assert "DROP TABLE IF EXISTS circuit_breaker_state" in downgrade_sql

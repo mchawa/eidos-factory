@@ -12,7 +12,7 @@ intent:
 mutations:
   - operation: modify
     target: CNT-FACTORY-DB
-    details: "Add Alembic revision 0006 wrapping migrations/006_scheduled_jobs.sql (scheduled_jobs table chained after 0005_db_config_agents_mcps with extensible kind='ticket', optional provider/model for Auto allocation_rules dispatch, domain_tag, labels, agent_overrides, cron/timezone/jitter/overlap_policy/skip_if_open CHECK constraints); update DEC-DB-ALEMBIC-SQL-SINGLE-SOURCE (001 through 006) and record DEC-DB-SCHEDULED-JOBS-PG-SOURCE (with rejected_alternatives)."
+    details: "Add Alembic revision 0007 wrapping migrations/007_scheduled_jobs.sql (scheduled_jobs table chained after 0006_remote_index_config with extensible kind='ticket', optional provider/model for Auto allocation_rules dispatch, domain_tag, labels, agent_overrides, cron/timezone/jitter/overlap_policy/skip_if_open CHECK constraints); update DEC-DB-ALEMBIC-SQL-SINGLE-SOURCE (001 through 007) and record DEC-DB-SCHEDULED-JOBS-PG-SOURCE (with rejected_alternatives)."
     expect:
       frontmatter:
         decisions.id:
@@ -20,16 +20,16 @@ mutations:
           - "DEC-DB-SCHEDULED-JOBS-PG-SOURCE"
       body:
         contains:
-          - "006_scheduled_jobs.sql"
+          - "007_scheduled_jobs.sql"
           - "scheduled_jobs"
   - operation: modify
     target: CMP-DB-MODELS
-    details: "Add ScheduledJob SQLModel table model in packages/factory-core/src/factory_core/db/models.py mirroring migrations/006_scheduled_jobs.sql (including kind, overlap_policy, skip_if_open, optional provider/model, domain_tag, labels, agent_overrides)."
+    details: "Add ScheduledJob SQLModel table model in packages/factory-core/src/factory_core/db/models.py mirroring migrations/007_scheduled_jobs.sql (including kind, overlap_policy, skip_if_open, optional provider/model, domain_tag, labels, agent_overrides)."
     expect:
       body:
         contains:
           - "ScheduledJob"
-          - "006_scheduled_jobs.sql"
+          - "007_scheduled_jobs.sql"
   - operation: modify
     target: CMP-DB-REPOSITORY
     details: "Add ScheduledJobRecord, CRUD/list/pause/enable methods, has_open_scheduled_ticket, get_latest_scheduled_ticket, get_ticket_by_external_issue, and DuplicateExternalTicketError (enforcing UNIQUE (repo_id, external_forge, external_issue_id) in BOTH InMemoryFactoryStateStore.create_ticket and PostgresFactoryStateStore.create_ticket by distinguishing constraint tickets_repo_id_external_forge_external_issue_id_key from pkey/uq_tickets_awaiting_approval_pr) across packages/factory-core/src/factory_core/db/{types,memory_store,postgres_store,repository}.py."
@@ -139,10 +139,10 @@ mutations:
           - "schedule_updated"
   - operation: modify
     target: CTR-FACTORY-CONSOLE-API
-    details: "Bump CTR-FACTORY-CONSOLE-API to 0.5.0 (sequenced after DLT-2026-020's 0.3.0 and DLT-2026-016's 0.4.0) documenting GET/POST /v1/schedules, repo_id-scoped GET/PUT/DELETE /v1/schedules/{schedule_key}, and POST /v1/schedules/{schedule_key}/{pause,resume,trigger} (including direct manual-<uuid> trigger workflow semantics, Auto allocation routing, and Temporal outage 503 vs GET degraded semantics)."
+    details: "Bump CTR-FACTORY-CONSOLE-API to 0.6.0 (sequenced after DLT-2026-020's 0.3.0, DLT-2026-014's 0.4.0, and DLT-2026-016's 0.5.0) documenting GET/POST /v1/schedules, repo_id-scoped GET/PUT/DELETE /v1/schedules/{schedule_key}, and POST /v1/schedules/{schedule_key}/{pause,resume,trigger} (including direct manual-<uuid> trigger workflow semantics, Auto allocation routing, and Temporal outage 503 vs GET degraded semantics)."
     expect:
       frontmatter:
-        version: "0.5.0"
+        version: "0.6.0"
       body:
         contains:
           - "/v1/schedules"
@@ -161,10 +161,10 @@ mutations:
           - "schedule_updated"
   - operation: modify
     target: CLT-FACTORY-CONSOLE
-    details: "Bump CLT-FACTORY-CONSOLE to 0.4.0 (sequenced after DLT-2026-022's 0.2.0 and DLT-2026-016's 0.3.0) registering SCR-SCHEDULES in screens."
+    details: "Bump CLT-FACTORY-CONSOLE to 0.5.0 (sequenced after DLT-2026-022's 0.2.0, DLT-2026-014's 0.3.0, and DLT-2026-016's 0.4.0) registering SCR-SCHEDULES in screens."
     expect:
       frontmatter:
-        version: "0.4.0"
+        version: "0.5.0"
         screens:
           - "SCR-SCHEDULES"
   - operation: add
@@ -181,10 +181,10 @@ mutations:
           - "Run Now"
   - operation: modify
     target: CAP-OPERATOR-CONSOLE
-    details: "Bump CAP-OPERATOR-CONSOLE to 0.5.0 (sequenced after DLT-2026-022's 0.3.0 and DLT-2026-016's 0.4.0) adding SCR-SCHEDULES, extending INV-CONSOLE-MUTATION-AUDIT-LOG to /v1/schedules mutations, and registering INV-SCHEDULE-API-GUARDS-AND-AUDIT."
+    details: "Bump CAP-OPERATOR-CONSOLE to 0.6.0 (sequenced after DLT-2026-022's 0.3.0, DLT-2026-014's 0.4.0, and DLT-2026-016's 0.5.0) adding SCR-SCHEDULES, extending INV-CONSOLE-MUTATION-AUDIT-LOG to /v1/schedules mutations, and registering INV-SCHEDULE-API-GUARDS-AND-AUDIT."
     expect:
       frontmatter:
-        version: "0.5.0"
+        version: "0.6.0"
         experience.screens:
           - "SCR-SCHEDULES"
         technical.invariants.id:
@@ -219,10 +219,10 @@ mutations:
         test_binding: "packages/factory-core/tests/test_schedules.py::test_schedule_validation_and_auto_routing"
   - operation: add
     target: INV-SCHEDULE-DB-CONSTRAINTS-AND-SYNC
-    details: "Bind migration 0006 CHECK constraints (cron/jitter/overlap/mode/kind/schedule_key, non-empty prompt_text) and InMemory/Postgres UNIQUE (repo_id, external_forge, external_issue_id) parity distinguishing tickets_repo_id_external_forge_external_issue_id_key from other 23505 constraints."
+    details: "Bind migration 0007 CHECK constraints (cron/jitter/overlap/mode/kind/schedule_key, non-empty prompt_text) and InMemory/Postgres UNIQUE (repo_id, external_forge, external_issue_id) parity distinguishing tickets_repo_id_external_forge_external_issue_id_key from other 23505 constraints."
     expect:
       frontmatter:
-        rule: "0006"
+        rule: "0007"
         test_binding: "packages/factory-core/tests/test_schedules.py::test_schedule_store_constraints_and_dedupe"
   - operation: add
     target: INV-SCHEDULE-TRIGGER-IDEMPOTENT-AND-GATED
@@ -253,13 +253,13 @@ mutations:
 
 ## Decisions Summary (Recorded on `CNT-FACTORY-DB` & `CNT-FACTORY-WORKFLOWS` upon Apply)
 To avoid `DUPLICATE_DECISION` during `eidos delta verify`, the three formal `decisions:` entries (with `rejected_alternatives`) live exclusively on their owning containers upon implementation:
-- **`DEC-DB-SCHEDULED-JOBS-PG-SOURCE`** (`CNT-FACTORY-DB`): Store recurring jobs strictly in PostgreSQL 18 (`scheduled_jobs`, migration `0006` chained after `0005_db_config_agents_mcps`) with an extensible `kind` column (`'ticket'` in Phase 1; future maintenance kinds `'delta_archive'`, `'wave_merge'`, `'index_snapshot'` require zero table rewrite). Drop retired `factory.yaml` `source='config'` / `prompt_file` dependencies: all prompts are stored inline in `prompt_text`, and `provider`/`model` are optional so schedules default to dynamic **Auto** routing via `allocation_rules` (with optional `domain_tag`, `labels`, and `agent_overrides`).
+- **`DEC-DB-SCHEDULED-JOBS-PG-SOURCE`** (`CNT-FACTORY-DB`): Store recurring jobs strictly in PostgreSQL 18 (`scheduled_jobs`, migration `0007` chained after `0006_remote_index_config`) with an extensible `kind` column (`'ticket'` in Phase 1; future maintenance kinds `'delta_archive'`, `'wave_merge'`, `'index_snapshot'` require zero table rewrite). Drop retired `factory.yaml` `source='config'` / `prompt_file` dependencies: all prompts are stored inline in `prompt_text`, and `provider`/`model` are optional so schedules default to dynamic **Auto** routing via `allocation_rules` (with optional `domain_tag`, `labels`, and `agent_overrides`).
 - **`DEC-WORKFLOWS-TEMPORAL-SCHEDULES-VIA-TICKETS`** (`CNT-FACTORY-WORKFLOWS`): Execute schedules via **Temporal native `Schedule`s** (zero extra scheduler daemon, zero K8s `CronJob`s). Each schedule fires a tiny `ScheduledTicketTriggerWorkflow` that reads `TemporalScheduledStartTime` from system **Search Attributes**, checks the PostgreSQL circuit breaker and `skip_if_open` guard, inserts a real `tickets` row (`external_forge='schedule'`, `external_issue_id='<schedule_key>|<window_key>'` reusing `UNIQUE (repo_id, external_forge, external_issue_id)` with zero `tickets` migration), and dispatches a decoupled `SinglePRTicketWorkflow` using the exact existing ID contract `f"ticket-{repo_id}-{ticket_id}"`.
 - **`DEC-WORKFLOWS-AUTOSYNC-ON-WORKER-START`** (`CNT-FACTORY-WORKFLOWS`): Provide both an explicit `eidos-factory sync-schedules` command (reconciling PostgreSQL 18 `scheduled_jobs` → Temporal `Schedule`s for CI/recovery) **and** automatic idempotent reconciliation on `serve-worker` startup by default (`--no-sync-schedules` opt-out; `--dry-run` prints planned schedules without connecting). Disabled rows in PostgreSQL keep their Temporal schedule **paused** so execution history remains intact.
 
 ## Proposed Specification Changes
-1. **Database Schema (Migration `0006`, `CNT-FACTORY-DB`, `CMP-DB-MODELS`, `CMP-DB-REPOSITORY`)**:
-   - `packages/factory-core/src/factory_core/db/migrations/006_scheduled_jobs.sql` + Alembic revision `0006_scheduled_jobs.py` (linear head after `0005_db_config_agents_mcps.py`; update `DEC-DB-ALEMBIC-SQL-SINGLE-SOURCE` text to cover `001` through `006`):
+1. **Database Schema (Migration `0007`, `CNT-FACTORY-DB`, `CMP-DB-MODELS`, `CMP-DB-REPOSITORY`)**:
+   - `packages/factory-core/src/factory_core/db/migrations/007_scheduled_jobs.sql` + Alembic revision `0007_scheduled_jobs.py` (linear head after `0006_remote_index_config.py`; update `DEC-DB-ALEMBIC-SQL-SINGLE-SOURCE` text to cover `001` through `007`):
      - `scheduled_jobs`: `id` (`BIGSERIAL PK`), `repo_id` (`BIGINT FK repos(id)`), `schedule_key` (`TEXT NOT NULL CHECK (schedule_key ~ '^[a-z0-9][a-z0-9-]{0,62}$')`), `kind` (`TEXT CHECK (kind IN ('ticket'))`), `enabled` (`BOOLEAN NOT NULL DEFAULT true`), `cron` (`TEXT NOT NULL CHECK (array_length(regexp_split_to_array(btrim(cron), '\s+'), 1) = 5)`), `timezone` (`TEXT NOT NULL DEFAULT 'UTC'`), `jitter_seconds` (`INTEGER NOT NULL DEFAULT 0 CHECK (jitter_seconds BETWEEN 0 AND 86400)`), `overlap_policy` (`TEXT NOT NULL DEFAULT 'skip' CHECK (overlap_policy IN ('skip', 'buffer_one'))`), `skip_if_open` (`BOOLEAN NOT NULL DEFAULT true`), `mode` (`TEXT NOT NULL CHECK (mode IN ('direct', 'planned', 'exploration'))`), `title` (`TEXT NOT NULL`), `prompt_text` (`TEXT NOT NULL CHECK (btrim(prompt_text) <> '')`), `provider` (`TEXT`), `model` (`TEXT`), `domain_tag` (`TEXT`), `labels` (`JSONB NOT NULL DEFAULT '[]'::jsonb`), `agent_overrides` (`JSONB NOT NULL DEFAULT '{}'::jsonb`), `priority` (`INTEGER NOT NULL DEFAULT 150`), `temporal_schedule_id` (`TEXT NOT NULL UNIQUE`, pinned format `f"factory-schedule-{repo_id}-{schedule_key}"`), `created_by` (`TEXT NOT NULL`), `updated_by` (`TEXT NOT NULL`), `created_at` (`TIMESTAMPTZ`), `updated_at` (`TIMESTAMPTZ`), `UNIQUE (repo_id, schedule_key)`, `CHECK ((provider IS NULL) = (model IS NULL))`.
    - `ScheduledJob` SQLModel table model + `ScheduledJobRecord` + `DuplicateExternalTicketError`:
      - Enforce `UNIQUE (repo_id, external_forge, external_issue_id)` (NULL-distinct) in **both** `InMemoryFactoryStateStore.create_ticket()` and `PostgresFactoryStateStore.create_ticket()` (distinguishing constraint `tickets_repo_id_external_forge_external_issue_id_key` from `pkey` and `uq_tickets_awaiting_approval_pr` instead of collapsing all SQLSTATE `23505` errors).
@@ -278,7 +278,7 @@ To avoid `DUPLICATE_DECISION` during `eidos delta verify`, the three formal `dec
 3. **CLI (`CNT-FACTORY-CLI`, `CMP-FACTORY-CLI-APP`, `CTR-FACTORY-CLI` `0.17.0`)**:
    - `eidos-factory sync-schedules [--database-url-env ENV] [--dry-run] [--json]` — reads `scheduled_jobs` from PostgreSQL 18 and reconciles Temporal Schedules (zero `factory.yaml` flags). Lazily imports `worker.workflows.schedules` (explicitly allowed in `cli.py` under `INV-ARCH-NO-CROSS-SERVICE-IMPORTS`) with friendly `ModuleNotFoundError` diagnostics matching `serve-worker`.
    - `eidos-factory serve-worker` gains `--sync-schedules / --no-sync-schedules` (default `True`), reflecting planned schedule sync in `--dry-run` JSON.
-4. **Console API (`CNT-FACTORY-CONSOLE-API`, `CMP-CONSOLE-API-APP`, `CTR-FACTORY-CONSOLE-API` `0.5.0`)**:
+4. **Console API (`CNT-FACTORY-CONSOLE-API`, `CMP-CONSOLE-API-APP`, `CTR-FACTORY-CONSOLE-API` `0.6.0`)**:
    - Define `ConsoleScheduleController` in `apps/console-api/src/console_api/services/clients.py` and accept an optional `schedule_controller` parameter on `create_console_api_app` (keeping existing callers unchanged).
    - Consistent `repo_id` disambiguation across `{schedule_key}` routes; uses `PUT` matching `config_routes.py` conventions.
    - `GET /v1/schedules` (`?repo_id=&enabled=`) — returns DB rows enriched with live Temporal schedule state (`paused`, `next_run_at`, `last_started_at`, `last_workflow_id` from `ScheduleInfo.recent_actions[-1].action`) and `last_outcome` from `get_latest_scheduled_ticket` (degrades cleanly to `temporal_status: "unavailable"` when Temporal is down).
@@ -289,7 +289,7 @@ To avoid `DUPLICATE_DECISION` during `eidos delta verify`, the three formal `dec
    - `POST /v1/schedules/{schedule_key}/pause` and `/resume` — executes Temporal pause/unpause **before** updating DB `enabled` (failing closed `503`; emits `schedule_updated` SSE; audited).
    - `POST /v1/schedules/{schedule_key}/trigger` — checks circuit breaker (`503` if open) and starts `ScheduledTicketTriggerWorkflow` directly with `manual_window_key = f"manual-{uuid4().hex}"` (returns `202`; fails closed `503`; audited).
    - **RBAC note (`DLT-2026-016`)**: `viewer` reads `/v1/schedules*`, `operator` pauses/resumes/triggers, `admin` creates/updates/deletes and runs `sync-schedules`.
-5. **Console Web (`CNT-FACTORY-CONSOLE-WEB`, `CLT-FACTORY-CONSOLE` `0.4.0`, `SCR-SCHEDULES`)**:
+5. **Console Web (`CNT-FACTORY-CONSOLE-WEB`, `CLT-FACTORY-CONSOLE` `0.5.0`, `SCR-SCHEDULES`)**:
    - Add `eidos/design/clients/factory-console/screens/schedules.md` (`route: "/schedules"`, noting recreated-key `skip_if_open` behavior), `apps/console/app/routes/schedules.tsx` (using shadcn/ui primitives, Auto routing default + optional `domain_tag`/`labels`/per-stage `agent_overrides` matching `SubmitTicketDrawer.tsx`, `ConfirmActionButton` for delete), nav link + `schedule_updated` in `SSE_MUTATION_EVENTS` in `console-layout.tsx`, route entry in `apps/console/app/routes.ts`, client methods in `apps/console/app/lib/api.server.ts`, and types in `apps/console/app/lib/types.ts`.
 
 ## Security & Trust Boundary
@@ -298,8 +298,8 @@ To avoid `DUPLICATE_DECISION` during `eidos delta verify`, the three formal `dec
 - **Zero Extra Dependencies / Zero LLM SDKs (`POL-ZERO-LLM-SDKS`)**: Uses existing `temporalio.client` Schedule APIs and stdlib `zoneinfo` — zero new PyPI packages.
 
 ## Sequencing & Dependencies
-- **`DLT-2026-013`, `DLT-2026-015`, `DLT-2026-018`, `DLT-2026-019`, `DLT-2026-020`, `DLT-2026-021`, `DLT-2026-022`**: Already applied on `main` (`bb2e436`).
-- **Apply `DLT-2026-017` after `DLT-2026-014` and `DLT-2026-016`**: chains migration `0006` after `0005`, `CTR-FACTORY-CLI` `0.17.0`, `CTR-FACTORY-CONSOLE-API` `0.5.0`, `CLT-FACTORY-CONSOLE` `0.4.0`, `CAP-OPERATOR-CONSOLE` `0.5.0`, and `CAP-ORCHESTRATION-AND-BROKERING` `0.2.0`.
+- **`DLT-2026-013`, `DLT-2026-015`, `DLT-2026-018`, `DLT-2026-019`, `DLT-2026-020`, `DLT-2026-021`, `DLT-2026-022`**: Already applied on `main` (`67c4ddc`).
+- **Apply `DLT-2026-017` after `DLT-2026-014` and `DLT-2026-016`**: chains migration `0007` after `0006`, `CTR-FACTORY-CLI` `0.17.0`, `CTR-FACTORY-CONSOLE-API` `0.6.0`, `CLT-FACTORY-CONSOLE` `0.5.0`, `CAP-OPERATOR-CONSOLE` `0.6.0`, and `CAP-ORCHESTRATION-AND-BROKERING` `0.2.0`.
 
 ## Non-Goals
 - No `factory.yaml` `x-eidos.schedules[]` loader or `prompt_file` support (PostgreSQL 18 is single source of truth per `DLT-2026-020`).
@@ -309,14 +309,14 @@ To avoid `DUPLICATE_DECISION` during `eidos delta verify`, the three formal `dec
 - No new external dependencies (`croniter`, Celery Beat, APScheduler, etc.) or LLM SDKs (`POL-ZERO-LLM-SDKS`).
 
 ## Implementation Plan
-1. **Migration & Store (`CNT-FACTORY-DB`, `CMP-DB-MODELS`, `CMP-DB-REPOSITORY`)**: Author `packages/factory-core/src/factory_core/db/migrations/006_scheduled_jobs.sql`, `alembic/versions/0006_scheduled_jobs.py` (covered via parent `CNT-FACTORY-DB`), `ScheduledJob` in `models.py`, and `ScheduledJobRecord` + `DuplicateExternalTicketError` + `UNIQUE (repo_id, external_forge, external_issue_id)` enforcement in both `memory_store.py` and `postgres_store.py`, plus store methods across `{types,memory_store,postgres_store,repository}.py`.
+1. **Migration & Store (`CNT-FACTORY-DB`, `CMP-DB-MODELS`, `CMP-DB-REPOSITORY`)**: Author `packages/factory-core/src/factory_core/db/migrations/007_scheduled_jobs.sql`, `alembic/versions/0007_scheduled_jobs.py` (covered via parent `CNT-FACTORY-DB`), `ScheduledJob` in `models.py`, and `ScheduledJobRecord` + `DuplicateExternalTicketError` + `UNIQUE (repo_id, external_forge, external_issue_id)` enforcement in both `memory_store.py` and `postgres_store.py`, plus store methods across `{types,memory_store,postgres_store,repository}.py`.
 2. **Shared Contracts, Temporal Workflows & Worker (`CNT-FACTORY-CONTRACTS`, `CMP-CORE-CONTRACTS`, `CNT-FACTORY-WORKFLOWS`, `CMP-WORKFLOW-SCHEDULES`, `CMP-WORKFLOW-WORKER`)**: Add `temporalio`-free `SCHEDULED_TRIGGER_WORKFLOW_NAME`, `ScheduledTriggerInput`, and `temporal_schedule_id` to `packages/factory-core/src/factory_core/contracts/workflows.py`. Implement `apps/worker/src/worker/workflows/scheduled_trigger.py` (sandbox-safe, eagerly exported in `apps/worker/src/worker/__init__.py`) and `schedules.py` (`ScheduleManager` + `reconcile_temporal_schedules`, added to `_LAZY_EXPORTS`), register in `apps/worker/src/worker/activities/worker.py`, build `TicketWorkflowInput` from `scheduled_jobs` (zero `tickets` migration), and run reconciliation in `serve-worker` before `run_workers` when `sync_schedules=True`.
 3. **CLI (`CNT-FACTORY-CLI`, `CMP-FACTORY-CLI-APP`, `CTR-FACTORY-CLI`)**: Add `sync_schedules` / `sync-schedules` (lazy-importing `worker.workflows.schedules` with friendly `ModuleNotFoundError` diagnostics) and `serve-worker --sync-schedules / --no-sync-schedules` in `packages/factory-core/src/factory_core/cli.py`.
-4. **Console API (`CNT-FACTORY-CONSOLE-API`, `CMP-CONSOLE-API-APP`, `CTR-FACTORY-CONSOLE-API`)**: Wire `ConsoleScheduleController` (calling `temporalio.client.Client` directly with `factory_core.contracts.workflows` DTOs — zero `worker` imports; optional `schedule_controller` arg on `create_console_api_app`) and `repo_id`-scoped `/v1/schedules*` routes (`GET/POST/PUT/DELETE/pause/resume/trigger`) in `apps/console-api/src/console_api/{services/clients,api/serializers,api/app,api/openapi.yaml}` (`0.5.0`; apply `DLT-2026-016` RBAC guards when present), emitting `schedule_updated` SSE events and `audit_events`.
+4. **Console API (`CNT-FACTORY-CONSOLE-API`, `CMP-CONSOLE-API-APP`, `CTR-FACTORY-CONSOLE-API`)**: Wire `ConsoleScheduleController` (calling `temporalio.client.Client` directly with `factory_core.contracts.workflows` DTOs — zero `worker` imports; optional `schedule_controller` arg on `create_console_api_app`) and `repo_id`-scoped `/v1/schedules*` routes (`GET/POST/PUT/DELETE/pause/resume/trigger`) in `apps/console-api/src/console_api/{services/clients,api/serializers,api/app,api/openapi.yaml}` (`0.6.0`; apply `DLT-2026-016` RBAC guards when present), emitting `schedule_updated` SSE events and `audit_events`.
 5. **Console Web (`CNT-FACTORY-CONSOLE-WEB`, `CLT-FACTORY-CONSOLE`, `SCR-SCHEDULES`)**: Author `eidos/design/clients/factory-console/screens/schedules.md`, implement `apps/console/app/routes/schedules.tsx`, and wire `routes.ts`, `console-layout.tsx` (nav link + `schedule_updated` SSE event), `api.server.ts`, and `types.ts`.
 6. **Capabilities, Tests & Gates (`CAP-OPERATOR-CONSOLE`, `CAP-ORCHESTRATION-AND-BROKERING`, `INV-*`)**:
-   - Update `operator-console.md` (`0.5.0`), `orchestration-and-brokering.md` (`0.2.0`), `eidos/architecture/containers/factory-db.md` (`DEC-DB-ALEMBIC-SQL-SINGLE-SOURCE` `001`..`006`), and extend `INV-CONSOLE-MUTATION-AUDIT-LOG`.
-   - Update `packages/factory-core/tests/test_migrations.py` (`["0006", "0005", "0004", "0003", "0002", "0001"]`, `expected_tables`, `expected_constraints`, `run_downgrade("0006:base", sql=True)`, SQLModel parity).
+   - Update `operator-console.md` (`0.6.0`), `orchestration-and-brokering.md` (`0.2.0`), `eidos/architecture/containers/factory-db.md` (`DEC-DB-ALEMBIC-SQL-SINGLE-SOURCE` `001`..`007`), and extend `INV-CONSOLE-MUTATION-AUDIT-LOG`.
+   - Update `packages/factory-core/tests/test_migrations.py` (`["0007", "0006", "0005", "0004", "0003", "0002", "0001"]`, `expected_tables`, `expected_constraints`, `run_downgrade("0007:base", sql=True)`, SQLModel parity).
    - Add `packages/factory-core/tests/test_schedules.py::test_schedule_validation_and_auto_routing` (`INV-SCHEDULE-VALIDATION-AND-ROUTING`) and `test_schedule_store_constraints_and_dedupe` (`INV-SCHEDULE-DB-CONSTRAINTS-AND-SYNC`).
    - Add `apps/worker/tests/test_scheduled_trigger_workflow.py::test_scheduled_trigger_dedupes_gates_breaker_and_skips_open` (`INV-SCHEDULE-TRIGGER-IDEMPOTENT-AND-GATED`).
    - Add `apps/console-api/tests/test_console_api.py::test_console_schedule_crud_guards_and_audit` (`INV-SCHEDULE-API-GUARDS-AND-AUDIT`) and update `test_console_mutations_record_audit_events_and_enforce_guards` + `test_console_api_auth_fail_closed`.

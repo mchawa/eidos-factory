@@ -136,6 +136,26 @@ def _build_pr_url(repo: RepoRecord | None, pr_number: int | None, *, config: Fac
     return None
 
 
+def _normalize_remote_index_config(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    src = raw if isinstance(raw, Mapping) else {}
+    raw_public_url = src.get("public_url")
+    public_url = (
+        str(raw_public_url).strip().rstrip("/") if isinstance(raw_public_url, str) and raw_public_url.strip() else None
+    )
+    hd = src.get("history_depth", 500)
+    ms = src.get("max_snapshots", 5)
+    pi = src.get("poll_interval_seconds", 0)
+    return {
+        "enable_embeddings": bool(src.get("enable_embeddings", False)),
+        "history_depth": int(hd) if isinstance(hd, int) and not isinstance(hd, bool) and 1 <= hd <= 100_000 else 500,
+        "max_snapshots": int(ms) if isinstance(ms, int) and not isinstance(ms, bool) and 1 <= ms <= 100 else 5,
+        "poll_interval_seconds": int(pi)
+        if isinstance(pi, int) and not isinstance(pi, bool) and 0 <= pi <= 86_400
+        else 0,
+        "public_url": public_url,
+    }
+
+
 def _serialize_repo(repo: RepoRecord) -> dict[str, Any]:
     return {
         "id": repo.id,
@@ -148,6 +168,9 @@ def _serialize_repo(repo: RepoRecord) -> dict[str, Any]:
         "token_env": repo.token_env,
         "webhook_secret_env": repo.webhook_secret_env,
         "api_base_url": repo.api_base_url,
+        "index_enabled": repo.index_enabled,
+        "index_history_depth": repo.index_history_depth,
+        "index_max_snapshots": repo.index_max_snapshots,
         "created_at": repo.created_at.isoformat(),
     }
 

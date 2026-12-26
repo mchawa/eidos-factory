@@ -12,11 +12,12 @@ domain: DOM-ORCHESTRATION
 # Component: Read-Only Eidos CLI Index Service
 
 ## Responsibility
-Executes strictly read-only `eidos context --json` (single `-c` component ID) and `eidos index blast-radius --json` subprocesses (`shell=False`, minimal allowlisted env stripping `FACTORY_API_TOKEN` and all secrets) via native `asyncio.create_subprocess_exec` bounded by `asyncio.Semaphore(max_concurrent_queries)` (killing child processes on timeout or cancellation), with flag, glob (`*`, `?`, `[`, `]`), comma/brace CSV, path-traversal, and symlink-escape guards, bounded JSON body handling (`413`), generic `502`/`504` error responses without leaking `stderr`, and Bearer-authenticated ASGI endpoints (`/healthz`, `/v1/context`, `/v1/blast-radius`).
+Implements `ReadOnlyIndexService` (`services/service.py`) and `build_index_http_app` (`api/app.py`) serving `CTR-FACTORY-INDEX-API`. Routes `/v1/context` and `/v1/blast-radius` against either a static single-repo checkout or multi-repo bounded LRU `(repo_id, sha)` worktree checkouts managed by `CMP-INDEX-SNAPSHOT-BUILDER` via strictly read-only `eidos context --json` (single `-c` component ID) and `eidos index blast-radius --json` async subprocesses (`shell=False`, minimal allowlisted env stripping `FACTORY_API_TOKEN`, `INDEX_READ_TOKEN`, and all secrets, bounded by `asyncio.Semaphore(max_concurrent_queries)`, with flag, glob, comma/brace CSV, path-traversal, and symlink-escape guards, bounded `256 KiB` JSON bodies returning `413`, and generic `502`/`504` responses without leaking `stderr`). Enforces split Bearer authentication accepting read-only `INDEX_READ_TOKEN` or `FACTORY_API_TOKEN` on `GET /v1/repos`, `GET /v1/repos/{repo_id}/index-snapshot`, `POST /v1/embed`, `POST /v1/context`, and `POST /v1/blast-radius` while rejecting `INDEX_READ_TOKEN` with HTTP `403` on `POST /v1/repos/{repo_id}/index-snapshot/rebuild`, `GET /v1/admin/config`, and `PUT /v1/admin/config` (unauthenticated requests fail closed with `401`). Exposes unauthenticated `GET /healthz` and direct `POST /webhooks/github` and `POST /webhooks/gitlab` push webhook routes reusing `ForgeBroker.verify_and_parse_push` against per-repo `webhook_secret_env` credentials.
 
 ## Public Surface
-- `ContextTier`
 - `BlastConfidence`
+- `ContextTier`
+- `DEFAULT_MAX_INDEX_BODY_BYTES`
 - `IndexServiceError`
 - `ReadOnlyIndexService`
 - `build_index_http_app`

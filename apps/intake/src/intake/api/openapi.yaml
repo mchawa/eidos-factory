@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Eidos Factory Intake API
-  version: 0.5.0
+  version: 0.6.0
 components:
   securitySchemes:
     bearerAuth:
@@ -77,7 +77,7 @@ paths:
           description: Wave circuit breaker is open or orchestrator temporarily unavailable
   /webhooks/github:
     post:
-      summary: Receive HMAC-SHA256 verified GitHub Option 1 approval and PR-closed/merged webhooks
+      summary: Receive HMAC-SHA256 verified GitHub Option 1 approval, PR-closed/merged, and default-branch push index-snapshot rebuild webhooks
       parameters:
         - in: header
           name: X-GitHub-Event
@@ -89,9 +89,9 @@ paths:
           schema: { type: string }
       responses:
         "200":
-          description: Event ignored, PR-closed/merged locks released, or no matching waiting workflow
+          description: Event ignored, PR-closed/merged locks released, push handled fail-open, or no matching waiting workflow
         "202":
-          description: Approval signal delivered
+          description: Approval signal delivered or default-branch index-snapshot rebuild triggered
         "400":
           description: Malformed webhook payload
         "401":
@@ -104,17 +104,21 @@ paths:
           description: Webhook secret not configured or orchestrator unavailable
   /webhooks/gitlab:
     post:
-      summary: Receive X-Gitlab-Token verified GitLab Option 1 approval and MR-closed/merged webhooks
+      summary: Receive X-Gitlab-Token verified GitLab Option 1 approval, MR-closed/merged, and Push Hook default-branch index-snapshot rebuild webhooks
       parameters:
         - in: header
           name: X-Gitlab-Token
           required: true
           schema: { type: string }
+        - in: header
+          name: X-Gitlab-Event
+          required: false
+          schema: { type: string }
       responses:
         "200":
-          description: Event ignored, MR-closed/merged locks released, or no matching waiting workflow
+          description: Event ignored, MR-closed/merged locks released, push handled fail-open, or no matching waiting workflow
         "202":
-          description: Approval signal delivered
+          description: Approval signal delivered or default-branch index-snapshot rebuild triggered
         "400":
           description: Malformed webhook payload
         "401":

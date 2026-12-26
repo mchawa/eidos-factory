@@ -18,10 +18,12 @@ from factory_core.forge_broker import (
     DraftSpecPRRequest,
     FileChange,
     ForgeBrokerError,
+    ForgeConfigurationError,
     ForgeWebhookAuthError,
     GitHubForgeBroker,
     GitLabForgeBroker,
     PullRequestRef,
+    PushEvent,
     normalize_repo_file_path,
 )
 
@@ -824,3 +826,546 @@ def test_forge_retries_idempotency_and_pr_closed_webhooks() -> None:
             assert mr.number == 44 and mr.head_sha == "gl_existing44" and attempts["gl"] == 2
 
     asyncio.run(_run_retries())
+
+
+def test_github_and_gitlab_verify_and_parse_push() -> None:
+    """Cover GitHubForgeBroker.verify_and_parse_push and GitLabForgeBroker.verify_and_parse_push thoroughly."""
+    gh_secret = "gh-push-secret"
+    gl_secret = "gl-push-secret"
+    sha_hex = "ABCDEF0123456789" + ("a" * 24)
+
+    gh = GitHubForgeBroker(owner="mchawa", repo="demo", host_env={"GITHUB_WEBHOOK_SECRET": gh_secret})
+    gh_no_secret = GitHubForgeBroker(owner="mchawa", repo="demo", host_env={})
+    gl = GitLabForgeBroker(owner="group/sub", repo="demo", host_env={"GITLAB_WEBHOOK_TOKEN": gl_secret})
+    gl_no_secret = GitLabForgeBroker(owner="group/sub", repo="demo", host_env={})
+
+    def _gh_headers(body: bytes, event: str = "push", sig: str | None = None) -> dict[str, str]:
+        return {
+            "X-GitHub-Event": event,
+            "X-Hub-Signature-256": _sign_github(gh_secret, body) if sig is None else sig,
+        }
+
+    # --- GitHub push webhook ---
+    valid_gh_body = json.dumps(
+        {
+            "repository": {"full_name": "Mchawa/Demo"},
+            "ref": "refs/heads/main",
+            "after": sha_hex,
+            "deleted": False,
+        }
+    ).encode("utf-8")
+    gh_ev = gh.verify_and_parse_push(headers=_gh_headers(valid_gh_body), raw_body=valid_gh_body)
+    assert gh_ev == PushEvent(
+        forge="github",
+        repo_slug="mchawa/demo",
+        ref="refs/heads/main",
+        branch="main",
+        commit_sha=sha_hex.lower(),
+    )
+
+    # Ignored GitHub push cases: non-push event, refs/tags/*, empty branch, deleted=True, all-zero/bad/missing SHA, wrong repo, missing repo
+    gh_ignored_cases: list[tuple[str, dict[str, object]]] = [
+        ("pull_request", {"repository": {"full_name": "mchawa/demo"}, "ref": "refs/heads/main", "after": sha_hex}),
+        ("push", {"repository": {"full_name": "mchawa/demo"}, "ref": "refs/tags/v1.0.0", "after": sha_hex}),
+        ("push", {"repository": {"full_name": "mchawa/demo"}, "ref": "refs/heads/   ", "after": sha_hex}),
+        ("push", {"repository": {"full_name": "mchawa/demo"}, "ref": 123, "after": sha_hex}),
+        (
+            "push",
+            {"repository": {"full_name": "mchawa/demo"}, "ref": "refs/heads/main", "after": sha_hex, "deleted": True},
+        ),
+        ("push", {"repository": {"full_name": "mchawa/demo"}, "ref": "refs/heads/main", "after": "0" * 40}),
+        ("push", {"repository": {"full_name": "mchawa/demo"}, "ref": "refs/heads/main", "after": "not-a-sha"}),
+        ("push", {"repository": {"full_name": "mchawa/demo"}, "ref": "refs/heads/main", "after": None}),
+        ("push", {"repository": {"full_name": "other/repo"}, "ref": "refs/heads/main", "after": sha_hex}),
+        ("push", {"ref": "refs/heads/main", "after": sha_hex}),
+    ]
+    for event_name, payload in gh_ignored_cases:
+        raw = json.dumps(payload).encode("utf-8")
+        assert gh.verify_and_parse_push(headers=_gh_headers(raw, event=event_name), raw_body=raw) is None
+
+    # GitHub auth, config, and JSON errors
+    with pytest.raises(ForgeWebhookAuthError):
+        gh.verify_and_parse_push(headers=_gh_headers(valid_gh_body, sig="sha256=" + ("0" * 64)), raw_body=valid_gh_body)
+    with pytest.raises(ForgeWebhookAuthError):
+        gh.verify_and_parse_push(headers={"X-GitHub-Event": "push"}, raw_body=valid_gh_body)
+    with pytest.raises(ForgeConfigurationError):
+        gh_no_secret.verify_and_parse_push(headers=_gh_headers(valid_gh_body), raw_body=valid_gh_body)
+    for bad_raw in (b"{not-valid-json", b"[1, 2, 3]"):
+        with pytest.raises(ForgeBrokerError):
+            gh.verify_and_parse_push(headers=_gh_headers(bad_raw), raw_body=bad_raw)
+
+    # --- GitLab push webhook ---
+    valid_gl_body = json.dumps(
+        {
+            "object_kind": "push",
+            "project": {"path_with_namespace": "Group/Sub/Demo"},
+            "ref": "refs/heads/release/v1",
+            "after": sha_hex,
+        }
+    ).encode("utf-8")
+    gl_ev = gl.verify_and_parse_push(
+        headers={"X-Gitlab-Token": gl_secret, "X-Gitlab-Event": "Push Hook"},
+        raw_body=valid_gl_body,
+    )
+    assert gl_ev == PushEvent(
+        forge="gitlab",
+        repo_slug="group/sub/demo",
+        ref="refs/heads/release/v1",
+        branch="release/v1",
+        commit_sha=sha_hex.lower(),
+    )
+
+    # GitLab fallback to checkout_sha when `after` is omitted/blank
+    gl_checkout_body = json.dumps(
+        {
+            "object_kind": "push",
+            "project": {"path_with_namespace": "group/sub/demo"},
+            "ref": "refs/heads/main",
+            "after": "",
+            "checkout_sha": sha_hex,
+        }
+    ).encode("utf-8")
+    gl_ev_co = gl.verify_and_parse_push(
+        headers={"X-Gitlab-Token": gl_secret, "X-Gitlab-Event": "Push Hook"},
+        raw_body=gl_checkout_body,
+    )
+    assert gl_ev_co is not None and gl_ev_co.commit_sha == sha_hex.lower()
+
+    # Ignored GitLab push cases: wrong event header, non-push object_kind, refs/tags/*, empty branch, all-zero/bad/missing SHA, wrong/missing project
+    gl_ignored_cases: list[tuple[str, dict[str, object]]] = [
+        (
+            "Tag Push Hook",
+            {
+                "object_kind": "push",
+                "project": {"path_with_namespace": "group/sub/demo"},
+                "ref": "refs/heads/main",
+                "after": sha_hex,
+            },
+        ),
+        (
+            "",
+            {
+                "object_kind": "push",
+                "project": {"path_with_namespace": "group/sub/demo"},
+                "ref": "refs/heads/main",
+                "after": sha_hex,
+            },
+        ),
+        (
+            "Push Hook",
+            {
+                "object_kind": "tag_push",
+                "project": {"path_with_namespace": "group/sub/demo"},
+                "ref": "refs/heads/main",
+                "after": sha_hex,
+            },
+        ),
+        (
+            "Push Hook",
+            {
+                "object_kind": "push",
+                "project": {"path_with_namespace": "group/sub/demo"},
+                "ref": "refs/tags/v1.0.0",
+                "after": sha_hex,
+            },
+        ),
+        (
+            "Push Hook",
+            {
+                "object_kind": "push",
+                "project": {"path_with_namespace": "group/sub/demo"},
+                "ref": "refs/heads/   ",
+                "after": sha_hex,
+            },
+        ),
+        (
+            "Push Hook",
+            {
+                "object_kind": "push",
+                "project": {"path_with_namespace": "group/sub/demo"},
+                "ref": "refs/heads/main",
+                "after": "0" * 40,
+            },
+        ),
+        (
+            "Push Hook",
+            {
+                "object_kind": "push",
+                "project": {"path_with_namespace": "group/sub/demo"},
+                "ref": "refs/heads/main",
+                "checkout_sha": "0" * 40,
+            },
+        ),
+        (
+            "Push Hook",
+            {
+                "object_kind": "push",
+                "project": {"path_with_namespace": "group/sub/demo"},
+                "ref": "refs/heads/main",
+                "after": "xyz",
+            },
+        ),
+        (
+            "Push Hook",
+            {"object_kind": "push", "project": {"path_with_namespace": "group/sub/demo"}, "ref": "refs/heads/main"},
+        ),
+        (
+            "Push Hook",
+            {
+                "object_kind": "push",
+                "project": {"path_with_namespace": "other/proj"},
+                "ref": "refs/heads/main",
+                "after": sha_hex,
+            },
+        ),
+        ("Push Hook", {"object_kind": "push", "ref": "refs/heads/main", "after": sha_hex}),
+    ]
+    for event_hdr, payload in gl_ignored_cases:
+        raw = json.dumps(payload).encode("utf-8")
+        hdrs = {"X-Gitlab-Token": gl_secret}
+        if event_hdr:
+            hdrs["X-Gitlab-Event"] = event_hdr
+        assert gl.verify_and_parse_push(headers=hdrs, raw_body=raw) is None
+
+    # GitLab auth, config, and JSON errors
+    with pytest.raises(ForgeWebhookAuthError):
+        gl.verify_and_parse_push(
+            headers={"X-Gitlab-Token": "wrong-token", "X-Gitlab-Event": "Push Hook"},
+            raw_body=valid_gl_body,
+        )
+    with pytest.raises(ForgeWebhookAuthError):
+        gl.verify_and_parse_push(headers={"X-Gitlab-Event": "Push Hook"}, raw_body=valid_gl_body)
+    with pytest.raises(ForgeConfigurationError):
+        gl_no_secret.verify_and_parse_push(
+            headers={"X-Gitlab-Token": gl_secret, "X-Gitlab-Event": "Push Hook"},
+            raw_body=valid_gl_body,
+        )
+    for bad_raw in (b"{not-valid-json", b"[1, 2, 3]"):
+        with pytest.raises(ForgeBrokerError):
+            gl.verify_and_parse_push(
+                headers={"X-Gitlab-Token": gl_secret, "X-Gitlab-Event": "Push Hook"},
+                raw_body=bad_raw,
+            )
+
+
+def test_forge_broker_client_lifecycle_and_edge_errors() -> None:
+    """Cover get_pr_head_sha, context managers, decode errors, and idempotent/error branches in GitHub & GitLab."""
+    from factory_core.forge_broker.github import _graphql_url_from_rest
+    from factory_core.forge_broker.gitlab import _with_draft_prefix, _without_draft_prefix
+
+    assert _graphql_url_from_rest("https://api.github.com") == "https://api.github.com/graphql"
+    assert _with_draft_prefix("Draft: Already") == "Draft: Already"
+    with pytest.raises(ForgeBrokerError, match="cannot be empty"):
+        _without_draft_prefix("Draft:   ")
+
+    # Decode helper edge cases for GitHub & GitLab
+    empty_200 = httpx.Response(200, content=b"")
+    assert GitHubForgeBroker._decode_json_response(empty_200, method="GET", token="t") == {}
+    assert GitHubForgeBroker._decode_json_response(empty_200, method="GET", token="t", expect_list=True) == []
+    assert GitLabForgeBroker._decode_response(empty_200, method="GET", token="t") == {}
+    assert GitLabForgeBroker._decode_response(empty_200, method="GET", token="t", expect_list=True) == []
+
+    for bad_resp, expect_list in (
+        (httpx.Response(200, content=b"not-json"), False),
+        (httpx.Response(200, json=[1, 2]), False),
+        (httpx.Response(200, json={"not": "list"}), True),
+    ):
+        with pytest.raises(ForgeBrokerError):
+            GitHubForgeBroker._decode_json_response(bad_resp, method="GET", token="t", expect_list=expect_list)
+        with pytest.raises(ForgeBrokerError):
+            GitLabForgeBroker._decode_response(bad_resp, method="GET", token="t", expect_list=expect_list)
+
+    # verify_and_parse_pr_closed edge cases
+    gh_w = GitHubForgeBroker(
+        owner="mchawa", repo="demo", host_env={"GITHUB_WEBHOOK_SECRET": "s"}, allowed_approvers=["alice"]
+    )
+    assert gh_w._is_approver_allowed("ALICE") is True
+    assert gh_w._is_approver_allowed("bob") is False
+    for event_name, payload in (
+        (
+            "pull_request",
+            {"repository": {"full_name": "other/repo"}, "action": "closed", "pull_request": {"number": 1}},
+        ),
+        ("issues", {"repository": {"full_name": "mchawa/demo"}, "action": "closed", "pull_request": {"number": 1}}),
+        ("pull_request", {"repository": {"full_name": "mchawa/demo"}, "action": "closed", "pull_request": None}),
+        (
+            "pull_request",
+            {"repository": {"full_name": "mchawa/demo"}, "action": "closed", "pull_request": {"number": 0}},
+        ),
+    ):
+        raw = json.dumps(payload).encode("utf-8")
+        assert (
+            gh_w.verify_and_parse_pr_closed(
+                headers={"X-GitHub-Event": event_name, "X-Hub-Signature-256": _sign_github("s", raw)},
+                raw_body=raw,
+            )
+            is None
+        )
+
+    gl_w = GitLabForgeBroker(owner="group/sub", repo="demo", host_env={"GITLAB_WEBHOOK_TOKEN": "s"})
+    for payload in (
+        {"project": {"path_with_namespace": "other/p"}, "object_kind": "merge_request"},
+        {"project": {"path_with_namespace": "group/sub/demo"}, "object_kind": "note"},
+        {
+            "project": {"path_with_namespace": "group/sub/demo"},
+            "object_kind": "merge_request",
+            "object_attributes": None,
+        },
+        {
+            "project": {"path_with_namespace": "group/sub/demo"},
+            "object_kind": "merge_request",
+            "object_attributes": {"action": "close", "state": "closed", "iid": 0},
+        },
+    ):
+        raw = json.dumps(payload).encode("utf-8")
+        assert gl_w.verify_and_parse_pr_closed(headers={"X-Gitlab-Token": "s"}, raw_body=raw) is None
+
+    async def _run() -> None:
+        # Context manager + owned httpx.AsyncClient creation & cleanup
+        async with GitHubForgeBroker(owner="mchawa", repo="demo", host_env={"GITHUB_TOKEN": "tok"}) as owned_gh:
+            c = owned_gh._get_client()
+            assert not c.is_closed
+        assert owned_gh._owned_http_client is None
+
+        async with GitLabForgeBroker(owner="group/sub", repo="demo", host_env={"GITLAB_TOKEN": "tok"}) as owned_gl:
+            c2 = owned_gl._get_client()
+            assert not c2.is_closed
+        assert owned_gl._owned_http_client is None
+
+        # GitHub edge responses: get_pr_head_sha, branch exists with matching/mismatching commit, PR 422 race, merge declined, GraphQL error
+        gh_mode = {"state": "ok"}
+
+        def _gh_edge(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            st = gh_mode["state"]
+            if request.method == "GET" and path.endswith("/pulls/5"):
+                return httpx.Response(200, json={"head": {"sha": "head555"}} if st == "ok" else {"head": {}})
+            if request.method == "GET" and path.endswith("/contents/bad.txt"):
+                if st == "missing_content":
+                    return httpx.Response(200, json={"encoding": "base64", "content": None})
+                return httpx.Response(200, json={"encoding": "base64", "content": "!!!not-base64!!!"})
+            if request.method == "GET" and path.endswith("/git/ref/heads/main"):
+                return httpx.Response(200, json={"object": {"sha": "base000"}})
+            if request.method == "POST" and path.endswith("/git/refs"):
+                return httpx.Response(422, text="Reference already exists")
+            if request.method == "GET" and path.endswith("/pulls"):
+                if st == "pr_race":
+                    # First lookup before POST /pulls returns empty; second lookup returns existing PR
+                    if gh_mode.get("pr_lookup_seen"):
+                        return httpx.Response(
+                            200,
+                            json=[
+                                "skip-non-mapping",
+                                {
+                                    "number": 88,
+                                    "html_url": "https://github.com/mchawa/demo/pull/88",
+                                    "head": {"sha": "commit88"},
+                                    "draft": True,
+                                },
+                            ],
+                        )
+                    gh_mode["pr_lookup_seen"] = "yes"
+                return httpx.Response(200, json=[])
+            if request.method == "GET" and path.endswith("/git/ref/heads/factory/existing"):
+                sha = "base000" if st == "at_base" else "commit88"
+                return httpx.Response(200, json={"object": {"sha": sha}})
+            if request.method == "GET" and path.endswith("/git/commits/commit88"):
+                msg = "wrong message" if st == "wrong_msg" else "Draft spec"
+                return httpx.Response(200, json={"message": msg, "tree": {"sha": "tree000"}})
+            if request.method == "GET" and path.endswith("/git/commits/base000"):
+                return httpx.Response(200, json={"tree": {"sha": "tree000"}})
+            if request.method == "POST" and path.endswith("/git/blobs"):
+                return httpx.Response(201, json={"sha": "blob1"})
+            if request.method == "POST" and path.endswith("/git/trees"):
+                return httpx.Response(201, json={"sha": "tree1"})
+            if request.method == "POST" and path.endswith("/git/commits"):
+                return httpx.Response(201, json={"sha": "commit88"})
+            if request.method == "PATCH" and "/git/refs/heads/" in path:
+                return httpx.Response(200, json={"object": {"sha": "commit88"}})
+            if request.method == "POST" and path.endswith("/pulls"):
+                if st == "pr_race":
+                    return httpx.Response(422, text="A pull request already exists")
+                return httpx.Response(
+                    201, json={"number": 88, "html_url": "https://github.com/mchawa/demo/pull/88", "draft": True}
+                )
+            if request.method == "PATCH" and path.endswith("/pulls/88"):
+                if st == "no_node_id":
+                    return httpx.Response(200, json={"number": 88, "draft": True})
+                return httpx.Response(200, json={"number": 88, "draft": True, "node_id": "PR_88"})
+            if request.method == "POST" and path.endswith("/graphql"):
+                return httpx.Response(200, json={"errors": [{"message": "forbidden"}]})
+            if request.method == "PUT" and path.endswith("/pulls/88/merge"):
+                return httpx.Response(200, json={"merged": False, "message": "conflict"})
+            return httpx.Response(404, text=f"Unhandled {request.method} {path}")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_gh_edge)) as gh_client:
+            gh = GitHubForgeBroker(
+                owner="mchawa",
+                repo="demo",
+                http_client=gh_client,
+                host_env={"GITHUB_TOKEN": "tok"},
+                retry_backoff_seconds=0.0,
+            )
+            assert await gh.get_pr_head_sha(5) == "head555"
+            gh_mode["state"] = "missing_sha"
+            with pytest.raises(ForgeBrokerError, match=r"missing head\.sha"):
+                await gh.get_pr_head_sha(5)
+
+            gh_mode["state"] = "missing_content"
+            with pytest.raises(ForgeBrokerError, match="missing base64"):
+                await gh.get_file_contents("main", "bad.txt")
+            gh_mode["state"] = "bad_b64"
+            with pytest.raises(ForgeBrokerError, match="decode GitHub file"):
+                await gh.get_file_contents("main", "bad.txt")
+
+            draft_req = DraftSpecPRRequest(
+                branch="factory/existing",
+                title="T",
+                commit_message="Draft spec",
+                files=[FileChange(path="a.txt", content="hi")],
+            )
+            gh_mode["state"] = "wrong_msg"
+            with pytest.raises(ForgeBrokerError, match="unexpected commit"):
+                await gh.open_draft_pr(draft_req)
+
+            gh_mode["state"] = "at_base"
+            pr = await gh.open_draft_pr(draft_req)
+            assert pr.number == 88 and pr.head_sha == "commit88"
+
+            gh_mode["state"] = "pr_race"
+            pr_race = await gh.open_draft_pr(draft_req)
+            assert pr_race.number == 88
+
+            gh_mode["state"] = "no_node_id"
+            with pytest.raises(ForgeBrokerError, match="missing node_id"):
+                await gh.push_and_mark_ready(
+                    CodePushRequest(
+                        pr=pr,
+                        expected_head_sha="commit88",
+                        title="T",
+                        commit_message="impl",
+                        files=[FileChange(path="a.txt", content="v2")],
+                    )
+                )
+
+            gh_mode["state"] = "gql_err"
+            with pytest.raises(ForgeBrokerError, match="markPullRequestReadyForReview failed"):
+                await gh.push_and_mark_ready(
+                    CodePushRequest(
+                        pr=pr,
+                        expected_head_sha="commit88",
+                        title="T",
+                        commit_message="impl",
+                        files=[FileChange(path="a.txt", content="v2")],
+                    )
+                )
+
+            with pytest.raises(ForgeBrokerError, match="declined merge"):
+                await gh.merge_pr(pr, expected_sha="commit88")
+
+        # GitLab edge responses: get_pr_head_sha, branch exists without MR, 409 MR race, HEAD error/missing header, remained draft, blank expected_sha
+        gl_mode = {"state": "ok"}
+
+        def _gl_edge(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            st = gl_mode["state"]
+            if request.method == "GET" and path.endswith("/merge_requests/5"):
+                return httpx.Response(200, json={"sha": "glhead555"} if st == "ok" else {})
+            if request.method == "POST" and path.endswith("/repository/commits"):
+                if st in ("wrong_msg", "mr_race"):
+                    return httpx.Response(400, json={"message": "Branch already exists"})
+                return httpx.Response(201, json={"id": "newsha", "parent_ids": ["commit88"]})
+            if request.method == "GET" and path.endswith("/merge_requests"):
+                if st == "mr_race" and gl_mode.get("mr_lookup_seen"):
+                    return httpx.Response(
+                        200,
+                        json=[
+                            "skip-non-mapping",
+                            {"iid": 77, "web_url": "https://gitlab.example/mr/77", "sha": "commit88", "draft": True},
+                        ],
+                    )
+                if st == "mr_race":
+                    gl_mode["mr_lookup_seen"] = "yes"
+                return httpx.Response(200, json=[])
+            if request.method == "GET" and "/repository/branches/" in path:
+                msg = "wrong" if st == "wrong_msg" else "Draft spec"
+                return httpx.Response(200, json={"commit": {"id": "commit88", "message": msg}})
+            if request.method == "POST" and path.endswith("/merge_requests"):
+                return httpx.Response(409, text="Another open merge request already exists")
+            if request.method == "HEAD" and "/repository/files/" in path:
+                if st == "head_err":
+                    return httpx.Response(404, text="not found")
+                if st == "head_missing":
+                    return httpx.Response(200, headers={})
+                return httpx.Response(200, headers={"X-Gitlab-Last-Commit-Id": "prev1"})
+            if request.method == "PUT" and path.endswith("/merge_requests/77"):
+                return httpx.Response(200, json={"iid": 77, "draft": True})
+            return httpx.Response(404, text=f"Unhandled {request.method} {path}")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_gl_edge)) as gl_client:
+            gl = GitLabForgeBroker(
+                owner="group/sub",
+                repo="demo",
+                http_client=gl_client,
+                host_env={"GITLAB_TOKEN": "tok"},
+                retry_backoff_seconds=0.0,
+            )
+            assert await gl.get_pr_head_sha(5) == "glhead555"
+            gl_mode["state"] = "missing_sha"
+            with pytest.raises(ForgeBrokerError, match="missing sha"):
+                await gl.get_pr_head_sha(5)
+
+            gl_draft_req = DraftSpecPRRequest(
+                branch="factory/existing",
+                title="T",
+                commit_message="Draft spec",
+                files=[FileChange(path="a.txt", content="hi")],
+            )
+            gl_mode["state"] = "wrong_msg"
+            with pytest.raises(ForgeBrokerError, match="unexpected commit"):
+                await gl.open_draft_pr(gl_draft_req)
+
+            gl_mode["state"] = "mr_race"
+            mr = await gl.open_draft_pr(gl_draft_req)
+            assert mr.number == 77 and mr.head_sha == "commit88"
+
+            gl_mode["state"] = "head_err"
+            with pytest.raises(ForgeBrokerError, match="HEAD failed"):
+                await gl.push_and_mark_ready(
+                    CodePushRequest(
+                        pr=mr,
+                        expected_head_sha="commit88",
+                        title="T",
+                        commit_message="impl",
+                        files=[FileChange(path="a.txt", content="v2", action="update")],
+                    )
+                )
+
+            gl_mode["state"] = "head_missing"
+            with pytest.raises(ForgeBrokerError, match="X-Gitlab-Last-Commit-Id"):
+                await gl.push_and_mark_ready(
+                    CodePushRequest(
+                        pr=mr,
+                        expected_head_sha="commit88",
+                        title="T",
+                        commit_message="impl",
+                        files=[FileChange(path="a.txt", content="v2", action="update")],
+                    )
+                )
+
+            gl_mode["state"] = "still_draft"
+            with pytest.raises(ForgeBrokerError, match="remained in draft"):
+                await gl.push_and_mark_ready(
+                    CodePushRequest(
+                        pr=mr,
+                        expected_head_sha="commit88",
+                        title="T",
+                        commit_message="impl",
+                        files=[FileChange(path="a.txt", content="v2", action="create")],
+                    )
+                )
+
+            with pytest.raises(ForgeBrokerError, match="expected_sha"):
+                await gl.merge_pr(mr, expected_sha="   ")
+
+    asyncio.run(_run())

@@ -15,7 +15,10 @@ kind: Deployment
 metadata:
   name: index-service
 spec:
-  replicas: 2
+  # Single-writer RWO PVC hosting persistent snapshots, bare Git mirrors, admin_config.json, and Harrier ONNX weights.
+  replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: index-service
@@ -33,52 +36,67 @@ spec:
         fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
-      initContainers:
-        - name: clone-repo
+      containers:
+        - name: index-service
           image: ghcr.io/mchawa/eidos-factory/index-service:0.1
-          command:
-            - sh
-            - -c
-            - |
-              set -eu
-              # Restrict to https:// to match index-service-egress TCP 443 (extend NetworkPolicy for self-hosted HTTP/SSH/private Git).
-              case "${REPO_CLONE_URL:-}" in
-                https://?*) ;;
-                *) echo "REPO_CLONE_URL must be a non-empty https:// URL" >&2; exit 1 ;;
-              esac
-              ASKPASS=""
-              cleanup() { [ -n "$ASKPASS" ] && rm -f "$ASKPASS"; }
-              trap cleanup EXIT INT TERM
-              if [ -n "${GIT_AUTH_TOKEN:-}" ]; then
-                ASKPASS="/tmp/git-askpass.sh"
-                umask 077
-                printf '#!/bin/sh\ncase "$1" in *Username*) printf "x-access-token\\n" ;; *) printf "%%s\\n" "$GIT_AUTH_TOKEN" ;; esac\n' > "$ASKPASS"
-                chmod 700 "$ASKPASS"
-                export GIT_ASKPASS="$ASKPASS"
-                export GIT_TERMINAL_PROMPT=0
-              fi
-              attempt=1
-              while [ "$attempt" -le 3 ]; do
-                rm -rf /repo/* /repo/.[!.]* /repo/..?* 2>/dev/null || true
-                if git -c protocol.ext.allow=never -c protocol.file.allow=never clone --depth 1 -- "$REPO_CLONE_URL" /repo; then
-                  exit 0
-                fi
-                attempt=$((attempt + 1))
-                sleep 2
-              done
-              echo "clone-repo failed after 3 attempts" >&2
-              exit 1
+          args:
+            - "eidos-factory"
+            - "serve-index"
+            - "--snapshot-dir"
+            - "/snapshots"
+            - "--model-dir"
+            - "/models"
+            - "--api-token-env"
+            - "FACTORY_API_TOKEN"
+            - "--read-token-env"
+            - "INDEX_READ_TOKEN"
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - "8081"
+          ports:
+            - containerPort: 8081
           env:
-            - name: REPO_CLONE_URL
+            - name: HOME
+              value: /home/factory
+            - name: TMPDIR
+              value: /tmp
+            - name: EIDOS_SEMANTIC_MODEL_DIR
+              value: /models
+            # DB-free service (DEC-INDEX-DB-FREE-ADMIN-PUSH): NEVER mount DATABASE_URL here.
+            - name: FACTORY_API_TOKEN
               valueFrom:
-                configMapKeyRef:
-                  name: eidos-factory-config
-                  key: REPO_CLONE_URL
-            - name: GIT_AUTH_TOKEN
+                secretKeyRef:
+                  name: eidos-factory-control-secrets
+                  key: FACTORY_API_TOKEN
+            - name: INDEX_READ_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-index-read-secrets
+                  key: INDEX_READ_TOKEN
+            - name: GITHUB_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: eidos-factory-control-secrets
                   key: GITHUB_TOKEN
+                  optional: true
+            - name: GITLAB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-control-secrets
+                  key: GITLAB_TOKEN
+                  optional: true
+            - name: GITHUB_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-control-secrets
+                  key: GITHUB_WEBHOOK_SECRET
+                  optional: true
+            - name: GITLAB_WEBHOOK_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-control-secrets
+                  key: GITLAB_WEBHOOK_TOKEN
                   optional: true
           securityContext:
             allowPrivilegeEscalation: false
@@ -87,40 +105,11 @@ spec:
               drop: ["ALL"]
           resources:
             requests:
-              cpu: 100m
-              memory: 128Mi
-            limits:
               cpu: 500m
               memory: 512Mi
-          volumeMounts:
-            - name: repo-mirror
-              mountPath: /repo
-            - name: tmp
-              mountPath: /tmp
-      containers:
-        - name: index-service
-          image: ghcr.io/mchawa/eidos-factory/index-service:0.1
-          args: ["eidos-factory", "serve-index", "--repo", "/repo", "--host", "0.0.0.0", "--port", "8081"]
-          ports:
-            - containerPort: 8081
-          env:
-            - name: FACTORY_API_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: eidos-factory-control-secrets
-                  key: FACTORY_API_TOKEN
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
-          resources:
-            requests:
-              cpu: 100m
-              memory: 256Mi
             limits:
-              cpu: "1"
-              memory: 1Gi
+              cpu: "2"
+              memory: 2Gi
           livenessProbe:
             httpGet:
               path: /healthz
@@ -134,13 +123,34 @@ spec:
             initialDelaySeconds: 3
             periodSeconds: 10
           volumeMounts:
+            - name: index-service-data
+              mountPath: /snapshots
+              subPath: snapshots
+            - name: index-service-data
+              mountPath: /models
+              subPath: models
             - name: tmp
               mountPath: /tmp
-            # Writable volume required because eidos CLI opens eidos/.cache/index.db with WAL mode.
-            - name: repo-mirror
-              mountPath: /repo
+            - name: factory-home
+              mountPath: /home/factory
       volumes:
+        - name: index-service-data
+          persistentVolumeClaim:
+            claimName: index-service-data
         - name: tmp
-          emptyDir: {}
-        - name: repo-mirror
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: factory-home
+          emptyDir:
+            sizeLimit: 256Mi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: index-service-data
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi

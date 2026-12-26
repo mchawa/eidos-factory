@@ -12,7 +12,8 @@ tier: presentation
 contracts:
   provides:
     - "CTR-FACTORY-CONSOLE-API"
-  consumes: []
+  consumes:
+    - "CTR-FACTORY-INDEX-API"
 
 decisions:
   - id: DEC-CONSOLE-SEPARATE-OPS-API
@@ -28,7 +29,7 @@ decisions:
 # Container: Control-Plane Operator Console API
 
 ## Architectural Boundary
-Dedicated presentation-tier ASGI service (`eidos-factory serve-console-api`, default port `8082`) serving Bearer-authenticated (`FACTORY_API_TOKEN`) read aggregations, multi-replica PostgreSQL `LISTEN/NOTIFY`-bridged Server-Sent Events (`/v1/events/stream` via `EventBroadcaster`), Setup Wizard (`/v1/setup/status`, `/v1/setup/complete`), settings (`/v1/settings`), secret allowlist metadata (`/v1/secrets/allowed`), CRUD for repos (`/v1/repos`), providers (`/v1/providers`), harnesses (`/v1/harnesses`), HTTP-only MCP servers (`/v1/mcps` + revisions/rollback), versioned agent profiles (`/v1/agents` + revisions/rollback/utilization), allocation rules (`/v1/allocations` + preview), blast-radius previews (decoupled from `index_service` via `SyncBlastRadiusProvider`), and audited mutating operator controls to `CNT-FACTORY-CONSOLE-WEB`. Supports multi-replica Kubernetes `RollingUpdate` deployments and contains zero LLM SDKs (`POL-ZERO-LLM-SDKS`).
+Dedicated presentation-tier ASGI service (`eidos-factory serve-console-api`, default port `8082`, supporting `--mode full` and Temporal-optional `--mode index-only` via `IndexOnlyConsoleController`) serving Bearer-authenticated (`FACTORY_API_TOKEN`) read aggregations, multi-replica PostgreSQL `LISTEN/NOTIFY`-bridged Server-Sent Events (`/v1/events/stream` via `EventBroadcaster`), Setup Wizard (`/v1/setup/status`, `/v1/setup/complete` with `deployment_mode`), settings (`/v1/settings`), secret allowlist metadata (`/v1/secrets/allowed`), CRUD for repos (`/v1/repos`), providers (`/v1/providers`), harnesses (`/v1/harnesses`), HTTP-only MCP servers (`/v1/mcps` + revisions/rollback), versioned agent profiles (`/v1/agents` + revisions/rollback/utilization), allocation rules (`/v1/allocations` + preview), Remote Index management (`/v1/remote-index`, `/v1/remote-index/settings`, `/v1/remote-index/sync`, `/v1/remote-index/repos/{repo_id}/rebuild` syncing sanitized PostgreSQL repo and `remote_index_config` changes to DB-free `CNT-FACTORY-INDEX-SERVICE` via `IndexAdminClient` / `HttpIndexAdminClient` calling `PUT /v1/admin/config`), blast-radius previews (decoupled from `index_service` via `SyncBlastRadiusProvider`), and audited mutating operator controls to `CNT-FACTORY-CONSOLE-WEB`. Supports multi-replica Kubernetes `RollingUpdate` deployments and contains zero LLM SDKs (`POL-ZERO-LLM-SDKS`).
 
 ## Public Surface
 - `ArchiveTriggerReceipt`
@@ -39,6 +40,9 @@ Dedicated presentation-tier ASGI service (`eidos-factory serve-console-api`, def
 - `DEFAULT_MAX_CONSOLE_BODY_BYTES`
 - `EventBroadcaster`
 - `HttpBlastRadiusClient`
+- `HttpIndexAdminClient`
+- `IndexAdminClient`
+- `IndexOnlyConsoleController`
 - `LocalBlastRadiusClient`
 - `PersistentCircuitBreaker`
 - `SyncBlastRadiusProvider`

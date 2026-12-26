@@ -57,6 +57,7 @@ from factory_core.db.types import (
     BreakerState,
     CircuitBreakerRecord,
     DeltaLockRecord,
+    DeploymentMode,
     FactorySettingsRecord,
     ForgeKind,
     HarnessConfigRecord,
@@ -96,6 +97,8 @@ from factory_core.db.types import (
     _ticket_model_to_record,
     _utc_now,
     _validate_breaker_args,
+    _validate_deployment_mode,
+    _validate_repo_index_bounds,
     _validate_spec_seq_args,
     _wave_batch_model_to_record,
     _worker_run_model_to_record,
@@ -199,7 +202,14 @@ class PostgresFactoryStateStore:
         token_env: str | None = None,
         webhook_secret_env: str | None = None,
         api_base_url: str | None = None,
+        index_enabled: bool = True,
+        index_history_depth: int | None = None,
+        index_max_snapshots: int | None = None,
     ) -> RepoRecord:
+        _validate_repo_index_bounds(
+            index_history_depth=index_history_depth,
+            index_max_snapshots=index_max_snapshots,
+        )
         norm_slug = slug.strip("/").lower()
         stmt = (
             pg_insert(Repo)
@@ -213,6 +223,9 @@ class PostgresFactoryStateStore:
                 token_env=token_env,
                 webhook_secret_env=webhook_secret_env,
                 api_base_url=api_base_url,
+                index_enabled=bool(index_enabled),
+                index_history_depth=index_history_depth,
+                index_max_snapshots=index_max_snapshots,
             )
             .on_conflict_do_update(
                 index_elements=["slug"],
@@ -225,6 +238,9 @@ class PostgresFactoryStateStore:
                     "token_env": token_env,
                     "webhook_secret_env": webhook_secret_env,
                     "api_base_url": api_base_url,
+                    "index_enabled": bool(index_enabled),
+                    "index_history_depth": index_history_depth,
+                    "index_max_snapshots": index_max_snapshots,
                 },
             )
             .returning(Repo)
@@ -1303,12 +1319,16 @@ class PostgresFactoryStateStore:
     # --- Settings, repos, providers, harnesses ---
 
     async def ensure_default_settings(self, **defaults: Any) -> FactorySettingsRecord:
+        mode = _validate_deployment_mode(str(defaults.get("deployment_mode", "full")))
+        raw_ric = defaults.get("remote_index_config")
         stmt = (
             pg_insert(FactorySettings)
             .values(
                 id=1,
                 factory_name=str(defaults.get("factory_name", "eidos-factory")),
                 setup_completed=bool(defaults.get("setup_completed", False)),
+                deployment_mode=mode,
+                remote_index_config=dict(raw_ric) if isinstance(raw_ric, Mapping) else {},
                 base_ref=str(defaults.get("base_ref", "origin/main")),
                 strict_drift=bool(defaults.get("strict_drift", True)),
                 fail_on_warnings=bool(defaults.get("fail_on_warnings", True)),
@@ -1346,6 +1366,8 @@ class PostgresFactoryStateStore:
         actor: str,
         factory_name: str | None = None,
         setup_completed: bool | None = None,
+        deployment_mode: DeploymentMode | None = None,
+        remote_index_config: Mapping[str, Any] | None = None,
         base_ref: str | None = None,
         strict_drift: bool | None = None,
         fail_on_warnings: bool | None = None,
@@ -1364,6 +1386,10 @@ class PostgresFactoryStateStore:
             values["factory_name"] = factory_name
         if setup_completed is not None:
             values["setup_completed"] = bool(setup_completed)
+        if deployment_mode is not None:
+            values["deployment_mode"] = _validate_deployment_mode(deployment_mode)
+        if remote_index_config is not None:
+            values["remote_index_config"] = dict(remote_index_config)
         if base_ref is not None:
             values["base_ref"] = base_ref
         if strict_drift is not None:
@@ -1406,7 +1432,11 @@ class PostgresFactoryStateStore:
             await self._emit_notify(
                 session,
                 "settings_updated",
-                {"setup_completed": record.setup_completed, "actor": actor[:120]},
+                {
+                    "setup_completed": record.setup_completed,
+                    "deployment_mode": record.deployment_mode,
+                    "actor": actor[:120],
+                },
             )
         return record
 
@@ -1425,8 +1455,17 @@ class PostgresFactoryStateStore:
         clear_webhook_secret_env: bool = False,
         api_base_url: str | None = None,
         clear_api_base_url: bool = False,
+        index_enabled: bool | None = None,
+        index_history_depth: int | None = None,
+        clear_index_history_depth: bool = False,
+        index_max_snapshots: int | None = None,
+        clear_index_max_snapshots: bool = False,
         actor: str = "system",
     ) -> RepoRecord:
+        _validate_repo_index_bounds(
+            index_history_depth=None if clear_index_history_depth else index_history_depth,
+            index_max_snapshots=None if clear_index_max_snapshots else index_max_snapshots,
+        )
         values: dict[str, Any] = {}
         if forge is not None:
             values["forge"] = forge
@@ -1450,6 +1489,16 @@ class PostgresFactoryStateStore:
             values["api_base_url"] = None
         elif api_base_url is not None:
             values["api_base_url"] = api_base_url
+        if index_enabled is not None:
+            values["index_enabled"] = bool(index_enabled)
+        if clear_index_history_depth:
+            values["index_history_depth"] = None
+        elif index_history_depth is not None:
+            values["index_history_depth"] = index_history_depth
+        if clear_index_max_snapshots:
+            values["index_max_snapshots"] = None
+        elif index_max_snapshots is not None:
+            values["index_max_snapshots"] = index_max_snapshots
         async with self._open_session() as session, session.begin():
             if not values:
                 existing = (await session.execute(select(Repo).where(col(Repo.id) == repo_id))).scalars().first()

@@ -9,3 +9,4 @@ data:
   POSTGRES_HOST: "postgres"
   POSTGRES_PORT: "5432"
   POSTGRES_DB: "eidos_factory"
+  INDEX_SERVICE_URL: "http://index-service.eidos-factory.svc.cluster.local:8081"

@@ -41,6 +41,19 @@ template:
               secretKeyRef:
                 name: eidos-factory-worker-secrets
                 key: ANTHROPIC_API_KEY
+          # Optional read-only remote index snapshot / embedding access (dedicated non-control Secret, never FACTORY_API_TOKEN).
+          - name: EIDOS_FACTORY_URL
+            valueFrom:
+              configMapKeyRef:
+                name: eidos-factory-config
+                key: INDEX_SERVICE_URL
+                optional: true
+          - name: EIDOS_FACTORY_INDEX_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: eidos-factory-index-read-secrets
+                key: INDEX_READ_TOKEN
+                optional: true
         resources:
           requests:
             cpu: "1"

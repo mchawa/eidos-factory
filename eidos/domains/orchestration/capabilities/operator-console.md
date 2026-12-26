@@ -4,7 +4,7 @@ id: CAP-OPERATOR-CONSOLE
 title: "Operator Console & Control-Plane Ops"
 domain: DOM-ORCHESTRATION
 status: active
-version: "0.3.0"
+version: "0.4.0"
 
 business:
   personas:
@@ -27,6 +27,7 @@ experience:
     - SCR-AUDIT-CONFIG
     - SCR-SETUP-WIZARD
     - SCR-AGENTS-HUB
+    - SCR-REMOTE-INDEX
   flows:
     - FLOW-SPEC-APPROVAL
     - FLOW-TICKET-LIFECYCLE-OPS
@@ -37,6 +38,7 @@ technical:
     - "CNT-FACTORY-CONSOLE-WEB"
     - "CNT-FACTORY-DB"
     - "CNT-FACTORY-CLI"
+    - "CNT-FACTORY-INDEX-SERVICE"
   components:
     - "CMP-CONSOLE-API-APP"
     - "CMP-DB-REPOSITORY"
@@ -44,6 +46,7 @@ technical:
   contracts:
     - "CTR-FACTORY-CONSOLE-API"
     - "CTR-FACTORY-CLI"
+    - "CTR-FACTORY-INDEX-API"
   invariants:
     - id: INV-CONSOLE-API-AUTH-FAIL-CLOSED
       rule: "All /v1/* endpoints on CNT-FACTORY-CONSOLE-API (including /v1/events/stream and all mutating actions) must reject missing/invalid Bearer tokens or unset FACTORY_API_TOKEN with HTTP 401 using constant-time byte comparison."
@@ -75,8 +78,11 @@ technical:
     - id: INV-CONSOLE-WEB-AUTO-DISPATCH
       rule: "SubmitTicketDrawer must default to Auto allocation (omitting provider/model on POST /tickets) while supporting optional domain_tag, labels, manual override, and role-filtered per-stage agent overrides."
       test_binding: "apps/console/tests/agents-hub.test.tsx::test_submit_drawer_auto_dispatch_and_overrides"
+    - id: INV-CONSOLE-REMOTE-INDEX-MODE-AND-SYNC
+      rule: "In Remote Index Only mode (deployment_mode='index_only'), console-api must boot without Temporal via IndexOnlyConsoleController, complete /v1/setup/complete without requiring provider or model inputs, push sanitized env-var-referenced config to DB-free index-service via PUT /v1/admin/config (rejecting INDEX_READ_TOKEN with 403), audit all /v1/remote-index/* mutations, and support /index and /setup mode routing in the Operator Console."
+      test_binding: "apps/console-api/tests/test_remote_index_api.py::test_remote_index_only_mode_setup_sync_and_rebuild"
 ---
 # Capability: Operator Console & Control-Plane Ops
 
 ## Job To Be Done (JTBD)
-Give [`PER-FACTORY-OPERATOR`](../../../personas/factory-operator.md) a separate, full-stack React Router v8 operator control tower backed by a dedicated Python Console Ops API (`CNT-FACTORY-CONSOLE-API`) featuring first-boot `/setup` redirection (`INV-CONSOLE-WEB-SETUP-REDIRECT`), `/agents` configuration hub (Agents, HTTP-only MCPs, Providers, Harnesses, Allocation simulator, Settings & Repos, and revision rollback), Auto ticket dispatch (`INV-CONSOLE-WEB-AUTO-DISPATCH`), Option 1 Draft PR approvals, `delta_locks` contention, `wave_batches` bisection, and readiness ramp metrics without exposing secrets to the browser.
+Give [`PER-FACTORY-OPERATOR`](../../../personas/factory-operator.md) a separate, full-stack React Router v8 operator control tower backed by a dedicated Python Console Ops API (`CNT-FACTORY-CONSOLE-API`) supporting both **Full Software Factory** mode and Temporal-free **Remote Index Only** (`index_only`) mode (`INV-CONSOLE-REMOTE-INDEX-MODE-AND-SYNC`), featuring first-boot `/setup` mode selection (`INV-CONSOLE-WEB-SETUP-REDIRECT`), `/index` (`SCR-REMOTE-INDEX`) multi-repo index snapshot/embedding management with one-click Sync Now, Rebuild Now, and copyable `eidos/eidos.yaml` / `eidos index pull` snippets, `/agents` configuration hub (Agents, HTTP-only MCPs, Providers, Harnesses, Allocation simulator, Settings & Repos, and revision rollback), Auto ticket dispatch (`INV-CONSOLE-WEB-AUTO-DISPATCH`), Option 1 Draft PR approvals, `delta_locks` contention, `wave_batches` bisection, and readiness ramp metrics without exposing secrets to the browser.

@@ -3,7 +3,7 @@ type: design/client
 id: CLT-FACTORY-CONSOLE
 title: "Eidos Factory Operator Console Web Client"
 status: active
-version: "0.2.0"
+version: "0.3.0"
 platform: web
 design_system: DS-FACTORY-CONSOLE
 container: CNT-FACTORY-CONSOLE-WEB
@@ -17,6 +17,7 @@ screens:
   - SCR-AUDIT-CONFIG
   - SCR-SETUP-WIZARD
   - SCR-AGENTS-HUB
+  - SCR-REMOTE-INDEX
 flows:
   - FLOW-SPEC-APPROVAL
   - FLOW-TICKET-LIFECYCLE-OPS

@@ -18,7 +18,7 @@ from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route
 
-from console_api.api.config_routes import _build_config_routes
+from console_api.api.config_routes import _build_config_routes, _build_sanitized_index_admin_payload
 from console_api.api.serializers import (
     _MAX_BIGINT,
     _build_pr_url,
@@ -45,6 +45,9 @@ from console_api.services.clients import (
     ConsoleMutationError,
     ConsoleWorkflowController,
     HttpBlastRadiusClient,
+    HttpIndexAdminClient,
+    IndexAdminClient,
+    IndexOnlyConsoleController,
     IndexServiceError,
     LocalBlastRadiusClient,
     SyncBlastRadiusProvider,
@@ -63,6 +66,7 @@ from factory_core.db.repository import (
     FACTORY_EVENTS_CHANNEL,
     VALID_ALLOCATION_STAGES,
     AllocationStage,
+    DeploymentMode,
     FactoryStateStore,
     RepoRecord,
     TicketMode,
@@ -117,6 +121,8 @@ def create_console_api_app(
     github_broker: ForgeBroker | None = None,
     gitlab_broker: ForgeBroker | None = None,
     blast_radius_client: BlastRadiusClient | None = None,
+    index_admin_client: IndexAdminClient | None = None,
+    default_deployment_mode: DeploymentMode = "full",
     circuit_breaker: WaveCircuitBreaker | None = None,
     api_token_env: str = "FACTORY_API_TOKEN",
     max_body_bytes: int = DEFAULT_MAX_CONSOLE_BODY_BYTES,
@@ -168,10 +174,20 @@ def create_console_api_app(
         if not broadcaster.store_listener_active:
             broadcaster.publish(event, payload)
 
+    async def _startup_sync_index_config() -> None:
+        if index_admin_client is None:
+            return
+        with contextlib.suppress(Exception):
+            settings = await store.get_factory_settings()
+            repos = await store.list_repos()
+            if (settings is not None and settings.setup_completed) or repos:
+                await index_admin_client.push_admin_config(_build_sanitized_index_admin_payload(settings, repos))
+
     @asynccontextmanager
     async def _lifespan(_app: Starlette) -> AsyncGenerator[None]:
         stop_event = asyncio.Event()
         listener_task: asyncio.Task[None] | None = None
+        sync_task: asyncio.Task[None] | None = None
         unsub_memory: Callable[[], None] | None = None
 
         add_listener = getattr(store, "add_event_listener", None)
@@ -189,6 +205,8 @@ def create_console_api_app(
                     stop_event=stop_event,
                 )
             )
+        if index_admin_client is not None:
+            sync_task = asyncio.create_task(_startup_sync_index_config())
         try:
             yield
         finally:
@@ -196,6 +214,10 @@ def create_console_api_app(
             broadcaster.set_store_listener_active(False)
             if unsub_memory is not None:
                 unsub_memory()
+            if sync_task is not None and not sync_task.done():
+                sync_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await sync_task
             if listener_task is not None:
                 listener_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -218,6 +240,7 @@ def create_console_api_app(
 
     async def _build_overview_payload(repo_id: int | None = None) -> dict[str, Any]:
         eff = await _effective_config()
+        settings = await store.get_factory_settings()
         counts = await store.count_tickets_by_state(repo_id=repo_id)
         active_locks = await store.list_all_active_locks(repo_id=repo_id)
         waves = await store.list_wave_batches(repo_id=repo_id, limit=25)
@@ -250,6 +273,8 @@ def create_console_api_app(
         active_waves = sum(1 for wb in waves if wb.state in ("assembling", "testing", "bisecting"))
         return {
             "factory_name": eff.name,
+            "deployment_mode": settings.deployment_mode if settings is not None else default_deployment_mode,
+            "index_service_configured": index_admin_client is not None,
             "repo_id": repo_id,
             "repos": [_serialize_repo(r) for r in repos],
             "total_tickets": total_tickets,
@@ -320,8 +345,12 @@ def create_console_api_app(
 
     async def healthz(_request: Request) -> Response:
         db_ok = True
+        deployment_mode: str = default_deployment_mode
         try:
             breaker_state: str = await breaker.state()
+            settings = await store.get_factory_settings()
+            if settings is not None:
+                deployment_mode = settings.deployment_mode
         except Exception:
             db_ok = False
             breaker_state = "unknown"
@@ -329,10 +358,12 @@ def create_console_api_app(
             {
                 "status": "ok",
                 "service": "eidos-factory-console-api",
+                "deployment_mode": deployment_mode,
                 "db_ok": db_ok,
                 "github_enabled": github_broker is not None,
                 "gitlab_enabled": gitlab_broker is not None,
                 "index_enabled": blast_radius_client is not None,
+                "index_service_configured": index_admin_client is not None,
                 "circuit_breaker_state": breaker_state,
             }
         )
@@ -837,11 +868,14 @@ def create_console_api_app(
             return _orjson_response({"error": "Merged tickets cannot be cancelled."}, status_code=409)
 
         actor = _extract_actor(request)
-        workflow_cancelled = await controller.cancel_ticket_workflow(
-            repo_id=ticket.repo_id,
-            ticket_id=ticket.id,
-            attempts=ticket.attempts,
-        )
+        try:
+            workflow_cancelled = await controller.cancel_ticket_workflow(
+                repo_id=ticket.repo_id,
+                ticket_id=ticket.id,
+                attempts=ticket.attempts,
+            )
+        except ConsoleMutationError as exc:
+            return _orjson_response({"error": str(exc)}, status_code=exc.status_code)
         released = await store.release_locks(ticket.repo_id, ticket.id)
         await store.update_ticket_state(ticket.id, "cancelled")
         await store.append_audit_event(
@@ -1391,6 +1425,9 @@ def create_console_api_app(
                 api_token_env=api_token_env,
                 host_env=host_env,
                 max_body_bytes=max_body_bytes,
+                index_admin_client=index_admin_client,
+                default_deployment_mode=default_deployment_mode,
+                publish_event=broadcaster.publish,
             ),
         ],
     )
@@ -1405,6 +1442,9 @@ __all__ = [
     "ConsoleWorkflowController",
     "EventBroadcaster",
     "HttpBlastRadiusClient",
+    "HttpIndexAdminClient",
+    "IndexAdminClient",
+    "IndexOnlyConsoleController",
     "LocalBlastRadiusClient",
     "PersistentCircuitBreaker",
     "SyncBlastRadiusProvider",

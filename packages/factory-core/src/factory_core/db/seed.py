@@ -168,11 +168,20 @@ def default_factory_settings_dict(
     temporal_address: str = "localhost:7233",
     temporal_namespace: str = "default",
     temporal_task_queue: str = "eidos-factory",
+    deployment_mode: str = "full",
 ) -> dict[str, Any]:
     """Return canonical first-boot factory_settings values."""
     return {
         "factory_name": "eidos-factory",
         "setup_completed": False,
+        "deployment_mode": deployment_mode,
+        "remote_index_config": {
+            "enable_embeddings": False,
+            "history_depth": 500,
+            "max_snapshots": 5,
+            "poll_interval_seconds": 0,
+            "public_url": None,
+        },
         "base_ref": "origin/main",
         "strict_drift": True,
         "fail_on_warnings": True,
@@ -278,6 +287,7 @@ async def seed_factory_defaults(
     temporal_address: str = "localhost:7233",
     temporal_namespace: str = "default",
     temporal_task_queue: str = "eidos-factory",
+    deployment_mode: str = "full",
 ) -> None:
     """Idempotently seed factory_settings, goose/opencode harnesses, starter agents, and default allocations."""
     await store.ensure_default_settings(
@@ -285,6 +295,7 @@ async def seed_factory_defaults(
             temporal_address=temporal_address,
             temporal_namespace=temporal_namespace,
             temporal_task_queue=temporal_task_queue,
+            deployment_mode=deployment_mode,
         )
     )
     for harness in DEFAULT_HARNESSES:

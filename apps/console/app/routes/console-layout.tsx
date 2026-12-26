@@ -2,6 +2,7 @@ import {
   Activity,
   Bot,
   CheckSquare,
+  Database,
   ExternalLink,
   GitMerge,
   ListChecks,
@@ -42,6 +43,7 @@ import { ConsoleApiError, createConsoleApiClient } from "~/lib/api.server";
 import { requireOperatorSession } from "~/lib/session.server";
 import type {
   AgentProfileRecord,
+  DeploymentMode,
   OverviewPayload,
   SanitizedConfigPayload,
 } from "~/lib/types";
@@ -54,11 +56,13 @@ export interface ConsoleOutletContext {
   config: SanitizedConfigPayload | null;
   agents: AgentProfileRecord[];
   setupCompleted: boolean;
+  deploymentMode: DeploymentMode;
+  indexServiceConfigured: boolean;
   density: ConsoleDensity;
   openSubmitDrawer: () => void;
 }
 
-const SSE_MUTATION_EVENTS = [
+export const SSE_MUTATION_EVENTS = [
   "ticket_submitted",
   "ticket_created",
   "ticket_updated",
@@ -78,6 +82,7 @@ const SSE_MUTATION_EVENTS = [
   "delta_archive_triggered",
   "settings_updated",
   "repo_updated",
+  "remote_index_updated",
   "provider_updated",
   "harness_updated",
   "mcp_updated",
@@ -109,22 +114,43 @@ export async function loader({ request }: Route.LoaderArgs) {
   let config: SanitizedConfigPayload | null = null;
   let agents: AgentProfileRecord[] = [];
   let setupCompleted = true;
+  let deploymentMode: DeploymentMode = "full";
+  let indexServiceConfigured = false;
   let backendError: string | null = null;
 
   try {
     const setupStatus = await client.getSetupStatus();
     setupCompleted = setupStatus.setup_completed;
+    deploymentMode = setupStatus.deployment_mode ?? "full";
+    indexServiceConfigured = Boolean(setupStatus.index_service_configured);
     if (!setupCompleted) {
       throw redirect("/setup");
     }
-    const [ov, cfg, agRes] = await Promise.all([
-      client.getOverview(),
-      client.getConfig(),
-      client.listAgents(),
-    ]);
-    overview = ov;
-    config = cfg;
-    agents = agRes.items;
+    if (deploymentMode === "index_only") {
+      const [ovRes, cfgRes] = await Promise.allSettled([
+        client.getOverview(),
+        client.getConfig(),
+      ]);
+      if (ovRes.status === "fulfilled") {
+        overview = ovRes.value;
+        deploymentMode = ovRes.value.deployment_mode ?? deploymentMode;
+        indexServiceConfigured = ovRes.value.index_service_configured ?? indexServiceConfigured;
+      }
+      if (cfgRes.status === "fulfilled") {
+        config = cfgRes.value;
+      }
+    } else {
+      const [ov, cfg, agRes] = await Promise.all([
+        client.getOverview(),
+        client.getConfig(),
+        client.listAgents(),
+      ]);
+      overview = ov;
+      config = cfg;
+      agents = agRes.items;
+      deploymentMode = ov.deployment_mode ?? deploymentMode;
+      indexServiceConfigured = ov.index_service_configured ?? indexServiceConfigured;
+    }
   } catch (err) {
     if (err instanceof Response) {
       throw err;
@@ -139,6 +165,8 @@ export async function loader({ request }: Route.LoaderArgs) {
     config,
     agents,
     setupCompleted,
+    deploymentMode,
+    indexServiceConfigured,
     backendError,
     externalLinks: {
       temporalUiUrl: (process.env.TEMPORAL_UI_URL || "").trim() || null,
@@ -151,18 +179,22 @@ function SidebarNavContent({
   actor,
   overview,
   config,
+  deploymentMode,
   externalLinks,
   onNavigate,
 }: {
   actor: string;
   overview: OverviewPayload | null;
   config: SanitizedConfigPayload | null;
+  deploymentMode: DeploymentMode;
   externalLinks: { temporalUiUrl: string | null; eidosPortalUrl: string | null };
   onNavigate?: () => void;
 }) {
+  const isIndexOnly = deploymentMode === "index_only";
   const pendingApprovals = overview?.awaiting_spec_approval ?? 0;
   const activeLocks = overview?.active_locks ?? 0;
   const activeWaves = overview?.active_waves ?? 0;
+  const repoCount = overview?.repos?.length ?? 0;
 
   const linkClass = ({ isActive }: { isActive: boolean }) =>
     cn(
@@ -174,117 +206,171 @@ function SidebarNavContent({
 
   return (
     <div className="flex h-full flex-col gap-1 overflow-y-auto overscroll-contain px-3 py-3.5">
-      <div className="mb-2 flex items-center gap-2.5 border-b border-border px-2 pb-3.5 pt-1">
-        <div
-          className="grid size-7 shrink-0 place-items-center rounded-sm bg-primary font-mono text-[13px] font-bold text-primary-foreground"
-          aria-hidden="true"
-        >
-          EF
-        </div>
-        <div className="min-w-0">
-          <div className="truncate text-[13.5px] font-semibold leading-tight tracking-[-0.01em] text-foreground">
-            {overview?.factory_name || config?.name || "eidos-factory"}
+      <div className="mb-2 flex flex-col gap-1.5 border-b border-border px-2 pb-3.5 pt-1">
+        <div className="flex items-center gap-2.5">
+          <div
+            className="grid size-7 shrink-0 place-items-center rounded-sm bg-primary font-mono text-[13px] font-bold text-primary-foreground"
+            aria-hidden="true"
+          >
+            EF
           </div>
-          <div className="font-mono text-[11px] text-muted-foreground">Operator Console</div>
+          <div className="min-w-0">
+            <div className="truncate text-[13.5px] font-semibold leading-tight tracking-[-0.01em] text-foreground">
+              {overview?.factory_name || config?.name || "eidos-factory"}
+            </div>
+            <div className="font-mono text-[11px] text-muted-foreground">Operator Console</div>
+          </div>
         </div>
+        {isIndexOnly && (
+          <Badge variant="info" className="w-fit" data-testid="sidebar-mode-badge">
+            <Database />
+            Remote Index Only
+          </Badge>
+        )}
       </div>
 
       <nav aria-label="Primary console navigation" className="flex flex-col gap-1">
-        <div className="px-2 pb-1 pt-2 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-muted-foreground">
-          Control Tower
-        </div>
-        <ul className="m-0 flex list-none flex-col gap-0.5 p-0">
-          <li>
-            <NavLink to="/" end className={linkClass} onClick={onNavigate}>
-              <span className="flex min-w-0 items-center gap-2">
-                <Activity className="size-[15px] shrink-0" aria-hidden="true" />
-                <span className="truncate">Mission Control</span>
-              </span>
-            </NavLink>
-          </li>
-          <li>
-            <NavLink to="/approvals" className={linkClass} onClick={onNavigate}>
-              <span className="flex min-w-0 items-center gap-2">
-                <CheckSquare className="size-[15px] shrink-0" aria-hidden="true" />
-                <span className="truncate">Approval Inbox</span>
-              </span>
-              {pendingApprovals > 0 && (
-                <Badge variant="warning" className="px-1.5 py-0">
-                  {pendingApprovals}
-                </Badge>
-              )}
-            </NavLink>
-          </li>
-          <li>
-            <NavLink to="/tickets" className={linkClass} onClick={onNavigate}>
-              <span className="flex min-w-0 items-center gap-2">
-                <ListChecks className="size-[15px] shrink-0" aria-hidden="true" />
-                <span className="truncate">Tickets Queue</span>
-              </span>
-              {overview && (
-                <Badge variant="neutral" className="px-1.5 py-0">
-                  {overview.total_tickets}
-                </Badge>
-              )}
-            </NavLink>
-          </li>
-        </ul>
+        {isIndexOnly ? (
+          <>
+            <div className="px-2 pb-1 pt-2 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-muted-foreground">
+              Remote Index
+            </div>
+            <ul className="m-0 flex list-none flex-col gap-0.5 p-0">
+              <li>
+                <NavLink to="/index" className={linkClass} onClick={onNavigate}>
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Database className="size-[15px] shrink-0" aria-hidden="true" />
+                    <span className="truncate">Remote Index</span>
+                  </span>
+                  {repoCount > 0 && (
+                    <Badge variant="neutral" className="px-1.5 py-0">
+                      {repoCount}
+                    </Badge>
+                  )}
+                </NavLink>
+              </li>
+              <li>
+                <NavLink to="/audit" className={linkClass} onClick={onNavigate}>
+                  <span className="flex min-w-0 items-center gap-2">
+                    <ScrollText className="size-[15px] shrink-0" aria-hidden="true" />
+                    <span className="truncate">Audit &amp; Settings</span>
+                  </span>
+                </NavLink>
+              </li>
+            </ul>
+          </>
+        ) : (
+          <>
+            <div className="px-2 pb-1 pt-2 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-muted-foreground">
+              Control Tower
+            </div>
+            <ul className="m-0 flex list-none flex-col gap-0.5 p-0">
+              <li>
+                <NavLink to="/" end className={linkClass} onClick={onNavigate}>
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Activity className="size-[15px] shrink-0" aria-hidden="true" />
+                    <span className="truncate">Mission Control</span>
+                  </span>
+                </NavLink>
+              </li>
+              <li>
+                <NavLink to="/approvals" className={linkClass} onClick={onNavigate}>
+                  <span className="flex min-w-0 items-center gap-2">
+                    <CheckSquare className="size-[15px] shrink-0" aria-hidden="true" />
+                    <span className="truncate">Approval Inbox</span>
+                  </span>
+                  {pendingApprovals > 0 && (
+                    <Badge variant="warning" className="px-1.5 py-0">
+                      {pendingApprovals}
+                    </Badge>
+                  )}
+                </NavLink>
+              </li>
+              <li>
+                <NavLink to="/tickets" className={linkClass} onClick={onNavigate}>
+                  <span className="flex min-w-0 items-center gap-2">
+                    <ListChecks className="size-[15px] shrink-0" aria-hidden="true" />
+                    <span className="truncate">Tickets Queue</span>
+                  </span>
+                  {overview && (
+                    <Badge variant="neutral" className="px-1.5 py-0">
+                      {overview.total_tickets}
+                    </Badge>
+                  )}
+                </NavLink>
+              </li>
+            </ul>
 
-        <div className="px-2 pb-1 pt-3 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-muted-foreground">
-          Scale &amp; Governance
-        </div>
-        <ul className="m-0 flex list-none flex-col gap-0.5 p-0">
-          <li>
-            <NavLink to="/locks" className={linkClass} onClick={onNavigate}>
-              <span className="flex min-w-0 items-center gap-2">
-                <Lock className="size-[15px] shrink-0" aria-hidden="true" />
-                <span className="truncate">Conflict Graph</span>
-              </span>
-              {activeLocks > 0 && (
-                <Badge variant="neutral" className="px-1.5 py-0">
-                  {activeLocks}
-                </Badge>
-              )}
-            </NavLink>
-          </li>
-          <li>
-            <NavLink to="/waves" className={linkClass} onClick={onNavigate}>
-              <span className="flex min-w-0 items-center gap-2">
-                <GitMerge className="size-[15px] shrink-0" aria-hidden="true" />
-                <span className="truncate">Wave Merge Queue</span>
-              </span>
-              {activeWaves > 0 && (
-                <Badge variant="neutral" className="px-1.5 py-0">
-                  {activeWaves}
-                </Badge>
-              )}
-            </NavLink>
-          </li>
-          <li>
-            <NavLink to="/agents" className={linkClass} onClick={onNavigate}>
-              <span className="flex min-w-0 items-center gap-2">
-                <Bot className="size-[15px] shrink-0" aria-hidden="true" />
-                <span className="truncate">Agents &amp; Runtime</span>
-              </span>
-            </NavLink>
-          </li>
-          <li>
-            <NavLink to="/audit" className={linkClass} onClick={onNavigate}>
-              <span className="flex min-w-0 items-center gap-2">
-                <ScrollText className="size-[15px] shrink-0" aria-hidden="true" />
-                <span className="truncate">Audit &amp; Config</span>
-              </span>
-            </NavLink>
-          </li>
-        </ul>
+            <div className="px-2 pb-1 pt-3 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-muted-foreground">
+              Scale &amp; Governance
+            </div>
+            <ul className="m-0 flex list-none flex-col gap-0.5 p-0">
+              <li>
+                <NavLink to="/index" className={linkClass} onClick={onNavigate}>
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Database className="size-[15px] shrink-0" aria-hidden="true" />
+                    <span className="truncate">Remote Index</span>
+                  </span>
+                  {repoCount > 0 && (
+                    <Badge variant="neutral" className="px-1.5 py-0">
+                      {repoCount}
+                    </Badge>
+                  )}
+                </NavLink>
+              </li>
+              <li>
+                <NavLink to="/locks" className={linkClass} onClick={onNavigate}>
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Lock className="size-[15px] shrink-0" aria-hidden="true" />
+                    <span className="truncate">Conflict Graph</span>
+                  </span>
+                  {activeLocks > 0 && (
+                    <Badge variant="neutral" className="px-1.5 py-0">
+                      {activeLocks}
+                    </Badge>
+                  )}
+                </NavLink>
+              </li>
+              <li>
+                <NavLink to="/waves" className={linkClass} onClick={onNavigate}>
+                  <span className="flex min-w-0 items-center gap-2">
+                    <GitMerge className="size-[15px] shrink-0" aria-hidden="true" />
+                    <span className="truncate">Wave Merge Queue</span>
+                  </span>
+                  {activeWaves > 0 && (
+                    <Badge variant="neutral" className="px-1.5 py-0">
+                      {activeWaves}
+                    </Badge>
+                  )}
+                </NavLink>
+              </li>
+              <li>
+                <NavLink to="/agents" className={linkClass} onClick={onNavigate}>
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Bot className="size-[15px] shrink-0" aria-hidden="true" />
+                    <span className="truncate">Agents &amp; Runtime</span>
+                  </span>
+                </NavLink>
+              </li>
+              <li>
+                <NavLink to="/audit" className={linkClass} onClick={onNavigate}>
+                  <span className="flex min-w-0 items-center gap-2">
+                    <ScrollText className="size-[15px] shrink-0" aria-hidden="true" />
+                    <span className="truncate">Audit &amp; Config</span>
+                  </span>
+                </NavLink>
+              </li>
+            </ul>
+          </>
+        )}
 
-        {(externalLinks.temporalUiUrl || externalLinks.eidosPortalUrl) && (
+        {((!isIndexOnly && externalLinks.temporalUiUrl) || externalLinks.eidosPortalUrl) && (
           <>
             <div className="px-2 pb-1 pt-3 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-muted-foreground">
               Companion Surfaces
             </div>
             <ul className="m-0 flex list-none flex-col gap-0.5 p-0">
-              {externalLinks.temporalUiUrl && (
+              {!isIndexOnly && externalLinks.temporalUiUrl && (
                 <li>
                   <a
                     href={externalLinks.temporalUiUrl}
@@ -340,7 +426,17 @@ function SidebarNavContent({
 }
 
 export default function ConsoleLayout({ loaderData }: Route.ComponentProps) {
-  const { actor, overview, config, agents, setupCompleted, backendError, externalLinks } = loaderData;
+  const {
+    actor,
+    overview,
+    config,
+    agents,
+    setupCompleted,
+    deploymentMode,
+    indexServiceConfigured,
+    backendError,
+    externalLinks,
+  } = loaderData;
   const revalidator = useRevalidator();
   const navigation = useNavigation();
   const location = useLocation();
@@ -352,6 +448,9 @@ export default function ConsoleLayout({ loaderData }: Route.ComponentProps) {
   const [theme, setTheme] = useState<"light" | "dark">("light");
   const [density, setDensity] = useState<ConsoleDensity>("comfortable");
   const [sseState, setSseState] = useState<"connecting" | "live" | "offline">("connecting");
+
+  const effectiveMode: DeploymentMode = overview?.deployment_mode ?? deploymentMode ?? "full";
+  const isIndexOnly = effectiveMode === "index_only";
 
   const openDrawer = useCallback(() => setDrawerOpen(true), []);
   const closeDrawer = useCallback(() => setDrawerOpen(false), []);
@@ -450,8 +549,8 @@ export default function ConsoleLayout({ loaderData }: Route.ComponentProps) {
     }
   };
 
-  const breakerOpen = overview?.circuit_breaker.state === "open";
-  const indexDisabled = Boolean(config && !config.integrations.index_enabled);
+  const breakerOpen = !isIndexOnly && overview?.circuit_breaker.state === "open";
+  const indexDisabled = Boolean(!isIndexOnly && config && !config.integrations.index_enabled);
   const showHomeSkeleton =
     navigation.state === "loading" &&
     location.pathname !== "/" &&
@@ -472,6 +571,7 @@ export default function ConsoleLayout({ loaderData }: Route.ComponentProps) {
           actor={actor}
           overview={overview}
           config={config}
+          deploymentMode={effectiveMode}
           externalLinks={externalLinks}
         />
       </aside>
@@ -487,6 +587,7 @@ export default function ConsoleLayout({ loaderData }: Route.ComponentProps) {
             actor={actor}
             overview={overview}
             config={config}
+            deploymentMode={effectiveMode}
             externalLinks={externalLinks}
             onNavigate={() => setMobileMenuOpen(false)}
           />
@@ -566,22 +667,24 @@ export default function ConsoleLayout({ loaderData }: Route.ComponentProps) {
               )}
               <span className="hidden sm:inline">{theme === "dark" ? "Light" : "Dark"}</span>
             </Button>
-            <Button
-              id="global-submit-ticket-btn"
-              type="button"
-              variant="default"
-              size="sm"
-              onClick={openDrawer}
-              disabled={breakerOpen}
-              title={
-                breakerOpen
-                  ? "Reset circuit breaker to dispatch new tickets"
-                  : "Dispatch a new ticket"
-              }
-            >
-              <Plus data-icon="inline-start" />
-              New Ticket
-            </Button>
+            {!isIndexOnly && (
+              <Button
+                id="global-submit-ticket-btn"
+                type="button"
+                variant="default"
+                size="sm"
+                onClick={openDrawer}
+                disabled={breakerOpen}
+                title={
+                  breakerOpen
+                    ? "Reset circuit breaker to dispatch new tickets"
+                    : "Dispatch a new ticket"
+                }
+              >
+                <Plus data-icon="inline-start" />
+                New Ticket
+              </Button>
+            )}
           </div>
         </header>
 
@@ -615,6 +718,8 @@ export default function ConsoleLayout({ loaderData }: Route.ComponentProps) {
                   config,
                   agents,
                   setupCompleted,
+                  deploymentMode: effectiveMode,
+                  indexServiceConfigured,
                   density,
                   openSubmitDrawer: openDrawer,
                 } satisfies ConsoleOutletContext
@@ -624,7 +729,7 @@ export default function ConsoleLayout({ loaderData }: Route.ComponentProps) {
         </main>
       </div>
 
-      {drawerOpen && (
+      {!isIndexOnly && drawerOpen && (
         <SubmitTicketDrawer
           onClose={closeDrawer}
           repos={overview?.repos ?? []}

@@ -1,0 +1,404 @@
+openapi: 3.1.0
+info:
+  title: Eidos Factory Index Service API
+  version: "0.1.0"
+  description: >
+    DB-free multi-repository Eidos index snapshot server, warm Harrier ONNX embedding server,
+    direct GitHub/GitLab push webhook receiver, administrative config sync receiver, and
+    read-only Eidos context / blast-radius query service (CTR-FACTORY-INDEX-API).
+servers:
+  - url: http://localhost:8081
+components:
+  securitySchemes:
+    readOrAdminBearer:
+      type: http
+      scheme: bearer
+      description: Accepts read-only INDEX_READ_TOKEN or administrative FACTORY_API_TOKEN.
+    adminBearer:
+      type: http
+      scheme: bearer
+      description: Accepts administrative FACTORY_API_TOKEN only; INDEX_READ_TOKEN is rejected with HTTP 403.
+paths:
+  /healthz:
+    get:
+      summary: Liveness and embedding readiness probe
+      responses:
+        "200":
+          description: Service healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                  service:
+                    type: string
+                  repo_count:
+                    type: integer
+                  embeddings_enabled:
+                    type: boolean
+                  embeddings_ready:
+                    type: boolean
+  /v1/repos:
+    get:
+      summary: List configured repositories and latest index snapshot metadata
+      security:
+        - readOrAdminBearer: []
+      responses:
+        "200":
+          description: Repository index status summaries
+        "401":
+          description: Unauthorized
+  /v1/repos/{repo_id}/index-snapshot:
+    get:
+      summary: Download compressed read-only SQLite Eidos index snapshot
+      security:
+        - readOrAdminBearer: []
+      parameters:
+        - name: repo_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+        - name: sha
+          in: query
+          required: false
+          schema:
+            type: string
+            default: latest
+        - name: encoding
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [zstd, gzip]
+            default: zstd
+        - name: If-None-Match
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Compressed SQLite index snapshot binary stream
+          headers:
+            ETag:
+              schema:
+                type: string
+            X-Eidos-Repo-Id:
+              schema:
+                type: string
+            X-Eidos-Commit-Sha:
+              schema:
+                type: string
+            X-Eidos-Snapshot-Sha256:
+              schema:
+                type: string
+            X-Eidos-Snapshot-Wire-Sha256:
+              schema:
+                type: string
+            X-Eidos-Snapshot-Encoding:
+              schema:
+                type: string
+                enum: [zstd, gzip]
+            X-Eidos-Snapshot-Uncompressed-Bytes:
+              schema:
+                type: string
+            X-Eidos-Schema-Version:
+              schema:
+                type: string
+            X-Eidos-Embedding-Schema-Version:
+              schema:
+                type: string
+            X-Eidos-Has-Embeddings:
+              schema:
+                type: string
+                enum: ["true", "false"]
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "304":
+          description: Snapshot unchanged (ETag matched)
+        "400":
+          description: Invalid repo_id, sha, or encoding
+        "401":
+          description: Unauthorized
+        "404":
+          description: Repository or snapshot not found
+  /v1/repos/{repo_id}/index-snapshot/rebuild:
+    post:
+      summary: Trigger an idempotent bounded-queue snapshot rebuild (FACTORY_API_TOKEN only)
+      security:
+        - adminBearer: []
+      parameters:
+        - name: repo_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                sha:
+                  type: string
+                branch:
+                  type: string
+                wait:
+                  type: boolean
+                  default: false
+      responses:
+        "200":
+          description: Synchronous rebuild completed (wait=true)
+        "202":
+          description: Rebuild queued or already running
+        "400":
+          description: Invalid request body or repo_id
+        "401":
+          description: Unauthorized
+        "403":
+          description: Read-only INDEX_READ_TOKEN forbidden
+        "404":
+          description: Repository not found
+        "409":
+          description: Repository indexing is disabled
+        "429":
+          description: Bounded rebuild queue is full
+  /v1/embed:
+    post:
+      summary: Compute Harrier ONNX embeddings via isolated /opt/eidos stdio worker
+      security:
+        - readOrAdminBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [texts]
+              properties:
+                texts:
+                  type: array
+                  minItems: 1
+                  maxItems: 16
+                  items:
+                    type: string
+                    maxLength: 16384
+                is_query:
+                  type: boolean
+                  default: false
+      responses:
+        "200":
+          description: Base64-encoded little-endian float32 embeddings
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [model_id, embedding_dim, embeddings_b64]
+                properties:
+                  model_id:
+                    type: string
+                  embedding_dim:
+                    type: integer
+                  embeddings_b64:
+                    type: array
+                    items:
+                      type: string
+        "400":
+          description: Validation error (batch size or text length exceeded)
+        "401":
+          description: Unauthorized
+        "413":
+          description: Request body exceeds 256 KiB cap
+        "503":
+          description: Embeddings disabled or weights unavailable
+  /v1/admin/config:
+    get:
+      summary: Read sanitized active index-service configuration and live repo status (FACTORY_API_TOKEN only)
+      security:
+        - adminBearer: []
+      responses:
+        "200":
+          description: Sanitized configuration (env-var refs only; zero raw secrets)
+        "401":
+          description: Unauthorized
+        "403":
+          description: Read-only INDEX_READ_TOKEN forbidden
+    put:
+      summary: Push and atomically persist sanitized multi-repo config (FACTORY_API_TOKEN only)
+      security:
+        - adminBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                enable_embeddings:
+                  type: boolean
+                history_depth:
+                  type: integer
+                  minimum: 1
+                  maximum: 100000
+                max_snapshots:
+                  type: integer
+                  minimum: 1
+                  maximum: 100
+                poll_interval_seconds:
+                  type: integer
+                  minimum: 0
+                  maximum: 86400
+                repos:
+                  type: array
+                  items:
+                    type: object
+      responses:
+        "200":
+          description: Configuration applied and persisted atomically to admin_config.json (0o600)
+        "400":
+          description: Validation error
+        "401":
+          description: Unauthorized
+        "403":
+          description: Read-only INDEX_READ_TOKEN forbidden
+  /webhooks/github:
+    post:
+      summary: Direct GitHub push webhook receiver for standalone Remote Index Only deployments
+      parameters:
+        - name: X-Hub-Signature-256
+          in: header
+          required: true
+          schema:
+            type: string
+        - name: X-GitHub-Event
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Ignored non-default-branch, tag, or branch-deletion event
+        "202":
+          description: Default-branch snapshot rebuild queued
+        "400":
+          description: Invalid payload
+        "401":
+          description: Invalid HMAC signature
+        "404":
+          description: Repository not configured for GitHub push webhooks
+        "429":
+          description: Bounded rebuild queue is full
+  /webhooks/gitlab:
+    post:
+      summary: Direct GitLab Push Hook webhook receiver for standalone Remote Index Only deployments
+      parameters:
+        - name: X-Gitlab-Token
+          in: header
+          required: true
+          schema:
+            type: string
+        - name: X-Gitlab-Event
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Ignored non-default-branch, tag, or branch-deletion event
+        "202":
+          description: Default-branch snapshot rebuild queued
+        "400":
+          description: Invalid payload
+        "401":
+          description: Invalid X-Gitlab-Token
+        "404":
+          description: Repository not configured for GitLab push webhooks
+        "429":
+          description: Bounded rebuild queue is full
+  /v1/context:
+    post:
+      summary: Execute read-only eidos context --json against a repository worktree
+      security:
+        - readOrAdminBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                repo_id:
+                  type: integer
+                  minimum: 1
+                sha:
+                  type: string
+                files:
+                  type: array
+                  items:
+                    type: string
+                component:
+                  type: string
+                components:
+                  type: array
+                  items:
+                    type: string
+                tier:
+                  type: string
+                  enum: [anchor, guardrails, deep]
+                  default: guardrails
+      responses:
+        "200":
+          description: Eidos context JSON payload
+        "400":
+          description: Invalid request
+        "401":
+          description: Unauthorized
+        "404":
+          description: Repository or evicted SHA worktree not found
+  /v1/blast-radius:
+    post:
+      summary: Execute read-only eidos index blast-radius --json against a repository worktree
+      security:
+        - readOrAdminBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target]
+              properties:
+                repo_id:
+                  type: integer
+                  minimum: 1
+                sha:
+                  type: string
+                target:
+                  type: string
+                depth:
+                  type: integer
+                  minimum: 1
+                  maximum: 3
+                  default: 2
+                min_confidence:
+                  type: string
+                  enum: [observed, derived, inferred]
+                  default: derived
+      responses:
+        "200":
+          description: Blast-radius JSON payload
+        "400":
+          description: Invalid request
+        "401":
+          description: Unauthorized
+        "404":
+          description: Repository or evicted SHA worktree not found

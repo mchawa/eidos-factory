@@ -127,6 +127,9 @@ class _FakeBroker:
     def verify_and_parse_pr_closed(self, **kwargs: Any) -> Any:
         return None
 
+    def verify_and_parse_push(self, **kwargs: Any) -> Any:
+        return None
+
     async def merge_pr(self, pr: Any, **kwargs: Any) -> str:
         return "mergedsha"
 
@@ -1565,3 +1568,129 @@ def test_http_index_blast_radius_client() -> None:
         assert exc_down.value.status_code == 502
 
     asyncio.run(_run())
+
+
+def test_multi_repo_index_repo_id_propagation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover Finding #7: FactoryStageExecutor and LocalDockerSandboxRunner propagate per-ticket repo_id without pinning Repo #1."""
+    import worker.services.sandboxes as sb_mod
+    from factory_core.runner.docker_runner import SandboxRunResult
+    from worker.services.executor import ResolvedAgentSpec
+
+    repo_dir = tmp_path / "repo2"
+    _init_git_repo(repo_dir)
+
+    # 1. LocalDockerSandboxRunner overrides index_repo_id per run when repo_id is supplied (base config has index_repo_id=None)
+    seen_configs: list[DockerRunConfig] = []
+
+    class _CapturingDockerRunner:
+        def __init__(self, _adapter: Any, *, config: DockerRunConfig) -> None:
+            seen_configs.append(config)
+
+        def run(self, _req: Any, **_kwargs: Any) -> SandboxRunResult:
+            out_dir = seen_configs[-1].artifact_dir or tmp_path
+            out_dir.mkdir(parents=True, exist_ok=True)
+            patch_p = out_dir / "patch.diff"
+            stdout_p = out_dir / "stdout.log"
+            stderr_p = out_dir / "stderr.log"
+            receipt_p = out_dir / "receipt.json"
+            patch_p.write_text("", encoding="utf-8")
+            stdout_p.write_text("ok", encoding="utf-8")
+            stderr_p.write_text("", encoding="utf-8")
+            receipt_p.write_text("{}", encoding="utf-8")
+            return SandboxRunResult(
+                run_id="r1",
+                repo_path=str(repo_dir),
+                base_sha="a" * 40,
+                exit_code=0,
+                timed_out=False,
+                duration_seconds=0.01,
+                patch_path=str(patch_p),
+                patch_sha256="0" * 64,
+                changed_files=[],
+                stdout_path=str(stdout_p),
+                stderr_path=str(stderr_p),
+                receipt_path=str(receipt_p),
+                docker_command=["docker"],
+                forwarded_env_keys=[],
+            )
+
+    monkeypatch.setattr(sb_mod, "LocalDockerRunner", _CapturingDockerRunner)
+    base_docker_cfg = DockerRunConfig(
+        image="eidos-worker:test",
+        base_ref="HEAD",
+        index_service_url="http://index-service:8081",
+        index_repo_id=None,
+    )
+    docker_stage_runner = LocalDockerSandboxRunner(docker_config=base_docker_cfg)
+
+    async def _run_docker_stages() -> None:
+        for rid in (2, 7):
+            out = await docker_stage_runner.run_stage(
+                role="triage",
+                prompt="Triage",
+                repo_path=repo_dir,
+                base_ref="HEAD",
+                provider="anthropic",
+                model="claude-sonnet-4-6",
+                api_key_env="ANTHROPIC_API_KEY",
+                read_only=True,
+                timeout_seconds=60,
+                max_turns=5,
+                repo_id=rid,
+            )
+            assert out.exit_code == 0
+
+    asyncio.run(_run_docker_stages())
+    assert [cfg.index_repo_id for cfg in seen_configs] == [2, 7]
+    assert base_docker_cfg.index_repo_id is None
+
+    # 2. FactoryStageExecutor forwards each ticket's repo_id to sandbox_runner.run_stage
+    cfg = _default_test_config()
+    fake_runner = _FakeSandboxRunner(
+        {
+            "triage": StageRunOutput(exit_code=0, timed_out=False, patch_text="", stdout="ok"),
+            "researcher": StageRunOutput(exit_code=0, timed_out=False, patch_text="", stdout="ok"),
+        }
+    )
+    executor = FactoryStageExecutor(
+        config=cfg,
+        repo_path=repo_dir,
+        broker=_FakeBroker({}),
+        sandbox_runner=fake_runner,
+        artifact_store=PatchArtifactStore(tmp_path / "artifacts"),
+        eidos_verifier=_FakeVerifier(),
+        reviewer_model="claude-sonnet-4-6",
+    )
+    triage_spec = ResolvedAgentSpec(
+        stage="triage",
+        agent_profile_id=1,
+        agent_slug="triage",
+        agent_version=1,
+        role="triage",
+        harness_name="goose",
+        provider_name="anthropic",
+        provider_api_key_env="ANTHROPIC_API_KEY",
+        provider_max_concurrent_runs=10,
+        model="claude-sonnet-4-6",
+        max_concurrent_runs=5,
+        default_timeout_seconds=60,
+        max_turns_per_stage=5,
+        prompt_body="Triage prompt",
+    )
+
+    async def _run_exec() -> None:
+        await executor.triage_ticket(
+            repo_id=2, ticket_id=101, title="Repo 2 triage", body="details", agent_spec=triage_spec
+        )
+        await executor.run_exploration_spike(
+            repo_id=7,
+            ticket_id=102,
+            spec_id="EXP-2026-001",
+            title="Repo 7 explore",
+            body="details",
+            provider="anthropic",
+            model="claude-sonnet-4-6",
+        )
+
+    asyncio.run(_run_exec())
+    assert [detail["repo_id"] for detail in fake_runner.call_details] == [2, 7]

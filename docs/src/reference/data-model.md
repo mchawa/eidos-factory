@@ -19,12 +19,15 @@ The schema is versioned with **Alembic** over **`postgresql+psycopg://` (Psycopg
 - Phase 4 approval index & metric columns (`0002`): [`002_approval_index_and_metrics.sql`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/factory_core/db/migrations/002_approval_index_and_metrics.sql)
 - Staged artifacts, `draft_head_sha`, & concurrency indexes (`0003`): [`003_staged_artifacts_and_indexes.sql`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/factory_core/db/migrations/003_staged_artifacts_and_indexes.sql)
 - Shared circuit-breaker persistence (`0004`): [`004_circuit_breaker_state.sql`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/factory_core/db/migrations/004_circuit_breaker_state.sql)
+- PostgreSQL-primary config, agents, MCPs, & leases (`0005`): [`005_db_config_agents_mcps.sql`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/factory_core/db/migrations/005_db_config_agents_mcps.sql)
+- Remote Index Only mode & per-repo snapshot settings (`0006`): [`006_remote_index_config.sql`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/factory_core/db/migrations/006_remote_index_config.sql)
 
 ## Entity Summary
 
 | Table | Purpose | Notable Constraints & Indexes |
 | :--- | :--- | :--- |
-| `repos` | Registered forge repositories (`github`, `gitlab`, `bare_git`). Retains `repo_id` scoping for future multi-repo expansion. | `UNIQUE (slug)` |
+| `factory_settings` | Singleton runtime settings (`setup_completed`, `deployment_mode` `'full' \| 'index_only'`, `remote_index_config` JSONB, `protected_paths`, `spec_approval`, `merge_policy`, `allowed_egress_hosts`, `holdout`). | `CHECK (deployment_mode IN ('full', 'index_only'))` |
+| `repos` | Registered forge repositories (`github`, `gitlab`, `bare_git`) with per-repo remote index overrides (`index_enabled`, `index_history_depth`, `index_max_snapshots`). | `UNIQUE (slug)` |
 | `spec_allocations` | Atomic sequence allocator preventing `DLT-YYYY-NNN` / `EXP-YYYY-NNN` collisions across parallel sandboxes (`allocate_spec_seq` & monotonic `advance_spec_seq`). | `PRIMARY KEY (repo_id, prefix, year)` |
 | `tickets` | Operational work-queue state, PR/branch links, pinned `draft_head_sha`, approved contract hash, and Phase 4 readiness metric columns (`gate_passed_at`, `merged_at`, `missed_conflict`, `reverted`). | `UNIQUE (repo_id, external_forge, external_issue_id)`; partial unique index `uq_tickets_awaiting_approval_pr`; `idx_tickets_repo_state`, `idx_tickets_parent_ticket_id`, & `idx_tickets_repo_pr` |
 | `delta_locks` | Cross-PR conflict ledger covering open unmerged `DLT-*` PRs and Direct Mode path scopes (`entity_direct`, `entity_blast_radius`, `file_path`). | `PRIMARY KEY (repo_id, ticket_id, scope_kind, scope_key)`; partial index `idx_delta_locks_active` for `lock_state IN ('declared', 'held')` |

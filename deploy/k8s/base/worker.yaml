@@ -79,6 +79,8 @@ spec:
             - gvisor
             - --k8s-worker-secret
             - eidos-factory-worker-secrets
+            - --k8s-index-read-secret
+            - eidos-factory-index-read-secrets
             - --index-service-url
             - http://index-service:8081
           env:
@@ -96,6 +98,11 @@ spec:
                 configMapKeyRef:
                   name: eidos-factory-config
                   key: TEMPORAL_NAMESPACE
+            - name: INDEX_SERVICE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: INDEX_SERVICE_URL
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:

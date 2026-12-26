@@ -50,6 +50,11 @@ spec:
                 configMapKeyRef:
                   name: eidos-factory-config
                   key: TEMPORAL_NAMESPACE
+            - name: INDEX_SERVICE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: INDEX_SERVICE_URL
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:

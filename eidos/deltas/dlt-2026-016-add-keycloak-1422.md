@@ -75,10 +75,10 @@ mutations:
           - "buildOidcLogoutUrl"
   - operation: modify
     target: CLT-FACTORY-CONSOLE
-    details: "Bump CLT-FACTORY-CONSOLE to 0.3.0 (sequenced after DLT-2026-022's 0.2.0) documenting Keycloak SSO sign-in/logout routes (/auth/login, /auth/callback, /logout), verified principal username + role badges in the sidebar, SSE auth-expiry redirect to /login, and UX-only permission gating on mutating controls including /setup and /agents."
+    details: "Bump CLT-FACTORY-CONSOLE to 0.4.0 (sequenced after DLT-2026-022's 0.2.0 and DLT-2026-014's 0.3.0) documenting Keycloak SSO sign-in/logout routes (/auth/login, /auth/callback, /logout), verified principal username + role badges in the sidebar, SSE auth-expiry redirect to /login, and UX-only permission gating on mutating controls including /setup, /index, and /agents."
     expect:
       frontmatter:
-        version: "0.3.0"
+        version: "0.4.0"
       body:
         contains:
           - "/auth/login"
@@ -86,7 +86,7 @@ mutations:
           - "Keycloak"
   - operation: modify
     target: CNT-FACTORY-CONSOLE-API
-    details: "Adopt CNT-FACTORY-AUTH (OidcJwtVerifier + authorize_headers) across both apps/console-api/src/console_api/api/app.py and config_routes.py to verify Keycloak JWT Bearer tokens independently (strict audience eidos-factory-console-api) on every /v1/* route (bounding /v1/events/stream SSE lifetime to token exp), enforce 4-role RBAC (403 fail-closed, requiring admin for config/agent/MCP/provider/harness/repo/allocation/setup mutations), record verified actor/roles/auth_method in audit_events.payload (ignoring X-Factory-Actor for OIDC principals), and keep human break-glass FACTORY_API_TOKEN gated by AUTH_ALLOW_BREAK_GLASS_TOKEN separately from internal service-to-service calls."
+    details: "Adopt CNT-FACTORY-AUTH (OidcJwtVerifier + authorize_headers) across both apps/console-api/src/console_api/api/app.py and config_routes.py to verify Keycloak JWT Bearer tokens independently (strict audience eidos-factory-console-api) on every /v1/* route (bounding /v1/events/stream SSE lifetime to token exp), enforce 4-role RBAC (403 fail-closed, requiring admin for config/agent/MCP/provider/harness/repo/allocation/setup/remote-index mutations), record verified actor/roles/auth_method in audit_events.payload (ignoring X-Factory-Actor for OIDC principals), and keep human break-glass FACTORY_API_TOKEN gated by AUTH_ALLOW_BREAK_GLASS_TOKEN separately from internal service-to-service calls."
     expect:
       body:
         contains:
@@ -107,10 +107,10 @@ mutations:
           - "permission_denied"
   - operation: modify
     target: CTR-FACTORY-CONSOLE-API
-    details: "Bump CTR-FACTORY-CONSOLE-API to 0.4.0 (sequenced after DLT-2026-020's 0.3.0) documenting OIDC JWT Bearer auth, per-service audience eidos-factory-console-api, endpoint-to-role/permission matrix covering both ops and config_routes.py runtime configuration endpoints, 403 Forbidden responses, GET /v1/me response schema, SSE exp-bounded lifecycle, and verified audit_events.payload fields (roles, auth_method)."
+    details: "Bump CTR-FACTORY-CONSOLE-API to 0.5.0 (sequenced after DLT-2026-020's 0.3.0 and DLT-2026-014's 0.4.0) documenting OIDC JWT Bearer auth, per-service audience eidos-factory-console-api, endpoint-to-role/permission matrix covering both ops and config_routes.py runtime configuration endpoints, 403 Forbidden responses, GET /v1/me response schema, SSE exp-bounded lifecycle, and verified audit_events.payload fields (roles, auth_method)."
     expect:
       frontmatter:
-        version: "0.4.0"
+        version: "0.5.0"
       body:
         contains:
           - "GET /v1/me"
@@ -184,10 +184,10 @@ mutations:
           - "--allow-insecure-http-oidc"
   - operation: modify
     target: CAP-OPERATOR-CONSOLE
-    details: "Bump CAP-OPERATOR-CONSOLE to 0.4.0 (sequenced after DLT-2026-022's 0.3.0) adding CNT-FACTORY-AUTH / CMP-AUTH-OIDC-RBAC, updating INV-CONSOLE-API-AUTH-FAIL-CLOSED and INV-CONSOLE-WEB-NO-TOKEN-EXPOSURE for dual OIDC + break-glass modes, and registering the five new OIDC/RBAC/Keycloak invariants."
+    details: "Bump CAP-OPERATOR-CONSOLE to 0.5.0 (sequenced after DLT-2026-022's 0.3.0 and DLT-2026-014's 0.4.0) adding CNT-FACTORY-AUTH / CMP-AUTH-OIDC-RBAC, updating INV-CONSOLE-API-AUTH-FAIL-CLOSED and INV-CONSOLE-WEB-NO-TOKEN-EXPOSURE for dual OIDC + break-glass modes, and registering the five new OIDC/RBAC/Keycloak invariants."
     expect:
       frontmatter:
-        version: "0.4.0"
+        version: "0.5.0"
         technical.containers:
           - "CNT-FACTORY-AUTH"
         technical.components:
@@ -339,8 +339,8 @@ To avoid `DUPLICATE_DECISION` during `eidos delta verify`, formal `decisions:` e
 - **Zero Worker Keycloak Secrets & Zero LLM SDKs (`POL-ZERO-LLM-SDKS`)**: Worker sandboxes never receive Keycloak client secrets or `FACTORY_API_TOKEN`; `pyjwt[crypto]` adds JWT/cryptographic primitives only.
 
 ## Sequencing & Dependencies
-- **`DLT-2026-013`, `DLT-2026-015`, `DLT-2026-018`, `DLT-2026-019`, `DLT-2026-020`, `DLT-2026-021`, `DLT-2026-022`**: Already applied on `main` (`bb2e436`).
-- **Apply `DLT-2026-016` after `DLT-2026-014`** (and before `DLT-2026-017`): `CTR-FACTORY-CONSOLE-API` `0.4.0`, `CTR-FACTORY-INTAKE-API` `0.7.0`, `CTR-FACTORY-CLI` `0.16.0`, `CLT-FACTORY-CONSOLE` `0.3.0`, `CAP-OPERATOR-CONSOLE` `0.4.0`, `CAP-HOSTED-FACTORY-RUNTIME` `0.6.0`. **Pre-apply step after `DLT-2026-014` lands:** add the `modify CTR-FACTORY-INDEX-API -> 0.2.0` mutation entry to `mutations:` here (omitted while both deltas remain unapplied so `eidos validate` has zero broken references) before running `eidos delta verify`/`apply` on `DLT-2026-016`.
+- **`DLT-2026-013`, `DLT-2026-015`, `DLT-2026-018`, `DLT-2026-019`, `DLT-2026-020`, `DLT-2026-021`, `DLT-2026-022`**: Already applied on `main` (`67c4ddc`).
+- **Apply `DLT-2026-016` after `DLT-2026-014`** (and before `DLT-2026-017`): `CTR-FACTORY-CONSOLE-API` `0.5.0`, `CTR-FACTORY-INTAKE-API` `0.7.0`, `CTR-FACTORY-CLI` `0.16.0`, `CLT-FACTORY-CONSOLE` `0.4.0`, `CAP-OPERATOR-CONSOLE` `0.5.0`, `CAP-HOSTED-FACTORY-RUNTIME` `0.6.0`. **Pre-apply step after `DLT-2026-014` lands:** add the `modify CTR-FACTORY-INDEX-API -> 0.2.0` mutation entry to `mutations:` here (omitted while both deltas remain unapplied so `eidos validate` has zero broken references) before running `eidos delta verify`/`apply` on `DLT-2026-016`.
 
 ## Non-Goals
 - No local `users` table, password hashing, signup, password reset, or MFA UI inside `eidos-factory`.
@@ -352,12 +352,12 @@ To avoid `DUPLICATE_DECISION` during `eidos delta verify`, formal `decisions:` e
 
 ## Implementation Plan
 1. **Shared Auth Library (`CNT-FACTORY-AUTH`, `CMP-AUTH-OIDC-RBAC`, `ARCH-EIDOS-FACTORY`)**: Add `pyjwt[crypto]>=2.10.0` to `packages/factory-core/pyproject.toml` (regenerate `uv.lock`; verify `INV-POL-ZERO-LLM-SDKS`; zero `starlette` dependency). Implement `packages/factory-core/src/factory_core/auth/{__init__,models,jwt,rbac}.py`, add `"auth"` to `CORE_NON_CLI_SUBPACKAGES` in `tests/test_no_cross_service_imports.py`, and update `eidos/architecture/system-architecture.md` + new container/component specs.
-2. **Console API, Intake & Index Service Integration (`CNT-FACTORY-CONSOLE-API`, `CMP-CONSOLE-API-APP`, `CTR-FACTORY-CONSOLE-API`, `CMP-INTAKE-HTTP-APP`, `CTR-FACTORY-INTAKE-API`, `CMP-INDEX-SERVICE-CLIENT`)**: Wire `OidcJwtVerifier` + `authorize_headers` into `apps/console-api/src/console_api/api/{app,config_routes,serializers}.py` + `services/clients.py` (adding `GET /v1/me`, `exp`-bounded SSE, verified `auth_method`/`roles`/`permission_denied` `audit_events.payload`, admin gating on `config_routes.py` mutations; updating `openapi.yaml` `0.4.0`), `apps/intake/src/intake/api/{app,openapi.yaml}` (`0.7.0`), and `apps/index-service/src/index_service/{services/service,api/app,api/openapi.yaml}` (bump `CTR-FACTORY-INDEX-API` to `0.2.0` once `DLT-2026-014` lands).
+2. **Console API, Intake & Index Service Integration (`CNT-FACTORY-CONSOLE-API`, `CMP-CONSOLE-API-APP`, `CTR-FACTORY-CONSOLE-API`, `CMP-INTAKE-HTTP-APP`, `CTR-FACTORY-INTAKE-API`, `CMP-INDEX-SERVICE-CLIENT`)**: Wire `OidcJwtVerifier` + `authorize_headers` into `apps/console-api/src/console_api/api/{app,config_routes,serializers}.py` + `services/clients.py` (adding `GET /v1/me`, `exp`-bounded SSE, verified `auth_method`/`roles`/`permission_denied` `audit_events.payload`, admin gating on `config_routes.py` mutations; updating `openapi.yaml` `0.5.0`), `apps/intake/src/intake/api/{app,openapi.yaml}` (`0.7.0`), and `apps/index-service/src/index_service/{services/service,api/app,api/openapi.yaml}` (bump `CTR-FACTORY-INDEX-API` to `0.2.0` once `DLT-2026-014` lands).
 3. **CLI Wiring (`CNT-FACTORY-CLI`, `CMP-FACTORY-CLI-APP`, `CTR-FACTORY-CLI`)**: Extend `serve-console-api`, `serve-intake`, and `serve-index` in `packages/factory-core/src/factory_core/cli.py` with OIDC/break-glass/insecure-HTTP flags.
-4. **Console Web OIDC Flow & Role-Aware UI (`CNT-FACTORY-CONSOLE-WEB`, `CLT-FACTORY-CONSOLE`)**: Implement `apps/console/app/lib/oidc.server.ts`, upgrade `session.server.ts` and `api.server.ts`, add `apps/console/app/routes/{auth.login,auth.callback}.ts` + register in `apps/console/app/routes.ts`, update `login.tsx`, `logout.tsx`, and all 14 `createConsoleApiClient` call sites (including `setup.tsx`, `agents.tsx`, `api.allocations.preview.ts`, `api.revisions.ts`), SSE `401` redirect to `/login`, and role-aware disabled controls.
+4. **Console Web OIDC Flow & Role-Aware UI (`CNT-FACTORY-CONSOLE-WEB`, `CLT-FACTORY-CONSOLE`)**: Implement `apps/console/app/lib/oidc.server.ts`, upgrade `session.server.ts` and `api.server.ts`, add `apps/console/app/routes/{auth.login,auth.callback}.ts` + register in `apps/console/app/routes.ts`, update `login.tsx`, `logout.tsx`, and all `createConsoleApiClient` call sites (including `setup.tsx`, `remote-index.tsx`, `agents.tsx`, `api.allocations.preview.ts`, `api.revisions.ts`), SSE `401` redirect to `/login`, and role-aware disabled controls.
 5. **Keycloak Realm Fixture & Deploy Manifests**: Add `deploy/keycloak/eidos-factory-realm.json`, optional `keycloak` Compose profile (`127.0.0.1:8180:8080`) in `deploy/compose/docker-compose.yml` + `.env.example`, and update `deploy/k8s/base/{console,console-api,intake,index-service,configmap,secret.example,networkpolicy}.yaml`.
 6. **Capabilities, Invariants, Tests & Gates (`CAP-OPERATOR-CONSOLE`, `CAP-HOSTED-FACTORY-RUNTIME`, `INV-*`)**:
-   - Update `operator-console.md` (`0.4.0`) and `hosted-factory-runtime.md` (`0.6.0`), revising `INV-CONSOLE-API-AUTH-FAIL-CLOSED`, `INV-INTAKE-AUTH-FAIL-CLOSED`, `INV-CONSOLE-WEB-NO-TOKEN-EXPOSURE`, and `INV-DEPLOY-ISOLATION`.
+   - Update `operator-console.md` (`0.5.0`) and `hosted-factory-runtime.md` (`0.6.0`), revising `INV-CONSOLE-API-AUTH-FAIL-CLOSED`, `INV-INTAKE-AUTH-FAIL-CLOSED`, `INV-CONSOLE-WEB-NO-TOKEN-EXPOSURE`, and `INV-DEPLOY-ISOLATION`.
    - Update `apps/console-api/tests/{test_console_api,test_db_config_api}.py`, `apps/intake/tests/test_intake.py`, `tests/test_deploy_manifests.py`, and `apps/console/tests/{api.server.test.ts,login.test.ts,routes.test.tsx,session.server.test.ts,agents-hub.test.tsx}`.
    - Add `packages/factory-core/tests/test_auth_oidc.py::test_oidc_jwt_verifier_enforces_algo_issuer_aud_and_exp` (`INV-OIDC-JWT-STRICT-VERIFY`).
    - Add `apps/console-api/tests/test_rbac_authorization.py::test_rbac_matrix_enforces_403_and_verified_audit_actor` (`INV-RBAC-ENDPOINT-FAIL-CLOSED`) and `test_break_glass_disabled_when_oidc_configured_and_audited` (`INV-AUTH-BREAK-GLASS-GUARDED`).

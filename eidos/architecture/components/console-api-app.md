@@ -15,7 +15,7 @@ domain: DOM-ORCHESTRATION
 # Component: Console Ops Starlette HTTP & SSE Application
 
 ## Responsibility
-Modularized across `clients.py`, `events.py`, `serializers.py`, `config_routes.py` (PostgreSQL-backed Setup Wizard, settings, `FACTORY_ALLOWED_SECRET_ENVS` allowlist metadata, `FACTORY_MAX_CONCURRENCY_CEILING` caps, repo/provider/harness CRUD, HTTP-only MCP CRUD + revision rollback, agent profile CRUD + revision rollback + live lease utilization, and priority allocation rules + match simulator), and `app.py` (`create_console_api_app` resolving live DB configuration dynamically and keeping `GET /v1/config` backwards-compatible with `x_eidos.protected_paths`). Serves fail-closed Bearer-authenticated operator queries, SSE notifications, blast-radius previews, and audited mutating controls.
+Modularized across `clients.py` (including Temporal-free `IndexOnlyConsoleController` returning `503` on ticket/wave workflow mutations, plus `IndexAdminClient` and `HttpIndexAdminClient` pushing sanitized env-var-referenced config to `index-service` via `PUT /v1/admin/config`), `events.py`, `serializers.py`, `config_routes.py` (PostgreSQL-backed Setup Wizard supporting `deployment_mode='index_only'` without requiring provider/model fields alongside `'full'` mode, settings including `remote_index_config`, `FACTORY_ALLOWED_SECRET_ENVS` allowlist metadata, `FACTORY_MAX_CONCURRENCY_CEILING` caps, repo CRUD with per-repo `index_enabled`/`index_history_depth`/`index_max_snapshots` and automatic `PUT /v1/admin/config` sync, `GET /v1/remote-index`, `PUT /v1/remote-index/settings`, `POST /v1/remote-index/sync`, `POST /v1/remote-index/repos/{repo_id}/rebuild` with audit logging and `remote_index_updated` SSE notifications, provider/harness CRUD, HTTP-only MCP CRUD + revision rollback, agent profile CRUD + revision rollback + live lease utilization, and priority allocation rules + match simulator), and `app.py` (`create_console_api_app` resolving live DB configuration dynamically and keeping `GET /v1/config` backwards-compatible with `x_eidos.protected_paths`). Serves fail-closed Bearer-authenticated operator queries, SSE notifications, blast-radius previews, and audited mutating controls.
 
 ## Public Surface
 - `ArchiveTriggerReceipt`
@@ -26,6 +26,9 @@ Modularized across `clients.py`, `events.py`, `serializers.py`, `config_routes.p
 - `DEFAULT_MAX_CONSOLE_BODY_BYTES`
 - `EventBroadcaster`
 - `HttpBlastRadiusClient`
+- `HttpIndexAdminClient`
+- `IndexAdminClient`
+- `IndexOnlyConsoleController`
 - `LocalBlastRadiusClient`
 - `PersistentCircuitBreaker`
 - `SyncBlastRadiusProvider`

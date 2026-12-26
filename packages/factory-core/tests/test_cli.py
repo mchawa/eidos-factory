@@ -279,3 +279,372 @@ def test_python_module_entrypoints_parse_cli_flags() -> None:
     )
     assert dry.returncode == 0, dry.stderr
     assert json.loads(dry.stdout)["config_backend"] == "postgresql"
+
+
+def test_build_index_snapshot_cli(tmp_path: Path, monkeypatch: Any) -> None:
+    """Cover build-index-snapshot fail-closed checks and successful --json / table output."""
+    from index_service import IndexSnapshotBuilder, SnapshotManifest
+
+    # Missing both --repo and --repo-clone-url fails closed
+    r_missing_src = runner.invoke(app, ["build-index-snapshot"])
+    assert r_missing_src.exit_code == 1
+    assert "--repo" in r_missing_src.output
+
+    # Nonexistent --repo dir fails closed
+    r_missing_dir = runner.invoke(app, ["build-index-snapshot", "--repo", str(tmp_path / "nope")])
+    assert r_missing_dir.exit_code == 1
+    assert "Repository directory not found" in r_missing_dir.output
+
+    # Missing optional index_service package emits friendly error
+    real_import = builtins.__import__
+
+    def _missing_index_pkg(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name.startswith("index_service"):
+            raise ModuleNotFoundError(f"No module named '{name}'", name=name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _missing_index_pkg)
+    r_no_pkg = runner.invoke(app, ["build-index-snapshot", "--repo", str(tmp_path)])
+    assert r_no_pkg.exit_code == 1
+    assert "eidos-factory-index-service" in r_no_pkg.output
+    monkeypatch.undo()
+
+    # Invalid builder parameter fails cleanly
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    r_bad_depth = runner.invoke(
+        app,
+        [
+            "build-index-snapshot",
+            "--repo",
+            str(repo_dir),
+            "--snapshot-dir",
+            str(tmp_path / "snaps"),
+            "--history-depth",
+            "0",
+        ],
+    )
+    assert r_bad_depth.exit_code == 1
+
+    # Successful --json and table output with mocked build_snapshot_sync and EIDOS_SEMANTIC_MODEL_DIR
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    monkeypatch.setenv("EIDOS_SEMANTIC_MODEL_DIR", str(model_dir))
+    captured: dict[str, Any] = {}
+    manifest = SnapshotManifest(
+        repo_id=3,
+        commit_sha="a" * 40,
+        schema_version="v1",
+        embedding_schema_version="harrier-v1",
+        uncompressed_sha256="b" * 64,
+        uncompressed_bytes=4096,
+        wire_sha256_zstd="c" * 64,
+        wire_bytes_zstd=1024,
+        wire_sha256_gzip="d" * 64,
+        wire_bytes_gzip=1536,
+        has_embeddings=True,
+        built_at="2026-12-26T00:00:00+00:00",
+    )
+
+    def _fake_build_sync(
+        self: IndexSnapshotBuilder,
+        repo_id: int,
+        *,
+        sha: str | None = None,
+        branch: str | None = None,
+    ) -> SnapshotManifest:
+        captured["repo_id"] = repo_id
+        captured["sha"] = sha
+        captured["branch"] = branch
+        captured["model_dir"] = self.model_dir
+        return manifest
+
+    monkeypatch.setattr(IndexSnapshotBuilder, "build_snapshot_sync", _fake_build_sync)
+
+    res_json = runner.invoke(
+        app,
+        [
+            "build-index-snapshot",
+            "--repo",
+            str(repo_dir),
+            "--repo-id",
+            "3",
+            "--repo-slug",
+            "acme/demo",
+            "--default-branch",
+            "main",
+            "--sha",
+            "a" * 40,
+            "--snapshot-dir",
+            str(tmp_path / "snaps"),
+            "--json",
+        ],
+    )
+    assert res_json.exit_code == 0, res_json.output
+    parsed = json.loads(res_json.output)
+    assert parsed["repo_id"] == 3
+    assert parsed["commit_sha"] == "a" * 40
+    assert parsed["wire_bytes_zstd"] == 1024
+    assert captured["model_dir"] == model_dir.resolve()
+    assert captured["sha"] == "a" * 40
+
+    res_table = runner.invoke(
+        app,
+        [
+            "build-index-snapshot",
+            "--repo",
+            str(repo_dir),
+            "--repo-id",
+            "3",
+            "--snapshot-dir",
+            str(tmp_path / "snaps"),
+        ],
+    )
+    assert res_table.exit_code == 0, res_table.output
+    assert "Eidos Index Snapshot Built" in res_table.output
+    assert "1024" in res_table.output
+
+
+def test_serve_index_cli_fail_closed_and_wiring(tmp_path: Path, monkeypatch: Any) -> None:
+    """Cover serve-index fail-closed checks (token, repos-config, repo dir, bounds) and happy uvicorn wiring."""
+    import uvicorn
+
+    monkeypatch.delenv("FACTORY_API_TOKEN", raising=False)
+    r_no_tok = runner.invoke(app, ["serve-index"])
+    assert r_no_tok.exit_code == 1 and "FACTORY_API_TOKEN" in r_no_tok.output
+
+    monkeypatch.setenv("FACTORY_API_TOKEN", "idx-admin-tok")
+
+    # Missing --repo directory
+    r_bad_repo = runner.invoke(app, ["serve-index", "--repo", str(tmp_path / "missing")])
+    assert r_bad_repo.exit_code == 1 and "Repository directory not found" in r_bad_repo.output
+
+    # Missing --repos-config file
+    r_missing_cfg = runner.invoke(app, ["serve-index", "--repos-config", str(tmp_path / "missing.json")])
+    assert r_missing_cfg.exit_code == 1 and "Repos config file not found" in r_missing_cfg.output
+
+    # Invalid --repos-config contents
+    bad_cfg = tmp_path / "bad.json"
+    bad_cfg.write_text("[1, 2, 3]", encoding="utf-8")
+    r_invalid_cfg = runner.invoke(app, ["serve-index", "--repos-config", str(bad_cfg)])
+    assert r_invalid_cfg.exit_code == 1 and "Invalid --repos-config" in r_invalid_cfg.output
+
+    # Invalid single-repo flags (ftp clone URL rejected for github forge)
+    r_bad_flags = runner.invoke(
+        app,
+        ["serve-index", "--forge", "github", "--repo-clone-url", "ftp://bad.example/repo.git"],
+    )
+    assert r_bad_flags.exit_code == 1 and "Invalid repository flags" in r_bad_flags.output
+
+    # Invalid builder bounds (--history-depth 0)
+    r_bad_bounds = runner.invoke(
+        app,
+        ["serve-index", "--snapshot-dir", str(tmp_path / "snaps"), "--history-depth", "0"],
+    )
+    assert r_bad_bounds.exit_code == 1
+
+    # Valid --repos-config + --repo + EIDOS_SEMANTIC_MODEL_DIR wired into uvicorn.run
+    valid_cfg = tmp_path / "repos.json"
+    valid_cfg.write_text(
+        json.dumps(
+            {
+                "enable_embeddings": False,
+                "history_depth": 200,
+                "max_snapshots": 4,
+                "poll_interval_seconds": 30,
+                "repos": [
+                    {
+                        "repo_id": 10,
+                        "slug": "acme/one",
+                        "forge": "github",
+                        "default_branch": "main",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    local_repo = tmp_path / "local_repo"
+    local_repo.mkdir()
+    model_dir = tmp_path / "embed_models"
+    model_dir.mkdir()
+    monkeypatch.setenv("EIDOS_SEMANTIC_MODEL_DIR", str(model_dir))
+
+    uvicorn_calls: list[tuple[Any, str, int]] = []
+
+    def _fake_uvicorn_run(asgi_app: Any, *, host: str = "127.0.0.1", port: int = 8081, **_kwargs: Any) -> None:
+        uvicorn_calls.append((asgi_app, host, port))
+
+    monkeypatch.setattr(uvicorn, "run", _fake_uvicorn_run)
+    r_ok = runner.invoke(
+        app,
+        [
+            "serve-index",
+            "--repos-config",
+            str(valid_cfg),
+            "--repo",
+            str(local_repo),
+            "--repo-id",
+            "11",
+            "--snapshot-dir",
+            str(tmp_path / "snaps_ok"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "9091",
+        ],
+    )
+    assert r_ok.exit_code == 0, r_ok.output
+    assert len(uvicorn_calls) == 1
+    assert uvicorn_calls[0][1:] == ("127.0.0.1", 9091)
+
+    # Finding #11: serve-index rejects identical --read-token-env / --api-token-env name or identical token value
+    r_same_name = runner.invoke(
+        app,
+        ["serve-index", "--api-token-env", "FACTORY_API_TOKEN", "--read-token-env", "factory_api_token"],
+    )
+    assert r_same_name.exit_code == 1 and "must not match" in r_same_name.output
+
+    monkeypatch.setenv("INDEX_READ_TOKEN", "idx-admin-tok")
+    r_same_val = runner.invoke(app, ["serve-index"])
+    assert r_same_val.exit_code == 1 and "identical token value" in r_same_val.output
+    monkeypatch.delenv("INDEX_READ_TOKEN", raising=False)
+
+
+def test_serve_worker_and_console_api_index_only_checks(tmp_path: Path, monkeypatch: Any) -> None:
+    """Cover serve-worker --index-read-token-env rejection, k8s dry-run, serve-console-api --mode index-only, and intake/db checks."""
+    import uvicorn
+
+    import console_api
+    import factory_core.db as factory_db
+
+    # 1. serve-worker rejects FACTORY_API_TOKEN, FORBIDDEN_SANDBOX_ENV_KEYS, prefixes, and custom --api-token-env
+    for bad_read_env in ("FACTORY_API_TOKEN", "DATABASE_URL", "GITHUB_TOKEN", "GITLAB_TOKEN", "LD_PRELOAD"):
+        r_bad_tok_env = runner.invoke(
+            app,
+            ["serve-worker", "--index-read-token-env", bad_read_env, "--dry-run"],
+        )
+        assert r_bad_tok_env.exit_code == 1, (bad_read_env, r_bad_tok_env.output)
+
+    r_same_api_env = runner.invoke(
+        app,
+        [
+            "serve-worker",
+            "--api-token-env",
+            "CUSTOM_ADMIN_TOKEN",
+            "--index-read-token-env",
+            "CUSTOM_ADMIN_TOKEN",
+            "--dry-run",
+        ],
+    )
+    assert r_same_api_env.exit_code == 1
+
+    # k8s --dry-run with valid --k8s-index-read-secret and --index-service-url
+    r_k8s_dry = runner.invoke(
+        app,
+        [
+            "serve-worker",
+            "--runner",
+            "k8s",
+            "--index-service-url",
+            "http://index-service:8081",
+            "--k8s-index-read-secret",
+            "eidos-index-read-secret",
+            "--dry-run",
+        ],
+    )
+    assert r_k8s_dry.exit_code == 0, r_k8s_dry.output
+    k8s_topo = json.loads(r_k8s_dry.output)
+    assert k8s_topo["k8s"]["index_read_secret_name"] == "eidos-index-read-secret"
+    assert k8s_topo["index_read_token_env"] == "INDEX_READ_TOKEN"
+
+    # 2. serve-console-api --mode index-only fail-closed checks
+    monkeypatch.delenv("FACTORY_API_TOKEN", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("INDEX_SERVICE_URL", raising=False)
+
+    r_ca_no_tok = runner.invoke(app, ["serve-console-api", "--mode", "index-only"])
+    assert r_ca_no_tok.exit_code == 1 and "FACTORY_API_TOKEN" in r_ca_no_tok.output
+
+    monkeypatch.setenv("FACTORY_API_TOKEN", "tok-ca")
+    r_ca_no_db = runner.invoke(app, ["serve-console-api", "--mode", "index-only"])
+    assert r_ca_no_db.exit_code == 1 and "DATABASE_URL" in r_ca_no_db.output
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost/db")
+    r_ca_bad_url = runner.invoke(
+        app,
+        ["serve-console-api", "--mode", "index-only", "--index-service-url", "ftp://bad-index"],
+    )
+    assert r_ca_bad_url.exit_code == 1
+
+    r_ca_bad_repo = runner.invoke(
+        app,
+        ["serve-console-api", "--mode", "index-only", "--repo", str(tmp_path / "missing-repo")],
+    )
+    assert r_ca_bad_repo.exit_code == 1 and "Repository directory not found" in r_ca_bad_repo.output
+
+    # serve-intake invalid --index-service-url also fails closed
+    r_intake_bad_url = runner.invoke(app, ["serve-intake", "--index-service-url", "ftp://bad-index"])
+    assert r_intake_bad_url.exit_code == 1
+
+    # serve-console-api --mode index-only happy wiring without Temporal or live Postgres
+    class _FakeEngine:
+        def __init__(self) -> None:
+            self.disposed = False
+
+        async def dispose(self) -> None:
+            self.disposed = True
+
+    fake_engine = _FakeEngine()
+    wired: dict[str, Any] = {}
+
+    class _FakeStore:
+        def __init__(self, engine: Any) -> None:
+            self.engine = engine
+
+        async def get_factory_settings(self) -> None:
+            return None
+
+    async def _fake_seed(store: Any, **kwargs: Any) -> None:
+        wired["seed_kwargs"] = kwargs
+
+    def _fake_create_app(**kwargs: Any) -> object:
+        wired["app_kwargs"] = kwargs
+        return object()
+
+    async def _fake_serve(self: Any, sockets: Any = None) -> None:
+        wired["served"] = True
+
+    monkeypatch.setattr(factory_db, "create_postgres_engine", lambda _url: fake_engine)
+    monkeypatch.setattr(factory_db, "PostgresFactoryStateStore", _FakeStore)
+    monkeypatch.setattr(factory_db, "seed_factory_defaults", _fake_seed)
+    monkeypatch.setattr(console_api, "create_console_api_app", _fake_create_app)
+    monkeypatch.setattr(uvicorn.Server, "serve", _fake_serve)
+
+    r_ca_ok = runner.invoke(
+        app,
+        [
+            "serve-console-api",
+            "--mode",
+            "index-only",
+            "--index-service-url",
+            "http://index-service:8081",
+        ],
+    )
+    assert r_ca_ok.exit_code == 0, r_ca_ok.output
+    assert wired["served"] is True
+    assert fake_engine.disposed is True
+    assert wired["seed_kwargs"]["deployment_mode"] == "index_only"
+    assert wired["app_kwargs"]["default_deployment_mode"] == "index_only"
+    assert isinstance(wired["app_kwargs"]["controller"], console_api.IndexOnlyConsoleController)
+    assert isinstance(wired["app_kwargs"]["index_admin_client"], console_api.HttpIndexAdminClient)
+    assert isinstance(wired["app_kwargs"]["blast_radius_client"], console_api.HttpBlastRadiusClient)
+
+    # 3. Bonus edge coverage: metrics non-object item and db-upgrade missing DATABASE_URL
+    bad_item = tmp_path / "bad_item.json"
+    bad_item.write_text("[123]", encoding="utf-8")
+    assert runner.invoke(app, ["metrics", "--input", str(bad_item)]).exit_code == 1
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    r_db_missing = runner.invoke(app, ["db-upgrade"])
+    assert r_db_missing.exit_code == 1 and "DATABASE_URL" in r_db_missing.output

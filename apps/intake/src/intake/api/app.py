@@ -3,22 +3,26 @@
 from __future__ import annotations
 
 import hmac
+import logging
 import os
 import re
 from collections.abc import Mapping
 from typing import Any, Literal, cast
 
+import httpx
 import orjson
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from factory_core.contracts.index import validate_index_service_url
 from factory_core.contracts.workflows import provider_task_queue
 from factory_core.db.repository import (
     VALID_ALLOCATION_STAGES,
     AllocationStage,
     FactoryStateStore,
+    RepoRecord,
     match_allocation_rule,
 )
 from factory_core.forge_broker import (
@@ -42,6 +46,7 @@ from intake.services.dispatcher import (
     TicketSubmission,
 )
 
+_logger = logging.getLogger(__name__)
 _MAX_TITLE_LEN = 300
 _MAX_BODY_BYTES = 64 * 1024
 _MAX_FILE_PATHS = 200
@@ -105,6 +110,8 @@ def create_intake_app(
     github_broker: ForgeBroker | None = None,
     gitlab_broker: ForgeBroker | None = None,
     state_store: FactoryStateStore | None = None,
+    index_service_url: str | None = None,
+    index_http_client: httpx.AsyncClient | None = None,
     api_token_env: str = "FACTORY_API_TOKEN",
     approval_label: str = "spec:approved",
     approval_command: str = "/approve-spec",
@@ -113,15 +120,49 @@ def create_intake_app(
     max_ticket_bytes: int = DEFAULT_MAX_TICKET_BYTES,
     host_env: Mapping[str, str] | None = None,
 ) -> Starlette:
-    """Create the ASGI intake server for ticket submission and GitHub/GitLab approval webhooks.
+    """Create the ASGI intake server for ticket submission and GitHub/GitLab webhooks.
 
     When ``state_store`` is supplied, enabled repositories, forge webhook brokers, allowed providers,
     and ``spec_approval`` settings are resolved dynamically from PostgreSQL 18 on each request.
+    When ``index_service_url`` is supplied, verified default-branch push webhooks trigger
+    idempotent, fail-open snapshot rebuilds on ``index-service``.
     """
     if max_webhook_bytes < 1 or max_ticket_bytes < 1:
         raise ValueError("max_webhook_bytes and max_ticket_bytes must be >= 1.")
 
     env_source = os.environ if host_env is None else host_env
+    clean_index_url = (
+        validate_index_service_url(index_service_url) if index_service_url and index_service_url.strip() else None
+    )
+
+    async def _trigger_index_rebuild(repo_id: int, commit_sha: str) -> bool:
+        if not clean_index_url:
+            return False
+        token = env_source.get(api_token_env, "").strip()
+        if not token:
+            _logger.warning("Skipping index snapshot rebuild trigger: '%s' is unset.", api_token_env)
+            return False
+        url = f"{clean_index_url}/v1/repos/{repo_id}/index-snapshot/rebuild"
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        payload = {"sha": commit_sha, "wait": False}
+        try:
+            if index_http_client is not None:
+                resp = await index_http_client.post(url, headers=headers, json=payload, timeout=5.0)
+            else:
+                async with httpx.AsyncClient(timeout=5.0) as client:
+                    resp = await client.post(url, headers=headers, json=payload)
+            if 200 <= resp.status_code < 300:
+                return True
+            _logger.warning(
+                "Fail-open: index-service rebuild returned HTTP %d for repo %d@%s.",
+                resp.status_code,
+                repo_id,
+                commit_sha[:12],
+            )
+            return False
+        except (httpx.HTTPError, OSError) as exc:
+            _logger.warning("Fail-open: unable to reach index-service for repo %d rebuild: %s", repo_id, exc)
+            return False
 
     async def _load_dynamic_state() -> tuple[bool, str, str, tuple[str, ...], frozenset[str] | None]:
         if state_store is None:
@@ -161,57 +202,58 @@ def create_intake_app(
         forge_name: Literal["github", "gitlab"],
         allowed_approvers: tuple[str, ...],
         repo_slug: str | None = None,
-    ) -> tuple[ForgeBroker | None, bool, str | None]:
-        """Return (broker, should_close_after_use, matched_repo_slug) for a forge."""
+    ) -> tuple[ForgeBroker | None, bool, str | None, RepoRecord | None]:
+        """Return (broker, should_close_after_use, matched_repo_slug, matched_repo_record) for a forge."""
+        matched_repo: RepoRecord | None = None
+        if state_store is not None:
+            repos = [r for r in await state_store.list_repos() if r.enabled and r.forge == forge_name]
+            if repo_slug is not None:
+                matched_repo = next((r for r in repos if r.slug.strip("/").lower() == repo_slug), None)
+            elif len(repos) == 1:
+                matched_repo = repos[0]
+
         static = github_broker if forge_name == "github" else gitlab_broker
         if static is not None:
-            return static, False, repo_slug
-        if state_store is None:
-            return None, False, None
-        repos = [r for r in await state_store.list_repos() if r.enabled and r.forge == forge_name]
-        if repo_slug is not None:
-            repo = next((r for r in repos if r.slug.strip("/").lower() == repo_slug), None)
-        elif len(repos) == 1:
-            repo = repos[0]
-        else:
-            repo = None
-        if repo is None:
-            return None, False, None
-        owner, _, name = repo.slug.partition("/")
+            return static, False, (matched_repo.slug if matched_repo is not None else repo_slug), matched_repo
+        if matched_repo is None:
+            return None, False, None, None
+        owner, _, name = matched_repo.slug.rpartition("/")
         if not owner or not name:
-            return None, False, None
+            return None, False, None, None
         if forge_name == "github":
-            secret_env = repo.webhook_secret_env or "GITHUB_WEBHOOK_SECRET"
-            token_env = repo.token_env or "GITHUB_TOKEN"
+            secret_env = matched_repo.webhook_secret_env or "GITHUB_WEBHOOK_SECRET"
+            token_env = matched_repo.token_env or "GITHUB_TOKEN"
             return (
                 GitHubForgeBroker(
                     owner=owner,
                     repo=name,
                     token_env=token_env,
                     webhook_secret_env=secret_env,
-                    api_base_url=repo.api_base_url or DEFAULT_GITHUB_API_URL,
+                    api_base_url=matched_repo.api_base_url or DEFAULT_GITHUB_API_URL,
                     allowed_approvers=allowed_approvers,
                     host_env=env_source,
                 ),
                 True,
-                repo.slug,
+                matched_repo.slug,
+                matched_repo,
             )
-        secret_env = repo.webhook_secret_env or "GITLAB_WEBHOOK_TOKEN"
-        token_env = repo.token_env or "GITLAB_TOKEN"
-        if not allowed_approvers:
-            return None, False, None
+        secret_env = matched_repo.webhook_secret_env or "GITLAB_WEBHOOK_TOKEN"
+        token_env = matched_repo.token_env or "GITLAB_TOKEN"
+        # GitLabForgeBroker._is_approver_allowed fails closed when allowed_approvers is empty,
+        # while still allowing verified Push Hook and merge_request close/merge events.
         return (
             GitLabForgeBroker(
                 owner=owner,
                 repo=name,
                 token_env=token_env,
                 webhook_secret_env=secret_env,
-                api_base_url=repo.api_base_url or DEFAULT_GITLAB_API_URL,
+                api_base_url=matched_repo.api_base_url or DEFAULT_GITLAB_API_URL,
                 allowed_approvers=allowed_approvers,
                 host_env=env_source,
             ),
             True,
-            repo.slug,
+            matched_repo.slug,
+            matched_repo,
         )
 
     async def healthz(_request: Request) -> JSONResponse:
@@ -398,25 +440,31 @@ def create_intake_app(
             return JSONResponse({"error": "Webhook payload exceeds maximum size."}, status_code=413)
         _setup_done, eff_label, eff_command, eff_approvers, _eff_providers = await _load_dynamic_state()
         repo_slug = _extract_webhook_repo_slug(forge_name, raw_body)
-        broker, should_close, matched_slug = await _resolve_dynamic_broker(
+        broker, should_close, matched_slug, matched_repo = await _resolve_dynamic_broker(
             forge_name, eff_approvers, repo_slug=repo_slug
         )
         if broker is None:
             return JSONResponse({"error": f"{forge_name} webhook handler is not configured."}, status_code=404)
         try:
             closed_event = None
+            push_event = None
+            headers_dict = dict(request.headers)
             try:
                 evidence = broker.verify_and_parse_approval(
-                    headers=dict(request.headers),
+                    headers=headers_dict,
                     raw_body=raw_body,
                     approval_label=eff_label,
                     approval_command=eff_command,
                 )
                 if evidence is None:
                     closed_event = broker.verify_and_parse_pr_closed(
-                        headers=dict(request.headers),
+                        headers=headers_dict,
                         raw_body=raw_body,
                     )
+                if evidence is None and closed_event is None:
+                    push_fn = getattr(broker, "verify_and_parse_push", None)
+                    if callable(push_fn):
+                        push_event = push_fn(headers=headers_dict, raw_body=raw_body)
             except ForgeWebhookAuthError:
                 return JSONResponse({"error": "Webhook authentication failed."}, status_code=401)
             except ForgeConfigurationError:
@@ -442,6 +490,38 @@ def create_intake_app(
                             "released_tickets": released_tickets,
                         },
                         status_code=200,
+                    )
+                if push_event is not None:
+                    target_branch = matched_repo.default_branch if matched_repo is not None else "main"
+                    target_repo_id = matched_repo.id if matched_repo is not None else 1
+                    index_enabled = matched_repo.index_enabled if matched_repo is not None else True
+                    if push_event.branch != target_branch:
+                        return JSONResponse(
+                            {
+                                "ignored": True,
+                                "reason": "non_default_branch",
+                                "forge": forge_name,
+                                "branch": push_event.branch,
+                            },
+                            status_code=200,
+                        )
+                    if not index_enabled:
+                        return JSONResponse(
+                            {"ignored": True, "reason": "index_disabled", "forge": forge_name},
+                            status_code=200,
+                        )
+                    triggered = await _trigger_index_rebuild(target_repo_id, push_event.commit_sha)
+                    return JSONResponse(
+                        {
+                            "handled": True,
+                            "event": "push",
+                            "forge": push_event.forge,
+                            "repo_id": target_repo_id,
+                            "branch": push_event.branch,
+                            "commit_sha": push_event.commit_sha,
+                            "rebuild_triggered": triggered,
+                        },
+                        status_code=202 if triggered else 200,
                     )
                 return JSONResponse({"ignored": True, "forge": forge_name}, status_code=200)
             if matched_slug is not None and evidence.repo_slug is None:

@@ -334,6 +334,16 @@ class PRClosedEvent(_StrictModel):
     repo_slug: str | None = None
 
 
+class PushEvent(_StrictModel):
+    """Verified webhook event indicating a branch push carrying a non-deleted commit SHA."""
+
+    forge: Literal["github", "gitlab"]
+    repo_slug: str = Field(min_length=1)
+    ref: str = Field(min_length=1)
+    branch: str = Field(min_length=1)
+    commit_sha: str = Field(min_length=1)
+
+
 class ForgeBroker(Protocol):
     """Scoped broker holding forge credentials outside agent sandboxes."""
 
@@ -358,6 +368,15 @@ class ForgeBroker(Protocol):
         raw_body: bytes,
     ) -> PRClosedEvent | None:
         """Authenticate webhook signature/token and return a PRClosedEvent when a PR/MR closes or merges."""
+        ...
+
+    def verify_and_parse_push(
+        self,
+        *,
+        headers: Mapping[str, str],
+        raw_body: bytes,
+    ) -> PushEvent | None:
+        """Authenticate webhook signature/token and return a PushEvent for branch pushes (ignoring tags/deletions)."""
         ...
 
     async def get_file_contents(self, ref: str, path: str) -> str:

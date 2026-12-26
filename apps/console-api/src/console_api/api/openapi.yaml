@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Eidos Factory Console Ops API
-  version: 0.3.0
+  version: 0.4.0
 components:
   securitySchemes:
     bearerAuth:
@@ -10,12 +10,12 @@ components:
 paths:
   /healthz:
     get:
-      summary: Liveness and backend subsystem health check
+      summary: Liveness, deployment_mode, and backend subsystem health check
       responses:
         "200": { description: Healthy }
   /v1/overview:
     get:
-      summary: Pipeline funnel, lock/wave counts, provider semaphores, and circuit breaker status
+      summary: Pipeline funnel, deployment_mode, lock/wave counts, provider semaphores, and circuit breaker status
       security: [{ bearerAuth: [] }]
       responses:
         "200": { description: Overview snapshot }
@@ -29,19 +29,20 @@ paths:
         "401": { description: Unauthorized }
   /v1/setup/status:
     get:
-      summary: First-boot setup wizard completion status and environment policy flags
+      summary: First-boot setup wizard completion status, deployment_mode, index_service_configured, and policy flags
       security: [{ bearerAuth: [] }]
       responses:
         "200": { description: Setup status }
         "401": { description: Unauthorized }
   /v1/setup/complete:
     post:
-      summary: Atomically register initial repository, provider, default model, and mark setup completed
+      summary: Atomically register initial repository, choose deployment_mode (full or index_only, skipping provider/model in index_only), sync index-service, and mark setup completed
       security: [{ bearerAuth: [] }]
       responses:
         "200": { description: Setup completed }
         "400": { description: Invalid setup input }
         "401": { description: Unauthorized }
+        "409": { description: Setup already completed }
   /v1/secrets/allowed:
     get:
       summary: Allowed secret env-var names (FACTORY_ALLOWED_SECRET_ENVS) and concurrency ceiling (never values)
@@ -51,14 +52,14 @@ paths:
         "401": { description: Unauthorized }
   /v1/settings:
     get:
-      summary: Read singleton factory_settings row
+      summary: Read singleton factory_settings row (including deployment_mode and remote_index_config)
       security: [{ bearerAuth: [] }]
       responses:
         "200": { description: Factory settings }
         "401": { description: Unauthorized }
         "404": { description: Settings uninitialized }
     put:
-      summary: Update singleton factory_settings row (audited and notified)
+      summary: Update singleton factory_settings row (audited, notified, and synced to index-service when remote_index_config changes)
       security: [{ bearerAuth: [] }]
       responses:
         "200": { description: Settings updated }
@@ -66,21 +67,22 @@ paths:
         "401": { description: Unauthorized }
   /v1/repos:
     get:
-      summary: List registered repositories and env-var credential references
+      summary: List registered repositories, env-var credential references, and per-repo index settings
       security: [{ bearerAuth: [] }]
       responses:
         "200": { description: Repository list }
         "401": { description: Unauthorized }
     post:
-      summary: Register or update a repository in PostgreSQL
+      summary: Register a repository in PostgreSQL (including index_enabled, index_history_depth, index_max_snapshots) and auto-sync index-service
       security: [{ bearerAuth: [] }]
       responses:
         "201": { description: Repository registered }
         "400": { description: Invalid repository payload }
         "401": { description: Unauthorized }
+        "409": { description: Duplicate repository slug }
   /v1/repos/{repo_id}:
     put:
-      summary: Update repository metadata or env-var credential references
+      summary: Update repository metadata, env-var credential references, or per-repo index settings and auto-sync index-service
       security: [{ bearerAuth: [] }]
       parameters: [{ in: path, name: repo_id, required: true, schema: { type: integer, minimum: 1 } }]
       responses:
@@ -89,7 +91,7 @@ paths:
         "401": { description: Unauthorized }
         "404": { description: Repository not found }
     delete:
-      summary: Delete a repository with no dependent tickets or waves
+      summary: Delete a repository with no dependent tickets or waves and auto-sync index-service
       security: [{ bearerAuth: [] }]
       parameters: [{ in: path, name: repo_id, required: true, schema: { type: integer, minimum: 1 } }]
       responses:
@@ -97,6 +99,44 @@ paths:
         "401": { description: Unauthorized }
         "404": { description: Repository not found }
         "409": { description: Repository has dependent rows }
+  /v1/remote-index:
+    get:
+      summary: Combined PostgreSQL multi-repo remote index config and live DB-free index-service snapshot/embedding status
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200": { description: Remote index status and configuration }
+        "401": { description: Unauthorized }
+  /v1/remote-index/settings:
+    put:
+      summary: Update global remote_index_config (and optional deployment_mode), append audit event, and sync to index-service
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200": { description: Remote index settings updated }
+        "400": { description: Invalid settings payload }
+        "401": { description: Unauthorized }
+  /v1/remote-index/sync:
+    post:
+      summary: Manually push sanitized PostgreSQL repo and remote-index config (env-var refs only) to index-service PUT /v1/admin/config
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200": { description: Config synced to index-service }
+        "401": { description: Unauthorized }
+        "502": { description: Index service unreachable }
+        "503": { description: Index service admin client not configured }
+  /v1/remote-index/repos/{repo_id}/rebuild:
+    post:
+      summary: Trigger an audited snapshot rebuild for a registered repository on index-service
+      security: [{ bearerAuth: [] }]
+      parameters: [{ in: path, name: repo_id, required: true, schema: { type: integer, minimum: 1 } }]
+      responses:
+        "200": { description: Snapshot built synchronously }
+        "202": { description: Snapshot rebuild queued }
+        "400": { description: Invalid rebuild payload }
+        "401": { description: Unauthorized }
+        "404": { description: Repository not found }
+        "429": { description: Rebuild queue saturated }
+        "502": { description: Index service unreachable }
+        "503": { description: Index service admin client not configured }
   /v1/providers:
     get:
       summary: List model providers with live lease utilization

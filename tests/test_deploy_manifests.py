@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, cast
 
 import fast_yaml
 import orjson
 import pytest
+from pydantic import ValidationError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -17,7 +19,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 @pytest.mark.invariant
 def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     """Verify INV-DEPLOY-ISOLATION across Dockerfiles, Compose, K8s manifests/RBAC/NetworkPolicies, and environment.json."""
-    # All Python Dockerfiles pin uv==0.13.13, use Python 3.14, numeric UID 1000:1000, and install eidos-ai==1.2.0 as non-root.
+    # All Python Dockerfiles pin uv==0.13.13, use Python 3.14, numeric UID 1000:1000, and install eidos-ai==1.2.0
+    # (with [semantic] extra strictly on apps/index-service/Dockerfile) as non-root.
     worker_df = (REPO_ROOT / "apps/worker/Dockerfile.sandbox").read_text(encoding="utf-8")
     service_dockerfiles = {
         "apps/worker/Dockerfile": "eidos-factory-worker",
@@ -33,8 +36,13 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         assert "FROM python:3.14-slim-bookworm" in df_text, df_name
         assert "ARG UV_VERSION=0.13.13" in df_text, df_name
         assert "USER 1000:1000" in df_text, df_name
-        assert "eidos-ai==1.2.0" in df_text, df_name
-        assert df_text.index("USER 1000:1000") < df_text.index("uv tool install eidos-ai==1.2.0"), df_name
+        expected_install = (
+            'uv tool install "eidos-ai[semantic]==1.2.0"'
+            if df_name == "apps/index-service/Dockerfile"
+            else "uv tool install eidos-ai==1.2.0"
+        )
+        assert expected_install in df_text, df_name
+        assert df_text.index("USER 1000:1000") < df_text.index(expected_install), df_name
         assert 'UV_TOOL_BIN_DIR="/opt/eidos/bin"' in df_text, df_name
 
     # Worker sandbox Dockerfile installs tools under /opt/eidos (never shadowed by /home/worker emptyDir), starts RUN with set -eu,
@@ -125,7 +133,8 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         for e in sandbox_container["env"]
         if isinstance(e.get("valueFrom"), dict) and "secretKeyRef" in e["valueFrom"]
     ]
-    assert secret_refs == ["eidos-factory-worker-secrets"]
+    assert secret_refs == ["eidos-factory-worker-secrets", "eidos-factory-index-read-secrets"]
+    assert all("control" not in name.lower() for name in secret_refs)
     assert sandbox_container["securityContext"]["readOnlyRootFilesystem"] is True
     assert sandbox_container["securityContext"]["capabilities"]["drop"] == ["ALL"]
     assert {"/workspace", "/tmp", "/home/worker"} <= {m["mountPath"] for m in sandbox_container["volumeMounts"]}
@@ -172,17 +181,20 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert {"DATABASE_URL", "FACTORY_API_TOKEN", "GITHUB_WEBHOOK_SECRET", "GITLAB_WEBHOOK_TOKEN"} <= intake_env_names
     assert "envFrom" not in intake_spec["containers"][0]
 
-    # index-service clones repo safely via initContainer (https://?*, GIT_ASKPASS, retries) and mounts writable repo-mirror.
+    # index-service runs DB-free with single RWO PVC mounted at /snapshots and /models, numeric UID, and split tokens.
     idx_spec = parsed["deploy/k8s/base/index-service.yaml"][1]["spec"]["template"]["spec"]
     assert idx_spec["securityContext"]["runAsUser"] == 1000
     assert "envFrom" not in idx_spec["containers"][0]
-    clone_cmd = " ".join(idx_spec["initContainers"][0]["command"])
-    assert "protocol.ext.allow=never" in clone_cmd and "protocol.file.allow=never" in clone_cmd
-    assert '-- "$REPO_CLONE_URL"' in clone_cmd
-    assert "https://?*)" in clone_cmd
-    assert "GIT_ASKPASS" in clone_cmd
-    repo_mount = next(m for m in idx_spec["containers"][0]["volumeMounts"] if m["name"] == "repo-mirror")
-    assert repo_mount.get("readOnly") is not True
+    idx_env_names = {entry["name"] for entry in idx_spec["containers"][0]["env"]}
+    assert "DATABASE_URL" not in idx_env_names
+    assert {"FACTORY_API_TOKEN", "INDEX_READ_TOKEN"} <= idx_env_names
+    idx_mounts = {m["mountPath"]: m for m in idx_spec["containers"][0]["volumeMounts"]}
+    assert idx_mounts["/snapshots"]["name"] == "index-service-data"
+    assert idx_mounts["/snapshots"]["subPath"] == "snapshots"
+    assert idx_mounts["/snapshots"].get("readOnly") is not True
+    assert idx_mounts["/models"]["name"] == "index-service-data"
+    assert idx_mounts["/models"]["subPath"] == "models"
+    assert idx_mounts["/models"].get("readOnly") is not True
 
     # apps/console/Dockerfile runs React Router SSR as non-root UID 1000:1000 without npx writes or broad apps/console/ copy.
     console_df = (REPO_ROOT / "apps/console/Dockerfile").read_text(encoding="utf-8")
@@ -278,7 +290,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         peer["podSelector"]["matchLabels"]["app.kubernetes.io/component"]
         for peer in netpol_docs["index-service-ingress"]["spec"]["ingress"][0]["from"]
     }
-    assert idx_allowed == {"intake", "console-api", "orchestrator", "worker"}
+    assert idx_allowed == {"intake", "console-api", "orchestrator", "worker", "worker-sandbox"}
 
     # gVisor overlay enables RuntimeClass runsc on worker sandboxes.
     assert parsed["deploy/k8s/overlays/gvisor/runtimeclass-gvisor.yaml"][0]["handler"] == "runsc"
@@ -554,3 +566,319 @@ def test_ci_compose_smoke_and_ghcr_release_workflows_valid() -> None:
         if "run" in step:
             bash_check = subprocess.run(["bash", "-n"], input=step["run"], capture_output=True, text=True, check=False)
             assert bash_check.returncode == 0, bash_check.stderr
+
+
+def _load_yaml_docs(rel_path: str) -> list[dict[str, Any]]:
+    raw = [
+        doc for doc in fast_yaml.safe_load_all((REPO_ROOT / rel_path).read_text(encoding="utf-8")) if doc is not None
+    ]
+    assert raw, f"Empty YAML file: {rel_path}"
+    docs: list[dict[str, Any]] = []
+    for doc in raw:
+        assert isinstance(doc, dict), f"Non-mapping YAML document in {rel_path}"
+        docs.append(cast(dict[str, Any], doc))
+    return docs
+
+
+@pytest.mark.invariant
+def test_index_service_and_sandbox_snapshot_isolation() -> None:
+    """Verify INV-INDEX-SANDBOX-EGRESS-SCOPED across K8s manifests, standalone index-only stacks, and sandbox runners."""
+    # 1. Kubernetes NetworkPolicy: worker-sandbox egress allows index-service TCP 8081 only (blocks 5432/7233/8080/8082),
+    # index-service-ingress accepts worker-sandbox/intake/console-api/worker on 8081, and index-service-egress blocks 5432.
+    netpol_docs = {doc["metadata"]["name"]: doc for doc in _load_yaml_docs("deploy/k8s/base/networkpolicy.yaml")}
+    sandbox_egress_rules = netpol_docs["worker-sandbox-egress"]["spec"]["egress"]
+    sandbox_ports = {p["port"] for rule in sandbox_egress_rules for p in rule["ports"]}
+    assert sandbox_ports == {53, 5353, 443, 8081}
+    for blocked_port in (5432, 7233, 8080, 8082):
+        assert blocked_port not in sandbox_ports
+    idx_egress_rule = next(
+        rule for rule in sandbox_egress_rules if any(p["port"] == 8081 for p in rule.get("ports", []))
+    )
+    assert idx_egress_rule["ports"] == [{"protocol": "TCP", "port": 8081}]
+    assert idx_egress_rule["to"] == [{"podSelector": {"matchLabels": {"app.kubernetes.io/component": "index-service"}}}]
+
+    idx_ingress_rule = netpol_docs["index-service-ingress"]["spec"]["ingress"][0]
+    assert idx_ingress_rule["ports"] == [{"protocol": "TCP", "port": 8081}]
+    idx_ingress_from = {
+        peer["podSelector"]["matchLabels"]["app.kubernetes.io/component"] for peer in idx_ingress_rule["from"]
+    }
+    assert {"worker-sandbox", "intake", "console-api", "worker"} <= idx_ingress_from
+
+    idx_out_ports = {p["port"] for rule in netpol_docs["index-service-egress"]["spec"]["egress"] for p in rule["ports"]}
+    assert 5432 not in idx_out_ports
+    assert idx_out_ports == {53, 5353, 443}
+
+    # 2. K8s index-service.yaml: doc[0]=Service, doc[1]=Deployment (replicas=1, Recreate, 2Gi memory limit, single RWO PVC
+    # index-service-data with subPath snapshots & models, sizeLimit on emptyDir, split INDEX_READ_TOKEN, zero DATABASE_URL),
+    # doc[2]=PersistentVolumeClaim.
+    idx_docs = _load_yaml_docs("deploy/k8s/base/index-service.yaml")
+    assert len(idx_docs) == 3
+    assert idx_docs[0]["kind"] == "Service" and idx_docs[0]["spec"]["ports"][0]["port"] == 8081
+    idx_deploy = idx_docs[1]
+    assert idx_deploy["kind"] == "Deployment"
+    assert idx_deploy["spec"]["replicas"] == 1
+    assert idx_deploy["spec"]["strategy"] == {"type": "Recreate"}
+    idx_pod_spec = idx_deploy["spec"]["template"]["spec"]
+    idx_container = idx_pod_spec["containers"][0]
+    assert idx_container["resources"]["limits"]["memory"] == "2Gi"
+    idx_args = idx_container["args"]
+    for expected_flag in (
+        "--snapshot-dir",
+        "/snapshots",
+        "--model-dir",
+        "/models",
+        "--api-token-env",
+        "FACTORY_API_TOKEN",
+        "--read-token-env",
+        "INDEX_READ_TOKEN",
+    ):
+        assert expected_flag in idx_args
+    idx_env = {e["name"]: e for e in idx_container["env"]}
+    assert "DATABASE_URL" not in idx_env
+    assert idx_env["FACTORY_API_TOKEN"]["valueFrom"]["secretKeyRef"] == {
+        "name": "eidos-factory-control-secrets",
+        "key": "FACTORY_API_TOKEN",
+    }
+    assert idx_env["INDEX_READ_TOKEN"]["valueFrom"]["secretKeyRef"] == {
+        "name": "eidos-factory-index-read-secrets",
+        "key": "INDEX_READ_TOKEN",
+    }
+    assert "control" not in idx_env["INDEX_READ_TOKEN"]["valueFrom"]["secretKeyRef"]["name"].lower()
+    idx_mounts = {m["mountPath"]: m for m in idx_container["volumeMounts"]}
+    assert idx_mounts["/snapshots"] == {"name": "index-service-data", "mountPath": "/snapshots", "subPath": "snapshots"}
+    assert idx_mounts["/models"] == {"name": "index-service-data", "mountPath": "/models", "subPath": "models"}
+    idx_volumes = {v["name"]: v for v in idx_pod_spec["volumes"]}
+    assert idx_volumes["index-service-data"] == {
+        "name": "index-service-data",
+        "persistentVolumeClaim": {"claimName": "index-service-data"},
+    }
+    for vol_name, vol in idx_volumes.items():
+        if "emptyDir" in vol:
+            assert "sizeLimit" in vol["emptyDir"], f"Missing sizeLimit on emptyDir volume '{vol_name}'"
+
+    idx_pvc = idx_docs[2]
+    assert idx_pvc["kind"] == "PersistentVolumeClaim"
+    assert idx_pvc["metadata"]["name"] == "index-service-data"
+    assert idx_pvc["spec"]["accessModes"] == ["ReadWriteOnce"]
+    assert idx_pvc["spec"]["resources"]["requests"]["storage"] == "10Gi"
+
+    # Dedicated non-control Secret, ConfigMap INDEX_SERVICE_URL, intake/worker wiring, and sandbox template secretKeyRef.
+    secrets_by_name = {doc["metadata"]["name"]: doc for doc in _load_yaml_docs("deploy/k8s/base/secret.example.yaml")}
+    assert "eidos-factory-index-read-secrets" in secrets_by_name
+    read_secret_keys = set(secrets_by_name["eidos-factory-index-read-secrets"]["stringData"])
+    assert read_secret_keys == {"INDEX_READ_TOKEN"}
+    assert "INDEX_READ_TOKEN" not in secrets_by_name["eidos-factory-control-secrets"]["stringData"]
+
+    cfg_data = _load_yaml_docs("deploy/k8s/base/configmap.yaml")[0]["data"]
+    assert cfg_data["INDEX_SERVICE_URL"] == "http://index-service.eidos-factory.svc.cluster.local:8081"
+
+    intake_env = {
+        e["name"]: e
+        for e in _load_yaml_docs("deploy/k8s/base/intake.yaml")[1]["spec"]["template"]["spec"]["containers"][0]["env"]
+    }
+    assert intake_env["INDEX_SERVICE_URL"]["valueFrom"]["configMapKeyRef"] == {
+        "name": "eidos-factory-config",
+        "key": "INDEX_SERVICE_URL",
+    }
+
+    worker_deploy = next(doc for doc in _load_yaml_docs("deploy/k8s/base/worker.yaml") if doc["kind"] == "Deployment")
+    worker_c = worker_deploy["spec"]["template"]["spec"]["containers"][0]
+    assert "--k8s-index-read-secret" in worker_c["args"]
+    idx_secret_arg_pos = worker_c["args"].index("--k8s-index-read-secret")
+    assert worker_c["args"][idx_secret_arg_pos + 1] == "eidos-factory-index-read-secrets"
+    worker_env = {e["name"]: e for e in worker_c["env"]}
+    assert worker_env["INDEX_SERVICE_URL"]["valueFrom"]["configMapKeyRef"] == {
+        "name": "eidos-factory-config",
+        "key": "INDEX_SERVICE_URL",
+    }
+
+    tpl_env = {
+        e["name"]: e
+        for e in _load_yaml_docs("deploy/k8s/base/worker-sandbox-template.yaml")[0]["template"]["spec"]["containers"][
+            0
+        ]["env"]
+    }
+    assert (
+        tpl_env["EIDOS_FACTORY_INDEX_TOKEN"]["valueFrom"]["secretKeyRef"]["name"] == "eidos-factory-index-read-secrets"
+    )
+    assert tpl_env["EIDOS_FACTORY_INDEX_TOKEN"]["valueFrom"]["secretKeyRef"]["key"] == "INDEX_READ_TOKEN"
+
+    # 3. Standalone Remote Index Only Compose & K8s overlay include postgres/migrate/index-service/console-api/console
+    # and strictly EXCLUDE temporal, worker, intake, and LLM API keys.
+    compose_idx = _load_yaml_docs("deploy/compose/docker-compose.index.yml")[0]
+    assert set(compose_idx["services"]) == {"postgres", "migrate", "index-service", "console-api", "console"}
+    for excluded in ("temporal", "temporal-ui", "worker", "intake"):
+        assert excluded not in compose_idx["services"]
+    assert "--mode" in compose_idx["services"]["console-api"]["command"]
+    assert "index-only" in compose_idx["services"]["console-api"]["command"]
+    assert compose_idx["services"]["console-api"]["environment"]["FACTORY_DEPLOYMENT_MODE"] == "index_only"
+    assert "DATABASE_URL" not in compose_idx["services"]["index-service"]["environment"]
+    assert "INDEX_READ_TOKEN" in compose_idx["services"]["index-service"]["environment"]
+    assert {"index-snapshots:/snapshots", "index-models:/models"} <= set(
+        compose_idx["services"]["index-service"]["volumes"]
+    )
+    for svc_name in ("migrate", "index-service", "console-api", "console"):
+        svc = compose_idx["services"][svc_name]
+        assert svc["read_only"] is True and svc["cap_drop"] == ["ALL"]
+    env_index_text = (REPO_ROOT / "deploy/compose/.env.index.example").read_text(encoding="utf-8")
+    compose_idx_text = (REPO_ROOT / "deploy/compose/docker-compose.index.yml").read_text(encoding="utf-8")
+    for forbidden_key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "TEMPORAL_ADDRESS"):
+        assert forbidden_key not in env_index_text
+        assert forbidden_key not in compose_idx_text
+
+    # Full docker-compose.yml also wires snapshot/model volumes, INDEX_READ_TOKEN, and INDEX_SERVICE_URL.
+    compose_full = _load_yaml_docs("deploy/compose/docker-compose.yml")[0]
+    assert "DATABASE_URL" not in compose_full["services"]["index-service"]["environment"]
+    assert "INDEX_READ_TOKEN" in compose_full["services"]["index-service"]["environment"]
+    assert {"index-snapshots:/snapshots", "index-models:/models"} <= set(
+        compose_full["services"]["index-service"]["volumes"]
+    )
+    for svc_name in ("intake", "worker", "console-api"):
+        assert "INDEX_SERVICE_URL" in compose_full["services"][svc_name]["environment"]
+
+    # K8s overlay deploy/k8s/overlays/index-only/kustomization.yaml
+    overlay_kustom = _load_yaml_docs("deploy/k8s/overlays/index-only/kustomization.yaml")[0]
+    assert overlay_kustom["resources"] == ["../../base"]
+    base_kustom = _load_yaml_docs("deploy/k8s/base/kustomization.yaml")[0]
+    base_objects: set[tuple[str, str, str]] = set()
+    for rel_res in base_kustom["resources"]:
+        for doc in _load_yaml_docs(f"deploy/k8s/base/{rel_res}"):
+            base_objects.add((doc["apiVersion"], doc["kind"], doc["metadata"]["name"]))
+
+    deleted_objects: set[tuple[str, str, str]] = set()
+    patch_files: list[str] = []
+    for entry in overlay_kustom["patches"]:
+        if "path" in entry:
+            patch_files.append(entry["path"])
+        elif "patch" in entry:
+            raw_patch = fast_yaml.safe_load(entry["patch"])
+            assert isinstance(raw_patch, dict)
+            patch_doc = cast(dict[str, Any], raw_patch)
+            if patch_doc.get("$patch") == "delete":
+                meta = patch_doc["metadata"]
+                assert isinstance(meta, dict)
+                target = (str(patch_doc["apiVersion"]), str(patch_doc["kind"]), str(meta["name"]))
+                assert target in base_objects, f"Overlay delete patch targets missing base object: {target}"
+                deleted_objects.add(target)
+
+    effective_objects = base_objects - deleted_objects
+    effective_kind_name = {(kind, name) for _, kind, name in effective_objects}
+    assert {
+        ("Namespace", "eidos-factory"),
+        ("ConfigMap", "eidos-factory-config"),
+        ("StatefulSet", "postgres"),
+        ("Job", "eidos-factory-migrate"),
+        ("Deployment", "index-service"),
+        ("PersistentVolumeClaim", "index-service-data"),
+        ("Deployment", "console-api"),
+        ("Deployment", "console"),
+    } <= effective_kind_name
+    for excluded_name in ("temporal", "intake", "worker", "eidos-worker-sandbox"):
+        assert all(name != excluded_name for _, name in effective_kind_name), excluded_name
+
+    assert "patch-console-api-index-only.yaml" in patch_files
+    console_api_patch = _load_yaml_docs("deploy/k8s/overlays/index-only/patch-console-api-index-only.yaml")[0]
+    patch_container = console_api_patch["spec"]["template"]["spec"]["containers"][0]
+    assert "--mode" in patch_container["args"] and "index-only" in patch_container["args"]
+    patch_env = {e["name"]: e["value"] for e in patch_container["env"]}
+    assert patch_env["FACTORY_DEPLOYMENT_MODE"] == "index_only"
+
+    # 4. Sandbox runners exclude eidos/.cache from patch extraction, reject control Secrets, and never inject FACTORY_API_TOKEN.
+    from factory_core.adapters.base import AdapterRequest
+    from factory_core.adapters.goose import GooseAdapter
+    from factory_core.runner.docker_runner import (
+        DockerRunConfig,
+        LocalDockerRunner,
+        _sync_sandbox_worktree_to_host_clone,
+    )
+    from factory_core.runner.k8s_runner import K8sRunConfig, build_k8s_job_manifest
+
+    with pytest.raises(ValidationError, match="FACTORY_API_TOKEN"):
+        DockerRunConfig(index_service_url="http://index-service:8081", index_read_token_env="FACTORY_API_TOKEN")
+
+    with pytest.raises(ValidationError, match="control"):
+        K8sRunConfig(index_read_secret_name="eidos-factory-control-secrets")
+
+    with tempfile.TemporaryDirectory(prefix="eidos-manifest-iso-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        sandbox_dir = tmp_path / "sandbox"
+        host_dir = tmp_path / "host"
+        (sandbox_dir / "eidos" / ".cache").mkdir(parents=True)
+        (sandbox_dir / "eidos" / ".cache" / "index.db").write_bytes(b"SQLite format 3\x00dummy")
+        (sandbox_dir / "src").mkdir(parents=True)
+        (sandbox_dir / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
+        host_dir.mkdir(parents=True)
+        _sync_sandbox_worktree_to_host_clone(sandbox_dir, host_dir)
+        assert not (host_dir / "eidos" / ".cache" / "index.db").exists()
+        assert (host_dir / "src" / "app.py").is_file()
+
+        adapter = GooseAdapter()
+        req = AdapterRequest(
+            prompt="Inspect specs",
+            workspace=sandbox_dir,
+            provider="anthropic",
+            model="claude-sonnet-4-6",
+            api_key_env="ANTHROPIC_API_KEY",
+        )
+        docker_runner = LocalDockerRunner(
+            adapter,
+            DockerRunConfig(
+                index_service_url="http://index-service:8081",
+                index_read_token_env="INDEX_READ_TOKEN",
+                index_repo_id=1,
+            ),
+        )
+        plan = docker_runner.plan_run(
+            req,
+            host_env={
+                "ANTHROPIC_API_KEY": "sk-ant-test",
+                "INDEX_READ_TOKEN": "idx-read-only-secret",
+                "FACTORY_API_TOKEN": "admin-control-secret",
+            },
+            run_id="iso1234",
+        )
+        assert "EIDOS_FACTORY_URL" in plan.forwarded_env_keys
+        assert "EIDOS_FACTORY_INDEX_TOKEN" in plan.forwarded_env_keys
+        assert "FACTORY_API_TOKEN" not in plan.forwarded_env_keys
+
+    k8s_cfg = K8sRunConfig(
+        index_service_url="http://index-service:8081",
+        index_read_secret_name="eidos-factory-index-read-secrets",
+        index_repo_id=1,
+    )
+    job = build_k8s_job_manifest(
+        req,
+        config=k8s_cfg,
+        adapter=adapter,
+        job_name="eidos-iso-test",
+        patch_nonce="0123456789abcdef",
+    )
+    job_pod_spec = job["spec"]["template"]["spec"]
+    main_container = job_pod_spec["containers"][0]
+    assert "envFrom" not in main_container
+    main_env = {e["name"]: e for e in main_container["env"]}
+    assert "FACTORY_API_TOKEN" not in main_env
+    assert main_env["EIDOS_FACTORY_URL"]["value"] == "http://index-service:8081"
+    assert main_env["EIDOS_FACTORY_INDEX_TOKEN"]["valueFrom"]["secretKeyRef"]["name"] == (
+        "eidos-factory-index-read-secrets"
+    )
+    assert main_env["EIDOS_FACTORY_INDEX_TOKEN"]["valueFrom"]["secretKeyRef"]["key"] == "INDEX_READ_TOKEN"
+    main_script = main_container["command"][2]
+    assert "':(exclude)eidos/.cache' ':(exclude)eidos/.cache/**'" in main_script
+    assert main_script.count("':(exclude)eidos/.cache'") >= 2
+
+    seed_init = next(c for c in job_pod_spec["initContainers"] if c["name"] == "seed-index-snapshot")
+    seed_env = {e["name"]: e for e in seed_init["env"]}
+    assert "FACTORY_API_TOKEN" not in seed_env
+    assert seed_env["EIDOS_FACTORY_INDEX_TOKEN"]["valueFrom"]["secretKeyRef"]["name"] == (
+        "eidos-factory-index-read-secrets"
+    )
+    bypassed_cfg = k8s_cfg.model_copy(update={"index_read_secret_name": "eidos-factory-control-secrets"})
+    with pytest.raises(ValueError, match="control"):
+        build_k8s_job_manifest(
+            req,
+            config=bypassed_cfg,
+            adapter=adapter,
+            job_name="eidos-iso-test",
+            patch_nonce="0123456789abcdef",
+        )

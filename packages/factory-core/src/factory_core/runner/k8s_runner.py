@@ -28,6 +28,7 @@ from factory_core.runner.docker_runner import (
     _IMAGE_REF_RE,
     _SAFE_GIT_CONFIG_FLAGS,
     _minimal_git_env,
+    _validate_index_http_url,
 )
 
 _DNS_LABEL_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
@@ -59,6 +60,9 @@ class K8sRunConfig(_StrictModel):
     runtime_class_name: str | None = Field(default="gvisor")
     worker_secret_name: str = Field(default="eidos-factory-worker-secrets", min_length=1, max_length=253)
     repo_clone_url: str | None = Field(default=None)
+    index_service_url: str | None = Field(default=None)
+    index_read_secret_name: str | None = Field(default=None, max_length=253)
+    index_repo_id: int | None = Field(default=None, ge=1)
     cpu_request: str = Field(default="1", min_length=1)
     cpu_limit: str = Field(default="2", min_length=1)
     memory_request: str = Field(default="2Gi", min_length=1)
@@ -110,6 +114,24 @@ class K8sRunConfig(_StrictModel):
         if "control" in value.lower():
             raise ValueError("Worker sandboxes must never reference control-plane Secrets.")
         return value
+
+    @field_validator("index_read_secret_name")
+    @classmethod
+    def _validate_index_read_secret(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not _DNS_SUBDOMAIN_RE.fullmatch(value):
+            raise ValueError(f"Invalid Kubernetes index read secret name '{value}'.")
+        if "control" in value.lower():
+            raise ValueError("Worker sandboxes must never reference control-plane Secrets.")
+        return value
+
+    @field_validator("index_service_url")
+    @classmethod
+    def _validate_index_service_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_index_http_url(value)
 
     @field_validator("repo_clone_url")
     @classmethod
@@ -412,6 +434,11 @@ def build_k8s_job_manifest(
         raise ValueError("patch_nonce must be a 16-64 char lowercase hex string.")
     if "control" in config.worker_secret_name.lower():
         raise ValueError("Worker sandboxes must never reference control-plane Secrets.")
+    if config.index_read_secret_name is not None:
+        if not _DNS_SUBDOMAIN_RE.fullmatch(config.index_read_secret_name):
+            raise ValueError(f"Invalid Kubernetes index read secret name '{config.index_read_secret_name}'.")
+        if "control" in config.index_read_secret_name.lower():
+            raise ValueError("Worker sandboxes must never reference control-plane Secrets.")
     if bundle_configmap_name is not None and not _DNS_SUBDOMAIN_RE.fullmatch(bundle_configmap_name):
         raise ValueError(f"Invalid bundle ConfigMap name '{bundle_configmap_name}'.")
     if seed_configmap_name is not None and not _DNS_SUBDOMAIN_RE.fullmatch(seed_configmap_name):
@@ -489,6 +516,28 @@ def build_k8s_job_manifest(
             )
             emitted_keys.add(key)
 
+    if config.index_service_url is not None and "EIDOS_FACTORY_URL" not in emitted_keys:
+        container_env.append({"name": "EIDOS_FACTORY_URL", "value": config.index_service_url})
+        emitted_keys.add("EIDOS_FACTORY_URL")
+    if (
+        config.index_service_url is not None
+        and config.index_read_secret_name is not None
+        and "EIDOS_FACTORY_INDEX_TOKEN" not in emitted_keys
+    ):
+        container_env.append(
+            {
+                "name": "EIDOS_FACTORY_INDEX_TOKEN",
+                "valueFrom": {
+                    "secretKeyRef": {
+                        "name": config.index_read_secret_name,
+                        "key": "INDEX_READ_TOKEN",
+                        "optional": True,
+                    }
+                },
+            }
+        )
+        emitted_keys.add("EIDOS_FACTORY_INDEX_TOKEN")
+
     runner_cmd = ["python3", "/opt/eidos/bin/eidos_acp_runner.py", "/acp-req/request.json"]
 
     stdout_begin, stdout_end = _section_markers("STDOUT", patch_nonce)
@@ -506,10 +555,12 @@ def build_k8s_job_manifest(
             f"{base_capture}"
             'if [ "$rc" -eq 0 ] && [ -d /workspace/.git ]; then '
             "git -c core.hooksPath=/dev/null -c core.fsmonitor=false ls-files --others --exclude-standard -z "
+            "-- . ':(exclude)eidos/.cache' ':(exclude)eidos/.cache/**' "
             '| while IFS= read -r -d "" f; do [ ! -L "$f" ] && [ -f "$f" ] && '
             'git -c core.hooksPath=/dev/null add -N -- "$f" || true; done; '
             "git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.quotepath=false "
             "-c diff.mnemonicPrefix=false -c diff.noprefix=false diff --no-ext-diff --binary HEAD "
+            "-- . ':(exclude)eidos/.cache' ':(exclude)eidos/.cache/**' "
             ">/tmp/patch.diff 2>/tmp/git.err; diff_rc=$?; "
             'if [ "$diff_rc" -ne 0 ]; then exit "$diff_rc"; fi; '
             f"printf '{patch_begin}\\n'; cat /tmp/patch.diff; printf '{patch_end}\\n'; "
@@ -609,6 +660,111 @@ def build_k8s_job_manifest(
                     "limits": {"cpu": "500m", "memory": "512Mi"},
                 },
                 "volumeMounts": init_mounts,
+            }
+        )
+
+    if config.index_service_url is not None and config.index_repo_id is not None:
+        snap_env: list[dict[str, Any]] = [
+            {"name": "HOME", "value": "/home/worker"},
+            {"name": "TMPDIR", "value": _CONTAINER_TMP_DIR},
+            {"name": "EIDOS_FACTORY_URL", "value": config.index_service_url},
+            {"name": "EIDOS_INDEX_REPO_ID", "value": str(config.index_repo_id)},
+            {"name": "EIDOS_INDEX_SHA", "value": clone_base_sha or "latest"},
+        ]
+        if config.index_read_secret_name is not None:
+            snap_env.append(
+                {
+                    "name": "EIDOS_FACTORY_INDEX_TOKEN",
+                    "valueFrom": {
+                        "secretKeyRef": {
+                            "name": config.index_read_secret_name,
+                            "key": "INDEX_READ_TOKEN",
+                            "optional": True,
+                        }
+                    },
+                }
+            )
+        seed_index_py = (
+            "import hashlib, os, pathlib, urllib.request, zlib\n"
+            "from compression import zstd\n"
+            "def _main():\n"
+            "  MAX = 536870912\n"
+            "  CHUNK = 65536\n"
+            "  OUT_MAX = 262144\n"
+            "  base = os.environ['EIDOS_FACTORY_URL'].rstrip('/')\n"
+            "  rid = os.environ['EIDOS_INDEX_REPO_ID']\n"
+            "  sha = os.environ.get('EIDOS_INDEX_SHA') or 'latest'\n"
+            "  tok = os.environ.get('EIDOS_FACTORY_INDEX_TOKEN', '').strip()\n"
+            "  hdrs = {'Accept': 'application/octet-stream'}\n"
+            "  if tok: hdrs['Authorization'] = f'Bearer {tok}'\n"
+            "  p = pathlib.Path('/workspace/eidos/.cache')\n"
+            "  t = p / '.index.db.tmp'\n"
+            "  for s in (sha, 'latest'):\n"
+            "    committed = False\n"
+            "    try:\n"
+            "      req = urllib.request.Request(f'{base}/v1/repos/{rid}/index-snapshot?sha={s}&encoding=zstd', headers=hdrs)\n"
+            "      with urllib.request.urlopen(req, timeout=15) as r:\n"
+            "        rh = {k.lower(): v.strip() for k, v in r.headers.items()}\n"
+            "        ew = rh.get('x-eidos-snapshot-wire-sha256', '').lower()\n"
+            "        es = rh.get('x-eidos-snapshot-sha256', '').lower()\n"
+            "        enc = rh.get('x-eidos-snapshot-encoding', 'zstd').lower()\n"
+            "        if len(es) != 64 or enc not in ('zstd', 'gzip'): continue\n"
+            "        p.mkdir(parents=True, exist_ok=True)\n"
+            "        wh = hashlib.sha256(); uh = hashlib.sha256()\n"
+            "        wlen = 0; ulen = 0; magic = bytearray()\n"
+            "        dec = zstd.ZstdDecompressor() if enc == 'zstd' else zlib.decompressobj(16 + zlib.MAX_WBITS)\n"
+            "        with t.open('wb') as fh:\n"
+            "          def emit(buf):\n"
+            "            nonlocal ulen\n"
+            "            if not buf: return\n"
+            "            ulen += len(buf)\n"
+            "            if ulen > MAX: raise ValueError('too large')\n"
+            "            if len(magic) < 16: magic.extend(buf[:16 - len(magic)])\n"
+            "            uh.update(buf); fh.write(buf)\n"
+            "          while True:\n"
+            "            ck = r.read(CHUNK)\n"
+            "            if not ck: break\n"
+            "            wlen += len(ck)\n"
+            "            if wlen > MAX: raise ValueError('wire too large')\n"
+            "            wh.update(ck)\n"
+            "            if enc == 'zstd':\n"
+            "              emit(dec.decompress(ck, max_length=OUT_MAX))\n"
+            "              while not dec.needs_input and not dec.eof:\n"
+            "                part = dec.decompress(b'', max_length=OUT_MAX)\n"
+            "                if not part: break\n"
+            "                emit(part)\n"
+            "            else:\n"
+            "              emit(dec.decompress(ck, OUT_MAX))\n"
+            "              while dec.unconsumed_tail:\n"
+            "                part = dec.decompress(dec.unconsumed_tail, OUT_MAX)\n"
+            "                if not part: break\n"
+            "                emit(part)\n"
+            "          if enc == 'gzip':\n"
+            "            emit(dec.flush(OUT_MAX))\n"
+            "        if not dec.eof: continue\n"
+            "        if ew and wh.hexdigest() != ew: continue\n"
+            "        if uh.hexdigest() == es and bytes(magic) == b'SQLite format 3\\x00':\n"
+            "          os.replace(t, p / 'index.db'); committed = True; break\n"
+            "    except (OSError, EOFError, zlib.error, zstd.ZstdError, ValueError, Exception):\n"
+            "      continue\n"
+            "    finally:\n"
+            "      if not committed:\n"
+            "        try: t.unlink(missing_ok=True)\n"
+            "        except OSError: pass\n"
+            "_main()\n"
+        )
+        init_containers.append(
+            {
+                "name": "seed-index-snapshot",
+                "image": config.image,
+                "command": ["python3", "-c", seed_index_py],
+                "env": snap_env,
+                "securityContext": container_security,
+                "resources": {
+                    "requests": {"cpu": "100m", "memory": "128Mi"},
+                    "limits": {"cpu": "500m", "memory": "512Mi"},
+                },
+                "volumeMounts": list(base_mounts),
             }
         )
 
@@ -785,17 +941,28 @@ class KubernetesSandboxRunner:
     async def __aexit__(self, *exc: object) -> None:
         await self.aclose()
 
-    async def run(self, request: AdapterRequest, *, base_ref: str | None = None) -> K8sJobResult:
+    async def run(
+        self,
+        request: AdapterRequest,
+        *,
+        base_ref: str | None = None,
+        index_repo_id: int | None = None,
+    ) -> K8sJobResult:
         """Create an ephemeral Kubernetes Job, wait for completion, extract patch/logs, and delete resources."""
         started = time.monotonic()
-        active_base_ref = base_ref or self._config.base_ref
+        effective_config = (
+            self._config.model_copy(update={"index_repo_id": index_repo_id})
+            if index_repo_id is not None
+            else self._config
+        )
+        active_base_ref = base_ref or effective_config.base_ref
         if not _SAFE_REF_RE.fullmatch(active_base_ref) or ".." in active_base_ref:
             raise ValueError(f"Invalid git base_ref: '{active_base_ref}'.")
 
         run_id = uuid.uuid4().hex[:12]
         job_name = f"eidos-sandbox-{run_id}"
         patch_nonce = uuid.uuid4().hex
-        ns = self._config.namespace
+        ns = effective_config.namespace
 
         bundle_cm_name: str | None = None
         bundle_bytes: bytes | None = None
@@ -803,7 +970,7 @@ class KubernetesSandboxRunner:
         seed_bytes: bytes | None = None
         clone_base_sha: str | None = None
         if (request.workspace / ".git").exists():
-            if self._config.repo_clone_url is None:
+            if effective_config.repo_clone_url is None:
                 bundle_bytes = await asyncio.to_thread(_build_git_bundle, request.workspace, active_base_ref)
                 bundle_cm_name = f"eidos-bundle-{run_id}"
             else:
@@ -871,6 +1038,11 @@ class KubernetesSandboxRunner:
                         {
                             request.api_key_env,
                             *(("GOOGLE_API_KEY",) if request.api_key_env == "GEMINI_API_KEY" else ()),
+                            *(
+                                ("EIDOS_FACTORY_INDEX_TOKEN",)
+                                if effective_config.index_service_url and effective_config.index_read_secret_name
+                                else ()
+                            ),
                             *(srv.auth_token_env for srv in request.mcp_servers if srv.auth_token_env),
                         }
                     ),
@@ -900,7 +1072,7 @@ class KubernetesSandboxRunner:
 
             manifest = build_k8s_job_manifest(
                 request,
-                config=self._config,
+                config=effective_config,
                 adapter=self._adapter,
                 job_name=job_name,
                 patch_nonce=patch_nonce,
