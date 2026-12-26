@@ -51,12 +51,12 @@ RUN set -eu; \
     goose_tar="goose-${goose_triple}.tar.bz2"; \
     curl -fsSL "https://github.com/aaif-goose/goose/releases/download/${GOOSE_VERSION}/${goose_tar}" -o "/tmp/${goose_tar}"; \
     printf '%s  %s\n' "${goose_sha}" "/tmp/${goose_tar}" | sha256sum -c -; \
-    tar -xjf "/tmp/${goose_tar}" -C /opt/eidos/bin goose; \
+    tar -xjf "/tmp/${goose_tar}" -C /opt/eidos/bin --no-anchored goose; \
     chmod 0755 /opt/eidos/bin/goose; \
     rm -f "/tmp/${goose_tar}"; \
     oc_tar="opencode-linux-${oc_arch}.tar.gz"; \
     curl -fsSL "https://github.com/anomalyco/opencode/releases/download/${OPENCODE_VERSION}/${oc_tar}" -o "/tmp/${oc_tar}"; \
     printf '%s  %s\n' "${oc_sha}" "/tmp/${oc_tar}" | sha256sum -c -; \
-    tar -xzf "/tmp/${oc_tar}" -C /opt/eidos/bin opencode; \
+    tar -xzf "/tmp/${oc_tar}" -C /opt/eidos/bin --no-anchored opencode; \
     chmod 0755 /opt/eidos/bin/opencode; \
     rm -f "/tmp/${oc_tar}"
