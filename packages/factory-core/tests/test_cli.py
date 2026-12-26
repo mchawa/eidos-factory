@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import builtins
 import json
+import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -243,6 +245,11 @@ def test_serve_commands_emit_friendly_error_when_optional_package_missing(monkey
 def test_python_module_entrypoints_parse_cli_flags() -> None:
     """Verify python -m <service> entrypoints run via Typer and honor --help and --dry-run."""
     repo_root = Path(__file__).resolve().parents[3]
+    help_env = {
+        k: v for k, v in os.environ.items() if k not in {"FORCE_COLOR", "CLICOLOR_FORCE", "RICH_FORCE_TERMINAL"}
+    }
+    help_env.update({"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "160"})
+    ansi_re = re.compile(r"\x1b\[[0-9;:?]*[ -/]*[@-~]")
     for module_name, expected_flag in [
         ("intake", "--api-token-env"),
         ("index_service", "--eidos-binary"),
@@ -252,13 +259,15 @@ def test_python_module_entrypoints_parse_cli_flags() -> None:
         proc = subprocess.run(
             [sys.executable, "-m", module_name, "--help"],
             cwd=repo_root,
+            env=help_env,
             capture_output=True,
             text=True,
             timeout=15,
             check=False,
         )
         assert proc.returncode == 0, f"python -m {module_name} --help failed: {proc.stderr}"
-        assert expected_flag in proc.stdout
+        clean_stdout = ansi_re.sub("", proc.stdout)
+        assert expected_flag in clean_stdout
 
     dry = subprocess.run(
         [sys.executable, "-m", "worker", "--reviewer-model", "gpt-5", "--dry-run"],

@@ -42,6 +42,9 @@ class _FakeScalarResult:
     def all(self) -> list[Any]:
         return self._items
 
+    def first(self) -> Any:
+        return self._items[0] if self._items else None
+
 
 class _FakeExecuteResult:
     def __init__(
@@ -49,11 +52,13 @@ class _FakeExecuteResult:
         *,
         rows: list[dict[str, Any]] | None = None,
         scalars: list[Any] | None = None,
+        tuple_rows: list[tuple[Any, ...]] | None = None,
         scalar_one: Any = None,
         rowcount: int = 2,
     ) -> None:
         self._rows = rows or []
         self._scalars = scalars or []
+        self._tuple_rows = tuple_rows or []
         self._scalar_one = scalar_one
         self.rowcount = rowcount
 
@@ -66,6 +71,9 @@ class _FakeExecuteResult:
     def scalar_one(self) -> Any:
         return self._scalar_one
 
+    def all(self) -> list[tuple[Any, ...]]:
+        return self._tuple_rows
+
 
 class _FakeSession:
     def __init__(self) -> None:
@@ -73,9 +81,11 @@ class _FakeSession:
         self.added: list[Any] = []
         self.rows: list[dict[str, Any]] = []
         self.scalars: list[Any] = []
+        self.tuple_rows: list[tuple[Any, ...]] = []
         self.scalar_one: Any = 7
         self.rowcount: int = 2
         self.tx_events: list[str] = []
+        self.queue: list[_FakeExecuteResult | Exception] = []
 
     @asynccontextmanager
     async def begin(self) -> AsyncGenerator[None]:
@@ -89,9 +99,15 @@ class _FakeSession:
         if params:
             bound.update(params)
         self.statements.append((str(compiled), bound))
+        if self.queue:
+            nxt = self.queue.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
         return _FakeExecuteResult(
             rows=self.rows,
             scalars=self.scalars,
+            tuple_rows=self.tuple_rows,
             scalar_one=self.scalar_one,
             rowcount=self.rowcount,
         )
@@ -966,5 +982,906 @@ def test_circuit_breaker_persistence_wave_update_and_event_encoding() -> None:
 
         with pytest.raises(ValueError, match="failure_rate"):
             await mem.set_circuit_breaker(state="open", manual_override=True, failure_rate=1.5)
+
+    asyncio.run(_run())
+
+
+def test_postgres_store_db_config_agents_mcps_allocations_and_leases() -> None:
+    """Verify PostgreSQL SQL compilation and edge/error paths for DB config, MCPs, agents, allocations, and runtime leases."""
+    from sqlalchemy.exc import IntegrityError
+
+    from factory_core.db.models import (
+        AgentProfile,
+        AgentProfileMcp,
+        AgentProfileRevision,
+        AllocationRule,
+        FactorySettings,
+        HarnessConfigRow,
+        McpServer,
+        ProviderConfigRow,
+        RuntimeLease,
+    )
+    from factory_core.db.types import AgentMcpBinding
+
+    now = datetime.now(UTC)
+
+    def _integrity_error(msg: str) -> IntegrityError:
+        return IntegrityError("SQL", {}, RuntimeError(msg))
+
+    settings_row = FactorySettings(
+        id=1,
+        factory_name="eidos-factory",
+        setup_completed=True,
+        base_ref="origin/main",
+        strict_drift=True,
+        fail_on_warnings=True,
+        spec_approval={"label": "spec:approved"},
+        protected_paths=["eidos/policies/**"],
+        merge_policy={"mode": "human"},
+        temporal_address="temporal:7233",
+        temporal_namespace="default",
+        temporal_task_queue="eidos-factory",
+        holdout=None,
+        allowed_egress_hosts=["api.openai.com"],
+        updated_by="ops",
+        updated_at=now,
+    )
+    repo_row = Repo(
+        id=1,
+        slug="acme/app",
+        forge="github",
+        default_branch="main",
+        clone_url="https://github.com/acme/app.git",
+        token_env="GITHUB_TOKEN",
+        webhook_secret_env="GITHUB_WEBHOOK_SECRET",
+        api_base_url=None,
+        enabled=True,
+        created_at=now,
+    )
+    prov_row = ProviderConfigRow(
+        name="openai",
+        api_key_env="OPENAI_API_KEY",
+        max_concurrent_runs=40,
+        backoff_max_retries=5,
+        enabled=True,
+        updated_by="ops",
+        updated_at=now,
+    )
+    harness_row = HarnessConfigRow(
+        name="goose",
+        image="ghcr.io/mchawa/eidos-factory/worker:0.1",
+        default_timeout_seconds=1800,
+        max_turns_per_stage=40,
+        enabled=True,
+        updated_by="ops",
+        updated_at=now,
+    )
+    mcp_row = McpServer(
+        id=10,
+        slug="docs-mcp",
+        display_name="Docs MCP",
+        transport="streamable_http",
+        url="https://mcp.example.com/v1",
+        allow_private_host=False,
+        auth_header_name="Authorization",
+        auth_token_env="MCP_TOKEN",
+        risk_level="read_only",
+        declared_tools=["search"],
+        version=1,
+        enabled=True,
+        created_at=now,
+        updated_at=now,
+    )
+    mcp_rev = AgentProfileRevision(
+        id=1,
+        entity_kind="mcp_server",
+        entity_id=10,
+        version=1,
+        snapshot={
+            "display_name": "Docs MCP",
+            "transport": "streamable_http",
+            "url": "https://mcp.example.com/v1",
+            "allow_private_host": False,
+            "auth_header_name": "Authorization",
+            "auth_token_env": "MCP_TOKEN",
+            "risk_level": "read_only",
+            "declared_tools": ["search"],
+            "enabled": True,
+        },
+        change_summary="Initial",
+        changed_by="ops",
+        created_at=now,
+    )
+    agent_row = AgentProfile(
+        id=20,
+        slug="sec-reviewer",
+        display_name="Security Reviewer",
+        role="reviewer",
+        harness_name="goose",
+        provider_name="openai",
+        model="gpt-5",
+        max_concurrent_runs=10,
+        prompt_body="Review diffs carefully.",
+        allowed_builtins=["read_file"],
+        allowed_tool_kinds=["read"],
+        version=1,
+        enabled=True,
+        created_at=now,
+        updated_at=now,
+    )
+    agent_mcp_row = AgentProfileMcp(agent_profile_id=20, mcp_server_id=10, allowed_tools=["search"])
+    agent_rev = AgentProfileRevision(
+        id=2,
+        entity_kind="agent_profile",
+        entity_id=20,
+        version=1,
+        snapshot={
+            "display_name": "Security Reviewer",
+            "role": "reviewer",
+            "harness_name": "goose",
+            "provider_name": "openai",
+            "model": "gpt-5",
+            "max_concurrent_runs": 10,
+            "prompt_body": "Review diffs carefully.",
+            "allowed_builtins": ["read_file"],
+            "allowed_tool_kinds": ["read"],
+            "enabled": True,
+            "mcps": [{"mcp_server_id": 10, "allowed_tools": ["search"]}],
+        },
+        change_summary="Initial",
+        changed_by="ops",
+        created_at=now,
+    )
+    alloc_row = AllocationRule(
+        id=30,
+        repo_id=1,
+        mode="planned",
+        stage="review",
+        domain_tag="security",
+        label_tag="sec",
+        priority=10,
+        agent_profile_id=20,
+        enabled=True,
+        created_at=now,
+        updated_at=now,
+    )
+    lease_row = RuntimeLease(
+        lease_id="lease-1",
+        provider_name="openai",
+        agent_profile_id=20,
+        ticket_id=7,
+        worker_id="worker-a",
+        acquired_at=now,
+        heartbeat_at=now,
+        expires_at=now,
+    )
+
+    async def _run() -> None:
+        def _new_store() -> tuple[_FakeSession, PostgresFactoryStateStore]:
+            sess = _FakeSession()
+            return sess, PostgresFactoryStateStore(session_factory=_session_factory(sess))
+
+        # 1. Factory settings (ensure, get, update with holdout + clear_holdout, empty failure)
+        session, pg = _new_store()
+        session.scalars = [settings_row]
+        assert (await pg.ensure_default_settings(factory_name="eidos-factory", holdout={"cmd": ["pytest"]})).id == 1
+        assert any(
+            "INSERT INTO factory_settings" in sql and "ON CONFLICT (id) DO NOTHING" in sql
+            for sql, _ in session.statements
+        )
+        assert (await pg.get_factory_settings()) is not None
+
+        mark = len(session.statements)
+        await pg.update_factory_settings(
+            actor="ops",
+            factory_name="factory-2",
+            setup_completed=True,
+            base_ref="origin/main",
+            strict_drift=True,
+            fail_on_warnings=False,
+            spec_approval={"label": "spec:approved"},
+            protected_paths=["eidos/policies/**"],
+            merge_policy={"mode": "human"},
+            temporal_address="temporal:7233",
+            temporal_namespace="default",
+            temporal_task_queue="q",
+            holdout={"cmd": ["pytest"]},
+            allowed_egress_hosts=["api.openai.com"],
+        )
+        upd_sql, upd_params = next(s for s in session.statements[mark:] if s[0].startswith("UPDATE factory_settings"))
+        assert "RETURNING factory_settings" in upd_sql
+        assert upd_params["factory_name"] == "factory-2"
+        assert upd_params["fail_on_warnings"] is False
+        assert upd_params["holdout"] == {"cmd": ["pytest"]}
+        assert any(
+            "pg_notify" in sql and "settings_updated" in str(params) for sql, params in session.statements[mark:]
+        )
+
+        mark = len(session.statements)
+        await pg.update_factory_settings(actor="ops", clear_holdout=True)
+        _, clr_params = next(s for s in session.statements[mark:] if s[0].startswith("UPDATE factory_settings"))
+        assert "holdout" in clr_params and clr_params["holdout"] is None
+
+        session.scalars = []
+        assert await pg.get_factory_settings() is None
+        with pytest.raises(RuntimeError, match="factory_settings"):
+            await pg.ensure_default_settings()
+
+        # 2. Repo update/delete (no-op fetch, field updates, clear flags, not-found, IntegrityError)
+        session, pg = _new_store()
+        session.scalars = [repo_row]
+        assert (await pg.update_repo(1)).id == 1
+        assert session.statements[-1][0].startswith("SELECT repos.")
+
+        mark = len(session.statements)
+        assert (
+            await pg.update_repo(
+                1,
+                forge="gitlab",
+                default_branch="develop",
+                enabled=False,
+                clone_url="https://gitlab.example.com/a/b.git",
+                token_env="GITLAB_TOKEN",
+                webhook_secret_env="GITLAB_WEBHOOK_TOKEN",
+                api_base_url="https://gitlab.example.com/api/v4",
+                actor="ops",
+            )
+        ).id == 1
+        _, r_params = next(s for s in session.statements[mark:] if s[0].startswith("UPDATE repos"))
+        assert (
+            r_params["forge"] == "gitlab" and r_params["default_branch"] == "develop" and r_params["enabled"] is False
+        )
+        assert any("pg_notify" in sql and "repo_updated" in str(params) for sql, params in session.statements[mark:])
+
+        mark = len(session.statements)
+        await pg.update_repo(
+            1, clear_clone_url=True, clear_token_env=True, clear_webhook_secret_env=True, clear_api_base_url=True
+        )
+        _, r_clr = next(s for s in session.statements[mark:] if s[0].startswith("UPDATE repos"))
+        for col_name in ("clone_url", "token_env", "webhook_secret_env", "api_base_url"):
+            assert col_name in r_clr and r_clr[col_name] is None
+
+        session.scalars = []
+        with pytest.raises(KeyError):
+            await pg.update_repo(999)
+        with pytest.raises(KeyError):
+            await pg.update_repo(999, enabled=False)
+        session.rowcount = 1
+        mark = len(session.statements)
+        assert await pg.delete_repo(1, actor="ops") is True
+        assert any(sql.startswith("DELETE FROM repos") for sql, _ in session.statements[mark:])
+        assert any("pg_notify" in sql and "repo_updated" in str(params) for sql, params in session.statements[mark:])
+        session.rowcount = 0
+        assert await pg.delete_repo(999) is False
+        session.queue = [_integrity_error("fk_tickets_repo")]
+        with pytest.raises(ValueError, match="dependent tickets"):
+            await pg.delete_repo(1)
+        assert not session.queue
+
+        # 3. Providers (list, get, upsert, delete, IntegrityError)
+        session, pg = _new_store()
+        session.scalars = [prov_row]
+        assert len(await pg.list_providers(include_disabled=False)) == 1
+        assert "provider_configs.enabled IS true" in session.statements[-1][0]
+        assert (await pg.get_provider("openai")) is not None
+        mark = len(session.statements)
+        assert (await pg.upsert_provider("openai", api_key_env="OPENAI_API_KEY", actor="ops")).name == "openai"
+        assert any(
+            "INSERT INTO provider_configs" in sql and "ON CONFLICT (name) DO UPDATE" in sql
+            for sql, _ in session.statements[mark:]
+        )
+        assert any(
+            "pg_notify" in sql and "provider_updated" in str(params) for sql, params in session.statements[mark:]
+        )
+        session.scalars = []
+        assert await pg.get_provider("missing") is None
+        session.rowcount = 1
+        mark = len(session.statements)
+        assert await pg.delete_provider("openai", actor="ops") is True
+        assert any(sql.startswith("DELETE FROM provider_configs") for sql, _ in session.statements[mark:])
+        assert any(
+            "pg_notify" in sql and "provider_updated" in str(params) for sql, params in session.statements[mark:]
+        )
+        session.rowcount = 0
+        assert await pg.delete_provider("missing") is False
+        session.queue = [_integrity_error("fk_agent_provider")]
+        with pytest.raises(ValueError, match="referenced by one or more agent profiles"):
+            await pg.delete_provider("openai")
+        assert not session.queue
+
+        # 4. Harnesses (ensure, list, get, update, not-found)
+        session, pg = _new_store()
+        session.scalars = [harness_row]
+        assert (await pg.ensure_default_harness(name="goose", image="img:1")).name == "goose"
+        assert any(
+            "INSERT INTO harness_configs" in sql and "ON CONFLICT (name) DO NOTHING" in sql
+            for sql, _ in session.statements
+        )
+        assert len(await pg.list_harnesses(include_disabled=False)) == 1
+        assert "harness_configs.enabled IS true" in session.statements[-1][0]
+        assert (await pg.get_harness("goose")) is not None
+        mark = len(session.statements)
+        assert (
+            await pg.update_harness(
+                "goose", image="img:2", default_timeout_seconds=900, max_turns_per_stage=20, enabled=True, actor="ops"
+            )
+        ).name == "goose"
+        _, h_params = next(s for s in session.statements[mark:] if s[0].startswith("UPDATE harness_configs"))
+        assert h_params["image"] == "img:2" and h_params["default_timeout_seconds"] == 900
+        assert any("pg_notify" in sql and "harness_updated" in str(params) for sql, params in session.statements[mark:])
+        session.scalars = []
+        assert await pg.get_harness("opencode") is None
+        with pytest.raises(RuntimeError, match="Failed to seed harness"):
+            await pg.ensure_default_harness(name="goose", image="img:1")
+        with pytest.raises(KeyError):
+            await pg.update_harness("opencode", enabled=False)
+
+        # 5. MCP servers + revisions + rollback
+        session, pg = _new_store()
+        session.scalars = [mcp_row]
+        assert len(await pg.list_mcp_servers(include_disabled=False)) == 1
+        assert "mcp_servers.enabled IS true" in session.statements[-1][0]
+        assert (await pg.get_mcp_server(10)) is not None
+        mark = len(session.statements)
+        created_mcp = await pg.create_mcp_server(
+            slug="Docs-MCP",
+            display_name="Docs MCP",
+            transport="streamable_http",
+            url="https://mcp.example.com/v1",
+            declared_tools=["search"],
+            actor="ops",
+        )
+        assert created_mcp.id == 10
+        _, mcp_ins = next(s for s in session.statements[mark:] if s[0].startswith("INSERT INTO mcp_servers"))
+        assert mcp_ins["slug"] == "docs-mcp" and mcp_ins["version"] == 1
+        assert any(s[0].startswith("INSERT INTO agent_profile_revisions") for s in session.statements[mark:])
+        assert any(
+            s[0].startswith("INSERT INTO audit_events") and s[1]["event_type"] == "mcp_server_created"
+            for s in session.statements[mark:]
+        )
+        assert any("pg_notify" in sql and "mcp_updated" in str(params) for sql, params in session.statements[mark:])
+
+        session.queue = [_integrity_error("mcp_servers_slug_key")]
+        with pytest.raises(ValueError, match="already exists"):
+            await pg.create_mcp_server(
+                slug="docs-mcp", display_name="D", transport="streamable_http", url="https://mcp.example.com/v1"
+            )
+        assert not session.queue
+        session.queue = [_integrity_error("check_constraint")]
+        with pytest.raises(ValueError, match="database constraints"):
+            await pg.create_mcp_server(
+                slug="docs-mcp", display_name="D", transport="streamable_http", url="https://mcp.example.com/v1"
+            )
+        assert not session.queue
+
+        mark = len(session.statements)
+        assert (
+            await pg.update_mcp_server(
+                10,
+                display_name="Docs v2",
+                transport="sse",
+                url="https://mcp.example.com/v2",
+                allow_private_host=True,
+                auth_header_name="X-Auth",
+                auth_token_env="MCP_TOKEN_2",
+                risk_level="mutating",
+                declared_tools=["write"],
+                enabled=False,
+                actor="ops",
+            )
+        ).id == 10
+        assert any("FOR UPDATE" in sql for sql, _ in session.statements[mark:])
+        _, mcp_upd = next(s for s in session.statements[mark:] if s[0].startswith("UPDATE mcp_servers"))
+        assert mcp_upd["version"] == 2 and mcp_upd["transport"] == "sse" and mcp_upd["risk_level"] == "mutating"
+
+        mark = len(session.statements)
+        await pg.update_mcp_server(10, clear_auth_header=True, clear_auth_token_env=True)
+        _, mcp_clr = next(s for s in session.statements[mark:] if s[0].startswith("UPDATE mcp_servers"))
+        assert mcp_clr["auth_header_name"] is None and mcp_clr["auth_token_env"] is None
+
+        session.scalars = []
+        assert await pg.get_mcp_server(999) is None
+        with pytest.raises(KeyError):
+            await pg.update_mcp_server(999, display_name="Missing")
+
+        session.scalars = [mcp_rev]
+        assert len(await pg.list_revisions("mcp_server", 10)) == 1
+        assert "ORDER BY agent_profile_revisions.version DESC" in session.statements[-1][0]
+
+        mark = len(session.statements)
+        session.queue = [
+            _FakeExecuteResult(scalars=[mcp_row]),
+            _FakeExecuteResult(scalars=[mcp_rev]),
+            _FakeExecuteResult(scalars=[mcp_row]),
+            _FakeExecuteResult(),  # revision insert
+            _FakeExecuteResult(),  # audit insert
+            _FakeExecuteResult(),  # notify
+        ]
+        assert (await pg.rollback_mcp_server(10, target_version=1, actor="ops")).id == 10
+        assert not session.queue
+        assert any("FOR UPDATE" in sql for sql, _ in session.statements[mark:])
+        _, rb_mcp = next(s for s in session.statements[mark:] if s[0].startswith("UPDATE mcp_servers"))
+        assert rb_mcp["version"] == 2 and rb_mcp["url"] == "https://mcp.example.com/v1"
+        assert any(
+            s[0].startswith("INSERT INTO audit_events") and s[1]["event_type"] == "mcp_server_rolled_back"
+            for s in session.statements[mark:]
+        )
+
+        session.queue = [_FakeExecuteResult(scalars=[])]
+        with pytest.raises(KeyError, match="not found"):
+            await pg.rollback_mcp_server(999, target_version=1)
+        assert not session.queue
+        session.queue = [_FakeExecuteResult(scalars=[mcp_row]), _FakeExecuteResult(scalars=[])]
+        with pytest.raises(KeyError, match="revision"):
+            await pg.rollback_mcp_server(10, target_version=99)
+        assert not session.queue
+
+        session.scalars = ["docs-mcp"]
+        mark = len(session.statements)
+        assert await pg.delete_mcp_server(10, actor="ops") is True
+        assert any(
+            s[0].startswith("INSERT INTO audit_events") and s[1]["event_type"] == "mcp_server_deleted"
+            for s in session.statements[mark:]
+        )
+        session.scalars = []
+        assert await pg.delete_mcp_server(999) is False
+        session.queue = [_integrity_error("fk_agent_mcp")]
+        with pytest.raises(ValueError, match="attached to one or more agent profiles"):
+            await pg.delete_mcp_server(10)
+        assert not session.queue
+
+        # 6. Agent profiles + MCP bindings + rollback
+        session, pg = _new_store()
+        session.queue = [_FakeExecuteResult(scalars=[agent_row]), _FakeExecuteResult(scalars=[agent_mcp_row])]
+        listed_agents = await pg.list_agent_profiles(include_disabled=False)
+        assert not session.queue
+        assert "agent_profiles.enabled IS true" in session.statements[-2][0]
+        assert len(listed_agents) == 1 and listed_agents[0].mcps[0].mcp_server_id == 10
+        session.queue = [_FakeExecuteResult(scalars=[agent_row]), _FakeExecuteResult(scalars=[agent_mcp_row])]
+        assert (await pg.get_agent_profile(20)) is not None
+        assert not session.queue
+        session.queue = [_FakeExecuteResult(scalars=[])]
+        assert await pg.get_agent_profile(999) is None
+        assert not session.queue
+        session.scalars = []
+        assert await pg.list_agent_profiles() == []
+
+        session.scalars = [agent_row]
+        mark = len(session.statements)
+        created_agent = await pg.create_agent_profile(
+            slug="Sec-Reviewer",
+            display_name="Security Reviewer",
+            role="reviewer",
+            harness_name="goose",
+            provider_name="openai",
+            model="gpt-5",
+            max_concurrent_runs=10,
+            prompt_body="Review diffs carefully.",
+            allowed_builtins=["read_file"],
+            allowed_tool_kinds=["read"],
+            mcps=[AgentMcpBinding(mcp_server_id=10, allowed_tools=("search",))],
+            actor="ops",
+        )
+        assert created_agent.id == 20
+        _, ag_ins = next(s for s in session.statements[mark:] if s[0].startswith("INSERT INTO agent_profiles"))
+        assert ag_ins["slug"] == "sec-reviewer" and ag_ins["version"] == 1
+        assert any(s[0].startswith("DELETE FROM agent_profile_mcps") for s in session.statements[mark:])
+        assert any(s[0].startswith("INSERT INTO agent_profile_mcps") for s in session.statements[mark:])
+        assert any(
+            s[0].startswith("INSERT INTO audit_events") and s[1]["event_type"] == "agent_profile_created"
+            for s in session.statements[mark:]
+        )
+
+        session.queue = [_integrity_error("agent_profiles_slug_key")]
+        with pytest.raises(ValueError, match="already exists"):
+            await pg.create_agent_profile(
+                slug="sec-reviewer",
+                display_name="S",
+                role="reviewer",
+                harness_name="goose",
+                provider_name="openai",
+                model="gpt-5",
+                max_concurrent_runs=5,
+                prompt_body="x",
+            )
+        assert not session.queue
+        session.queue = [_integrity_error("fk_provider")]
+        with pytest.raises(ValueError, match="missing harness, provider, or MCP"):
+            await pg.create_agent_profile(
+                slug="sec-reviewer-2",
+                display_name="S",
+                role="reviewer",
+                harness_name="goose",
+                provider_name="missing",
+                model="gpt-5",
+                max_concurrent_runs=5,
+                prompt_body="x",
+            )
+        assert not session.queue
+
+        session.scalars = [agent_row]
+        mark = len(session.statements)
+        assert (
+            await pg.update_agent_profile(
+                20,
+                display_name="Sec v2",
+                role="builder",
+                harness_name="opencode",
+                provider_name="anthropic",
+                model="claude-sonnet-4-6",
+                max_concurrent_runs=5,
+                prompt_body="Updated",
+                allowed_builtins=["edit"],
+                allowed_tool_kinds=["write"],
+                mcps=[AgentMcpBinding(mcp_server_id=10, allowed_tools=("search",))],
+                enabled=False,
+                actor="ops",
+            )
+        ).id == 20
+        assert any("FOR UPDATE" in sql for sql, _ in session.statements[mark:])
+        _, ag_upd = next(s for s in session.statements[mark:] if s[0].startswith("UPDATE agent_profiles"))
+        assert ag_upd["version"] == 2 and ag_upd["harness_name"] == "opencode" and ag_upd["enabled"] is False
+
+        # Update without mcps loads existing bindings and clears provider/model to NULL
+        mark = len(session.statements)
+        session.queue = [
+            _FakeExecuteResult(scalars=[agent_row]),
+            _FakeExecuteResult(scalars=[agent_row]),
+            _FakeExecuteResult(scalars=[agent_mcp_row]),
+            _FakeExecuteResult(),  # revision
+            _FakeExecuteResult(),  # audit
+            _FakeExecuteResult(),  # notify
+        ]
+        cleared_ag = await pg.update_agent_profile(20, clear_provider=True, clear_model=True)
+        assert not session.queue
+        assert cleared_ag.mcps[0].mcp_server_id == 10
+        _, ag_clr = next(s for s in session.statements[mark:] if s[0].startswith("UPDATE agent_profiles"))
+        assert ag_clr["provider_name"] is None and ag_clr["model"] is None
+
+        session.queue = [_FakeExecuteResult(scalars=[])]
+        with pytest.raises(KeyError):
+            await pg.update_agent_profile(999, display_name="Missing")
+        assert not session.queue
+        session.queue = [_FakeExecuteResult(scalars=[agent_row]), _integrity_error("unique constraint")]
+        with pytest.raises(ValueError, match="uniqueness"):
+            await pg.update_agent_profile(20, display_name="Dup")
+        assert not session.queue
+        session.queue = [_FakeExecuteResult(scalars=[agent_row]), _integrity_error("fk_harness")]
+        with pytest.raises(ValueError, match="missing harness"):
+            await pg.update_agent_profile(20, provider_name="missing")
+        assert not session.queue
+
+        # rollback_agent_profile: success, missing agent, missing rev, IntegrityError
+        mark = len(session.statements)
+        session.queue = [
+            _FakeExecuteResult(scalars=[agent_row]),
+            _FakeExecuteResult(scalars=[agent_rev]),
+            _FakeExecuteResult(scalars=[agent_row]),
+            _FakeExecuteResult(),  # delete mcps
+            _FakeExecuteResult(),  # insert mcp
+            _FakeExecuteResult(),  # revision
+            _FakeExecuteResult(),  # audit
+            _FakeExecuteResult(),  # notify
+        ]
+        rb_agent = await pg.rollback_agent_profile(20, target_version=1, actor="ops")
+        assert not session.queue
+        assert rb_agent.id == 20 and rb_agent.mcps[0].mcp_server_id == 10
+        assert any("FOR UPDATE" in sql for sql, _ in session.statements[mark:])
+        _, rb_ag_upd = next(s for s in session.statements[mark:] if s[0].startswith("UPDATE agent_profiles"))
+        assert rb_ag_upd["version"] == 2 and rb_ag_upd["model"] == "gpt-5"
+        assert any(
+            s[0].startswith("INSERT INTO audit_events") and s[1]["event_type"] == "agent_profile_rolled_back"
+            for s in session.statements[mark:]
+        )
+
+        session.queue = [_FakeExecuteResult(scalars=[])]
+        with pytest.raises(KeyError, match="not found"):
+            await pg.rollback_agent_profile(999, target_version=1)
+        assert not session.queue
+        session.queue = [_FakeExecuteResult(scalars=[agent_row]), _FakeExecuteResult(scalars=[])]
+        with pytest.raises(KeyError, match="revision"):
+            await pg.rollback_agent_profile(20, target_version=99)
+        assert not session.queue
+        session.queue = [
+            _FakeExecuteResult(scalars=[agent_row]),
+            _FakeExecuteResult(scalars=[agent_rev]),
+            _integrity_error("fk_missing"),
+        ]
+        with pytest.raises(ValueError, match="Cannot rollback"):
+            await pg.rollback_agent_profile(20, target_version=1)
+        assert not session.queue
+
+        session.scalars = ["sec-reviewer"]
+        mark = len(session.statements)
+        assert await pg.delete_agent_profile(20, actor="ops") is True
+        assert any(
+            s[0].startswith("INSERT INTO audit_events") and s[1]["event_type"] == "agent_profile_deleted"
+            for s in session.statements[mark:]
+        )
+        session.scalars = []
+        assert await pg.delete_agent_profile(999) is False
+        session.queue = [_integrity_error("fk_allocations")]
+        with pytest.raises(ValueError, match="allocation rules"):
+            await pg.delete_agent_profile(20)
+        assert not session.queue
+
+        # 7. Allocation rules (list, get, create, update, delete, errors)
+        session, pg = _new_store()
+        session.scalars = [alloc_row]
+        assert len(await pg.list_allocation_rules(stage="review", repo_id=1, include_disabled=False)) == 1
+        list_alloc_sql, list_alloc_params = session.statements[-1]
+        assert "allocation_rules.enabled IS true" in list_alloc_sql
+        assert "allocation_rules.stage =" in list_alloc_sql and "allocation_rules.repo_id =" in list_alloc_sql
+        assert list_alloc_params["stage_1"] == "review" and list_alloc_params["repo_id_1"] == 1
+        assert (await pg.get_allocation_rule(30)) is not None
+
+        mark = len(session.statements)
+        assert (
+            await pg.create_allocation_rule(
+                repo_id=1,
+                mode="planned",
+                stage="review",
+                domain_tag="security",
+                label_tag="sec",
+                priority=10,
+                agent_profile_id=20,
+                actor="ops",
+            )
+        ).id == 30
+        assert any(s[0].startswith("INSERT INTO allocation_rules") for s in session.statements[mark:])
+        assert any(
+            "pg_notify" in sql and "allocation_updated" in str(params) for sql, params in session.statements[mark:]
+        )
+
+        session.queue = [_integrity_error("fk_agent")]
+        with pytest.raises(KeyError, match="not found"):
+            await pg.create_allocation_rule(
+                repo_id=1, mode=None, stage="review", domain_tag=None, label_tag=None, priority=1, agent_profile_id=999
+            )
+        assert not session.queue
+
+        session.scalars = [alloc_row]
+        mark = len(session.statements)
+        assert (
+            await pg.update_allocation_rule(
+                30,
+                repo_id=1,
+                mode="direct",
+                stage="build",
+                domain_tag="core",
+                label_tag="bug",
+                priority=5,
+                agent_profile_id=20,
+                enabled=False,
+                actor="ops",
+            )
+        ).id == 30
+        _, al_upd = next(s for s in session.statements[mark:] if s[0].startswith("UPDATE allocation_rules"))
+        assert al_upd["stage"] == "build" and al_upd["priority"] == 5 and al_upd["enabled"] is False
+
+        mark = len(session.statements)
+        await pg.update_allocation_rule(
+            30, clear_repo=True, clear_mode=True, clear_domain_tag=True, clear_label_tag=True
+        )
+        _, al_clr = next(s for s in session.statements[mark:] if s[0].startswith("UPDATE allocation_rules"))
+        for col_name in ("repo_id", "mode", "domain_tag", "label_tag"):
+            assert col_name in al_clr and al_clr[col_name] is None
+
+        session.scalars = []
+        assert await pg.get_allocation_rule(999) is None
+        with pytest.raises(KeyError):
+            await pg.update_allocation_rule(999, priority=1)
+        session.queue = [_integrity_error("fk_agent")]
+        with pytest.raises(KeyError, match="not found"):
+            await pg.update_allocation_rule(30, agent_profile_id=999)
+        assert not session.queue
+        session.rowcount = 1
+        mark = len(session.statements)
+        assert await pg.delete_allocation_rule(30, actor="ops") is True
+        assert any(s[0].startswith("DELETE FROM allocation_rules") for s in session.statements[mark:])
+        assert any(
+            "pg_notify" in sql and "allocation_updated" in str(params) for sql, params in session.statements[mark:]
+        )
+        session.rowcount = 0
+        assert await pg.delete_allocation_rule(999) is False
+
+        # 8. Runtime leases (list, acquire validation + lock ordering + all cap branches, heartbeat, release)
+        session, pg = _new_store()
+        session.scalars = [lease_row]
+        assert len(await pg.list_active_runtime_leases()) == 1
+        assert "runtime_leases.expires_at > now()" in session.statements[-1][0]
+
+        with pytest.raises(ValueError, match="non-empty"):
+            await pg.acquire_runtime_lease("", provider_name="openai", provider_max_concurrent=5, worker_id="w1")
+        with pytest.raises(ValueError, match="ttl_seconds"):
+            await pg.acquire_runtime_lease(
+                "l1", provider_name="openai", provider_max_concurrent=5, worker_id="w1", ttl_seconds=0
+            )
+        assert (
+            await pg.acquire_runtime_lease("l1", provider_name="openai", provider_max_concurrent=0, worker_id="w1")
+            is False
+        )
+        assert (
+            await pg.acquire_runtime_lease(
+                "l1",
+                provider_name="openai",
+                provider_max_concurrent=5,
+                worker_id="w1",
+                agent_profile_id=20,
+                agent_max_concurrent=0,
+            )
+            is False
+        )
+
+        # Re-acquire same lease by same worker -> refreshes heartbeat; by different worker -> False
+        mark = len(session.statements)
+        session.queue = [
+            _FakeExecuteResult(),  # lock global
+            _FakeExecuteResult(),  # lock provider
+            _FakeExecuteResult(),  # delete expired
+            _FakeExecuteResult(scalars=[lease_row]),  # existing
+            _FakeExecuteResult(),  # update heartbeat
+        ]
+        assert (
+            await pg.acquire_runtime_lease(
+                "lease-1", provider_name="openai", provider_max_concurrent=5, worker_id="worker-a"
+            )
+            is True
+        )
+        assert not session.queue
+        assert any(s[0].startswith("UPDATE runtime_leases") and s[1]["ttl"] == 120.0 for s in session.statements[mark:])
+
+        session.queue = [
+            _FakeExecuteResult(),
+            _FakeExecuteResult(),
+            _FakeExecuteResult(),
+            _FakeExecuteResult(scalars=[lease_row]),
+        ]
+        assert (
+            await pg.acquire_runtime_lease(
+                "lease-1", provider_name="openai", provider_max_concurrent=5, worker_id="worker-b"
+            )
+            is False
+        )
+        assert not session.queue
+
+        # Global ceiling reached (provider_max_concurrent=20 > ceiling=10 so ONLY global ceiling triggers False)
+        mark = len(session.statements)
+        session.queue = [
+            _FakeExecuteResult(),
+            _FakeExecuteResult(),
+            _FakeExecuteResult(),
+            _FakeExecuteResult(scalars=[]),
+            _FakeExecuteResult(scalar_one=10),
+        ]
+        assert (
+            await pg.acquire_runtime_lease(
+                "lease-2", provider_name="openai", provider_max_concurrent=20, worker_id="w1", ceiling=10
+            )
+            is False
+        )
+        assert not session.queue
+        global_count_sql = session.statements[mark + 4][0]
+        assert "count(*)" in global_count_sql.lower() and "provider_name" not in global_count_sql
+
+        # Effective provider cap = min(provider_max_concurrent=20, ceiling=5) = 5 (global=4 < 5, provider=5 >= 5 -> False)
+        mark = len(session.statements)
+        session.queue = [
+            _FakeExecuteResult(),
+            _FakeExecuteResult(),
+            _FakeExecuteResult(),
+            _FakeExecuteResult(scalars=[]),
+            _FakeExecuteResult(scalar_one=4),  # global < ceiling=5
+            _FakeExecuteResult(scalar_one=5),  # provider >= eff_provider_cap=5
+        ]
+        assert (
+            await pg.acquire_runtime_lease(
+                "lease-2", provider_name="openai", provider_max_concurrent=20, worker_id="w1", ceiling=5
+            )
+            is False
+        )
+        assert not session.queue
+        assert "runtime_leases.provider_name =" in session.statements[mark + 5][0]
+
+        # Agent cap reached -> False
+        mark = len(session.statements)
+        session.queue = [
+            _FakeExecuteResult(),  # lock global
+            _FakeExecuteResult(),  # lock provider
+            _FakeExecuteResult(),  # lock agent
+            _FakeExecuteResult(),  # delete expired
+            _FakeExecuteResult(scalars=[]),  # existing
+            _FakeExecuteResult(scalar_one=1),  # global count
+            _FakeExecuteResult(scalar_one=1),  # provider count
+            _FakeExecuteResult(scalar_one=2),  # agent count == cap
+        ]
+        assert (
+            await pg.acquire_runtime_lease(
+                "lease-2",
+                provider_name="openai",
+                provider_max_concurrent=5,
+                worker_id="w1",
+                agent_profile_id=20,
+                agent_max_concurrent=2,
+                ceiling=10,
+            )
+            is False
+        )
+        assert not session.queue
+        assert "runtime_leases.agent_profile_id =" in session.statements[mark + 7][0]
+
+        # Full happy-path acquire: verify strict deadlock-free advisory lock ordering, INSERT params, and pg_notify
+        mark = len(session.statements)
+        session.queue = [
+            _FakeExecuteResult(),  # lock global
+            _FakeExecuteResult(),  # lock provider
+            _FakeExecuteResult(),  # lock agent
+            _FakeExecuteResult(),  # delete expired
+            _FakeExecuteResult(scalars=[]),  # existing
+            _FakeExecuteResult(scalar_one=0),  # global count
+            _FakeExecuteResult(scalar_one=0),  # provider count
+            _FakeExecuteResult(scalar_one=0),  # agent count
+            _FakeExecuteResult(),  # INSERT runtime_leases
+            _FakeExecuteResult(),  # pg_notify lease_changed
+        ]
+        assert (
+            await pg.acquire_runtime_lease(
+                "lease-3",
+                provider_name="openai",
+                provider_max_concurrent=5,
+                worker_id="w1",
+                agent_profile_id=20,
+                agent_max_concurrent=2,
+                ceiling=10,
+                ticket_id=7,
+                ttl_seconds=90,
+            )
+            is True
+        )
+        assert not session.queue
+        acq_stmts = session.statements[mark:]
+        lock_order = [params["lock_key"] for sql, params in acq_stmts if "pg_advisory_xact_lock" in sql]
+        assert lock_order == ["runtime_leases:global", "runtime_leases:provider:openai", "runtime_leases:agent:20"]
+        assert any(sql.startswith("DELETE FROM runtime_leases") for sql, _ in acq_stmts)
+        ins_sql, ins_params = next(s for s in acq_stmts if s[0].startswith("INSERT INTO runtime_leases"))
+        assert "make_interval(secs => %(ttl)s)" in ins_sql
+        assert ins_params == {
+            "lid": "lease-3",
+            "pname": "openai",
+            "aid": 20,
+            "tid": 7,
+            "wid": "w1",
+            "ttl": 90.0,
+        }
+        assert any(
+            "pg_notify" in sql and "lease_changed" in str(params) and "acquired" in str(params)
+            for sql, params in acq_stmts
+        )
+
+        with pytest.raises(ValueError, match="ttl_seconds"):
+            await pg.heartbeat_runtime_lease("lease-3", worker_id="w1", ttl_seconds=0)
+        mark = len(session.statements)
+        session.rowcount = 1
+        assert await pg.heartbeat_runtime_lease("lease-3", worker_id="w1", ttl_seconds=60) is True
+        hb_sql, hb_params = session.statements[mark]
+        assert "WHERE lease_id = %(lid)s AND worker_id = %(wid)s AND expires_at > now()" in hb_sql
+        assert hb_params == {"lid": "lease-3", "wid": "w1", "ttl": 60.0}
+        session.rowcount = 0
+        assert await pg.heartbeat_runtime_lease("lease-3", worker_id="w1") is False
+
+        mark = len(session.statements)
+        session.tuple_rows = [("openai", 20)]
+        assert await pg.release_runtime_lease("lease-3", worker_id="w1") is True
+        rel_sql, rel_params = next(
+            s for s in session.statements[mark:] if s[0].startswith("DELETE FROM runtime_leases")
+        )
+        assert "runtime_leases.worker_id =" in rel_sql and "RETURNING runtime_leases.provider_name" in rel_sql
+        assert rel_params["worker_id_1"] == "w1"
+        assert any(
+            "pg_notify" in sql and "lease_changed" in str(params) and "released" in str(params)
+            for sql, params in session.statements[mark:]
+        )
+        session.tuple_rows = []
+        assert await pg.release_runtime_lease("missing") is False
 
     asyncio.run(_run())

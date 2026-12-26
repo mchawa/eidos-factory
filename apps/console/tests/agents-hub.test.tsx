@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createRoutesStub } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -297,7 +297,9 @@ describe("Delta 3 Operator Console Setup, Agents Hub & Auto Dispatch", () => {
     await user.selectOptions(reviewSelect, "10");
 
     await user.click(screen.getByRole("button", { name: /Dispatch Ticket/i }));
-    expect(submitted).toHaveLength(1);
+    await waitFor(() => {
+      expect(submitted).toHaveLength(1);
+    });
     expect(submitted[0]?.routing_mode).toBe("auto");
     expect(submitted[0]?.provider).toBeUndefined();
     expect(submitted[0]?.domain_tag).toBe("auth");
@@ -455,8 +457,10 @@ describe("Delta 3 Operator Console Setup, Agents Hub & Auto Dispatch", () => {
     await user.click(screen.getByRole("button", { name: /Rollback to v1/i }));
     const dlg = screen.getByRole("alertdialog");
     await user.click(within(dlg).getByRole("button", { name: "Confirm Rollback" }));
-    expect(rollbacks).toEqual(["rollback_agent:10:1"]);
-    expect(onRollbackSuccess).toHaveBeenCalledWith("Rolled back agent #10 to v1.");
+    await waitFor(() => {
+      expect(rollbacks).toEqual(["rollback_agent:10:1"]);
+      expect(onRollbackSuccess).toHaveBeenCalledWith("Rolled back agent #10 to v1.");
+    });
   });
 
   it("validates agents action inputs, sends target_version on rollback, preserves api_base_url, and filters allocation agents by role", async () => {

@@ -35,6 +35,7 @@
     8080,
     8081,
     8082,
+    8233,
     7233,
     5432
   ],
@@ -61,6 +62,10 @@
     },
     "8082": {
       "label": "Eidos Factory Console Ops API",
+      "onAutoForward": "notify"
+    },
+    "8233": {
+      "label": "Temporal Web UI",
       "onAutoForward": "notify"
     },
     "7233": {
