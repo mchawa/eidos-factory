@@ -4,7 +4,7 @@ id: CMP-DB-REPOSITORY
 title: "Factory State Store & PostgreSQL Repository"
 container: CNT-FACTORY-DB
 status: active
-source_path: "src/eidos_factory/db/repository.py"
+source_path: "packages/factory-core/src/eidos_factory/db/repository.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: Factory State Store & PostgreSQL Repository

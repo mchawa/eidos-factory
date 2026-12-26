@@ -1,6 +1,6 @@
 # Operate the Factory Console
 
-The **Eidos Factory Operator Console** (`web/`, `CNT-FACTORY-CONSOLE-WEB`) is a separate full-stack React Router SSR web application backed by the dedicated Python Console Ops API (`eidos-factory serve-console-api`, `CNT-FACTORY-CONSOLE-API`).
+The **Eidos Factory Operator Console** (`apps/console/`, `CNT-FACTORY-CONSOLE-WEB`) is a separate full-stack React Router SSR web application backed by the dedicated Python Console Ops API (`eidos-factory serve-console-api`, `CNT-FACTORY-CONSOLE-API`).
 
 ## Architecture & Security Separation
 
@@ -33,7 +33,7 @@ uv run eidos-factory serve-console-api \
   --port 8082
 
 # 2. Start the React Router SSR Console (port 3000 / Vite dev server)
-cd web
+cd apps/console
 pnpm install --frozen-lockfile
 CONSOLE_API_URL="http://127.0.0.1:8082" \
 FACTORY_API_TOKEN="replace-with-random-bearer-token" \
@@ -45,7 +45,7 @@ pnpm run dev
 ## Verification Commands
 
 ```bash
-cd web
+cd apps/console
 pnpm run typecheck
 pnpm run test
 pnpm run build

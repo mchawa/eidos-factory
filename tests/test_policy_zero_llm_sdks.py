@@ -15,8 +15,11 @@ FORBIDDEN_LLM_PACKAGES: frozenset[str] = frozenset(
     {
         "openai",
         "anthropic",
+        "@anthropic-ai/sdk",
         "google-generativeai",
         "google-genai",
+        "@google/genai",
+        "@google/generative-ai",
         "google-cloud-aiplatform",
         "vertexai",
         "mistralai",
@@ -29,9 +32,13 @@ FORBIDDEN_LLM_PACKAGES: frozenset[str] = frozenset(
         "langchain-core",
         "langchain-openai",
         "langchain-anthropic",
+        "@langchain/core",
+        "@langchain/openai",
+        "@langchain/anthropic",
         "langgraph",
         "litellm",
         "llama-index",
+        "llamaindex",
         "crewai",
         "autogen",
         "dspy",
@@ -42,6 +49,10 @@ FORBIDDEN_LLM_PACKAGES: frozenset[str] = frozenset(
         "agno",
         "transformers",
         "huggingface-hub",
+        "ai",
+        "@ai-sdk/openai",
+        "@ai-sdk/anthropic",
+        "@ai-sdk/google",
     }
 )
 
@@ -87,19 +98,36 @@ def _is_forbidden_import(module_name: str) -> bool:
 
 @pytest.mark.invariant
 def test_pyproject_contains_zero_llm_sdk_dependencies() -> None:
-    """Verify INV-POL-ZERO-LLM-SDKS across pyproject.toml (deps, optional, groups), uv.lock, and src/ AST imports."""
-    pyproject = REPO_ROOT / "pyproject.toml"
-    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    """Verify INV-POL-ZERO-LLM-SDKS across all workspace pyproject.toml files, console package.json, uv.lock, and AST imports."""
+    import orjson
 
-    deps: list[str] = list(data.get("project", {}).get("dependencies", []))
-    for opt_deps in data.get("project", {}).get("optional-dependencies", {}).values():
-        deps.extend(opt_deps)
-    for group_deps in data.get("dependency-groups", {}).values():
-        deps.extend(group_deps)
+    pyprojects = [
+        REPO_ROOT / "pyproject.toml",
+        *sorted((REPO_ROOT / "packages").glob("*/pyproject.toml")),
+        *sorted((REPO_ROOT / "apps").glob("*/pyproject.toml")),
+    ]
+    assert len(pyprojects) >= 6, f"Expected root + 5 Python workspace manifests, found {pyprojects}"
+
+    deps: list[str] = []
+    for pyproject in pyprojects:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        project = data.get("project", {})
+        deps.extend(project.get("dependencies", []))
+        for opt_deps in project.get("optional-dependencies", {}).values():
+            deps.extend(opt_deps)
+        for group_deps in data.get("dependency-groups", {}).values():
+            deps.extend(group_deps)
 
     normalized = {_normalize_dep_name(dep) for dep in deps}
+
+    console_pkg = REPO_ROOT / "apps/console/package.json"
+    pkg_json = orjson.loads(console_pkg.read_bytes())
+    for section in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+        for pkg_name in pkg_json.get(section, {}):
+            normalized.add(str(pkg_name).strip().lower().replace("_", "-"))
+
     pyproject_violations = sorted(normalized & FORBIDDEN_LLM_PACKAGES)
-    assert pyproject_violations == [], f"Forbidden LLM SDK dependencies in pyproject.toml: {pyproject_violations}"
+    assert pyproject_violations == [], f"Forbidden LLM SDK dependencies in workspace manifests: {pyproject_violations}"
 
     # Verify transitive dependency graph in uv.lock contains zero LLM SDK packages.
     uv_lock = REPO_ROOT / "uv.lock"
@@ -112,9 +140,13 @@ def test_pyproject_contains_zero_llm_sdk_dependencies() -> None:
     lock_violations = sorted(locked_names & FORBIDDEN_LLM_PACKAGES)
     assert lock_violations == [], f"Forbidden transitive LLM SDK packages in uv.lock: {lock_violations}"
 
-    # Verify every Python module under src/eidos_factory/ has zero AST imports of LLM SDKs.
-    src_dir = REPO_ROOT / "src" / "eidos_factory"
-    py_files = sorted(src_dir.rglob("*.py"))
+    # Verify every Python module under packages/*/src/eidos_factory and apps/*/src/eidos_factory has zero AST imports of LLM SDKs.
+    source_roots = [
+        *sorted((REPO_ROOT / "packages").glob("*/src/eidos_factory")),
+        *sorted((REPO_ROOT / "apps").glob("*/src/eidos_factory")),
+    ]
+    assert len(source_roots) == 5, f"Expected 5 Python workspace source roots, got {source_roots}"
+    py_files = [py_file for src_root in source_roots for py_file in sorted(src_root.rglob("*.py"))]
     assert py_files
     ast_violations: list[str] = []
     for py_file in py_files:

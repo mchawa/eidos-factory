@@ -219,7 +219,7 @@ export function SubmitTicketDrawer({
                   name="file_paths"
                   className="textarea input-mono"
                   style={{ minHeight: "62px" }}
-                  placeholder="src/eidos_factory/intake/app.py"
+                  placeholder="apps/intake/src/eidos_factory/intake/app.py"
                   value={filePathsText}
                   onChange={(e) => setFilePathsText(e.target.value)}
                 />

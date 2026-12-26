@@ -17,7 +17,7 @@ services:
   migrate:
     build:
       context: ../..
-      dockerfile: docker/Dockerfile.control-plane
+      dockerfile: apps/intake/Dockerfile
     restart: "no"
     depends_on:
       postgres:
@@ -62,7 +62,7 @@ services:
   intake:
     build:
       context: ../..
-      dockerfile: docker/Dockerfile.control-plane
+      dockerfile: apps/intake/Dockerfile
     restart: unless-stopped
     depends_on:
       postgres:
@@ -108,7 +108,7 @@ services:
       - worker
     build:
       context: ../..
-      dockerfile: docker/Dockerfile.control-plane
+      dockerfile: apps/worker/Dockerfile
     restart: unless-stopped
     depends_on:
       postgres:
@@ -153,7 +153,7 @@ services:
   index-service:
     build:
       context: ../..
-      dockerfile: docker/Dockerfile.control-plane
+      dockerfile: apps/index-service/Dockerfile
     restart: unless-stopped
     command:
       - eidos-factory
@@ -182,7 +182,7 @@ services:
   console-api:
     build:
       context: ../..
-      dockerfile: docker/Dockerfile.control-plane
+      dockerfile: apps/console-api/Dockerfile
     restart: unless-stopped
     depends_on:
       postgres:
@@ -224,7 +224,7 @@ services:
   console:
     build:
       context: ../..
-      dockerfile: docker/Dockerfile.console
+      dockerfile: apps/console/Dockerfile
     restart: unless-stopped
     depends_on:
       console-api:

@@ -9,12 +9,9 @@ from typing import Annotated, Literal, Never
 
 import orjson
 import typer
-import uvicorn
 from rich.console import Console
 from rich.table import Table
-from temporalio.client import Client
 
-from eidos_factory import __version__
 from eidos_factory.adapters import AdapterRequest, GooseAdapter
 from eidos_factory.config import FactoryConfigError, is_forbidden_sandbox_env_key, load_factory_config
 from eidos_factory.forge_broker import (
@@ -32,9 +29,8 @@ from eidos_factory.gatekeeper import (
     extract_patch_symlink_paths,
     find_protected_path_violations,
 )
-from eidos_factory.index_service import ReadOnlyIndexService, build_index_http_app
-from eidos_factory.intake import TemporalTicketDispatcher, create_intake_app
 from eidos_factory.runner import DockerRunConfig, LocalDockerRunner
+from eidos_factory.version import __version__
 
 console = Console()
 
@@ -385,8 +381,11 @@ def serve_intake(
     ] = None,
 ) -> None:
     """Start the bearer-authenticated ticket intake and GitHub/GitLab webhook HTTP server."""
+    import uvicorn
+    from temporalio.client import Client
+
     from eidos_factory.db import PostgresFactoryStateStore, create_postgres_engine
-    from eidos_factory.intake import StoreApprovalResolver
+    from eidos_factory.intake import StoreApprovalResolver, TemporalTicketDispatcher, create_intake_app
 
     try:
         cfg = load_factory_config(config_path)
@@ -515,6 +514,9 @@ def serve_console_api(
     ] = None,
 ) -> None:
     """Start the dedicated Control-Plane Operator Console Ops API (read queries, SSE, and mutating controls)."""
+    import uvicorn
+    from temporalio.client import Client
+
     from eidos_factory.console_api import (
         BlastRadiusClient,
         HttpBlastRadiusClient,
@@ -523,6 +525,7 @@ def serve_console_api(
         create_console_api_app,
     )
     from eidos_factory.db import PostgresFactoryStateStore, create_postgres_engine
+    from eidos_factory.index_service import ReadOnlyIndexService
 
     try:
         cfg = load_factory_config(config_path)
@@ -613,6 +616,10 @@ def serve_index(
     ] = "FACTORY_API_TOKEN",
 ) -> None:
     """Start the read-only Eidos context and blast-radius HTTP index service."""
+    import uvicorn
+
+    from eidos_factory.index_service import ReadOnlyIndexService, build_index_http_app
+
     if not repo.is_dir():
         console.print(f"[red]Error:[/red] Repository directory not found: {repo}")
         raise typer.Exit(code=1)
@@ -879,6 +886,7 @@ def serve_worker(
         raise typer.Exit(code=1)
 
     from eidos_factory.db import PostgresFactoryStateStore, create_postgres_engine
+    from eidos_factory.index_service import ReadOnlyIndexService
     from eidos_factory.runner import DockerRunConfig
     from eidos_factory.scheduler import LockManager, SpecIdAllocator
     from eidos_factory.workflows import (

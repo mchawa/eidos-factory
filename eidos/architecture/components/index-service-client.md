@@ -4,7 +4,7 @@ id: CMP-INDEX-SERVICE-CLIENT
 title: "Read-Only Eidos CLI Index Service"
 container: CNT-FACTORY-INDEX-SERVICE
 status: active
-source_path: "src/eidos_factory/index_service/service.py"
+source_path: "apps/index-service/src/eidos_factory/index_service/service.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: Read-Only Eidos CLI Index Service

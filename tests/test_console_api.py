@@ -147,7 +147,7 @@ class _FakeBlastClient:
             "depth": depth,
             "min_confidence": min_confidence,
             "affected_entities": ["CMP-DB-REPOSITORY", {"id": "CNT-FACTORY-DB"}],
-            "files": ["src/eidos_factory/db/repository.py"],
+            "files": ["packages/factory-core/src/eidos_factory/db/repository.py"],
         }
 
 
@@ -272,7 +272,7 @@ def _seed_store() -> InMemoryFactoryStateStore:
             2,
             [
                 LockRequest("entity_direct", "CMP-DB-REPOSITORY", "modify"),
-                LockRequest("file_path", "src/eidos_factory/db/repository.py", "modify"),
+                LockRequest("file_path", "packages/factory-core/src/eidos_factory/db/repository.py", "modify"),
             ],
         )
         await store.try_acquire_locks(
@@ -427,7 +427,7 @@ def test_console_mutations_record_audit_events_and_enforce_guards() -> None:
             "provider": "anthropic",
             "model": "claude-sonnet-4-6",
             "priority": 15,
-            "file_paths": ["src/eidos_factory/db/repository.py"],
+            "file_paths": ["packages/factory-core/src/eidos_factory/db/repository.py"],
         },
     )
     assert sub.status_code == 202

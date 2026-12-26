@@ -35,8 +35,14 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
     # 1. Runtime and repo pins match Python 3.14, SQLModel, Psycopg v3, Alembic, orjson, and fastyaml-rs
     assert sys.version_info >= (3, 14)
     assert (REPO_ROOT / ".python-version").read_text(encoding="utf-8").strip() == "3.14"
-    pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'requires-python = ">=3.14"' in pyproject_text
+    pyprojects = [
+        REPO_ROOT / "pyproject.toml",
+        *sorted((REPO_ROOT / "packages").glob("*/pyproject.toml")),
+        *sorted((REPO_ROOT / "apps").glob("*/pyproject.toml")),
+    ]
+    assert len(pyprojects) >= 6, f"Expected root + 5 Python workspace manifests, got {pyprojects}"
+    combined_pyproject_text = "\n".join(p.read_text(encoding="utf-8") for p in pyprojects)
+    assert 'requires-python = ">=3.14"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     for dep in (
         '"fastyaml-rs>=',
         '"orjson>=',
@@ -45,13 +51,20 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
         '"sqlmodel>=',
         '"psycopg[binary]>=',
     ):
-        assert dep in pyproject_text
-    assert "pyyaml" not in pyproject_text.lower()
-    assert "asyncpg" not in pyproject_text.lower()
+        assert dep in combined_pyproject_text
+    assert "pyyaml" not in combined_pyproject_text.lower()
+    assert "asyncpg" not in combined_pyproject_text.lower()
     assert "uv python install 3.14" in (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 
-    # 2. Zero stdlib json, PyYAML, or asyncpg imports anywhere under src/eidos_factory/
-    for py_file in sorted((REPO_ROOT / "src/eidos_factory").rglob("*.py")):
+    # 2. Zero stdlib json, PyYAML, or asyncpg imports anywhere under packages/*/src/eidos_factory or apps/*/src/eidos_factory
+    source_roots = [
+        *sorted((REPO_ROOT / "packages").glob("*/src/eidos_factory")),
+        *sorted((REPO_ROOT / "apps").glob("*/src/eidos_factory")),
+    ]
+    assert len(source_roots) == 5, f"Expected 5 Python workspace source roots, got {source_roots}"
+    py_files = [py_file for src_root in source_roots for py_file in sorted(src_root.rglob("*.py"))]
+    assert py_files
+    for py_file in py_files:
         tree = ast.parse(py_file.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -60,11 +73,17 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert node.module.split(".")[0] not in {"json", "yaml", "asyncpg"}, py_file
 
-    # 3. Single linear Alembic head covering 0001 -> 0002 -> 0003
+    # 3. Single linear Alembic head covering 0001 -> 0002 -> 0003 (both packaged config and root alembic.ini)
+    from alembic.config import Config
+
     cfg = build_alembic_config()
     scripts = ScriptDirectory.from_config(cfg)
     assert scripts.get_heads() == ["0003"]
     assert [rev.revision for rev in scripts.walk_revisions()] == ["0003", "0002", "0001"]
+
+    ini_scripts = ScriptDirectory.from_config(Config(str(REPO_ROOT / "alembic.ini")))
+    assert ini_scripts.get_heads() == ["0003"]
+    assert [rev.revision for rev in ini_scripts.walk_revisions()] == ["0003", "0002", "0001"]
 
     # 4. Offline PostgreSQL upgrade/downgrade SQL emission contains full schema and reversibility
     upgrade_buf = io.StringIO()

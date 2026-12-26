@@ -37,7 +37,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: console-api
-          image: ghcr.io/mchawa/eidos-factory/control-plane:0.1
+          image: ghcr.io/mchawa/eidos-factory/console-api:0.1
           args:
             - "eidos-factory"
             - "serve-console-api"

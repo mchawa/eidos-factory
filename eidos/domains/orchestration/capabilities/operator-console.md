@@ -57,7 +57,7 @@ technical:
       test_binding: "tests/test_console_api.py::test_console_approve_spec_enforces_contract_hash_and_state"
     - id: INV-CONSOLE-WEB-NO-TOKEN-EXPOSURE
       rule: "CNT-FACTORY-CONSOLE-WEB must verify operator tokens strictly server-side using constant-time comparison and issue HttpOnly SameSite=Strict session cookies without embedding FACTORY_API_TOKEN in serialized loader data or cookies."
-      test_binding: "web/tests/session.server.test.ts::test_session_cookie_security_and_no_token_exposure"
+      test_binding: "apps/console/tests/session.server.test.ts::test_session_cookie_security_and_no_token_exposure"
 ---
 # Capability: Operator Console & Control-Plane Ops
 

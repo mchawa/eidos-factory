@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "eidos-factory-index-service"
+version = "0.1.0"
+description = "Read-only Eidos context and blast-radius HTTP index service (port 8081)."
+requires-python = ">=3.14"
+license = { text = "MIT" }
+dependencies = [
+    "eidos-factory-core",
+    "starlette>=0.41.0",
+    "uvicorn>=0.32.0",
+]
+
+[tool.uv.sources]
+eidos-factory-core = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/eidos_factory"]

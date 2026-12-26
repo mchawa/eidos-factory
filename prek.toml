@@ -3,7 +3,7 @@
 #:schema https://www.schemastore.org/prek.json
 
 default_install_hook_types = ["pre-commit", "commit-msg"]
-exclude = '^(uv\.lock$|web/pnpm-lock\.yaml$|\.agents/skills/)'
+exclude = '^(uv\.lock$|apps/console/pnpm-lock\.yaml$|\.agents/skills/)'
 
 [[repos]]
 repo = "builtin"
@@ -27,8 +27,8 @@ hooks = [
 repo = "https://github.com/astral-sh/ruff-pre-commit"
 rev = "580f4ecf88124e8226fb96231fe92f115d14b339" # v0.17.8
 hooks = [
-  { id = "ruff-check", files = "^(src|tests)/" },
-  { id = "ruff-format", files = "^(src|tests)/" },
+  { id = "ruff-check", files = "^(packages|apps|tests)/" },
+  { id = "ruff-format", files = "^(packages|apps|tests)/" },
 ]
 
 [[repos]]

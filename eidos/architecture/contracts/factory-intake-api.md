@@ -5,7 +5,7 @@ title: "Eidos Factory Intake HTTP API Contract"
 status: active
 version: "0.3.0"
 container: CNT-FACTORY-INTAKE
-specification_file: "src/eidos_factory/intake/openapi.yaml"
+specification_file: "apps/intake/src/eidos_factory/intake/openapi.yaml"
 protocol: openapi
 ---
 # Contract: Eidos Factory Intake HTTP API Contract

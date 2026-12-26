@@ -57,8 +57,8 @@ jobs:
 
       - name: Ruff check & format check
         run: |
-          uv run ruff check src tests
-          uv run ruff format --check src tests
+          uv run ruff check packages apps tests
+          uv run ruff format --check packages apps tests
 
       - name: Type check (ty)
         run: uv run ty check
@@ -113,7 +113,7 @@ jobs:
     timeout-minutes: 10
     defaults:
       run:
-        working-directory: web
+        working-directory: apps/console
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

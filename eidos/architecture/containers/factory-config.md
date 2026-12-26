@@ -5,7 +5,7 @@ title: "Factory Configuration Schema & Loader"
 status: active
 container_type: library
 runtime: "Python 3.14 / Pydantic v2 / fastyaml-rs"
-source_path: "src/eidos_factory/config"
+source_path: "packages/factory-core/src/eidos_factory/config"
 domain: DOM-ORCHESTRATION
 tier: core
 

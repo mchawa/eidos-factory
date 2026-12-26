@@ -35,7 +35,7 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: clone-repo
-          image: ghcr.io/mchawa/eidos-factory/control-plane:0.1
+          image: ghcr.io/mchawa/eidos-factory/index-service:0.1
           command:
             - sh
             - -c
@@ -99,7 +99,7 @@ spec:
               mountPath: /tmp
       containers:
         - name: index-service
-          image: ghcr.io/mchawa/eidos-factory/control-plane:0.1
+          image: ghcr.io/mchawa/eidos-factory/index-service:0.1
           args: ["eidos-factory", "serve-index", "--repo", "/repo", "--host", "0.0.0.0", "--port", "8081"]
           ports:
             - containerPort: 8081

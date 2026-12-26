@@ -199,13 +199,15 @@ def test_stage_executor_lifecycle_and_tamper_rejection(tmp_path: Path) -> None:
     """Verify INV-EXECUTOR-LIVE-SPEC-HASH: pinned-SHA re-hash, duplicate/delete guards, replay protection, and full-payload digest."""
     _assert_no_llm_sdks(
         (
-            "src/eidos_factory/workflows/executor.py",
-            "src/eidos_factory/gatekeeper/holdout.py",
-            "src/eidos_factory/metrics/ramp.py",
+            "apps/worker/src/eidos_factory/workflows/executor.py",
+            "packages/factory-core/src/eidos_factory/gatekeeper/holdout.py",
+            "packages/factory-core/src/eidos_factory/metrics/ramp.py",
         )
     )
 
-    ddl = (REPO_ROOT / "src/eidos_factory/db/migrations/002_approval_index_and_metrics.sql").read_text(encoding="utf-8")
+    ddl = (
+        REPO_ROOT / "packages/factory-core/src/eidos_factory/db/migrations/002_approval_index_and_metrics.sql"
+    ).read_text(encoding="utf-8")
     assert "CREATE UNIQUE INDEX IF NOT EXISTS uq_tickets_awaiting_approval_pr" in ddl
     assert "WHERE state = 'awaiting_spec_approval' AND pr_number IS NOT NULL" in ddl
     for col in ("gate_passed_at", "merged_at", "missed_conflict", "reverted"):

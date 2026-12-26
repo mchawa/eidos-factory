@@ -21,7 +21,7 @@ flows:
 decisions:
   - id: DEC-CLT-REACT-ROUTER-SSR-BFF
     title: "Build Operator Console as a Separate Full-Stack React Router v8 SSR Application"
-    decision: "Implement the operator frontend in web/ using React Router v8 framework mode (server loaders, server actions, HttpOnly signed cookie sessions, and SSE proxying) communicating strictly with CNT-FACTORY-CONSOLE-API over the internal network."
+    decision: "Implement the operator frontend in apps/console/ using React Router v8 framework mode (server loaders, server actions, HttpOnly signed cookie sessions, and SSE proxying) communicating strictly with CNT-FACTORY-CONSOLE-API over the internal network."
     rationale: "Keeps FACTORY_API_TOKEN strictly server-side, decouples operator UI deploys from webhook intake, and provides native full-stack form mutations with instant revalidation."
     rejected_alternatives:
       - option: "Embed a static SPA inside CNT-FACTORY-INTAKE"
@@ -32,4 +32,4 @@ decisions:
 # Client: Eidos Factory Operator Console Web Client
 
 ## Platform Scope
-Full-stack React Router v8 SSR web application (`web/`) serving [`PER-FACTORY-OPERATOR`](../../../personas/factory-operator.md). All authentication cookies are `HttpOnly; SameSite=Strict`; `FACTORY_API_TOKEN` never crosses to browser JavaScript (`INV-CONSOLE-WEB-NO-TOKEN-EXPOSURE`).
+Full-stack React Router v8 SSR web application (`apps/console/`) serving [`PER-FACTORY-OPERATOR`](../../../personas/factory-operator.md). All authentication cookies are `HttpOnly; SameSite=Strict`; `FACTORY_API_TOKEN` never crosses to browser JavaScript (`INV-CONSOLE-WEB-NO-TOKEN-EXPOSURE`).

@@ -10,7 +10,6 @@ build/
 .mypy_cache/
 .coverage
 htmlcov/
-src/eidos_factory/_version.py
 
 # Eidos local cache
 eidos/.cache/
@@ -20,10 +19,10 @@ docs/.cache/
 docs/site/
 
 # Node / React Router console
-web/node_modules/
-web/build/
-web/.react-router/
-web/coverage/
+apps/console/node_modules/
+apps/console/build/
+apps/console/.react-router/
+apps/console/coverage/
 
 # Env / local secrets
 .env

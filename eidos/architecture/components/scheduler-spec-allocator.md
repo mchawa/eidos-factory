@@ -4,7 +4,7 @@ id: CMP-SCHEDULER-SPEC-ALLOCATOR
 title: "Centralized Spec ID Allocator"
 container: CNT-FACTORY-SCHEDULER
 status: active
-source_path: "src/eidos_factory/scheduler/spec_allocator.py"
+source_path: "packages/factory-core/src/eidos_factory/scheduler/spec_allocator.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: Centralized Spec ID Allocator

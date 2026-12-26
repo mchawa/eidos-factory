@@ -4,7 +4,7 @@ id: CMP-GATEKEEPER-PROTECTED-PATHS
 title: "Protected Path Patch Verifier"
 container: CNT-FACTORY-GATEKEEPER
 status: active
-source_path: "src/eidos_factory/gatekeeper/protected_paths.py"
+source_path: "packages/factory-core/src/eidos_factory/gatekeeper/protected_paths.py"
 domain: DOM-GOVERNANCE
 ---
 # Component: Protected Path Patch Verifier

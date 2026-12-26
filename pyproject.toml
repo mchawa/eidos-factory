@@ -1,11 +1,7 @@
-[build-system]
-requires = ["hatchling", "hatch-vcs"]
-build-backend = "hatchling.build"
-
 [project]
 name = "eidos-factory"
-dynamic = ["version"]
-description = "Open-source high-concurrency software factory control plane built on Eidos living specifications."
+version = "0.1.0"
+description = "Open-source high-concurrency software factory control plane monorepo built on Eidos living specifications."
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.14"
 license = { text = "MIT" }
@@ -19,19 +15,11 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "typer>=0.12.0",
-    "rich>=13.7.0",
-    "pydantic>=2.7.0",
-    "fastyaml-rs>=0.8.0",
-    "orjson>=3.10.0",
-    "alembic>=1.14.0",
-    "sqlalchemy[asyncio]>=2.0.36",
-    "httpx>=0.27.0",
-    "temporalio>=1.7.0",
-    "starlette>=0.41.0",
-    "uvicorn>=0.32.0",
-    "sqlmodel>=0.0.50",
-    "psycopg[binary]>=3.2.0",
+    "eidos-factory-core",
+    "eidos-factory-intake",
+    "eidos-factory-index-service",
+    "eidos-factory-console-api",
+    "eidos-factory-worker",
 ]
 
 [dependency-groups]
@@ -45,35 +33,39 @@ docs = [
     "zensical>=0.1.8",
 ]
 
-[project.scripts]
-eidos-factory = "eidos_factory.cli:app"
+[tool.uv]
+package = false
 
-[tool.hatch.version]
-source = "vcs"
+[tool.uv.workspace]
+members = [
+    "packages/factory-core",
+    "apps/intake",
+    "apps/index-service",
+    "apps/console-api",
+    "apps/worker",
+]
 
-[tool.hatch.version.raw-options]
-local_scheme = "no-local-version"
-git_describe_command = ["git", "describe", "--dirty", "--tags", "--long", "--abbrev=40", "--match", "v[0-9]*"]
-fallback_version = "0.1.0"
-
-[tool.hatch.build.hooks.vcs]
-version-file = "src/eidos_factory/_version.py"
-
-[tool.hatch.build.targets.wheel]
-packages = ["src/eidos_factory"]
+[tool.uv.sources]
+eidos-factory-core = { workspace = true }
+eidos-factory-intake = { workspace = true }
+eidos-factory-index-service = { workspace = true }
+eidos-factory-console-api = { workspace = true }
+eidos-factory-worker = { workspace = true }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
 markers = [
     "invariant: Architectural invariant verification marker",
     "postgres: Live PostgreSQL 16 integration tests (requires EIDOS_FACTORY_TEST_DATABASE_URL)",
 ]
 
 [tool.coverage.run]
-source = ["src/eidos_factory"]
-omit = [
-    "src/eidos_factory/_version.py",
+source = [
+    "packages/factory-core/src/eidos_factory",
+    "apps/intake/src/eidos_factory",
+    "apps/index-service/src/eidos_factory",
+    "apps/console-api/src/eidos_factory",
+    "apps/worker/src/eidos_factory",
 ]
 
 [tool.coverage.report]
@@ -84,7 +76,15 @@ show_missing = true
 line-length = 120
 # Keep parenthesized except (A, B): so eidos-ai ast.parse succeeds on Python <3.14 runtimes.
 target-version = "py313"
+src = [
+    "packages/factory-core/src",
+    "apps/intake/src",
+    "apps/index-service/src",
+    "apps/console-api/src",
+    "apps/worker/src",
+]
 include = ["*.py", "*.pyi"]
+extend-exclude = ["apps/console"]
 
 [tool.ruff.lint]
 select = [
@@ -116,9 +116,8 @@ ignore = [
 python-version = "3.14"
 
 [tool.ty.src]
-exclude = [
-    "src/eidos_factory/_version.py",
-]
+include = ["packages", "apps", "tests"]
+exclude = ["apps/console"]
 
 [tool.ty.terminal]
 error-on-warning = true
@@ -127,7 +126,7 @@ error-on-warning = true
 extend-exclude = [
     "eidos/deltas/archive/**",
     "uv.lock",
-    "web/pnpm-lock.yaml",
+    "apps/console/pnpm-lock.yaml",
 ]
 
 [tool.typos.default.extend-words]

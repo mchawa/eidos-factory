@@ -5,7 +5,7 @@ title: "Eidos Factory Console Ops HTTP API Contract"
 status: active
 version: "0.1.0"
 container: CNT-FACTORY-CONSOLE-API
-specification_file: "src/eidos_factory/console_api/openapi.yaml"
+specification_file: "apps/console-api/src/eidos_factory/console_api/openapi.yaml"
 protocol: openapi
 ---
 # Contract: Eidos Factory Console Ops HTTP API Contract

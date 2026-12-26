@@ -12,8 +12,8 @@ from typing import Any
 
 from typer.testing import CliRunner
 
-from eidos_factory import __version__
 from eidos_factory.cli import app
+from eidos_factory.version import __version__
 
 runner = CliRunner()
 

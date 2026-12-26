@@ -11,8 +11,8 @@ targets:
     - CMP-RUNNER-LOCAL-DOCKER
     - CNT-FACTORY-RUNNER
   paths:
-    - src/eidos_factory/runner/k8s_runner.py
-    - src/eidos_factory/runner/docker_runner.py
+    - packages/factory-core/src/eidos_factory/runner/k8s_runner.py
+    - packages/factory-core/src/eidos_factory/runner/docker_runner.py
 verified_at: "2026-12-25"
 verified_commit: 21790ce26b9fb1450b34fa45ddc12bacdb07ed23
 ---

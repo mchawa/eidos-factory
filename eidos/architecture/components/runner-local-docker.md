@@ -4,7 +4,7 @@ id: CMP-RUNNER-LOCAL-DOCKER
 title: "Local Docker & Worktree Sandbox Runner"
 container: CNT-FACTORY-RUNNER
 status: active
-source_path: "src/eidos_factory/runner/docker_runner.py"
+source_path: "packages/factory-core/src/eidos_factory/runner/docker_runner.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: Local Docker & Worktree Sandbox Runner

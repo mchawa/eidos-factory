@@ -4,7 +4,7 @@ id: CMP-SCHEDULER-WAVE-COORDINATOR
 title: "Single-Repo Wave-Bisect Merge Coordinator"
 container: CNT-FACTORY-SCHEDULER
 status: active
-source_path: "src/eidos_factory/scheduler/waves.py"
+source_path: "packages/factory-core/src/eidos_factory/scheduler/waves.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: Single-Repo Wave-Bisect Merge Coordinator
