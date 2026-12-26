@@ -15,7 +15,20 @@ from temporalio.client import Client
 from temporalio.worker import Worker
 
 from factory_core.config.schema import ProviderConfig, TemporalConfig
-from factory_core.db.repository import FactoryStateStore, LockRequest
+from factory_core.contracts.mcp import validate_mcp_url
+from factory_core.contracts.workflows import (
+    ResolvedAgentSpec,
+    ResolvedMcpSpec,
+    TriageOutcome,
+)
+from factory_core.db.repository import (
+    STAGE_TO_AGENT_ROLE,
+    AllocationStage,
+    FactoryStateStore,
+    LockRequest,
+    TicketMode,
+    match_allocation_rule,
+)
 from factory_core.metrics.ramp import WaveCircuitBreaker
 from factory_core.scheduler.locks import LockManager, _normalize_file_path
 from factory_core.scheduler.spec_allocator import SpecIdAllocator
@@ -59,7 +72,16 @@ async def _run_with_heartbeats[T](coro: Coroutine[Any, Any, T], *, interval_seco
 
 
 class StageExecutor(Protocol):
-    """Pluggable executor for sandboxed planner, builder, reviewer, publisher, and archive stages."""
+    """Pluggable executor for sandboxed triage, planner, builder, reviewer, publisher, and archive stages."""
+
+    async def triage_ticket(
+        self,
+        repo_id: int,
+        ticket_id: int,
+        title: str,
+        body: str,
+        agent_spec: ResolvedAgentSpec,
+    ) -> TriageOutcome: ...
 
     async def run_exploration_spike(
         self,
@@ -70,6 +92,7 @@ class StageExecutor(Protocol):
         body: str,
         provider: str,
         model: str,
+        agent_spec: ResolvedAgentSpec | None = None,
     ) -> None: ...
 
     async def open_draft_spec_pr(
@@ -81,6 +104,7 @@ class StageExecutor(Protocol):
         body: str,
         provider: str,
         model: str,
+        agent_spec: ResolvedAgentSpec | None = None,
     ) -> DraftSpecPlan: ...
 
     async def build_and_verify(
@@ -98,6 +122,7 @@ class StageExecutor(Protocol):
         body: str = "",
         file_paths: Sequence[str] = (),
         delta_path: str = "",
+        agent_spec: ResolvedAgentSpec | None = None,
     ) -> BuildVerifyOutcome: ...
 
     async def review_changes(
@@ -108,6 +133,7 @@ class StageExecutor(Protocol):
         pr_number: int | None,
         patch_sha256: str,
         provider: str | None = None,
+        agent_spec: ResolvedAgentSpec | None = None,
     ) -> ReviewOutcome: ...
 
     async def publish_and_mark_ready(
@@ -159,6 +185,7 @@ class FactoryActivities:
         wave_merge_driver: WaveMergeDriver | None = None,
         wave_circuit_breaker: WaveCircuitBreaker | None = None,
         expected_repo_id: int | None = None,
+        providers: Mapping[str, ProviderConfig] | None = None,
     ) -> None:
         self._spec_allocator = spec_allocator
         self._lock_manager = lock_manager
@@ -168,6 +195,211 @@ class FactoryActivities:
         self._wave_merge_driver = wave_merge_driver
         self._wave_circuit_breaker = wave_circuit_breaker
         self._expected_repo_id = expected_repo_id
+        self._providers: dict[str, ProviderConfig] = dict(providers or {})
+
+    @activity.defn(name="resolve_stage_agent")
+    async def resolve_stage_agent(
+        self,
+        repo_id: int,
+        mode: str,
+        stage: str,
+        domain_tag: str | None = None,
+        labels: Sequence[str] = (),
+        agent_overrides: Sequence[Sequence[Any]] = (),
+        fallback_provider: str = "",
+        fallback_model: str = "",
+        prefer_fallback_provider: bool = False,
+    ) -> ResolvedAgentSpec | None:
+        if stage not in STAGE_TO_AGENT_ROLE:
+            raise ValueError(f"Unsupported allocation stage '{stage}'.")
+        typed_stage: AllocationStage = stage  # type: ignore[assignment]
+        expected_role = STAGE_TO_AGENT_ROLE[typed_stage]
+        typed_mode: TicketMode = mode if mode in ("direct", "planned", "exploration") else "planned"  # type: ignore[assignment]
+
+        async def _fallback() -> ResolvedAgentSpec | None:
+            if typed_stage == "triage":
+                return None
+            prov_name = fallback_provider.strip()
+            api_key_env: str | None = None
+            max_conc: int = 20
+            if self._state_store is not None and prov_name:
+                prov_rec = await self._state_store.get_provider(prov_name)
+                if prov_rec is not None:
+                    if not prov_rec.enabled:
+                        raise ValueError(f"Provider '{prov_name}' is disabled.")
+                    api_key_env = prov_rec.api_key_env
+                    max_conc = prov_rec.max_concurrent_runs
+            if api_key_env is None:
+                pcfg = self._providers.get(prov_name)
+                if pcfg is not None:
+                    api_key_env = pcfg.api_key_env
+                    max_conc = pcfg.max_concurrent_runs
+            if not api_key_env:
+                raise ValueError(f"Fallback provider '{prov_name}' is not configured.")
+            return ResolvedAgentSpec(
+                stage=typed_stage,
+                agent_profile_id=None,
+                agent_slug=f"fallback-{expected_role}",
+                agent_version=None,
+                role=expected_role,
+                harness_name="goose",
+                provider_name=prov_name,
+                provider_api_key_env=api_key_env,
+                provider_max_concurrent_runs=max_conc,
+                model=fallback_model.strip(),
+                max_concurrent_runs=max_conc,
+                prompt_body="",
+            )
+
+        if self._state_store is None:
+            return await _fallback()
+
+        overrides_map = {str(pair[0]): int(pair[1]) for pair in agent_overrides if len(pair) == 2}
+        chosen_agent = None
+        matched_rule = None
+        if typed_stage in overrides_map:
+            override_id = overrides_map[typed_stage]
+            candidate = await self._state_store.get_agent_profile(override_id)
+            if candidate is None or not candidate.enabled:
+                raise ValueError(
+                    f"Overridden agent profile {override_id} for stage '{typed_stage}' is missing or disabled."
+                )
+            if candidate.role != expected_role:
+                raise ValueError(
+                    f"Overridden agent profile '{candidate.slug}' has role '{candidate.role}', expected '{expected_role}'."
+                )
+            chosen_agent = candidate
+        else:
+            rules = await self._state_store.list_allocation_rules(stage=typed_stage, include_disabled=False)
+            matched_rule = match_allocation_rule(
+                rules,
+                stage=typed_stage,
+                repo_id=repo_id,
+                mode=typed_mode,
+                domain_tag=domain_tag,
+                labels=labels,
+            )
+            if matched_rule is not None:
+                candidate = await self._state_store.get_agent_profile(matched_rule.agent_profile_id)
+                if candidate is None or not candidate.enabled:
+                    raise ValueError(
+                        f"Allocated agent profile {matched_rule.agent_profile_id} for stage '{typed_stage}' is missing or disabled."
+                    )
+                if candidate.role != expected_role:
+                    raise ValueError(
+                        f"Allocated agent '{candidate.slug}' has role '{candidate.role}', expected '{expected_role}'."
+                    )
+                chosen_agent = candidate
+
+        if chosen_agent is None:
+            return await _fallback()
+
+        # Respect explicit ticket-level reviewer_provider over the catch-all starter default-reviewer rule.
+        is_catchall_default_reviewer = (
+            prefer_fallback_provider
+            and typed_stage == "review"
+            and matched_rule is not None
+            and matched_rule.repo_id is None
+            and matched_rule.domain_tag is None
+            and matched_rule.label_tag is None
+            and chosen_agent.slug == "default-reviewer"
+            and bool(fallback_provider.strip())
+        )
+        eff_provider = (
+            fallback_provider.strip()
+            if is_catchall_default_reviewer
+            else (chosen_agent.provider_name or fallback_provider).strip()
+        )
+        eff_model = (
+            fallback_model.strip()
+            if is_catchall_default_reviewer and fallback_model.strip()
+            else (chosen_agent.model or fallback_model).strip()
+        )
+        if typed_stage == "triage" and (not chosen_agent.provider_name or not chosen_agent.model):
+            return None
+        if not eff_provider or not eff_model:
+            raise ValueError(f"Agent profile '{chosen_agent.slug}' requires a configured provider and model.")
+
+        prov_rec = await self._state_store.get_provider(eff_provider)
+        if prov_rec is not None:
+            if not prov_rec.enabled:
+                raise ValueError(f"Provider '{eff_provider}' is disabled.")
+            api_key_env = prov_rec.api_key_env
+            prov_cap = prov_rec.max_concurrent_runs
+            backoff_retries = prov_rec.backoff_max_retries
+        elif eff_provider in self._providers:
+            pcfg = self._providers[eff_provider]
+            api_key_env = pcfg.api_key_env
+            prov_cap = pcfg.max_concurrent_runs
+            backoff_retries = pcfg.backoff_max_retries
+        else:
+            raise ValueError(f"Provider '{eff_provider}' is not configured.")
+
+        harness_rec = await self._state_store.get_harness(chosen_agent.harness_name)
+        if harness_rec is not None and not harness_rec.enabled:
+            raise ValueError(f"Harness '{chosen_agent.harness_name}' is disabled.")
+
+        mcps_by_id = {m.id: m for m in await self._state_store.list_mcp_servers(include_disabled=False)}
+        resolved_mcps: list[ResolvedMcpSpec] = []
+        for binding in chosen_agent.mcps:
+            srv = mcps_by_id.get(binding.mcp_server_id)
+            if srv is None:
+                continue
+            safe_url = validate_mcp_url(
+                srv.url,
+                transport=srv.transport,
+                allow_private_host=srv.allow_private_host,
+                allow_loopback=False,
+            )
+            declared = set(srv.declared_tools)
+            effective_tools = tuple(t for t in binding.allowed_tools if t in declared)
+            resolved_mcps.append(
+                ResolvedMcpSpec(
+                    slug=srv.slug,
+                    transport=srv.transport,
+                    url=safe_url,
+                    allow_private_host=srv.allow_private_host,
+                    auth_header_name=srv.auth_header_name,
+                    auth_token_env=srv.auth_token_env,
+                    allowed_tools=effective_tools,
+                )
+            )
+
+        return ResolvedAgentSpec(
+            stage=typed_stage,
+            agent_profile_id=chosen_agent.id,
+            agent_slug=chosen_agent.slug,
+            agent_version=chosen_agent.version,
+            role=chosen_agent.role,
+            harness_name=chosen_agent.harness_name,
+            provider_name=eff_provider,
+            provider_api_key_env=api_key_env,
+            provider_max_concurrent_runs=prov_cap,
+            model=eff_model,
+            max_concurrent_runs=chosen_agent.max_concurrent_runs,
+            prompt_body=chosen_agent.prompt_body,
+            allowed_builtins=chosen_agent.allowed_builtins,
+            allowed_tool_kinds=chosen_agent.allowed_tool_kinds,
+            mcps=tuple(resolved_mcps),
+            harness_image=harness_rec.image if harness_rec is not None else "",
+            default_timeout_seconds=harness_rec.default_timeout_seconds if harness_rec is not None else 1800,
+            max_turns_per_stage=harness_rec.max_turns_per_stage if harness_rec is not None else 40,
+            backoff_max_retries=backoff_retries,
+        )
+
+    @activity.defn(name="triage_ticket")
+    async def triage_ticket(
+        self,
+        repo_id: int,
+        ticket_id: int,
+        title: str,
+        body: str,
+        agent_spec: ResolvedAgentSpec,
+    ) -> TriageOutcome:
+        return await _run_with_heartbeats(
+            self._stage_executor.triage_ticket(repo_id, ticket_id, title, body, agent_spec),
+            interval_seconds=self._heartbeat_interval_seconds,
+        )
 
     def _assert_wave_repo_id(self, repo_id: int) -> None:
         if self._expected_repo_id is not None and repo_id != self._expected_repo_id:
@@ -205,9 +437,12 @@ class FactoryActivities:
         body: str,
         provider: str,
         model: str,
+        agent_spec: ResolvedAgentSpec | None = None,
     ) -> None:
         await _run_with_heartbeats(
-            self._stage_executor.run_exploration_spike(repo_id, ticket_id, spec_id, title, body, provider, model),
+            self._stage_executor.run_exploration_spike(
+                repo_id, ticket_id, spec_id, title, body, provider, model, agent_spec
+            ),
             interval_seconds=self._heartbeat_interval_seconds,
         )
 
@@ -221,9 +456,12 @@ class FactoryActivities:
         body: str,
         provider: str,
         model: str,
+        agent_spec: ResolvedAgentSpec | None = None,
     ) -> DraftSpecPlan:
         return await _run_with_heartbeats(
-            self._stage_executor.open_draft_spec_pr(repo_id, ticket_id, spec_id, title, body, provider, model),
+            self._stage_executor.open_draft_spec_pr(
+                repo_id, ticket_id, spec_id, title, body, provider, model, agent_spec
+            ),
             interval_seconds=self._heartbeat_interval_seconds,
         )
 
@@ -243,6 +481,7 @@ class FactoryActivities:
         body: str = "",
         file_paths: Sequence[str] = (),
         delta_path: str = "",
+        agent_spec: ResolvedAgentSpec | None = None,
     ) -> BuildVerifyOutcome:
         return await _run_with_heartbeats(
             self._stage_executor.build_and_verify(
@@ -259,6 +498,7 @@ class FactoryActivities:
                 body,
                 file_paths,
                 delta_path,
+                agent_spec,
             ),
             interval_seconds=self._heartbeat_interval_seconds,
         )
@@ -272,9 +512,12 @@ class FactoryActivities:
         pr_number: int | None,
         patch_sha256: str,
         provider: str | None = None,
+        agent_spec: ResolvedAgentSpec | None = None,
     ) -> ReviewOutcome:
         return await _run_with_heartbeats(
-            self._stage_executor.review_changes(repo_id, ticket_id, spec_id, pr_number, patch_sha256, provider),
+            self._stage_executor.review_changes(
+                repo_id, ticket_id, spec_id, pr_number, patch_sha256, provider, agent_spec
+            ),
             interval_seconds=self._heartbeat_interval_seconds,
         )
 
@@ -330,27 +573,125 @@ class FactoryActivities:
         check_baseline: bool = True,
         max_wave_calls: int | None = None,
     ) -> WaveMergeOutcome:
-        if self._state_store is None or self._wave_merge_driver is None:
-            raise RuntimeError("execute_wave_merge requires state_store and wave_merge_driver on FactoryActivities.")
+        if self._state_store is None:
+            raise RuntimeError("execute_wave_merge requires state_store on FactoryActivities.")
         self._assert_wave_repo_id(repo_id)
         if self._wave_circuit_breaker is not None and self._wave_circuit_breaker.state != "closed":
             db_breaker = await self._state_store.get_circuit_breaker()
             if db_breaker.state == "closed":
                 self._wave_circuit_breaker = WaveCircuitBreaker()
-        return await _run_with_heartbeats(
-            run_wave_merge_batch(
-                self._state_store,
-                self._wave_merge_driver,
-                repo_id=repo_id,
-                repo_slug=repo_slug,
-                wave_prefix=wave_prefix,
-                ticket_ids=ticket_ids,
-                check_baseline=check_baseline,
-                max_wave_calls=max_wave_calls,
-                breaker=self._wave_circuit_breaker,
-            ),
-            interval_seconds=self._heartbeat_interval_seconds,
+        if self._wave_merge_driver is not None:
+            return await _run_with_heartbeats(
+                run_wave_merge_batch(
+                    self._state_store,
+                    self._wave_merge_driver,
+                    repo_id=repo_id,
+                    repo_slug=repo_slug,
+                    wave_prefix=wave_prefix,
+                    ticket_ids=ticket_ids,
+                    check_baseline=check_baseline,
+                    max_wave_calls=max_wave_calls,
+                    breaker=self._wave_circuit_breaker,
+                ),
+                interval_seconds=self._heartbeat_interval_seconds,
+            )
+        # Dynamic multi-repo fallback: clone repo_id temporarily and instantiate its ForgeBroker.
+        import shutil
+
+        from factory_core.forge_broker import (
+            DEFAULT_GITHUB_API_URL,
+            DEFAULT_GITLAB_API_URL,
+            GitHubForgeBroker,
+            GitLabForgeBroker,
         )
+        from worker.services.sandboxes import clone_remote_repo_isolated
+        from worker.services.wave_driver import GitWaveMergeDriver
+
+        rec = await self._state_store.get_repo(repo_id)
+        if rec is None or not rec.enabled or not rec.clone_url:
+            raise RuntimeError(
+                f"execute_wave_merge requires either a static wave_merge_driver or an enabled repo {repo_id} with clone_url."
+            )
+        if rec.forge not in ("github", "gitlab"):
+            raise ValueError(f"Unsupported forge '{rec.forge}' for dynamic multi-repo wave merge.")
+        owner, _, name = rec.slug.partition("/")
+        settings = await self._state_store.get_factory_settings()
+        allowed_approvers = (
+            tuple(str(a).strip() for a in (settings.spec_approval.get("allowed_approvers") or ()) if str(a).strip())
+            if settings is not None
+            else ()
+        )
+        base_ref = (
+            (rec.default_branch or "main")
+            .removeprefix("refs/remotes/origin/")
+            .removeprefix("refs/heads/")
+            .removeprefix("origin/")
+        )
+        token_env = rec.token_env or ("GITHUB_TOKEN" if rec.forge == "github" else "GITLAB_TOKEN")
+        exec_host_env = getattr(self._stage_executor, "host_env", None)
+        clone_dir = await asyncio.to_thread(
+            clone_remote_repo_isolated,
+            rec.clone_url,
+            base_ref,
+            token_env=token_env,
+            host_env=exec_host_env,
+            allow_private_host=False,
+            allow_loopback=False,
+            keep_origin=True,
+        )
+        broker: Any = None
+        try:
+            broker = (
+                GitHubForgeBroker(
+                    owner=owner,
+                    repo=name,
+                    token_env=token_env,
+                    webhook_secret_env=rec.webhook_secret_env or "GITHUB_WEBHOOK_SECRET",
+                    api_base_url=rec.api_base_url or DEFAULT_GITHUB_API_URL,
+                    allowed_approvers=allowed_approvers,
+                    host_env=exec_host_env,
+                )
+                if rec.forge == "github"
+                else GitLabForgeBroker(
+                    owner=owner,
+                    repo=name,
+                    token_env=token_env,
+                    webhook_secret_env=rec.webhook_secret_env or "GITLAB_WEBHOOK_TOKEN",
+                    api_base_url=rec.api_base_url or DEFAULT_GITLAB_API_URL,
+                    allowed_approvers=allowed_approvers,
+                    host_env=exec_host_env,
+                )
+            )
+            driver = GitWaveMergeDriver(
+                repo_path=clone_dir,
+                base_ref=f"origin/{base_ref}" if base_ref != "HEAD" else "HEAD",
+                state_store=self._state_store,
+                forge_broker=broker,
+                repo_owner=owner,
+                repo_name=name,
+                fetch_remote=True,
+                git_token_env=token_env,
+                host_env=exec_host_env,
+            )
+            return await _run_with_heartbeats(
+                run_wave_merge_batch(
+                    self._state_store,
+                    driver,
+                    repo_id=repo_id,
+                    repo_slug=repo_slug,
+                    wave_prefix=wave_prefix,
+                    ticket_ids=ticket_ids,
+                    check_baseline=check_baseline,
+                    max_wave_calls=max_wave_calls,
+                    breaker=self._wave_circuit_breaker,
+                ),
+                interval_seconds=self._heartbeat_interval_seconds,
+            )
+        finally:
+            if broker is not None:
+                with contextlib.suppress(Exception):
+                    await broker.aclose()
+            await asyncio.to_thread(shutil.rmtree, clone_dir.parent, True)
 
 
 def build_workers(
@@ -371,6 +712,7 @@ def build_workers(
             task_queue=base_queue,
             workflows=[SinglePRTicketWorkflow, DeltaArchiveWorkflow, WaveMergeWorkflow],
             activities=[
+                activities.resolve_stage_agent,
                 activities.allocate_spec_id,
                 activities.acquire_locks,
                 activities.release_locks,
@@ -395,6 +737,7 @@ def build_workers(
                 client,
                 task_queue=queue,
                 activities=[
+                    activities.triage_ticket,
                     activities.run_exploration_spike,
                     activities.open_draft_spec_pr,
                     activities.build_and_verify,

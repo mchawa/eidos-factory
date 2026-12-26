@@ -4,7 +4,7 @@ id: CAP-OPERATOR-CONSOLE
 title: "Operator Console & Control-Plane Ops"
 domain: DOM-ORCHESTRATION
 status: active
-version: "0.2.1"
+version: "0.3.0"
 
 business:
   personas:
@@ -25,6 +25,8 @@ experience:
     - SCR-CONFLICT-GRAPH
     - SCR-WAVE-QUEUE
     - SCR-AUDIT-CONFIG
+    - SCR-SETUP-WIZARD
+    - SCR-AGENTS-HUB
   flows:
     - FLOW-SPEC-APPROVAL
     - FLOW-TICKET-LIFECYCLE-OPS
@@ -67,8 +69,14 @@ technical:
     - id: INV-CONSOLE-WEB-TRUSTED-PROXY-SECRET
       rule: "When CONSOLE_TRUSTED_USER_HEADER and CONSOLE_TRUSTED_PROXY_SECRET are configured, CNT-FACTORY-CONSOLE-WEB must verify the proxy shared secret header in constant time and fail closed (ignoring the user header) when missing or mismatched."
       test_binding: "apps/console/tests/session.server.test.ts::test_trusted_proxy_secret_enforces_constant_time_fail_closed"
+    - id: INV-CONSOLE-WEB-SETUP-REDIRECT
+      rule: "When setup_completed is false, CNT-FACTORY-CONSOLE-WEB layout loaders must redirect operators to /setup, and /setup must redirect to / once setup completes without exposing raw secrets."
+      test_binding: "apps/console/tests/agents-hub.test.tsx::test_setup_wizard_redirect_and_completion"
+    - id: INV-CONSOLE-WEB-AUTO-DISPATCH
+      rule: "SubmitTicketDrawer must default to Auto allocation (omitting provider/model on POST /tickets) while supporting optional domain_tag, labels, manual override, and role-filtered per-stage agent overrides."
+      test_binding: "apps/console/tests/agents-hub.test.tsx::test_submit_drawer_auto_dispatch_and_overrides"
 ---
 # Capability: Operator Console & Control-Plane Ops
 
 ## Job To Be Done (JTBD)
-Give [`PER-FACTORY-OPERATOR`](../../../personas/factory-operator.md) a separate, full-stack React Router v8 operator control tower backed by a dedicated Python Console Ops API (`CNT-FACTORY-CONSOLE-API`) to monitor 5–1,000 concurrent tickets, triage Option 1 Draft PR approvals, diagnose `delta_locks` contention and `wave_batches` bisection, evaluate Phase 4 readiness ramp metrics, and execute audited mutating lifecycle controls without exposing secrets to the browser.
+Give [`PER-FACTORY-OPERATOR`](../../../personas/factory-operator.md) a separate, full-stack React Router v8 operator control tower backed by a dedicated Python Console Ops API (`CNT-FACTORY-CONSOLE-API`) featuring first-boot `/setup` redirection (`INV-CONSOLE-WEB-SETUP-REDIRECT`), `/agents` configuration hub (Agents, HTTP-only MCPs, Providers, Harnesses, Allocation simulator, Settings & Repos, and revision rollback), Auto ticket dispatch (`INV-CONSOLE-WEB-AUTO-DISPATCH`), Option 1 Draft PR approvals, `delta_locks` contention, `wave_batches` bisection, and readiness ramp metrics without exposing secrets to the browser.

@@ -23,13 +23,12 @@ services:
       postgres:
         condition: service_healthy
     command:
-      - sh
-      - -c
-      - set -eu; eidos-factory db-upgrade && eidos-factory register-repo --config /config/factory.yaml
+      - eidos-factory
+      - db-upgrade
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
-    volumes:
-      - ../../factory.yaml:/config/factory.yaml:ro
+      TEMPORAL_ADDRESS: ${TEMPORAL_ADDRESS:-temporal:7233}
+      TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
     read_only: true
     tmpfs:
       - /tmp
@@ -53,11 +52,31 @@ services:
     ports:
       - "127.0.0.1:7233:7233"
     healthcheck:
-      test: ["CMD-SHELL", "temporal operator cluster health --address 127.0.0.1:7233"]
+      test: ["CMD-SHELL", "temporal operator cluster health --address \"$$(hostname -i | awk '{print $$1}'):7233\""]
       interval: 5s
       timeout: 5s
       retries: 20
       start_period: 15s
+
+  temporal-ui:
+    image: temporalio/ui:2.34.0
+    restart: unless-stopped
+    depends_on:
+      temporal:
+        condition: service_healthy
+    environment:
+      TEMPORAL_ADDRESS: ${TEMPORAL_ADDRESS:-temporal:7233}
+      TEMPORAL_CORS_ORIGINS: http://127.0.0.1:3000
+    ports:
+      - "127.0.0.1:8233:8080"
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /home/ui-server/config:mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
 
   intake:
     build:
@@ -74,8 +93,6 @@ services:
     command:
       - eidos-factory
       - serve-intake
-      - --config
-      - /config/factory.yaml
       - --host
       - 0.0.0.0
       - --port
@@ -87,8 +104,6 @@ services:
       FACTORY_API_TOKEN: ${FACTORY_API_TOKEN:?Set FACTORY_API_TOKEN in .env}
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
       GITLAB_WEBHOOK_TOKEN: ${GITLAB_WEBHOOK_TOKEN:-}
-    volumes:
-      - ../../factory.yaml:/config/factory.yaml:ro
     ports:
       - "127.0.0.1:8080:8080"
     read_only: true
@@ -122,8 +137,6 @@ services:
     command:
       - eidos-factory
       - serve-worker
-      - --config
-      - /config/factory.yaml
       - --repo
       - /repo
       - --runner
@@ -144,7 +157,6 @@ services:
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       GITLAB_TOKEN: ${GITLAB_TOKEN:-}
     volumes:
-      - ../../factory.yaml:/config/factory.yaml:ro
       - ${TARGET_REPO_HOST_PATH:-../..}:/repo
     read_only: true
     tmpfs:
@@ -199,8 +211,6 @@ services:
     command:
       - eidos-factory
       - serve-console-api
-      - --config
-      - /config/factory.yaml
       - --host
       - 0.0.0.0
       - --port
@@ -212,10 +222,10 @@ services:
       TEMPORAL_ADDRESS: ${TEMPORAL_ADDRESS:-temporal:7233}
       TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
       FACTORY_API_TOKEN: ${FACTORY_API_TOKEN:?Set FACTORY_API_TOKEN in .env}
+      FACTORY_ALLOWED_SECRET_ENVS: ${FACTORY_ALLOWED_SECRET_ENVS:-}
+      FACTORY_MAX_CONCURRENCY_CEILING: ${FACTORY_MAX_CONCURRENCY_CEILING:-}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       GITLAB_TOKEN: ${GITLAB_TOKEN:-}
-    volumes:
-      - ../../factory.yaml:/config/factory.yaml:ro
     ports:
       - "127.0.0.1:8082:8082"
     read_only: true
@@ -241,7 +251,7 @@ services:
       FACTORY_API_TOKEN: ${FACTORY_API_TOKEN:?Set FACTORY_API_TOKEN in .env}
       CONSOLE_SESSION_SECRET: ${CONSOLE_SESSION_SECRET:?Set CONSOLE_SESSION_SECRET in .env}
       CONSOLE_COOKIE_SECURE: ${CONSOLE_COOKIE_SECURE:-false}
-      TEMPORAL_UI_URL: ${TEMPORAL_UI_URL:-}
+      TEMPORAL_UI_URL: ${TEMPORAL_UI_URL:-http://127.0.0.1:8233}
       EIDOS_PORTAL_URL: ${EIDOS_PORTAL_URL:-}
     ports:
       - "127.0.0.1:3000:3000"

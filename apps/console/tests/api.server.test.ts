@@ -72,4 +72,66 @@ describe("ConsoleApiClient server BFF client", () => {
     const receipt = await waveClient.triggerWaveMerge({ repo_id: 1 });
     expect(receipt.workflow_id).toBe("wave-merge-1-abcd1234");
   });
+
+  it("sends target_version on agent and MCP rollback and preserves Delta 3 payloads", async () => {
+    const calls: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
+    const mockFetch: typeof fetch = vi.fn(async (input, init) => {
+      calls.push({
+        url: String(input),
+        method: String(init?.method ?? "GET"),
+        body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {},
+      });
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    const client = createConsoleApiClient({
+      baseUrl: "http://console-api:8082",
+      apiToken: "tok-123",
+      actor: "alice-ops",
+      fetchImpl: mockFetch,
+    });
+
+    await client.rollbackAgent(10, 2);
+    await client.rollbackMcp(7, 1);
+    await client.createMcp({
+      slug: "docs",
+      display_name: "Docs",
+      transport: "streamable_http",
+      url: "https://mcp.example.com/v1",
+      allow_private_host: false,
+      risk_level: "read_only",
+      declared_tools: ["search_docs"],
+      enabled: true,
+      change_summary: "Initial add",
+    });
+    await client.updateAllocation(3, { priority: 25, enabled: false });
+    await client.updateRepo(5, { api_base_url: "https://git.internal/api/v4" });
+    await client.updateProvider("openai", { max_concurrent_runs: 12 });
+
+    expect(calls[0]).toEqual({
+      url: "http://console-api:8082/v1/agents/10/rollback",
+      method: "POST",
+      body: { target_version: 2 },
+    });
+    expect(calls[1]).toEqual({
+      url: "http://console-api:8082/v1/mcps/7/rollback",
+      method: "POST",
+      body: { target_version: 1 },
+    });
+    expect(calls[2]?.body.change_summary).toBe("Initial add");
+    expect(calls[3]).toEqual({
+      url: "http://console-api:8082/v1/allocations/3",
+      method: "PUT",
+      body: { priority: 25, enabled: false },
+    });
+    expect(calls[4]?.body.api_base_url).toBe("https://git.internal/api/v4");
+    expect(calls[5]).toEqual({
+      url: "http://console-api:8082/v1/providers/openai",
+      method: "PUT",
+      body: { max_concurrent_runs: 12 },
+    });
+  });
 });

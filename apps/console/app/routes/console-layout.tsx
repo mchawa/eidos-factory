@@ -1,5 +1,6 @@
 import {
   Activity,
+  Bot,
   CheckSquare,
   ExternalLink,
   GitMerge,
@@ -20,6 +21,7 @@ import {
   isRouteErrorResponse,
   NavLink,
   Outlet,
+  redirect,
   useLocation,
   useNavigation,
   useRevalidator,
@@ -38,7 +40,11 @@ import { Separator } from "~/components/ui/separator";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "~/components/ui/sheet";
 import { ConsoleApiError, createConsoleApiClient } from "~/lib/api.server";
 import { requireOperatorSession } from "~/lib/session.server";
-import type { OverviewPayload, SanitizedConfigPayload } from "~/lib/types";
+import type {
+  AgentProfileRecord,
+  OverviewPayload,
+  SanitizedConfigPayload,
+} from "~/lib/types";
 import { cn } from "~/lib/utils";
 
 export type ConsoleDensity = "comfortable" | "compact";
@@ -46,6 +52,8 @@ export type ConsoleDensity = "comfortable" | "compact";
 export interface ConsoleOutletContext {
   overview: OverviewPayload | null;
   config: SanitizedConfigPayload | null;
+  agents: AgentProfileRecord[];
+  setupCompleted: boolean;
   density: ConsoleDensity;
   openSubmitDrawer: () => void;
 }
@@ -68,6 +76,14 @@ const SSE_MUTATION_EVENTS = [
   "wave_merge_aborted",
   "circuit_breaker_changed",
   "delta_archive_triggered",
+  "settings_updated",
+  "repo_updated",
+  "provider_updated",
+  "harness_updated",
+  "mcp_updated",
+  "agent_updated",
+  "allocation_updated",
+  "lease_changed",
 ] as const;
 
 const SSE_DEBOUNCE_MS = 400;
@@ -91,11 +107,28 @@ export async function loader({ request }: Route.LoaderArgs) {
 
   let overview: OverviewPayload | null = null;
   let config: SanitizedConfigPayload | null = null;
+  let agents: AgentProfileRecord[] = [];
+  let setupCompleted = true;
   let backendError: string | null = null;
 
   try {
-    [overview, config] = await Promise.all([client.getOverview(), client.getConfig()]);
+    const setupStatus = await client.getSetupStatus();
+    setupCompleted = setupStatus.setup_completed;
+    if (!setupCompleted) {
+      throw redirect("/setup");
+    }
+    const [ov, cfg, agRes] = await Promise.all([
+      client.getOverview(),
+      client.getConfig(),
+      client.listAgents(),
+    ]);
+    overview = ov;
+    config = cfg;
+    agents = agRes.items;
   } catch (err) {
+    if (err instanceof Response) {
+      throw err;
+    }
     backendError =
       err instanceof ConsoleApiError ? err.message : "Unable to reach Console Ops API.";
   }
@@ -104,6 +137,8 @@ export async function loader({ request }: Route.LoaderArgs) {
     actor: session.actor,
     overview,
     config,
+    agents,
+    setupCompleted,
     backendError,
     externalLinks: {
       temporalUiUrl: (process.env.TEMPORAL_UI_URL || "").trim() || null,
@@ -226,6 +261,14 @@ function SidebarNavContent({
             </NavLink>
           </li>
           <li>
+            <NavLink to="/agents" className={linkClass} onClick={onNavigate}>
+              <span className="flex min-w-0 items-center gap-2">
+                <Bot className="size-[15px] shrink-0" aria-hidden="true" />
+                <span className="truncate">Agents &amp; Runtime</span>
+              </span>
+            </NavLink>
+          </li>
+          <li>
             <NavLink to="/audit" className={linkClass} onClick={onNavigate}>
               <span className="flex min-w-0 items-center gap-2">
                 <ScrollText className="size-[15px] shrink-0" aria-hidden="true" />
@@ -297,7 +340,7 @@ function SidebarNavContent({
 }
 
 export default function ConsoleLayout({ loaderData }: Route.ComponentProps) {
-  const { actor, overview, config, backendError, externalLinks } = loaderData;
+  const { actor, overview, config, agents, setupCompleted, backendError, externalLinks } = loaderData;
   const revalidator = useRevalidator();
   const navigation = useNavigation();
   const location = useLocation();
@@ -567,7 +610,14 @@ export default function ConsoleLayout({ loaderData }: Route.ComponentProps) {
           ) : (
             <Outlet
               context={
-                { overview, config, density, openSubmitDrawer: openDrawer } satisfies ConsoleOutletContext
+                {
+                  overview,
+                  config,
+                  agents,
+                  setupCompleted,
+                  density,
+                  openSubmitDrawer: openDrawer,
+                } satisfies ConsoleOutletContext
               }
             />
           )}
@@ -579,6 +629,7 @@ export default function ConsoleLayout({ loaderData }: Route.ComponentProps) {
           onClose={closeDrawer}
           repos={overview?.repos ?? []}
           config={config}
+          agents={agents}
         />
       )}
     </div>

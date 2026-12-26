@@ -350,3 +350,197 @@ export interface BlastRadiusPreviewPayload {
     lock_state: string;
   }>;
 }
+
+export type AgentRole = "triage" | "researcher" | "planner" | "builder" | "reviewer";
+export type AllocationStage = "triage" | "research" | "plan" | "build" | "review";
+export type McpTransport = "streamable_http" | "sse";
+export type McpRiskLevel = "read_only" | "mutating" | "external";
+
+export const STAGE_TO_AGENT_ROLE: Record<AllocationStage, AgentRole> = {
+  triage: "triage",
+  research: "researcher",
+  plan: "planner",
+  build: "builder",
+  review: "reviewer",
+};
+
+export interface SetupStatusPayload {
+  setup_completed: boolean;
+  repo_count: number;
+  provider_count: number;
+  agent_count: number;
+  allowed_secret_envs_restricted: boolean;
+  max_concurrency_ceiling: number | null;
+}
+
+export interface AllowedSecretsPayload {
+  restricted: boolean;
+  allowed_env_names: string[];
+  max_concurrency_ceiling: number | null;
+}
+
+export interface FactorySettingsRecord {
+  factory_name: string;
+  setup_completed: boolean;
+  base_ref: string;
+  strict_drift: boolean;
+  fail_on_warnings: boolean;
+  spec_approval: {
+    mode?: string;
+    label?: string;
+    command?: string;
+    status_context?: string;
+    hash_sections?: string[];
+    allowed_approvers?: string[];
+  };
+  merge_policy: {
+    mode?: string;
+    wave_batch_size?: number;
+    require_independent_review?: boolean;
+  };
+  protected_paths: string[];
+  allowed_egress_hosts: string[];
+  temporal_address: string;
+  temporal_namespace: string;
+  temporal_task_queue: string;
+  updated_by: string | null;
+  updated_at: string;
+}
+
+export interface ManagedRepoRecord {
+  id: number;
+  slug: string;
+  forge: "github" | "gitlab" | "bare_git";
+  default_branch: string;
+  clone_url: string | null;
+  token_env: string | null;
+  webhook_secret_env: string | null;
+  api_base_url: string | null;
+  enabled: boolean;
+  indexed_main_sha: string | null;
+  created_at: string;
+}
+
+export interface ProviderRecord {
+  name: string;
+  api_key_env: string;
+  max_concurrent_runs: number;
+  backoff_max_retries: number;
+  enabled: boolean;
+  active_runs: number;
+  utilization: number;
+  updated_by: string | null;
+  updated_at: string;
+}
+
+export interface HarnessRecord {
+  name: string;
+  image: string;
+  default_timeout_seconds: number;
+  max_turns_per_stage: number;
+  enabled: boolean;
+  updated_by: string | null;
+  updated_at: string;
+}
+
+export interface McpServerRecord {
+  id: number;
+  slug: string;
+  display_name: string;
+  transport: McpTransport;
+  url: string;
+  allow_private_host: boolean;
+  auth_header_name: string | null;
+  auth_token_env: string | null;
+  risk_level: McpRiskLevel;
+  declared_tools: string[];
+  version: number;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentMcpBinding {
+  mcp_server_id: number;
+  mcp_slug: string | null;
+  risk_level: McpRiskLevel | null;
+  allowed_tools: string[];
+}
+
+export interface AgentProfileRecord {
+  id: number;
+  slug: string;
+  display_name: string;
+  role: AgentRole;
+  harness_name: string;
+  provider_name: string | null;
+  model: string | null;
+  max_concurrent_runs: number;
+  prompt_body: string;
+  allowed_builtins: string[];
+  allowed_tool_kinds: string[];
+  mcps: AgentMcpBinding[];
+  has_mutating_warning: boolean;
+  active_runs: number;
+  utilization: number;
+  version: number;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RevisionRecord {
+  id: number;
+  entity_kind: "agent" | "mcp";
+  entity_id: number;
+  version: number;
+  snapshot: Record<string, unknown>;
+  change_summary: string;
+  changed_by: string;
+  created_at: string;
+}
+
+export interface AllocationRuleRecord {
+  id: number;
+  repo_id: number | null;
+  mode: TicketMode | null;
+  stage: AllocationStage;
+  domain_tag: string | null;
+  label_tag: string | null;
+  priority: number;
+  agent_profile_id: number;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AllocationPreviewMatch {
+  rule: AllocationRuleRecord | null;
+  agent: AgentProfileRecord | null;
+}
+
+export interface AllocationPreviewPayload {
+  matches: Record<AllocationStage, AllocationPreviewMatch>;
+}
+
+export interface UtilizationPayload {
+  max_concurrency_ceiling: number | null;
+  providers: Array<{
+    name: string;
+    active_runs: number;
+    max_concurrent_runs: number;
+    utilization: number;
+    enabled: boolean;
+  }>;
+  agents: Array<{
+    id: number;
+    slug: string;
+    role: AgentRole;
+    provider_name: string | null;
+    harness_name: string;
+    active_runs: number;
+    max_concurrent_runs: number;
+    utilization: number;
+    enabled: boolean;
+  }>;
+}

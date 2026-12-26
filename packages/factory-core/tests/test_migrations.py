@@ -76,20 +76,20 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert node.module.split(".")[0] not in {"json", "yaml", "asyncpg"}, py_file
 
-    # 3. Single linear Alembic head covering 0001 -> 0002 -> 0003 -> 0004 (packaged config and packages/factory-core/alembic.ini)
+    # 3. Single linear Alembic head covering 0001 -> 0002 -> 0003 -> 0004 -> 0005
     import subprocess
 
     from alembic.config import Config
 
     cfg = build_alembic_config()
     scripts = ScriptDirectory.from_config(cfg)
-    assert scripts.get_heads() == ["0004"]
-    assert [rev.revision for rev in scripts.walk_revisions()] == ["0004", "0003", "0002", "0001"]
+    assert scripts.get_heads() == ["0005"]
+    assert [rev.revision for rev in scripts.walk_revisions()] == ["0005", "0004", "0003", "0002", "0001"]
 
     ini_path = REPO_ROOT / "packages/factory-core/alembic.ini"
     ini_scripts = ScriptDirectory.from_config(Config(str(ini_path)))
-    assert ini_scripts.get_heads() == ["0004"]
-    assert [rev.revision for rev in ini_scripts.walk_revisions()] == ["0004", "0003", "0002", "0001"]
+    assert ini_scripts.get_heads() == ["0005"]
+    assert [rev.revision for rev in ini_scripts.walk_revisions()] == ["0005", "0004", "0003", "0002", "0001"]
     heads_proc = subprocess.run(
         [sys.executable, "-m", "alembic", "-c", "packages/factory-core/alembic.ini", "heads"],
         cwd=REPO_ROOT,
@@ -98,7 +98,7 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
         check=False,
     )
     assert heads_proc.returncode == 0, heads_proc.stderr
-    assert "0004" in heads_proc.stdout
+    assert "0005" in heads_proc.stdout
 
     # 4. Offline PostgreSQL upgrade/downgrade SQL emission contains full schema and reversibility
     upgrade_buf = io.StringIO()
@@ -115,11 +115,34 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
         "audit_events",
         "staged_artifacts",
         "circuit_breaker_state",
+        "factory_settings",
+        "provider_configs",
+        "harness_configs",
+        "mcp_servers",
+        "agent_profiles",
+        "agent_profile_revisions",
+        "agent_profile_mcps",
+        "allocation_rules",
+        "runtime_leases",
     )
     for table in expected_tables:
         assert f"CREATE TABLE {table}" in upgrade_sql or f"CREATE TABLE IF NOT EXISTS {table}" in upgrade_sql
     assert "uq_tickets_awaiting_approval_pr" in upgrade_sql
-    for col_name in ("gate_passed_at", "merged_at", "missed_conflict", "reverted", "draft_head_sha"):
+    for col_name in (
+        "gate_passed_at",
+        "merged_at",
+        "missed_conflict",
+        "reverted",
+        "draft_head_sha",
+        "enabled",
+        "clone_url",
+        "token_env",
+        "webhook_secret_env",
+        "api_base_url",
+        "agent_profile_id",
+        "agent_version",
+        "mcp_snapshot",
+    ):
         assert f"ADD COLUMN IF NOT EXISTS {col_name}" in upgrade_sql
     for idx_name in (
         "idx_tickets_repo_state",
@@ -128,12 +151,21 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
         "idx_worker_runs_ticket_id",
         "idx_audit_events_ticket_id",
         "idx_staged_artifacts_repo_ticket",
+        "idx_agent_profile_revisions_entity",
+        "idx_allocation_rules_stage_prio",
+        "idx_runtime_leases_expires_at",
+        "idx_runtime_leases_provider_agent",
     ):
         assert idx_name in upgrade_sql
     assert ";;" not in upgrade_sql
 
     # 5. SQLModel metadata tables, columns, and partial/concurrency indexes stay in parity with SQL DDL migrations
     assert set(SQLModel.metadata.tables) == set(expected_tables)
+    altered_cols = {
+        "tickets": {"gate_passed_at", "merged_at", "missed_conflict", "reverted", "draft_head_sha"},
+        "repos": {"enabled", "clone_url", "token_env", "webhook_secret_env", "api_base_url"},
+        "worker_runs": {"agent_profile_id", "agent_version", "mcp_snapshot"},
+    }
     for table_name in expected_tables:
         match = re.search(rf"CREATE TABLE (?:IF NOT EXISTS )?{table_name}\s*\((.*?)\n\);", upgrade_sql, re.DOTALL)
         assert match is not None, table_name
@@ -143,8 +175,8 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
             if not line or line.startswith(("PRIMARY KEY", "UNIQUE", "CHECK", "FOREIGN KEY", "'", ")")):
                 continue
             sql_cols.add(line.split()[0])
-        if table_name == "tickets":
-            sql_cols.update(("gate_passed_at", "merged_at", "missed_conflict", "reverted", "draft_head_sha"))
+        if table_name in altered_cols:
+            sql_cols.update(altered_cols[table_name])
         model_cols = set(SQLModel.metadata.tables[table_name].columns.keys())
         assert model_cols == sql_cols, f"Column drift on {table_name}: model={model_cols} sql={sql_cols}"
     ticket_indexes = {idx.name for idx in SQLModel.metadata.tables["tickets"].indexes}
@@ -185,6 +217,38 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
             "circuit_breaker_state_state_check",
             "circuit_breaker_state_failure_rate_check",
         },
+        "factory_settings": {"factory_settings_pkey", "factory_settings_id_check"},
+        "provider_configs": {
+            "provider_configs_pkey",
+            "provider_configs_max_concurrent_runs_check",
+            "provider_configs_backoff_max_retries_check",
+        },
+        "harness_configs": {
+            "harness_configs_pkey",
+            "harness_configs_name_check",
+            "harness_configs_default_timeout_seconds_check",
+            "harness_configs_max_turns_per_stage_check",
+        },
+        "mcp_servers": {
+            "mcp_servers_slug_key",
+            "mcp_servers_transport_check",
+            "mcp_servers_risk_level_check",
+            "mcp_servers_version_check",
+        },
+        "agent_profiles": {
+            "agent_profiles_slug_key",
+            "agent_profiles_role_check",
+            "agent_profiles_max_concurrent_runs_check",
+            "agent_profiles_version_check",
+        },
+        "agent_profile_revisions": {
+            "agent_profile_revisions_entity_version_key",
+            "agent_profile_revisions_entity_kind_check",
+            "agent_profile_revisions_version_check",
+        },
+        "agent_profile_mcps": {"agent_profile_mcps_pkey"},
+        "allocation_rules": {"allocation_rules_mode_check", "allocation_rules_stage_check"},
+        "runtime_leases": {"runtime_leases_pkey"},
     }
     for table_name, required_names in expected_constraints.items():
         actual_names = {c.name for c in SQLModel.metadata.tables[table_name].constraints if c.name}
@@ -192,8 +256,10 @@ def test_alembic_migrations_offline_sql_and_stack_policy(monkeypatch: pytest.Mon
 
     downgrade_buf = io.StringIO()
     with redirect_stdout(downgrade_buf):
-        run_downgrade("0004:base", sql=True)
+        run_downgrade("0005:base", sql=True)
     downgrade_sql = downgrade_buf.getvalue()
+    assert "DROP TABLE IF EXISTS runtime_leases" in downgrade_sql
+    assert "DROP TABLE IF EXISTS factory_settings" in downgrade_sql
     assert "DROP TABLE IF EXISTS circuit_breaker_state" in downgrade_sql
     assert "DROP TABLE IF EXISTS staged_artifacts" in downgrade_sql
     assert "DROP COLUMN IF EXISTS draft_head_sha" in downgrade_sql

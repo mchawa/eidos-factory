@@ -39,6 +39,9 @@ class TicketSubmission:
     model: str
     priority: int = 100
     file_paths: tuple[str, ...] = ()
+    domain_tag: str | None = None
+    labels: tuple[str, ...] = ()
+    agent_overrides: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,7 +91,16 @@ class StoreApprovalResolver:
     async def resolve(self, evidence: ApprovalEvidence) -> tuple[str, str] | None:
         repo_id = self._repo_ids_by_forge.get(evidence.forge)
         if repo_id is None:
-            return None
+            if evidence.repo_slug:
+                matched = await self._store.get_repo_by_forge_slug(evidence.forge, evidence.repo_slug)
+                if matched is None or not matched.enabled:
+                    return None
+                repo_id = matched.id
+            else:
+                enabled_repos = [r for r in await self._store.list_repos() if r.enabled and r.forge == evidence.forge]
+                if len(enabled_repos) != 1:
+                    return None
+                repo_id = enabled_repos[0].id
         found = await self._store.find_waiting_ticket_by_pr(
             repo_id,
             evidence.pr_number,
@@ -167,6 +179,9 @@ class TemporalTicketDispatcher:
             base_queue=self._base_queue,
             file_paths=submission.file_paths,
             reviewer_provider=self._reviewer_provider,
+            domain_tag=submission.domain_tag,
+            labels=submission.labels,
+            agent_overrides=submission.agent_overrides,
         )
         try:
             await self._client.start_workflow(
@@ -229,7 +244,18 @@ class TemporalTicketDispatcher:
             return []
         repo_id = self._repo_ids_by_forge.get(event.forge)
         if repo_id is None:
-            return []
+            if event.repo_slug:
+                matched = await self._state_store.get_repo_by_forge_slug(event.forge, event.repo_slug)
+                if matched is None or not matched.enabled:
+                    return []
+                repo_id = matched.id
+            else:
+                enabled_repos = [
+                    r for r in await self._state_store.list_repos() if r.enabled and r.forge == event.forge
+                ]
+                if len(enabled_repos) != 1:
+                    return []
+                repo_id = enabled_repos[0].id
         released_ticket_ids = await self._state_store.record_ticket_pr_closed(
             repo_id,
             event.pr_number,

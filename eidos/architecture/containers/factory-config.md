@@ -25,15 +25,19 @@ decisions:
 # Container: Factory Configuration Schema & Loader
 
 ## Architectural Boundary
-Core library validating repository-native `factory.yaml` files against Open Factory Spec v0.1 and the `x-eidos` extension without performing network calls or storing secrets. Uses `fastyaml-rs` (YAML 1.2.2) with duplicate-key rejection via `fast_yaml.lint.lint` and single-document enforcement.
+Core library defining strict Pydantic v2 configuration models (`FactoryConfig`, `HoldoutSuiteConfig`, `TemporalConfig`), default protected paths (`DEFAULT_PROTECTED_PATHS`), `FACTORY_ALLOWED_SECRET_ENVS` / `FACTORY_MAX_CONCURRENCY_CEILING` validation helpers, and `load_unique_yaml_mapping` (`fastyaml-rs`, YAML 1.2.2) for SpecDelta frontmatter parsing without reading `factory.yaml` from disk.
 
 ## Public Surface
+- `DEFAULT_ALLOWED_EGRESS_HOSTS`
+- `DEFAULT_PROTECTED_PATHS`
 - `FactoryConfig`
 - `FactoryConfigError`
 - `HoldoutSuiteConfig`
 - `TemporalConfig`
 - `is_forbidden_sandbox_env_key`
-- `load_factory_config`
 - `load_unique_yaml_mapping`
-- `parse_factory_yaml`
+- `parse_allowed_secret_envs`
+- `parse_concurrency_ceiling`
+- `validate_concurrency_limit`
 - `validate_sandbox_env_key`
+- `validate_secret_env_name`

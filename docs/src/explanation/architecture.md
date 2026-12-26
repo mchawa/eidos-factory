@@ -20,8 +20,8 @@ flowchart TD
     Orch -->|"Dispatch w/ per-provider semaphore"| Sandboxes
 
     subgraph Sandboxes["Isolated Worker Fleet (Docker / K8s agent-sandbox + gVisor)"]
-        Planner["Planner Worker (Goose CLI / ACP)"]
-        Builder["Builder Worker (Goose CLI / ACP)"]
+        Planner["Planner Worker (Goose / OpenCode ACP)"]
+        Builder["Builder Worker (Goose / OpenCode ACP)"]
         Researcher["Researcher Worker (EXP-* Spike)"]
         Reviewer["Independent Reviewer (Read-Only, Alt Model)"]
     end
@@ -52,10 +52,10 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | **Orchestrator** | `temporalio/temporal` | MIT | Massive concurrent workflows, parent/child wave orchestration, human-approval signals, sharded task queues, and replay auditability (`DEC-SYS-ORCHESTRATOR-TEMPORAL`). |
 | **State & Lock Store** | PostgreSQL | Open source | Operational queue, atomic `DLT-*`/`EXP-*` sequences, cross-PR `delta_locks`, contract hash ledger, run receipts, and Phase 4 readiness metrics. |
-| **Sandbox Orchestration** | Local Docker & Kubernetes ephemeral `batch/v1` Jobs (`KubernetesSandboxRunner`, `agent-sandbox` compatible) | Apache-2.0 | `LocalDockerRunner` for single-ticket/local development; `KubernetesSandboxRunner` (`--runner k8s`) for hardened gVisor sandbox Jobs with per-run nonce patch extraction and single-provider `secretKeyRef`. |
+| **Sandbox Orchestration** | Local Docker & Kubernetes ephemeral `batch/v1` Jobs (`KubernetesSandboxRunner`, `agent-sandbox` compatible) | Apache-2.0 | `LocalDockerRunner` for single-ticket/local development; `KubernetesSandboxRunner` (`--runner k8s`) for hardened gVisor sandbox Jobs executing `/opt/eidos/bin/eidos_acp_runner.py` with per-run nonce patch extraction and declared provider + MCP `secretKeyRef` mounts (zero `envFrom`). |
 | **Kernel Isolation** | gVisor (`runsc`) *(upgrade path: Kata Containers / Firecracker)* | Open source | Userspace kernel boundary per worker pod so arbitrary builds, installs, or prompt-injected shell commands cannot exploit a shared host kernel. |
-| **Factory Config Format** | `warpdotdev/open-factory-spec` v0.1 + `x-eidos:` extension | MIT | Repository-native `factory.yaml` + `workers/<role>/worker.md` + `runners/*.yaml`, avoiding a bespoke YAML format. |
-| **Agent Harness** | `aaif-goose/goose` (`goose run` JSON & `goose acp` stdio) behind `HarnessAdapter` | Apache-2.0 | Clean `prompt + context -> patch.diff + exit_code + logs` seam; orchestrator carries zero LLM SDK dependencies (`DEC-SYS-HARNESS-GOOSE`). |
+| **Factory Config Backend** | PostgreSQL 18 (`factory_settings`, `agent_profiles`, `mcp_servers`, `allocation_rules`, `runtime_leases`) | PostgreSQL / MIT | Zero-restart live configuration in PostgreSQL 18 with revision history, rollback, and env-var-only secrets. |
+| **Agent Harness** | ACP-only dual harnesses: `aaif-goose/goose` (`v1.64.0`, Apache-2.0) and `anomalyco/opencode` (`v2.6.7`, MIT) behind `HarnessAdapter` | Apache-2.0 / MIT | Shared self-contained ACP JSON-RPC 2.0 stdio driver (`/opt/eidos/bin/eidos_acp_runner.py` in K8s) with HTTP `mcpServers` injection and deny-by-default `request_permission` enforcement; zero LLM SDK dependencies (`DEC-SYS-ACP-DUAL-HARNESS`). |
 | **Governance Substrate** | `eidos-ai==1.2.0` (`ghcr.io/mchawa/eidos-factory/worker:0.1` + vendored Eidos Agent Skills) | MIT | Context slicing, SpecDeltas, AST blast radius, contract parity, invariant bindings, drift detection, and team memory. |
 | **Control-Plane Implementation** | Python 3.14+, `uv`, Typer, Pydantic, SQLModel, `psycopg` v3, Alembic, `orjson`, `fastyaml-rs`, Starlette, Uvicorn, httpx | MIT / Apache-2.0 (`orjson`: MPL-2.0 AND (Apache-2.0 OR MIT); `psycopg`: LGPL-3.0-only) | Aligns with `mchawa/eidos` tooling, SQLAlchemy async + Psycopg v3 default driver, Rust-backed JSON/YAML parsing, and versioned Alembic migrations. |
 | **Forge Broker** | `GitHubForgeBroker` & `GitLabForgeBroker` (this repo) | MIT | Centralizes GitHub REST v3 + GraphQL ready toggle (`X-Hub-Signature-256`) and GitLab REST v4 (`X-Gitlab-Token`) writes, push serialization, rate-limit backoff, and status aggregation. Internal bare Git remote is deferred. |
@@ -78,12 +78,9 @@ eidos-factory/
 │   ├── console-api/            # Dedicated Console Ops API: reads, SSE & mutating controls (:8082) + Dockerfile
 │   ├── worker/                 # Temporal workflows, stage executor & worker daemon + Dockerfile & Dockerfile.sandbox
 │   └── console/                # Standalone full-stack React Router SSR Operator Console (:3000) + Dockerfile
-├── workers/                    # Role prompts (triage, planner, builder, researcher, reviewer)
-├── runners/                    # Open Factory Spec runner definitions
 ├── deploy/
 │   ├── compose/                # Local / single-VPS Docker Compose stack + .env.example
 │   └── k8s/                    # Cloud-agnostic Kustomize base (incl. migrate Job & worker RBAC) + gVisor overlay
-├── factory.yaml                # Repository-native Open Factory Spec v0.1 + x-eidos config
 ├── prek.toml                   # Pre-commit hook configuration
 └── tests/                      # Cross-service boundary, policy, manifest, and shared-breaker tests (unit tests live per member)
 ```

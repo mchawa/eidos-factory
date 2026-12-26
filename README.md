@@ -32,12 +32,9 @@ eidos-factory/
 │   ├── console-api/            # Dedicated Console Ops API: reads, SSE, blast-radius & mutations (:8082), tests/, docs/ & Dockerfile
 │   ├── worker/                 # Temporal workflows, stage executor & worker daemon, tests/, docs/ & Dockerfiles
 │   └── console/                # Standalone full-stack React Router SSR Operator Console (:3000), docs/ & Dockerfile
-├── workers/                    # Role prompts (triage, planner, builder, researcher, reviewer)
-├── runners/                    # Open Factory Spec runner definitions
 ├── deploy/
 │   ├── compose/                # Local / single-VPS Docker Compose stack + .env.example
 │   └── k8s/                    # Cloud-agnostic Kustomize base (incl. migrate Job & worker RBAC) + gVisor overlay
-├── factory.yaml                # Repository-native Open Factory Spec v0.1 + x-eidos config
 ├── prek.toml                   # Pre-commit hook configuration
 └── tests/                      # Cross-service boundary, policy, manifest, and shared-breaker tests (unit tests live per member)
 ```
@@ -49,7 +46,6 @@ Open the repository in a **Dev Container** / **GitHub Codespace** (`.devcontaine
 ```bash
 uv sync
 uv run eidos-factory info
-uv run eidos-factory config validate factory.yaml
 uv run eidos-factory spec-hash eidos/deltas/dlt-2026-002-add-temporal-9ee1.md
 
 # Lint, format, typecheck, and test
@@ -69,14 +65,13 @@ cp deploy/compose/.env.example deploy/compose/.env
 docker compose -f deploy/compose/docker-compose.yml up --build -d
 ```
 
-The `migrate` service automatically runs `eidos-factory db-upgrade && eidos-factory register-repo --config /config/factory.yaml`, and `intake` waits until both `migrate` completes and `temporal` passes its healthcheck. Override `DATABASE_URL`, `TEMPORAL_ADDRESS`, and `TEMPORAL_NAMESPACE` in `.env` to point at existing external PostgreSQL or Temporal instances. For local Docker sandboxes, run `uv run eidos-factory serve-worker --config factory.yaml --repo . --runner local-docker --reviewer-provider openai --reviewer-model gpt-5` directly on the Docker host against the Compose stack.
+The `migrate` service automatically runs `eidos-factory db-upgrade` (applying Alembic migrations and idempotently seeding defaults), and `intake` waits until both `migrate` completes and `temporal` passes its healthcheck. Complete initial repository, provider, and model setup via the Setup Wizard (`POST /v1/setup/complete` on `console-api` or the Console UI). Override `DATABASE_URL`, `TEMPORAL_ADDRESS`, and `TEMPORAL_NAMESPACE` in `.env` to point at existing external PostgreSQL or Temporal instances. For local Docker sandboxes, run `uv run eidos-factory serve-worker --repo . --runner local-docker --reviewer-provider openai --reviewer-model gpt-5` directly on the Docker host against the Compose stack.
 
 ### Option B: Kubernetes (Cloud-Agnostic Kustomize)
 
 ```bash
-# 1. Create control-plane and worker secrets (never commit real values)
+# 1. Create namespace and control-plane/worker secrets (never commit real values)
 kubectl create namespace eidos-factory
-kubectl create configmap eidos-factory-yaml -n eidos-factory --from-file=factory.yaml=./factory.yaml
 # Set REPO_CLONE_URL in deploy/k8s/base/configmap.yaml for the index-service and worker clone-repo initContainers
 # Populate and apply deploy/k8s/base/secret.example.yaml (or use External Secrets / sealed-secrets)
 
@@ -84,9 +79,8 @@ kubectl create configmap eidos-factory-yaml -n eidos-factory --from-file=factory
 kubectl apply -k deploy/k8s/base
 kubectl apply -k deploy/k8s/overlays/gvisor
 
-# 3. Or run migrations and repo registration directly from a workstation:
+# 3. Or run migrations and default seeding directly from a workstation:
 DATABASE_URL="postgresql://eidos:<password>@<host>:5432/eidos_factory" uv run eidos-factory db-upgrade
-DATABASE_URL="postgresql://eidos:<password>@<host>:5432/eidos_factory" uv run eidos-factory register-repo --config factory.yaml
 # Upgrading an existing pre-Alembic initdb.d/psql database? Stamp once first:
 # DATABASE_URL="postgresql://eidos:<password>@<host>:5432/eidos_factory" uv run alembic -c packages/factory-core/alembic.ini stamp 0002  # or 0001 if only 001 ran
 ```
@@ -94,8 +88,8 @@ DATABASE_URL="postgresql://eidos:<password>@<host>:5432/eidos_factory" uv run ei
 ### Phase 4: Concurrency Ramp & Worker Topology
 
 ```bash
-# Inspect worker task-queue and Kubernetes runner topology without connecting
-uv run eidos-factory serve-worker --config factory.yaml --runner k8s --dry-run
+# Inspect env-driven worker runner topology without connecting
+uv run eidos-factory serve-worker --runner k8s --dry-run
 
 # Evaluate the 4 core readiness metrics and ramp ladder (5 -> 25 -> 100 -> 500 -> 1000)
 uv run eidos-factory metrics --input samples.json --current-concurrency 5 --json

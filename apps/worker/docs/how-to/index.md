@@ -3,19 +3,17 @@
 ## Inspect resolved queue topology without connecting
 
 ```bash
-uv run python -m worker --config factory.yaml --dry-run
+uv run python -m worker --dry-run
 # or:
-uv run eidos-factory serve-worker --config factory.yaml --dry-run
+uv run eidos-factory serve-worker --dry-run
 ```
 
-## Run with Kubernetes sandboxes and PostgreSQL artifacts
+## Run with Kubernetes sandboxes and PostgreSQL artifacts (dynamic multi-repo mode)
 
 ```bash
 export DATABASE_URL="postgresql://eidos:password@127.0.0.1:5432/eidos_factory"
 export FACTORY_API_TOKEN="replace-with-random-token"
 uv run eidos-factory serve-worker \
-  --config factory.yaml \
-  --repo /repo \
   --runner k8s \
   --artifact-backend postgres \
   --reviewer-provider openai \

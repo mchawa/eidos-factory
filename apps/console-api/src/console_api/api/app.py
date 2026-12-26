@@ -18,6 +18,7 @@ from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route
 
+from console_api.api.config_routes import _build_config_routes
 from console_api.api.serializers import (
     _MAX_BIGINT,
     _build_pr_url,
@@ -60,12 +61,16 @@ from factory_core.contracts.workflows import provider_task_queue
 from factory_core.db.repository import (
     ALL_TICKET_STATES,
     FACTORY_EVENTS_CHANNEL,
+    VALID_ALLOCATION_STAGES,
+    AllocationStage,
     FactoryStateStore,
     RepoRecord,
     TicketMode,
     TicketState,
     WaveBatchState,
+    match_allocation_rule,
 )
+from factory_core.db.seed import build_factory_config_snapshot
 from factory_core.forge_broker import CommitStatusReport, ForgeBroker, ForgeBrokerError
 from factory_core.metrics import (
     CONCURRENCY_RAMP_LADDER,
@@ -108,7 +113,7 @@ def create_console_api_app(
     *,
     store: FactoryStateStore,
     controller: ConsoleWorkflowController,
-    config: FactoryConfig,
+    config: FactoryConfig | None = None,
     github_broker: ForgeBroker | None = None,
     gitlab_broker: ForgeBroker | None = None,
     blast_radius_client: BlastRadiusClient | None = None,
@@ -130,7 +135,34 @@ def create_console_api_app(
 
     breaker = PersistentCircuitBreaker(store, initial_breaker=circuit_breaker)
     broadcaster = EventBroadcaster()
-    allowed_providers = frozenset(config.x_eidos.providers)
+
+    async def _effective_config() -> FactoryConfig:
+        settings = await store.get_factory_settings()
+        if settings is None and config is not None:
+            return config
+        repos = await store.list_repos()
+        providers = await store.list_providers(include_disabled=False)
+        harnesses = await store.list_harnesses(include_disabled=False)
+        h = harnesses[0] if harnesses else None
+        return build_factory_config_snapshot(
+            settings=settings,
+            repos=repos,
+            providers=providers,
+            harness_image=h.image if h is not None else "ghcr.io/mchawa/eidos-factory/worker:0.1",
+            default_timeout_seconds=h.default_timeout_seconds if h is not None else 1800,
+            max_turns_per_stage=h.max_turns_per_stage if h is not None else 40,
+            default_harness=h.name if h is not None else "goose",
+        )
+
+    async def _allowed_providers() -> frozenset[str]:
+        all_providers = await store.list_providers(include_disabled=True)
+        if all_providers:
+            return frozenset(p.name for p in all_providers if p.enabled)
+        if await store.get_factory_settings() is not None:
+            return frozenset()
+        if config is not None:
+            return frozenset(config.x_eidos.providers)
+        return frozenset()
 
     def _publish_local_fallback(event: str, payload: dict[str, Any]) -> None:
         if not broadcaster.store_listener_active:
@@ -177,24 +209,32 @@ def create_console_api_app(
         repo = await store.get_repo(repo_id)
         if repo is not None:
             return repo.slug
-        if repo_id == 1 and config.repositories and not (await store.list_repos()):
-            primary = config.repositories[0]
-            return f"{primary.owner}/{primary.name}"
+        eff = await _effective_config()
+        if repo_id == 1 and eff.repositories and not (await store.list_repos()):
+            primary = eff.repositories[0]
+            if primary.owner != "unconfigured":
+                return f"{primary.owner}/{primary.name}"
         return None
 
     async def _build_overview_payload(repo_id: int | None = None) -> dict[str, Any]:
+        eff = await _effective_config()
         counts = await store.count_tickets_by_state(repo_id=repo_id)
         active_locks = await store.list_all_active_locks(repo_id=repo_id)
         waves = await store.list_wave_batches(repo_id=repo_id, limit=25)
         active_runs = await store.list_worker_runs(active_only=True, limit=500)
+        active_leases = await store.list_active_runtime_leases()
         repos = await store.list_repos()
         breaker_snap = await breaker.snapshot()
         total_tickets = sum(counts.values())
         active_tickets = sum(counts.get(state, 0) for state in _ACTIVE_TICKET_STATES)
 
-        provider_active: dict[str, int] = dict.fromkeys(config.x_eidos.providers, 0)
-        for run in active_runs:
-            provider_active[run.provider] = provider_active.get(run.provider, 0) + 1
+        provider_active: dict[str, int] = dict.fromkeys(eff.x_eidos.providers, 0)
+        if active_leases:
+            for lease in active_leases:
+                provider_active[lease.provider_name] = provider_active.get(lease.provider_name, 0) + 1
+        else:
+            for run in active_runs:
+                provider_active[run.provider] = provider_active.get(run.provider, 0) + 1
         providers = [
             {
                 "provider": name,
@@ -205,11 +245,11 @@ def create_console_api_app(
                     4,
                 ),
             }
-            for name, pcfg in sorted(config.x_eidos.providers.items())
+            for name, pcfg in sorted(eff.x_eidos.providers.items())
         ]
         active_waves = sum(1 for wb in waves if wb.state in ("assembling", "testing", "bisecting"))
         return {
-            "factory_name": config.name,
+            "factory_name": eff.name,
             "repo_id": repo_id,
             "repos": [_serialize_repo(r) for r in repos],
             "total_tickets": total_tickets,
@@ -314,11 +354,15 @@ def create_console_api_app(
     async def get_config(request: Request) -> Response:
         if not _check_bearer_auth(request, token_env=api_token_env, host_env=host_env):
             return _orjson_response({"error": "Unauthorized"}, status_code=401)
+        eff = await _effective_config()
+        repos = await store.list_repos()
+        gh_ok = github_broker is not None or any(r.enabled and r.forge == "github" for r in repos)
+        gl_ok = gitlab_broker is not None or any(r.enabled and r.forge == "gitlab" for r in repos)
         return _orjson_response(
             _serialize_sanitized_config(
-                config,
-                github_enabled=github_broker is not None,
-                gitlab_enabled=gitlab_broker is not None,
+                eff,
+                github_enabled=gh_ok,
+                gitlab_enabled=gl_ok,
                 index_enabled=blast_radius_client is not None,
             )
         )
@@ -418,9 +462,10 @@ def create_console_api_app(
                     "lock_state": lk.lock_state,
                 }
             )
+        eff = await _effective_config()
         serialized = []
         for t in items:
-            row = _serialize_ticket(t, repos_by_id=repos_by_id, config=config)
+            row = _serialize_ticket(t, repos_by_id=repos_by_id, config=eff)
             row["active_locks"] = locks_by_ticket.get(t.id, [])
             serialized.append(row)
         return _orjson_response({"items": serialized, "total": total, "limit": limit, "offset": offset})
@@ -447,6 +492,9 @@ def create_console_api_app(
         priority = payload.get("priority", 100)
         file_paths = payload.get("file_paths", [])
         parent_ticket_id = payload.get("parent_ticket_id")
+        raw_domain_tag = payload.get("domain_tag")
+        raw_labels = payload.get("labels", [])
+        raw_overrides = payload.get("agent_overrides")
 
         if not _is_positive_int(repo_id) or repo_id > _MAX_BIGINT:
             return _orjson_response({"error": "'repo_id' must be a positive BIGINT."}, status_code=400)
@@ -460,19 +508,77 @@ def create_console_api_app(
             return _orjson_response({"error": "'body' must be a string (<=64 KiB)."}, status_code=400)
         if not isinstance(mode, str) or mode not in _VALID_MODES:
             return _orjson_response({"error": "'mode' must be planned, direct, or exploration."}, status_code=400)
-        if not isinstance(provider, str) or not provider.strip():
-            return _orjson_response({"error": "'provider' must be a non-empty string."}, status_code=400)
-        clean_provider = provider.strip()
+
+        domain_tag: str | None = None
+        if raw_domain_tag is not None:
+            if not isinstance(raw_domain_tag, str) or len(raw_domain_tag.strip()) > 80:
+                return _orjson_response({"error": "'domain_tag' must be a string (<=80 chars)."}, status_code=400)
+            domain_tag = raw_domain_tag.strip() or None
+        if (
+            not isinstance(raw_labels, list)
+            or len(raw_labels) > 50
+            or not all(isinstance(lbl, str) and len(lbl.strip()) <= 80 for lbl in raw_labels)
+        ):
+            return _orjson_response({"error": "'labels' must be a list of at most 50 short strings."}, status_code=400)
+        labels = tuple(lbl.strip() for lbl in raw_labels if lbl.strip())
+        override_pairs: list[tuple[str, int]] = []
+        if raw_overrides is not None:
+            if not isinstance(raw_overrides, dict):
+                return _orjson_response({"error": "'agent_overrides' must be a JSON object."}, status_code=400)
+            for st, aid in raw_overrides.items():
+                if not isinstance(st, str) or st not in VALID_ALLOCATION_STAGES:
+                    return _orjson_response({"error": f"Invalid stage '{st}' in 'agent_overrides'."}, status_code=400)
+                if not _is_positive_int(aid) or aid > _MAX_BIGINT:
+                    return _orjson_response(
+                        {"error": f"Override for '{st}' must be a positive integer."}, status_code=400
+                    )
+                override_pairs.append((st, int(aid)))
+            override_pairs.sort(key=lambda item: item[0])
+        agent_overrides = tuple(override_pairs)
+
+        clean_provider = provider.strip() if isinstance(provider, str) else ""
+        clean_model = model.strip() if isinstance(model, str) else ""
+        if not clean_provider or not clean_model:
+            primary_stage: AllocationStage = "research" if mode == "exploration" else "build"
+            agent_id = dict(agent_overrides).get(primary_stage)
+            if agent_id is None:
+                rules = await store.list_allocation_rules(stage=primary_stage, include_disabled=False)
+                matched = match_allocation_rule(
+                    rules,
+                    stage=primary_stage,
+                    repo_id=repo_id,
+                    mode=cast(TicketMode, mode),
+                    domain_tag=domain_tag,
+                    labels=labels,
+                )
+                agent_id = matched.agent_profile_id if matched is not None else None
+            if agent_id is not None:
+                agent = await store.get_agent_profile(agent_id)
+                if agent is not None and agent.enabled:
+                    if not clean_provider and agent.provider_name:
+                        clean_provider = agent.provider_name
+                    if not clean_model and agent.model:
+                        clean_model = agent.model
+
+        if not clean_provider:
+            return _orjson_response(
+                {"error": "'provider' must be a non-empty string or supplied by an allocation rule."},
+                status_code=400,
+            )
         if not _PROVIDER_NAME_RE.fullmatch(clean_provider):
             return _orjson_response({"error": "'provider' must match [a-zA-Z0-9][a-zA-Z0-9_-]*."}, status_code=400)
         try:
             provider_task_queue(clean_provider)
         except ValueError:
             return _orjson_response({"error": "'provider' must contain alphanumeric characters."}, status_code=400)
-        if allowed_providers and clean_provider not in allowed_providers:
+        eff_providers = await _allowed_providers()
+        if clean_provider not in eff_providers:
             return _orjson_response({"error": f"Provider '{clean_provider}' is not configured."}, status_code=400)
-        if not isinstance(model, str) or not model.strip() or len(model) > 200:
-            return _orjson_response({"error": "'model' must be a non-empty string (<=200 chars)."}, status_code=400)
+        if not clean_model or len(clean_model) > 200:
+            return _orjson_response(
+                {"error": "'model' must be a non-empty string (<=200 chars) or supplied by an allocation rule."},
+                status_code=400,
+            )
         if isinstance(priority, bool) or not isinstance(priority, int) or not (_MIN_INT32 <= priority <= _MAX_INT32):
             return _orjson_response({"error": "'priority' must be a 32-bit integer."}, status_code=400)
         if (
@@ -513,9 +619,12 @@ def create_console_api_app(
                 title=created.title,
                 body=created.body,
                 provider=clean_provider,
-                model=model.strip(),
+                model=clean_model,
                 priority=created.priority,
                 file_paths=normalized_paths,
+                domain_tag=domain_tag,
+                labels=labels,
+                agent_overrides=agent_overrides,
             )
         except ConsoleMutationError as exc:
             await store.update_ticket_state(created.id, "failed")
@@ -529,17 +638,20 @@ def create_console_api_app(
                 "workflow_id": started_wf_id,
                 "mode": typed_mode,
                 "provider": clean_provider,
-                "model": model.strip(),
+                "model": clean_model,
                 "file_paths": list(normalized_paths),
+                "domain_tag": domain_tag,
+                "labels": list(labels),
             },
         )
         repos_by_id = await _repos_map()
+        eff = await _effective_config()
         _publish_local_fallback(
             "ticket_submitted", {"ticket_id": created.id, "workflow_id": started_wf_id, "actor": actor}
         )
         return _orjson_response(
             {
-                "ticket": _serialize_ticket(created, repos_by_id=repos_by_id, config=config),
+                "ticket": _serialize_ticket(created, repos_by_id=repos_by_id, config=eff),
                 "workflow_id": started_wf_id,
             },
             status_code=202,
@@ -556,13 +668,14 @@ def create_console_api_app(
         if ticket is None:
             return _orjson_response({"error": f"Ticket {ticket_id} not found."}, status_code=404)
         repos_by_id = await _repos_map()
+        eff = await _effective_config()
         runs = await store.list_worker_runs(ticket_id=ticket_id, limit=100)
         locks = await store.list_ticket_locks(ticket_id=ticket_id, active_only=False)
         children = await store.list_child_tickets(ticket_id)
         audit_items, _audit_total = await store.list_audit_events(ticket_id=ticket_id, limit=100)
         return _orjson_response(
             {
-                "ticket": _serialize_ticket(ticket, repos_by_id=repos_by_id, config=config),
+                "ticket": _serialize_ticket(ticket, repos_by_id=repos_by_id, config=eff),
                 "worker_runs": [_serialize_worker_run(r) for r in runs],
                 "locks": [
                     {
@@ -576,7 +689,7 @@ def create_console_api_app(
                     }
                     for lk in locks
                 ],
-                "children": [_serialize_ticket(c, repos_by_id=repos_by_id, config=config) for c in children],
+                "children": [_serialize_ticket(c, repos_by_id=repos_by_id, config=eff) for c in children],
                 "audit_events": [_serialize_audit_event(ev) for ev in audit_items],
             }
         )
@@ -659,6 +772,7 @@ def create_console_api_app(
             return _orjson_response({"error": str(exc)}, status_code=exc.status_code)
 
         forge_status_posted = False
+        eff = await _effective_config()
         if post_forge_status and ticket.base_commit_sha:
             repo = await store.get_repo(ticket.repo_id)
             broker: ForgeBroker | None = None
@@ -671,7 +785,7 @@ def create_console_api_app(
                     await broker.set_commit_status(
                         CommitStatusReport(
                             sha=ticket.base_commit_sha,
-                            context=config.x_eidos.spec_approval.status_context,
+                            context=eff.x_eidos.spec_approval.status_context,
                             state="success",
                             description=f"Approved by {actor} via Console ({expected_hash[:12]})",
                         )
@@ -698,7 +812,7 @@ def create_console_api_app(
         return _orjson_response(
             {
                 "approved": True,
-                "ticket": _serialize_ticket(updated or ticket, repos_by_id=repos_by_id, config=config),
+                "ticket": _serialize_ticket(updated or ticket, repos_by_id=repos_by_id, config=eff),
                 "forge_status_posted": forge_status_posted,
             },
             status_code=202,
@@ -738,10 +852,11 @@ def create_console_api_app(
         )
         updated = await store.fetch_ticket(ticket.id)
         repos_by_id = await _repos_map()
+        eff = await _effective_config()
         _publish_local_fallback("ticket_cancelled", {"ticket_id": ticket.id, "actor": actor})
         return _orjson_response(
             {
-                "ticket": _serialize_ticket(updated or ticket, repos_by_id=repos_by_id, config=config),
+                "ticket": _serialize_ticket(updated or ticket, repos_by_id=repos_by_id, config=eff),
                 "released_locks": released,
                 "workflow_cancelled": workflow_cancelled,
             }
@@ -768,7 +883,8 @@ def create_console_api_app(
             return _orjson_response({"error": f"Ticket {ticket_id} not found."}, status_code=404)
 
         runs = await store.list_worker_runs(ticket_id=ticket_id, limit=1)
-        default_provider = runs[0].provider if runs else next(iter(sorted(config.x_eidos.providers)), "anthropic")
+        eff_providers = await _allowed_providers()
+        default_provider = runs[0].provider if runs else next(iter(sorted(eff_providers)), "anthropic")
         default_model = runs[0].model if runs else "claude-sonnet-4-6"
         raw_provider = payload.get("provider")
         raw_model = payload.get("model")
@@ -784,7 +900,7 @@ def create_console_api_app(
             provider_task_queue(provider)
         except ValueError:
             return _orjson_response({"error": "'provider' must contain alphanumeric characters."}, status_code=400)
-        if allowed_providers and provider not in allowed_providers:
+        if provider not in eff_providers:
             return _orjson_response({"error": f"Provider '{provider}' is not configured."}, status_code=400)
         if not model or len(model) > 200:
             return _orjson_response({"error": "'model' must be a non-empty string (<=200 chars)."}, status_code=400)
@@ -822,12 +938,13 @@ def create_console_api_app(
             payload={"workflow_id": started_wf_id, "attempt": retried.attempts, "provider": provider, "model": model},
         )
         repos_by_id = await _repos_map()
+        eff = await _effective_config()
         _publish_local_fallback(
             "ticket_retried", {"ticket_id": retried.id, "attempt": retried.attempts, "actor": actor}
         )
         return _orjson_response(
             {
-                "ticket": _serialize_ticket(retried, repos_by_id=repos_by_id, config=config),
+                "ticket": _serialize_ticket(retried, repos_by_id=repos_by_id, config=eff),
                 "workflow_id": started_wf_id,
             },
             status_code=202,
@@ -901,8 +1018,9 @@ def create_console_api_app(
             payload={"missed_conflict": updated.missed_conflict, "reverted": updated.reverted},
         )
         repos_by_id = await _repos_map()
+        eff = await _effective_config()
         _publish_local_fallback("ticket_flags_updated", {"ticket_id": updated.id, "actor": actor})
-        return _orjson_response({"ticket": _serialize_ticket(updated, repos_by_id=repos_by_id, config=config)})
+        return _orjson_response({"ticket": _serialize_ticket(updated, repos_by_id=repos_by_id, config=eff)})
 
     async def get_locks_endpoint(request: Request) -> Response:
         if not _check_bearer_auth(request, token_env=api_token_env, host_env=host_env):
@@ -969,8 +1087,9 @@ def create_console_api_app(
         if isinstance(payload, Response):
             return payload
 
+        eff = await _effective_config()
         repo_id = payload.get("repo_id", 1)
-        max_batch_size = payload.get("max_batch_size", config.x_eidos.merge_policy.wave_batch_size)
+        max_batch_size = payload.get("max_batch_size", eff.x_eidos.merge_policy.wave_batch_size)
         raw_prefix = payload.get("wave_prefix", "eidos/wave")
         check_baseline = payload.get("check_baseline", True)
 
@@ -1267,6 +1386,12 @@ def create_console_api_app(
             Route("/v1/maintenance/archive", trigger_archive_endpoint, methods=["POST"]),
             Route("/v1/audit-events", get_audit_events, methods=["GET"]),
             Route("/v1/events/stream", events_stream, methods=["GET"]),
+            *_build_config_routes(
+                store=store,
+                api_token_env=api_token_env,
+                host_env=host_env,
+                max_body_bytes=max_body_bytes,
+            ),
         ],
     )
 

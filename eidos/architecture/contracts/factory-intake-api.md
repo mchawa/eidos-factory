@@ -3,7 +3,7 @@ type: tech/contract
 id: CTR-FACTORY-INTAKE-API
 title: "Eidos Factory Intake HTTP API Contract"
 status: active
-version: "0.4.1"
+version: "0.5.0"
 container: CNT-FACTORY-INTAKE
 specification_file: "apps/intake/src/intake/api/openapi.yaml"
 protocol: openapi
@@ -11,7 +11,7 @@ protocol: openapi
 # Contract: Eidos Factory Intake HTTP API Contract
 
 ## Endpoints
-- `GET /healthz` — liveness and configured forge status (`github_enabled`, `gitlab_enabled`).
-- `POST /v1/tickets` — Bearer-authenticated (`FACTORY_API_TOKEN`) size-bounded (`413`) ticket workflow start persisted in PostgreSQL (`upsert_ticket`, rejecting cross-repo `ticket_id` collision with `409`) returning `202` (`409` duplicate workflow, `503` orchestrator unavailable or shared circuit breaker open).
-- `POST /webhooks/github` — `X-Hub-Signature-256` verified GitHub webhook handling Option 1 approval comments/labels (`issue_comment`, `pull_request` `labeled`, persisting approval state and audit logs for both initial and `-attempt-N` retried workflow IDs) and `pull_request` closed/merged events that release `delta_locks` (size-bounded `413`; `503` if webhook secret unset or orchestrator unavailable).
-- `POST /webhooks/gitlab` — `X-Gitlab-Token` verified GitLab webhook handling Option 1 approval notes/labels (`Note Hook`, `Merge Request Hook` label updates, persisting approval state and audit logs for both initial and `-attempt-N` retried workflow IDs) and merge-request `close`/`merge` events that release `delta_locks` (size-bounded `413`; `503` if webhook secret unset or orchestrator unavailable).
+- `GET /healthz` — liveness, database reachability (`db_ok`), `setup_completed`, and dynamically resolved forge status (`github_enabled`, `gitlab_enabled`).
+- `POST /v1/tickets` — Bearer-authenticated (`FACTORY_API_TOKEN`) size-bounded (`413`) ticket workflow start returning `503` while `setup_completed=false` or when the shared circuit breaker is open. Resolves allowed providers dynamically from `provider_configs`; accepts optional `provider`/`model` (auto-resolved via `allocation_rules` when omitted, returning `400` if unmatched), optional `domain_tag`, `labels`, and `agent_overrides` (immutable stage-to-agent map). Persists `upsert_ticket` in PostgreSQL (`409` duplicate workflow or cross-repo collision) and returns `202`.
+- `POST /webhooks/github` — `X-Hub-Signature-256` verified GitHub webhook resolving enabled GitHub repository credentials and `spec_approval` settings dynamically from PostgreSQL. Handles Option 1 approval comments/labels and `pull_request` closed/merged lock release.
+- `POST /webhooks/gitlab` — `X-Gitlab-Token` verified GitLab webhook resolving enabled GitLab repository credentials and `spec_approval` settings dynamically from PostgreSQL. Handles Option 1 approval notes/labels and merge-request close/merge lock release.

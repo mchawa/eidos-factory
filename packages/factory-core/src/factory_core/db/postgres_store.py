@@ -13,7 +13,7 @@ from typing import Any, cast
 import orjson
 import psycopg
 from psycopg import sql as pg_sql
-from sqlalchemy import and_, case, func, not_, or_, select, text, update
+from sqlalchemy import and_, case, delete, func, not_, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
@@ -22,10 +22,19 @@ from sqlmodel import col
 
 from factory_core.db.migrate import normalize_psycopg_url
 from factory_core.db.models import (
+    AgentProfile,
+    AgentProfileMcp,
+    AgentProfileRevision,
+    AllocationRule,
     AuditEvent,
     CircuitBreakerState,
     DeltaLock,
+    FactorySettings,
+    HarnessConfigRow,
+    McpServer,
+    ProviderConfigRow,
     Repo,
+    RuntimeLease,
     SpecAllocation,
     StagedArtifact,
     Ticket,
@@ -39,15 +48,30 @@ from factory_core.db.types import (
     FACTORY_EVENTS_CHANNEL,
     RETRYABLE_TICKET_STATES,
     WRITE_LOCK_OPERATIONS,
+    AgentMcpBinding,
+    AgentProfileRecord,
+    AgentRole,
+    AllocationRuleRecord,
+    AllocationStage,
     AuditEventRecord,
     BreakerState,
     CircuitBreakerRecord,
     DeltaLockRecord,
+    FactorySettingsRecord,
     ForgeKind,
+    HarnessConfigRecord,
+    HarnessName,
     LockAcquireResult,
     LockRequest,
     LockState,
+    McpRiskLevel,
+    McpServerRecord,
+    McpTransport,
+    ProviderConfigRecord,
     RepoRecord,
+    RevisionEntityKind,
+    RevisionRecord,
+    RuntimeLeaseRecord,
     SpecPrefix,
     TicketMode,
     TicketRecord,
@@ -55,19 +79,29 @@ from factory_core.db.types import (
     WaveBatchRecord,
     WaveBatchState,
     WorkerRunRecord,
+    _agent_model_to_record,
+    _allocation_model_to_record,
     _audit_model_to_record,
     _circuit_breaker_model_to_record,
     _deduplicate_lock_requests,
     _escape_ilike,
+    _harness_model_to_record,
+    _lease_model_to_record,
     _lock_model_to_record,
+    _mcp_model_to_record,
+    _provider_model_to_record,
     _repo_model_to_record,
+    _revision_model_to_record,
+    _settings_model_to_record,
     _ticket_model_to_record,
     _utc_now,
     _validate_breaker_args,
     _validate_spec_seq_args,
     _wave_batch_model_to_record,
     _worker_run_model_to_record,
+    agent_snapshot_dict,
     encode_factory_event,
+    mcp_snapshot_dict,
     validate_pg_channel,
 )
 
@@ -160,6 +194,11 @@ class PostgresFactoryStateStore:
         *,
         default_branch: str = "main",
         internal_remote_url: str | None = None,
+        enabled: bool = True,
+        clone_url: str | None = None,
+        token_env: str | None = None,
+        webhook_secret_env: str | None = None,
+        api_base_url: str | None = None,
     ) -> RepoRecord:
         norm_slug = slug.strip("/").lower()
         stmt = (
@@ -169,6 +208,11 @@ class PostgresFactoryStateStore:
                 forge=forge,
                 default_branch=default_branch,
                 internal_remote_url=internal_remote_url,
+                enabled=enabled,
+                clone_url=clone_url,
+                token_env=token_env,
+                webhook_secret_env=webhook_secret_env,
+                api_base_url=api_base_url,
             )
             .on_conflict_do_update(
                 index_elements=["slug"],
@@ -176,29 +220,24 @@ class PostgresFactoryStateStore:
                     "forge": forge,
                     "default_branch": default_branch,
                     "internal_remote_url": internal_remote_url,
+                    "enabled": enabled,
+                    "clone_url": clone_url,
+                    "token_env": token_env,
+                    "webhook_secret_env": webhook_secret_env,
+                    "api_base_url": api_base_url,
                 },
             )
-            .returning(
-                col(Repo.id),
-                col(Repo.slug),
-                col(Repo.forge),
-                col(Repo.default_branch),
-                col(Repo.internal_remote_url),
-                col(Repo.created_at),
-            )
+            .returning(Repo)
         )
         async with self._open_session() as session, session.begin():
-            row = (await session.execute(stmt)).mappings().first()
-        if row is None:
-            raise RuntimeError(f"Failed to register repository '{norm_slug}'.")
-        return RepoRecord(
-            id=int(row["id"]),
-            slug=str(row["slug"]),
-            forge=cast(ForgeKind, row["forge"]),
-            default_branch=str(row.get("default_branch") or default_branch),
-            internal_remote_url=row.get("internal_remote_url"),
-            created_at=row.get("created_at") or _utc_now(),
-        )
+            rows = (await session.execute(stmt)).scalars().all()
+            if not rows:
+                raise RuntimeError(f"Failed to register repository '{norm_slug}'.")
+            rec = _repo_model_to_record(rows[0])
+            await self._emit_notify(
+                session, "repo_updated", {"repo_id": rec.id, "slug": rec.slug, "enabled": rec.enabled}
+            )
+        return rec
 
     async def get_repo_by_forge_slug(self, forge: ForgeKind, slug: str) -> RepoRecord | None:
         norm = slug.strip("/").lower()
@@ -212,15 +251,7 @@ class PostgresFactoryStateStore:
             rows = (await session.execute(stmt)).scalars().all()
         if not rows:
             return None
-        row = rows[0]
-        return RepoRecord(
-            id=int(row.id or 0),
-            slug=str(row.slug),
-            forge=cast(ForgeKind, row.forge),
-            default_branch=str(row.default_branch),
-            internal_remote_url=row.internal_remote_url,
-            created_at=row.created_at or _utc_now(),
-        )
+        return _repo_model_to_record(rows[0])
 
     async def upsert_ticket(
         self,
@@ -349,6 +380,9 @@ class PostgresFactoryStateStore:
         patch_sha256: str | None = None,
         artifact_uri: str | None = None,
         sandbox_name: str | None = None,
+        agent_profile_id: int | None = None,
+        agent_version: int | None = None,
+        mcp_snapshot: Mapping[str, Any] | None = None,
     ) -> int:
         stmt = (
             pg_insert(WorkerRun)
@@ -364,6 +398,9 @@ class PostgresFactoryStateStore:
                 output_tokens=output_tokens,
                 patch_sha256=patch_sha256,
                 artifact_uri=artifact_uri,
+                agent_profile_id=agent_profile_id,
+                agent_version=agent_version,
+                mcp_snapshot=dict(mcp_snapshot) if mcp_snapshot is not None else None,
                 finished_at=func.now(),
             )
             .returning(col(WorkerRun.id))
@@ -1262,3 +1299,1305 @@ class PostgresFactoryStateStore:
     async def is_dispatch_allowed(self, breaker_key: str = DEFAULT_BREAKER_KEY) -> bool:
         rec = await self.get_circuit_breaker(breaker_key)
         return rec.state != "open"
+
+    # --- Settings, repos, providers, harnesses ---
+
+    async def ensure_default_settings(self, **defaults: Any) -> FactorySettingsRecord:
+        stmt = (
+            pg_insert(FactorySettings)
+            .values(
+                id=1,
+                factory_name=str(defaults.get("factory_name", "eidos-factory")),
+                setup_completed=bool(defaults.get("setup_completed", False)),
+                base_ref=str(defaults.get("base_ref", "origin/main")),
+                strict_drift=bool(defaults.get("strict_drift", True)),
+                fail_on_warnings=bool(defaults.get("fail_on_warnings", True)),
+                spec_approval=dict(defaults.get("spec_approval") or {}),
+                protected_paths=list(defaults.get("protected_paths") or ()),
+                merge_policy=dict(defaults.get("merge_policy") or {}),
+                temporal_address=str(defaults.get("temporal_address", "localhost:7233")),
+                temporal_namespace=str(defaults.get("temporal_namespace", "default")),
+                temporal_task_queue=str(defaults.get("temporal_task_queue", "eidos-factory")),
+                holdout=dict(defaults["holdout"]) if isinstance(defaults.get("holdout"), Mapping) else None,
+                allowed_egress_hosts=list(defaults.get("allowed_egress_hosts") or ()),
+                updated_by="system:seed",
+            )
+            .on_conflict_do_nothing(index_elements=["id"])
+        )
+        fetch_stmt = select(FactorySettings).where(col(FactorySettings.id) == 1).limit(1)
+        async with self._open_session() as session, session.begin():
+            await session.execute(stmt)
+            rows = (await session.execute(fetch_stmt)).scalars().all()
+        if not rows:
+            raise RuntimeError("Failed to initialize singleton factory_settings row.")
+        return _settings_model_to_record(rows[0])
+
+    async def get_factory_settings(self) -> FactorySettingsRecord | None:
+        stmt = select(FactorySettings).where(col(FactorySettings.id) == 1).limit(1)
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        if not rows:
+            return None
+        return _settings_model_to_record(rows[0])
+
+    async def update_factory_settings(
+        self,
+        *,
+        actor: str,
+        factory_name: str | None = None,
+        setup_completed: bool | None = None,
+        base_ref: str | None = None,
+        strict_drift: bool | None = None,
+        fail_on_warnings: bool | None = None,
+        spec_approval: Mapping[str, Any] | None = None,
+        protected_paths: Sequence[str] | None = None,
+        merge_policy: Mapping[str, Any] | None = None,
+        temporal_address: str | None = None,
+        temporal_namespace: str | None = None,
+        temporal_task_queue: str | None = None,
+        holdout: Mapping[str, Any] | None = None,
+        clear_holdout: bool = False,
+        allowed_egress_hosts: Sequence[str] | None = None,
+    ) -> FactorySettingsRecord:
+        values: dict[str, Any] = {"updated_by": actor[:120], "updated_at": func.now()}
+        if factory_name is not None:
+            values["factory_name"] = factory_name
+        if setup_completed is not None:
+            values["setup_completed"] = bool(setup_completed)
+        if base_ref is not None:
+            values["base_ref"] = base_ref
+        if strict_drift is not None:
+            values["strict_drift"] = bool(strict_drift)
+        if fail_on_warnings is not None:
+            values["fail_on_warnings"] = bool(fail_on_warnings)
+        if spec_approval is not None:
+            values["spec_approval"] = dict(spec_approval)
+        if protected_paths is not None:
+            values["protected_paths"] = list(protected_paths)
+        if merge_policy is not None:
+            values["merge_policy"] = dict(merge_policy)
+        if temporal_address is not None:
+            values["temporal_address"] = temporal_address
+        if temporal_namespace is not None:
+            values["temporal_namespace"] = temporal_namespace
+        if temporal_task_queue is not None:
+            values["temporal_task_queue"] = temporal_task_queue
+        if clear_holdout:
+            values["holdout"] = None
+        elif holdout is not None:
+            values["holdout"] = dict(holdout)
+        if allowed_egress_hosts is not None:
+            values["allowed_egress_hosts"] = list(allowed_egress_hosts)
+        async with self._open_session() as session, session.begin():
+            await session.execute(pg_insert(FactorySettings).values(id=1).on_conflict_do_nothing(index_elements=["id"]))
+            rows = (
+                (
+                    await session.execute(
+                        update(FactorySettings)
+                        .where(col(FactorySettings.id) == 1)
+                        .values(**values)
+                        .returning(FactorySettings)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            record = _settings_model_to_record(rows[0])
+            await self._emit_notify(
+                session,
+                "settings_updated",
+                {"setup_completed": record.setup_completed, "actor": actor[:120]},
+            )
+        return record
+
+    async def update_repo(
+        self,
+        repo_id: int,
+        *,
+        forge: ForgeKind | None = None,
+        default_branch: str | None = None,
+        enabled: bool | None = None,
+        clone_url: str | None = None,
+        clear_clone_url: bool = False,
+        token_env: str | None = None,
+        clear_token_env: bool = False,
+        webhook_secret_env: str | None = None,
+        clear_webhook_secret_env: bool = False,
+        api_base_url: str | None = None,
+        clear_api_base_url: bool = False,
+        actor: str = "system",
+    ) -> RepoRecord:
+        values: dict[str, Any] = {}
+        if forge is not None:
+            values["forge"] = forge
+        if default_branch is not None:
+            values["default_branch"] = default_branch
+        if enabled is not None:
+            values["enabled"] = bool(enabled)
+        if clear_clone_url:
+            values["clone_url"] = None
+        elif clone_url is not None:
+            values["clone_url"] = clone_url
+        if clear_token_env:
+            values["token_env"] = None
+        elif token_env is not None:
+            values["token_env"] = token_env
+        if clear_webhook_secret_env:
+            values["webhook_secret_env"] = None
+        elif webhook_secret_env is not None:
+            values["webhook_secret_env"] = webhook_secret_env
+        if clear_api_base_url:
+            values["api_base_url"] = None
+        elif api_base_url is not None:
+            values["api_base_url"] = api_base_url
+        async with self._open_session() as session, session.begin():
+            if not values:
+                existing = (await session.execute(select(Repo).where(col(Repo.id) == repo_id))).scalars().first()
+                if existing is None:
+                    raise KeyError(f"Repository {repo_id} not found.")
+                return _repo_model_to_record(existing)
+            rows = (
+                (await session.execute(update(Repo).where(col(Repo.id) == repo_id).values(**values).returning(Repo)))
+                .scalars()
+                .all()
+            )
+            if not rows:
+                raise KeyError(f"Repository {repo_id} not found.")
+            rec = _repo_model_to_record(rows[0])
+            await self._emit_notify(
+                session,
+                "repo_updated",
+                {"repo_id": rec.id, "slug": rec.slug, "enabled": rec.enabled, "actor": actor[:120]},
+            )
+        return rec
+
+    async def delete_repo(self, repo_id: int, *, actor: str = "system") -> bool:
+        try:
+            async with self._open_session() as session, session.begin():
+                result = cast(CursorResult[Any], await session.execute(delete(Repo).where(col(Repo.id) == repo_id)))
+                if int(result.rowcount or 0) == 0:
+                    return False
+                await self._emit_notify(
+                    session, "repo_updated", {"repo_id": repo_id, "deleted": True, "actor": actor[:120]}
+                )
+                return True
+        except IntegrityError as exc:
+            raise ValueError(f"Repository {repo_id} has dependent tickets or waves and cannot be deleted.") from exc
+
+    async def list_providers(self, *, include_disabled: bool = True) -> list[ProviderConfigRecord]:
+        stmt = select(ProviderConfigRow).order_by(col(ProviderConfigRow.name).asc())
+        if not include_disabled:
+            stmt = stmt.where(col(ProviderConfigRow.enabled).is_(True))
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        return [_provider_model_to_record(r) for r in rows]
+
+    async def get_provider(self, name: str) -> ProviderConfigRecord | None:
+        stmt = select(ProviderConfigRow).where(col(ProviderConfigRow.name) == name).limit(1)
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        return _provider_model_to_record(rows[0]) if rows else None
+
+    async def upsert_provider(
+        self,
+        name: str,
+        *,
+        api_key_env: str,
+        max_concurrent_runs: int = 20,
+        backoff_max_retries: int = 5,
+        enabled: bool = True,
+        actor: str = "system",
+    ) -> ProviderConfigRecord:
+        stmt = (
+            pg_insert(ProviderConfigRow)
+            .values(
+                name=name,
+                api_key_env=api_key_env,
+                max_concurrent_runs=max_concurrent_runs,
+                backoff_max_retries=backoff_max_retries,
+                enabled=bool(enabled),
+                updated_by=actor[:120],
+            )
+            .on_conflict_do_update(
+                index_elements=["name"],
+                set_={
+                    "api_key_env": api_key_env,
+                    "max_concurrent_runs": max_concurrent_runs,
+                    "backoff_max_retries": backoff_max_retries,
+                    "enabled": bool(enabled),
+                    "updated_by": actor[:120],
+                    "updated_at": func.now(),
+                },
+            )
+            .returning(ProviderConfigRow)
+        )
+        async with self._open_session() as session, session.begin():
+            rows = (await session.execute(stmt)).scalars().all()
+            rec = _provider_model_to_record(rows[0])
+            await self._emit_notify(
+                session,
+                "provider_updated",
+                {
+                    "provider": rec.name,
+                    "enabled": rec.enabled,
+                    "max_concurrent_runs": rec.max_concurrent_runs,
+                    "actor": actor[:120],
+                },
+            )
+        return rec
+
+    async def delete_provider(self, name: str, *, actor: str = "system") -> bool:
+        try:
+            async with self._open_session() as session, session.begin():
+                result = cast(
+                    CursorResult[Any],
+                    await session.execute(delete(ProviderConfigRow).where(col(ProviderConfigRow.name) == name)),
+                )
+                if int(result.rowcount or 0) == 0:
+                    return False
+                await self._emit_notify(
+                    session,
+                    "provider_updated",
+                    {"provider": name, "deleted": True, "actor": actor[:120]},
+                )
+                return True
+        except IntegrityError as exc:
+            raise ValueError(f"Provider '{name}' is referenced by one or more agent profiles.") from exc
+
+    async def ensure_default_harness(
+        self,
+        *,
+        name: HarnessName,
+        image: str,
+        default_timeout_seconds: int = 1800,
+        max_turns_per_stage: int = 40,
+        enabled: bool = True,
+    ) -> HarnessConfigRecord:
+        stmt = (
+            pg_insert(HarnessConfigRow)
+            .values(
+                name=name,
+                image=image,
+                default_timeout_seconds=default_timeout_seconds,
+                max_turns_per_stage=max_turns_per_stage,
+                enabled=bool(enabled),
+                updated_by="system:seed",
+            )
+            .on_conflict_do_nothing(index_elements=["name"])
+        )
+        fetch_stmt = select(HarnessConfigRow).where(col(HarnessConfigRow.name) == name).limit(1)
+        async with self._open_session() as session, session.begin():
+            await session.execute(stmt)
+            rows = (await session.execute(fetch_stmt)).scalars().all()
+        if not rows:
+            raise RuntimeError(f"Failed to seed harness '{name}'.")
+        return _harness_model_to_record(rows[0])
+
+    async def list_harnesses(self, *, include_disabled: bool = True) -> list[HarnessConfigRecord]:
+        stmt = select(HarnessConfigRow).order_by(col(HarnessConfigRow.name).asc())
+        if not include_disabled:
+            stmt = stmt.where(col(HarnessConfigRow.enabled).is_(True))
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        return [_harness_model_to_record(r) for r in rows]
+
+    async def get_harness(self, name: HarnessName) -> HarnessConfigRecord | None:
+        stmt = select(HarnessConfigRow).where(col(HarnessConfigRow.name) == name).limit(1)
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        return _harness_model_to_record(rows[0]) if rows else None
+
+    async def update_harness(
+        self,
+        name: HarnessName,
+        *,
+        image: str | None = None,
+        default_timeout_seconds: int | None = None,
+        max_turns_per_stage: int | None = None,
+        enabled: bool | None = None,
+        actor: str = "system",
+    ) -> HarnessConfigRecord:
+        values: dict[str, Any] = {"updated_by": actor[:120], "updated_at": func.now()}
+        if image is not None:
+            values["image"] = image
+        if default_timeout_seconds is not None:
+            values["default_timeout_seconds"] = default_timeout_seconds
+        if max_turns_per_stage is not None:
+            values["max_turns_per_stage"] = max_turns_per_stage
+        if enabled is not None:
+            values["enabled"] = bool(enabled)
+        async with self._open_session() as session, session.begin():
+            rows = (
+                (
+                    await session.execute(
+                        update(HarnessConfigRow)
+                        .where(col(HarnessConfigRow.name) == name)
+                        .values(**values)
+                        .returning(HarnessConfigRow)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if not rows:
+                raise KeyError(f"Harness '{name}' not found.")
+            rec = _harness_model_to_record(rows[0])
+            await self._emit_notify(
+                session,
+                "harness_updated",
+                {"harness": rec.name, "enabled": rec.enabled, "actor": actor[:120]},
+            )
+        return rec
+
+    # --- HTTP-only MCP servers & revisions ---
+
+    async def _insert_revision_and_audit(
+        self,
+        session: Any,
+        *,
+        entity_kind: RevisionEntityKind,
+        entity_id: int,
+        version: int,
+        snapshot: dict[str, Any],
+        change_summary: str,
+        actor: str,
+        event_type: str,
+        audit_payload: Mapping[str, Any],
+    ) -> None:
+        await session.execute(
+            pg_insert(AgentProfileRevision).values(
+                entity_kind=entity_kind,
+                entity_id=entity_id,
+                version=version,
+                snapshot=snapshot,
+                change_summary=change_summary[:300],
+                changed_by=actor[:120],
+            )
+        )
+        await session.execute(
+            pg_insert(AuditEvent).values(
+                ticket_id=None,
+                actor=actor[:120],
+                event_type=event_type,
+                payload=dict(audit_payload),
+            )
+        )
+
+    async def list_mcp_servers(self, *, include_disabled: bool = True) -> list[McpServerRecord]:
+        stmt = select(McpServer).order_by(col(McpServer.id).asc())
+        if not include_disabled:
+            stmt = stmt.where(col(McpServer.enabled).is_(True))
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        return [_mcp_model_to_record(r) for r in rows]
+
+    async def get_mcp_server(self, mcp_id: int) -> McpServerRecord | None:
+        stmt = select(McpServer).where(col(McpServer.id) == mcp_id).limit(1)
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        return _mcp_model_to_record(rows[0]) if rows else None
+
+    async def create_mcp_server(
+        self,
+        *,
+        slug: str,
+        display_name: str,
+        transport: McpTransport,
+        url: str,
+        allow_private_host: bool = False,
+        auth_header_name: str | None = None,
+        auth_token_env: str | None = None,
+        risk_level: McpRiskLevel = "read_only",
+        declared_tools: Sequence[str] = (),
+        enabled: bool = True,
+        actor: str = "system",
+        change_summary: str = "Created MCP server",
+    ) -> McpServerRecord:
+        norm_slug = slug.strip().lower()
+        try:
+            async with self._open_session() as session, session.begin():
+                rows = (
+                    (
+                        await session.execute(
+                            pg_insert(McpServer)
+                            .values(
+                                slug=norm_slug,
+                                display_name=display_name,
+                                transport=transport,
+                                url=url,
+                                allow_private_host=bool(allow_private_host),
+                                auth_header_name=auth_header_name,
+                                auth_token_env=auth_token_env,
+                                risk_level=risk_level,
+                                declared_tools=list(declared_tools),
+                                version=1,
+                                enabled=bool(enabled),
+                            )
+                            .returning(McpServer)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                rec = _mcp_model_to_record(rows[0])
+                await self._insert_revision_and_audit(
+                    session,
+                    entity_kind="mcp_server",
+                    entity_id=rec.id,
+                    version=1,
+                    snapshot=mcp_snapshot_dict(rec),
+                    change_summary=change_summary,
+                    actor=actor,
+                    event_type="mcp_server_created",
+                    audit_payload={"mcp_id": rec.id, "slug": rec.slug, "version": 1},
+                )
+                await self._emit_notify(session, "mcp_updated", {"mcp_id": rec.id, "slug": rec.slug, "version": 1})
+                return rec
+        except IntegrityError as exc:
+            msg = str(exc.orig)
+            if "mcp_servers_slug_key" in msg or "unique" in msg.lower():
+                raise ValueError(f"MCP server slug '{norm_slug}' already exists.") from exc
+            raise ValueError("MCP server violates database constraints.") from exc
+
+    async def update_mcp_server(
+        self,
+        mcp_id: int,
+        *,
+        display_name: str | None = None,
+        transport: McpTransport | None = None,
+        url: str | None = None,
+        allow_private_host: bool | None = None,
+        auth_header_name: str | None = None,
+        clear_auth_header: bool = False,
+        auth_token_env: str | None = None,
+        clear_auth_token_env: bool = False,
+        risk_level: McpRiskLevel | None = None,
+        declared_tools: Sequence[str] | None = None,
+        enabled: bool | None = None,
+        actor: str = "system",
+        change_summary: str = "Updated MCP server",
+    ) -> McpServerRecord:
+        async with self._open_session() as session, session.begin():
+            existing = (
+                (await session.execute(select(McpServer).where(col(McpServer.id) == mcp_id).with_for_update()))
+                .scalars()
+                .first()
+            )
+            if existing is None:
+                raise KeyError(f"MCP server {mcp_id} not found.")
+            new_version = int(existing.version) + 1
+            values: dict[str, Any] = {"version": new_version, "updated_at": func.now()}
+            if display_name is not None:
+                values["display_name"] = display_name
+            if transport is not None:
+                values["transport"] = transport
+            if url is not None:
+                values["url"] = url
+            if allow_private_host is not None:
+                values["allow_private_host"] = bool(allow_private_host)
+            if clear_auth_header:
+                values["auth_header_name"] = None
+            elif auth_header_name is not None:
+                values["auth_header_name"] = auth_header_name
+            if clear_auth_token_env:
+                values["auth_token_env"] = None
+            elif auth_token_env is not None:
+                values["auth_token_env"] = auth_token_env
+            if risk_level is not None:
+                values["risk_level"] = risk_level
+            if declared_tools is not None:
+                values["declared_tools"] = list(declared_tools)
+            if enabled is not None:
+                values["enabled"] = bool(enabled)
+            rows = (
+                (
+                    await session.execute(
+                        update(McpServer).where(col(McpServer.id) == mcp_id).values(**values).returning(McpServer)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            rec = _mcp_model_to_record(rows[0])
+            await self._insert_revision_and_audit(
+                session,
+                entity_kind="mcp_server",
+                entity_id=rec.id,
+                version=new_version,
+                snapshot=mcp_snapshot_dict(rec),
+                change_summary=change_summary,
+                actor=actor,
+                event_type="mcp_server_updated",
+                audit_payload={
+                    "mcp_id": rec.id,
+                    "slug": rec.slug,
+                    "version": new_version,
+                    "summary": change_summary[:200],
+                },
+            )
+            await self._emit_notify(
+                session, "mcp_updated", {"mcp_id": rec.id, "slug": rec.slug, "version": new_version}
+            )
+            return rec
+
+    async def delete_mcp_server(self, mcp_id: int, *, actor: str = "system") -> bool:
+        try:
+            async with self._open_session() as session, session.begin():
+                rows = (
+                    (
+                        await session.execute(
+                            delete(McpServer).where(col(McpServer.id) == mcp_id).returning(col(McpServer.slug))
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if not rows:
+                    return False
+                await session.execute(
+                    pg_insert(AuditEvent).values(
+                        ticket_id=None,
+                        actor=actor[:120],
+                        event_type="mcp_server_deleted",
+                        payload={"mcp_id": mcp_id, "slug": str(rows[0])},
+                    )
+                )
+                await self._emit_notify(session, "mcp_updated", {"mcp_id": mcp_id, "deleted": True})
+                return True
+        except IntegrityError as exc:
+            raise ValueError(f"MCP server {mcp_id} is attached to one or more agent profiles.") from exc
+
+    async def list_revisions(self, entity_kind: RevisionEntityKind, entity_id: int) -> list[RevisionRecord]:
+        stmt = (
+            select(AgentProfileRevision)
+            .where(
+                col(AgentProfileRevision.entity_kind) == entity_kind,
+                col(AgentProfileRevision.entity_id) == entity_id,
+            )
+            .order_by(col(AgentProfileRevision.version).desc())
+        )
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        return [_revision_model_to_record(r) for r in rows]
+
+    async def rollback_mcp_server(
+        self,
+        mcp_id: int,
+        *,
+        target_version: int,
+        actor: str = "system",
+    ) -> McpServerRecord:
+        async with self._open_session() as session, session.begin():
+            existing = (
+                (await session.execute(select(McpServer).where(col(McpServer.id) == mcp_id).with_for_update()))
+                .scalars()
+                .first()
+            )
+            if existing is None:
+                raise KeyError(f"MCP server {mcp_id} not found.")
+            rev = (
+                (
+                    await session.execute(
+                        select(AgentProfileRevision).where(
+                            col(AgentProfileRevision.entity_kind) == "mcp_server",
+                            col(AgentProfileRevision.entity_id) == mcp_id,
+                            col(AgentProfileRevision.version) == target_version,
+                        )
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if rev is None:
+                raise KeyError(f"MCP server {mcp_id} revision {target_version} not found.")
+            snap = dict(rev.snapshot or {})
+            new_version = int(existing.version) + 1
+            rows = (
+                (
+                    await session.execute(
+                        update(McpServer)
+                        .where(col(McpServer.id) == mcp_id)
+                        .values(
+                            display_name=str(snap["display_name"]),
+                            transport=str(snap["transport"]),
+                            url=str(snap["url"]),
+                            allow_private_host=bool(snap.get("allow_private_host", False)),
+                            auth_header_name=snap.get("auth_header_name"),
+                            auth_token_env=snap.get("auth_token_env"),
+                            risk_level=str(snap.get("risk_level", "read_only")),
+                            declared_tools=list(snap.get("declared_tools") or ()),
+                            enabled=bool(snap.get("enabled", True)),
+                            version=new_version,
+                            updated_at=func.now(),
+                        )
+                        .returning(McpServer)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            rec = _mcp_model_to_record(rows[0])
+            await self._insert_revision_and_audit(
+                session,
+                entity_kind="mcp_server",
+                entity_id=rec.id,
+                version=new_version,
+                snapshot=mcp_snapshot_dict(rec),
+                change_summary=f"Rolled back to version {target_version}",
+                actor=actor,
+                event_type="mcp_server_rolled_back",
+                audit_payload={"mcp_id": rec.id, "target_version": target_version, "version": new_version},
+            )
+            await self._emit_notify(
+                session, "mcp_updated", {"mcp_id": rec.id, "slug": rec.slug, "version": new_version}
+            )
+            return rec
+
+    # --- Agent profiles, bindings & revisions ---
+
+    async def _load_agent_mcps(self, session: Any, agent_ids: Sequence[int]) -> dict[int, list[AgentProfileMcp]]:
+        if not agent_ids:
+            return {}
+        out: dict[int, list[AgentProfileMcp]] = {}
+        for chunk in batched(agent_ids, 5000, strict=False):
+            stmt = select(AgentProfileMcp).where(col(AgentProfileMcp.agent_profile_id).in_(chunk))
+            for binding in (await session.execute(stmt)).scalars().all():
+                out.setdefault(int(binding.agent_profile_id), []).append(binding)
+        return out
+
+    async def list_agent_profiles(self, *, include_disabled: bool = True) -> list[AgentProfileRecord]:
+        stmt = select(AgentProfile).order_by(col(AgentProfile.id).asc())
+        if not include_disabled:
+            stmt = stmt.where(col(AgentProfile.enabled).is_(True))
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+            mcps_by_agent = await self._load_agent_mcps(session, [int(r.id or 0) for r in rows])
+        return [_agent_model_to_record(r, mcps_by_agent.get(int(r.id or 0), ())) for r in rows]
+
+    async def get_agent_profile(self, agent_id: int) -> AgentProfileRecord | None:
+        stmt = select(AgentProfile).where(col(AgentProfile.id) == agent_id).limit(1)
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+            if not rows:
+                return None
+            mcps_by_agent = await self._load_agent_mcps(session, [agent_id])
+        return _agent_model_to_record(rows[0], mcps_by_agent.get(agent_id, ()))
+
+    async def _replace_agent_mcps(
+        self, session: Any, agent_id: int, mcps: Sequence[AgentMcpBinding]
+    ) -> list[AgentMcpBinding]:
+        await session.execute(delete(AgentProfileMcp).where(col(AgentProfileMcp.agent_profile_id) == agent_id))
+        dedup = sorted({b.mcp_server_id: b for b in mcps}.values(), key=lambda b: b.mcp_server_id)
+        for b in dedup:
+            await session.execute(
+                pg_insert(AgentProfileMcp).values(
+                    agent_profile_id=agent_id,
+                    mcp_server_id=b.mcp_server_id,
+                    allowed_tools=list(b.allowed_tools),
+                )
+            )
+        return dedup
+
+    async def create_agent_profile(
+        self,
+        *,
+        slug: str,
+        display_name: str,
+        role: AgentRole,
+        harness_name: HarnessName,
+        provider_name: str | None,
+        model: str | None,
+        max_concurrent_runs: int,
+        prompt_body: str,
+        allowed_builtins: Sequence[str] = (),
+        allowed_tool_kinds: Sequence[str] = (),
+        mcps: Sequence[AgentMcpBinding] = (),
+        enabled: bool = True,
+        actor: str = "system",
+        change_summary: str = "Created agent profile",
+    ) -> AgentProfileRecord:
+        norm_slug = slug.strip().lower()
+        try:
+            async with self._open_session() as session, session.begin():
+                rows = (
+                    (
+                        await session.execute(
+                            pg_insert(AgentProfile)
+                            .values(
+                                slug=norm_slug,
+                                display_name=display_name,
+                                role=role,
+                                harness_name=harness_name,
+                                provider_name=provider_name,
+                                model=model,
+                                max_concurrent_runs=max_concurrent_runs,
+                                prompt_body=prompt_body,
+                                allowed_builtins=list(allowed_builtins),
+                                allowed_tool_kinds=list(allowed_tool_kinds),
+                                version=1,
+                                enabled=bool(enabled),
+                            )
+                            .returning(AgentProfile)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                agent_row = rows[0]
+                dedup = await self._replace_agent_mcps(session, int(agent_row.id or 0), mcps)
+                rec = _agent_model_to_record(agent_row, dedup)
+                await self._insert_revision_and_audit(
+                    session,
+                    entity_kind="agent_profile",
+                    entity_id=rec.id,
+                    version=1,
+                    snapshot=agent_snapshot_dict(rec),
+                    change_summary=change_summary,
+                    actor=actor,
+                    event_type="agent_profile_created",
+                    audit_payload={"agent_id": rec.id, "slug": rec.slug, "role": rec.role, "version": 1},
+                )
+                await self._emit_notify(session, "agent_updated", {"agent_id": rec.id, "slug": rec.slug, "version": 1})
+                return rec
+        except IntegrityError as exc:
+            msg = str(exc.orig)
+            if "agent_profiles_slug_key" in msg or "unique" in msg.lower():
+                raise ValueError(f"Agent profile slug '{norm_slug}' already exists.") from exc
+            raise ValueError("Agent profile references a missing harness, provider, or MCP server.") from exc
+
+    async def update_agent_profile(
+        self,
+        agent_id: int,
+        *,
+        display_name: str | None = None,
+        role: AgentRole | None = None,
+        harness_name: HarnessName | None = None,
+        provider_name: str | None = None,
+        clear_provider: bool = False,
+        model: str | None = None,
+        clear_model: bool = False,
+        max_concurrent_runs: int | None = None,
+        prompt_body: str | None = None,
+        allowed_builtins: Sequence[str] | None = None,
+        allowed_tool_kinds: Sequence[str] | None = None,
+        mcps: Sequence[AgentMcpBinding] | None = None,
+        enabled: bool | None = None,
+        actor: str = "system",
+        change_summary: str = "Updated agent profile",
+    ) -> AgentProfileRecord:
+        try:
+            async with self._open_session() as session, session.begin():
+                existing = (
+                    (
+                        await session.execute(
+                            select(AgentProfile).where(col(AgentProfile.id) == agent_id).with_for_update()
+                        )
+                    )
+                    .scalars()
+                    .first()
+                )
+                if existing is None:
+                    raise KeyError(f"Agent profile {agent_id} not found.")
+                new_version = int(existing.version) + 1
+                values: dict[str, Any] = {"version": new_version, "updated_at": func.now()}
+                if display_name is not None:
+                    values["display_name"] = display_name
+                if role is not None:
+                    values["role"] = role
+                if harness_name is not None:
+                    values["harness_name"] = harness_name
+                if clear_provider:
+                    values["provider_name"] = None
+                elif provider_name is not None:
+                    values["provider_name"] = provider_name
+                if clear_model:
+                    values["model"] = None
+                elif model is not None:
+                    values["model"] = model
+                if max_concurrent_runs is not None:
+                    values["max_concurrent_runs"] = max_concurrent_runs
+                if prompt_body is not None:
+                    values["prompt_body"] = prompt_body
+                if allowed_builtins is not None:
+                    values["allowed_builtins"] = list(allowed_builtins)
+                if allowed_tool_kinds is not None:
+                    values["allowed_tool_kinds"] = list(allowed_tool_kinds)
+                if enabled is not None:
+                    values["enabled"] = bool(enabled)
+                rows = (
+                    (
+                        await session.execute(
+                            update(AgentProfile)
+                            .where(col(AgentProfile.id) == agent_id)
+                            .values(**values)
+                            .returning(AgentProfile)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if mcps is not None:
+                    bindings: Sequence[AgentProfileMcp | AgentMcpBinding] = await self._replace_agent_mcps(
+                        session, agent_id, mcps
+                    )
+                else:
+                    mcps_by_agent = await self._load_agent_mcps(session, [agent_id])
+                    bindings = mcps_by_agent.get(agent_id, ())
+                rec = _agent_model_to_record(rows[0], bindings)
+                await self._insert_revision_and_audit(
+                    session,
+                    entity_kind="agent_profile",
+                    entity_id=rec.id,
+                    version=new_version,
+                    snapshot=agent_snapshot_dict(rec),
+                    change_summary=change_summary,
+                    actor=actor,
+                    event_type="agent_profile_updated",
+                    audit_payload={
+                        "agent_id": rec.id,
+                        "slug": rec.slug,
+                        "version": new_version,
+                        "summary": change_summary[:200],
+                    },
+                )
+                await self._emit_notify(
+                    session, "agent_updated", {"agent_id": rec.id, "slug": rec.slug, "version": new_version}
+                )
+                return rec
+        except IntegrityError as exc:
+            msg = str(exc.orig)
+            if "unique" in msg.lower():
+                raise ValueError(f"Agent profile {agent_id} update violates uniqueness constraint.") from exc
+            raise ValueError(
+                f"Agent profile {agent_id} references a missing harness, provider, or MCP server."
+            ) from exc
+
+    async def delete_agent_profile(self, agent_id: int, *, actor: str = "system") -> bool:
+        try:
+            async with self._open_session() as session, session.begin():
+                rows = (
+                    (
+                        await session.execute(
+                            delete(AgentProfile)
+                            .where(col(AgentProfile.id) == agent_id)
+                            .returning(col(AgentProfile.slug))
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if not rows:
+                    return False
+                await session.execute(
+                    pg_insert(AuditEvent).values(
+                        ticket_id=None,
+                        actor=actor[:120],
+                        event_type="agent_profile_deleted",
+                        payload={"agent_id": agent_id, "slug": str(rows[0])},
+                    )
+                )
+                await self._emit_notify(session, "agent_updated", {"agent_id": agent_id, "deleted": True})
+                return True
+        except IntegrityError as exc:
+            raise ValueError(f"Agent profile {agent_id} is referenced by one or more allocation rules.") from exc
+
+    async def rollback_agent_profile(
+        self,
+        agent_id: int,
+        *,
+        target_version: int,
+        actor: str = "system",
+    ) -> AgentProfileRecord:
+        try:
+            async with self._open_session() as session, session.begin():
+                existing = (
+                    (
+                        await session.execute(
+                            select(AgentProfile).where(col(AgentProfile.id) == agent_id).with_for_update()
+                        )
+                    )
+                    .scalars()
+                    .first()
+                )
+                if existing is None:
+                    raise KeyError(f"Agent profile {agent_id} not found.")
+                rev = (
+                    (
+                        await session.execute(
+                            select(AgentProfileRevision).where(
+                                col(AgentProfileRevision.entity_kind) == "agent_profile",
+                                col(AgentProfileRevision.entity_id) == agent_id,
+                                col(AgentProfileRevision.version) == target_version,
+                            )
+                        )
+                    )
+                    .scalars()
+                    .first()
+                )
+                if rev is None:
+                    raise KeyError(f"Agent profile {agent_id} revision {target_version} not found.")
+                snap = dict(rev.snapshot or {})
+                new_version = int(existing.version) + 1
+                rows = (
+                    (
+                        await session.execute(
+                            update(AgentProfile)
+                            .where(col(AgentProfile.id) == agent_id)
+                            .values(
+                                display_name=str(snap["display_name"]),
+                                role=str(snap["role"]),
+                                harness_name=str(snap["harness_name"]),
+                                provider_name=snap.get("provider_name"),
+                                model=snap.get("model"),
+                                max_concurrent_runs=int(snap["max_concurrent_runs"]),
+                                prompt_body=str(snap["prompt_body"]),
+                                allowed_builtins=list(snap.get("allowed_builtins") or ()),
+                                allowed_tool_kinds=list(snap.get("allowed_tool_kinds") or ()),
+                                enabled=bool(snap.get("enabled", True)),
+                                version=new_version,
+                                updated_at=func.now(),
+                            )
+                            .returning(AgentProfile)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                bindings = [
+                    AgentMcpBinding(
+                        mcp_server_id=int(b["mcp_server_id"]),
+                        allowed_tools=tuple(b.get("allowed_tools") or ()),
+                    )
+                    for b in (snap.get("mcps") or ())
+                ]
+                dedup = await self._replace_agent_mcps(session, agent_id, bindings)
+                rec = _agent_model_to_record(rows[0], dedup)
+                await self._insert_revision_and_audit(
+                    session,
+                    entity_kind="agent_profile",
+                    entity_id=rec.id,
+                    version=new_version,
+                    snapshot=agent_snapshot_dict(rec),
+                    change_summary=f"Rolled back to version {target_version}",
+                    actor=actor,
+                    event_type="agent_profile_rolled_back",
+                    audit_payload={"agent_id": rec.id, "target_version": target_version, "version": new_version},
+                )
+                await self._emit_notify(
+                    session, "agent_updated", {"agent_id": rec.id, "slug": rec.slug, "version": new_version}
+                )
+                return rec
+        except IntegrityError as exc:
+            raise ValueError(
+                f"Cannot rollback agent profile {agent_id}: referenced provider/harness/MCP missing."
+            ) from exc
+
+    # --- Allocation rules & utilization ---
+
+    async def list_allocation_rules(
+        self,
+        *,
+        stage: AllocationStage | None = None,
+        repo_id: int | None = None,
+        include_disabled: bool = True,
+    ) -> list[AllocationRuleRecord]:
+        stmt = select(AllocationRule).order_by(col(AllocationRule.priority).asc(), col(AllocationRule.id).asc())
+        if not include_disabled:
+            stmt = stmt.where(col(AllocationRule.enabled).is_(True))
+        if stage is not None:
+            stmt = stmt.where(col(AllocationRule.stage) == stage)
+        if repo_id is not None:
+            stmt = stmt.where(col(AllocationRule.repo_id) == repo_id)
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        return [_allocation_model_to_record(r) for r in rows]
+
+    async def get_allocation_rule(self, rule_id: int) -> AllocationRuleRecord | None:
+        stmt = select(AllocationRule).where(col(AllocationRule.id) == rule_id).limit(1)
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        return _allocation_model_to_record(rows[0]) if rows else None
+
+    async def create_allocation_rule(
+        self,
+        *,
+        repo_id: int | None,
+        mode: TicketMode | None,
+        stage: AllocationStage,
+        domain_tag: str | None,
+        label_tag: str | None,
+        priority: int,
+        agent_profile_id: int,
+        enabled: bool = True,
+        actor: str = "system",
+    ) -> AllocationRuleRecord:
+        try:
+            async with self._open_session() as session, session.begin():
+                rows = (
+                    (
+                        await session.execute(
+                            pg_insert(AllocationRule)
+                            .values(
+                                repo_id=repo_id,
+                                mode=mode,
+                                stage=stage,
+                                domain_tag=domain_tag,
+                                label_tag=label_tag,
+                                priority=priority,
+                                agent_profile_id=agent_profile_id,
+                                enabled=bool(enabled),
+                            )
+                            .returning(AllocationRule)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                rec = _allocation_model_to_record(rows[0])
+                await self._emit_notify(
+                    session, "allocation_updated", {"rule_id": rec.id, "stage": rec.stage, "actor": actor[:120]}
+                )
+                return rec
+        except IntegrityError as exc:
+            raise KeyError("Referenced repository or agent profile not found.") from exc
+
+    async def update_allocation_rule(
+        self,
+        rule_id: int,
+        *,
+        repo_id: int | None = None,
+        clear_repo: bool = False,
+        mode: TicketMode | None = None,
+        clear_mode: bool = False,
+        stage: AllocationStage | None = None,
+        domain_tag: str | None = None,
+        clear_domain_tag: bool = False,
+        label_tag: str | None = None,
+        clear_label_tag: bool = False,
+        priority: int | None = None,
+        agent_profile_id: int | None = None,
+        enabled: bool | None = None,
+        actor: str = "system",
+    ) -> AllocationRuleRecord:
+        values: dict[str, Any] = {"updated_at": func.now()}
+        if clear_repo:
+            values["repo_id"] = None
+        elif repo_id is not None:
+            values["repo_id"] = repo_id
+        if clear_mode:
+            values["mode"] = None
+        elif mode is not None:
+            values["mode"] = mode
+        if stage is not None:
+            values["stage"] = stage
+        if clear_domain_tag:
+            values["domain_tag"] = None
+        elif domain_tag is not None:
+            values["domain_tag"] = domain_tag
+        if clear_label_tag:
+            values["label_tag"] = None
+        elif label_tag is not None:
+            values["label_tag"] = label_tag
+        if priority is not None:
+            values["priority"] = priority
+        if agent_profile_id is not None:
+            values["agent_profile_id"] = agent_profile_id
+        if enabled is not None:
+            values["enabled"] = bool(enabled)
+        try:
+            async with self._open_session() as session, session.begin():
+                rows = (
+                    (
+                        await session.execute(
+                            update(AllocationRule)
+                            .where(col(AllocationRule.id) == rule_id)
+                            .values(**values)
+                            .returning(AllocationRule)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if not rows:
+                    raise KeyError(f"Allocation rule {rule_id} not found.")
+                rec = _allocation_model_to_record(rows[0])
+                await self._emit_notify(
+                    session, "allocation_updated", {"rule_id": rec.id, "stage": rec.stage, "actor": actor[:120]}
+                )
+                return rec
+        except IntegrityError as exc:
+            raise KeyError("Referenced repository or agent profile not found.") from exc
+
+    async def delete_allocation_rule(self, rule_id: int, *, actor: str = "system") -> bool:
+        async with self._open_session() as session, session.begin():
+            result = cast(
+                CursorResult[Any],
+                await session.execute(delete(AllocationRule).where(col(AllocationRule.id) == rule_id)),
+            )
+            if int(result.rowcount or 0) == 0:
+                return False
+            await self._emit_notify(
+                session, "allocation_updated", {"rule_id": rule_id, "deleted": True, "actor": actor[:120]}
+            )
+            return True
+
+    async def list_active_runtime_leases(self) -> list[RuntimeLeaseRecord]:
+        stmt = select(RuntimeLease).where(col(RuntimeLease.expires_at) > func.now())
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        return [_lease_model_to_record(r) for r in rows]
+
+    async def acquire_runtime_lease(
+        self,
+        lease_id: str,
+        *,
+        provider_name: str,
+        provider_max_concurrent: int,
+        worker_id: str,
+        agent_profile_id: int | None = None,
+        agent_max_concurrent: int | None = None,
+        ceiling: int | None = None,
+        ticket_id: int | None = None,
+        ttl_seconds: int = 120,
+    ) -> bool:
+        if not lease_id.strip() or not provider_name.strip() or not worker_id.strip():
+            raise ValueError("lease_id, provider_name, and worker_id must be non-empty.")
+        if ttl_seconds < 1:
+            raise ValueError("ttl_seconds must be >= 1.")
+        if provider_max_concurrent < 1:
+            return False
+        if agent_profile_id is not None and agent_max_concurrent is not None and agent_max_concurrent < 1:
+            return False
+        eff_provider_cap = min(provider_max_concurrent, ceiling) if ceiling is not None else provider_max_concurrent
+        eff_agent_cap = (
+            min(agent_max_concurrent, ceiling)
+            if (agent_max_concurrent is not None and ceiling is not None)
+            else agent_max_concurrent
+        )
+        # Fixed lock ordering prevents deadlocks across replicas; never nest inside delta_locks.
+        lock_keys = [
+            "runtime_leases:global",
+            f"runtime_leases:provider:{provider_name}",
+        ]
+        if agent_profile_id is not None:
+            lock_keys.append(f"runtime_leases:agent:{agent_profile_id}")
+        async with self._open_session() as session, session.begin():
+            for lk in lock_keys:
+                await session.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+                    {"lock_key": lk},
+                )
+            await session.execute(delete(RuntimeLease).where(col(RuntimeLease.expires_at) <= func.now()))
+            existing = (
+                (await session.execute(select(RuntimeLease).where(col(RuntimeLease.lease_id) == lease_id)))
+                .scalars()
+                .first()
+            )
+            if existing is not None:
+                if existing.worker_id == worker_id:
+                    await session.execute(
+                        update(RuntimeLease)
+                        .where(col(RuntimeLease.lease_id) == lease_id)
+                        .values(
+                            heartbeat_at=func.now(),
+                            expires_at=func.now() + text("make_interval(secs => :ttl)"),
+                        ),
+                        {"ttl": float(ttl_seconds)},
+                    )
+                    return True
+                return False
+            if ceiling is not None:
+                global_count = int((await session.execute(select(func.count()).select_from(RuntimeLease))).scalar_one())
+                if global_count >= ceiling:
+                    return False
+            provider_count = int(
+                (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(RuntimeLease)
+                        .where(col(RuntimeLease.provider_name) == provider_name)
+                    )
+                ).scalar_one()
+            )
+            if provider_count >= eff_provider_cap:
+                return False
+            if agent_profile_id is not None and eff_agent_cap is not None:
+                agent_count = int(
+                    (
+                        await session.execute(
+                            select(func.count())
+                            .select_from(RuntimeLease)
+                            .where(col(RuntimeLease.agent_profile_id) == agent_profile_id)
+                        )
+                    ).scalar_one()
+                )
+                if agent_count >= eff_agent_cap:
+                    return False
+            await session.execute(
+                text(
+                    "INSERT INTO runtime_leases "
+                    "(lease_id, provider_name, agent_profile_id, ticket_id, worker_id, acquired_at, heartbeat_at, expires_at) "
+                    "VALUES (:lid, :pname, :aid, :tid, :wid, now(), now(), now() + make_interval(secs => :ttl))"
+                ),
+                {
+                    "lid": lease_id,
+                    "pname": provider_name,
+                    "aid": agent_profile_id,
+                    "tid": ticket_id,
+                    "wid": worker_id,
+                    "ttl": float(ttl_seconds),
+                },
+            )
+            await self._emit_notify(
+                session,
+                "lease_changed",
+                {"provider": provider_name, "agent_profile_id": agent_profile_id, "action": "acquired"},
+            )
+            return True
+
+    async def heartbeat_runtime_lease(
+        self,
+        lease_id: str,
+        *,
+        worker_id: str,
+        ttl_seconds: int = 120,
+    ) -> bool:
+        if ttl_seconds < 1:
+            raise ValueError("ttl_seconds must be >= 1.")
+        async with self._open_session() as session, session.begin():
+            res = cast(
+                CursorResult[Any],
+                await session.execute(
+                    text(
+                        "UPDATE runtime_leases "
+                        "SET heartbeat_at = now(), expires_at = now() + make_interval(secs => :ttl) "
+                        "WHERE lease_id = :lid AND worker_id = :wid AND expires_at > now()"
+                    ),
+                    {"lid": lease_id, "wid": worker_id, "ttl": float(ttl_seconds)},
+                ),
+            )
+            return int(res.rowcount or 0) > 0
+
+    async def release_runtime_lease(self, lease_id: str, *, worker_id: str | None = None) -> bool:
+        async with self._open_session() as session, session.begin():
+            stmt = delete(RuntimeLease).where(col(RuntimeLease.lease_id) == lease_id)
+            if worker_id is not None:
+                stmt = stmt.where(col(RuntimeLease.worker_id) == worker_id)
+            rows = (
+                await session.execute(
+                    stmt.returning(col(RuntimeLease.provider_name), col(RuntimeLease.agent_profile_id))
+                )
+            ).all()
+            if not rows:
+                return False
+            pname, aid = rows[0]
+            await self._emit_notify(
+                session,
+                "lease_changed",
+                {
+                    "provider": str(pname),
+                    "agent_profile_id": int(aid) if aid is not None else None,
+                    "action": "released",
+                },
+            )
+            return True

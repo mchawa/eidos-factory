@@ -5,9 +5,9 @@
 ```bash
 export DATABASE_URL="postgresql://eidos:password@127.0.0.1:5432/eidos_factory"
 export FACTORY_API_TOKEN="replace-with-random-token"
-uv run python -m console_api --config factory.yaml --host 127.0.0.1 --port 8082
+uv run python -m console_api --host 127.0.0.1 --port 8082
 # or:
-uv run eidos-factory serve-console-api --config factory.yaml --host 127.0.0.1 --port 8082 \
+uv run eidos-factory serve-console-api --host 127.0.0.1 --port 8082 \
   --index-service-url http://127.0.0.1:8081
 ```
 

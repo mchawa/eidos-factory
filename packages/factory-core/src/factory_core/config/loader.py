@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path
 from typing import Any
 
 import fast_yaml
-
-from factory_core.config.schema import FactoryConfig
 
 _MAX_YAML_BYTES = 2 * 1024 * 1024
 _MAX_YAML_DEPTH = 32
@@ -21,7 +18,7 @@ _FLOW_COLON_FOLLOW = frozenset(" \t,[]{}")
 
 
 class FactoryConfigError(ValueError):
-    """Raised when factory.yaml cannot be parsed or fails validation."""
+    """Raised when a YAML document cannot be parsed or fails validation."""
 
 
 def _translate_fast_yaml_error(exc: Exception, *, root_label: str) -> FactoryConfigError:
@@ -342,24 +339,3 @@ def load_unique_yaml_mapping(text: str, *, root_label: str = "YAML document") ->
             raise FactoryConfigError(f"{root_label} top-level keys must be strings, got {type(key).__name__}.")
         result[key] = value
     return result
-
-
-def parse_factory_yaml(text: str) -> FactoryConfig:
-    """Parse raw YAML text strictly (rejecting duplicate keys) into a FactoryConfig."""
-    raw = load_unique_yaml_mapping(text, root_label="factory.yaml")
-    try:
-        return FactoryConfig.model_validate(raw)
-    except Exception as exc:
-        raise FactoryConfigError(str(exc)) from exc
-
-
-def load_factory_config(path: str | Path = "factory.yaml") -> FactoryConfig:
-    """Load and validate a factory.yaml file from disk."""
-    config_path = Path(path)
-    if not config_path.is_file():
-        raise FactoryConfigError(f"Configuration file not found: {config_path}")
-    try:
-        text = config_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise FactoryConfigError(f"Could not read configuration file '{config_path}': {exc}") from exc
-    return parse_factory_yaml(text)

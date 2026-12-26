@@ -36,7 +36,7 @@ spec:
       containers:
         - name: intake
           image: ghcr.io/mchawa/eidos-factory/intake:0.1
-          args: ["eidos-factory", "serve-intake", "--config", "/config/factory.yaml", "--host", "0.0.0.0", "--port", "8080"]
+          args: ["eidos-factory", "serve-intake", "--host", "0.0.0.0", "--port", "8080"]
           ports:
             - containerPort: 8080
           env:
@@ -97,12 +97,6 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
-            - name: factory-config
-              mountPath: /config
-              readOnly: true
       volumes:
         - name: tmp
           emptyDir: {}
-        - name: factory-config
-          configMap:
-            name: eidos-factory-yaml

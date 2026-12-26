@@ -21,17 +21,31 @@ from console_api import (
     build_lock_contention_graph,
     create_console_api_app,
 )
-from factory_core.config import load_factory_config
+from factory_core.config import FactoryConfig
 from factory_core.contracts.index import IndexServiceError
 from factory_core.db import (
     InMemoryFactoryStateStore,
     LockRequest,
+    ProviderConfigRecord,
     RepoRecord,
     TicketRecord,
     WaveBatchRecord,
     WorkerRunRecord,
+    build_factory_config_snapshot,
 )
 from factory_core.forge_broker import CommitStatusReport, ForgeBrokerError
+
+
+def _default_test_config() -> FactoryConfig:
+    return build_factory_config_snapshot(
+        repos=[RepoRecord(id=1, slug="mchawa/eidos-factory", forge="github")],
+        providers=[
+            ProviderConfigRecord(name="anthropic", api_key_env="ANTHROPIC_API_KEY", max_concurrent_runs=40),
+            ProviderConfigRecord(name="openai", api_key_env="OPENAI_API_KEY", max_concurrent_runs=60),
+            ProviderConfigRecord(name="google", api_key_env="GEMINI_API_KEY", max_concurrent_runs=60),
+        ],
+    )
+
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 VALID_HASH = "a1b2c3d4" * 8
@@ -63,6 +77,9 @@ class _FakeController:
         model: str,
         priority: int,
         file_paths: tuple[str, ...],
+        domain_tag: str | None = None,
+        labels: tuple[str, ...] = (),
+        agent_overrides: tuple[tuple[str, int], ...] = (),
     ) -> str:
         if self.fail_start:
             raise ConsoleMutationError("Temporal down", status_code=503)
@@ -325,7 +342,7 @@ def _make_client(
     host_env: dict[str, str] | None = None,
     sse_max_events: int | None = 1,
 ) -> tuple[TestClient, InMemoryFactoryStateStore, _FakeController]:
-    cfg = load_factory_config(REPO_ROOT / "factory.yaml")
+    cfg = _default_test_config()
     st = store or _seed_store()
     ctrl = controller or _FakeController()
     env = {"FACTORY_API_TOKEN": API_TOKEN} if host_env is None else host_env
@@ -842,7 +859,7 @@ def test_console_api_validation_errors_and_upstream_failures() -> None:
     assert cb.status_code == 200 and cb.json()["state"] == "closed"
 
     # Oversized payload -> 413
-    cfg = load_factory_config(REPO_ROOT / "factory.yaml")
+    cfg = _default_test_config()
     tiny_app = create_console_api_app(
         store=_seed_store(),
         controller=_FakeController(),
@@ -945,7 +962,7 @@ def test_console_sse_receives_cross_process_store_events() -> None:
 
     store = _seed_store()
     ctrl = _FakeController()
-    cfg = load_factory_config(REPO_ROOT / "factory.yaml")
+    cfg = _default_test_config()
 
     async def _fake_pg_notify_stream(stop_event: asyncio.Event) -> AsyncIterator[dict[str, Any]]:
         await asyncio.sleep(0.02)
@@ -1026,7 +1043,7 @@ def test_events_broadcaster_overflow_and_initial_breaker_fallback() -> None:
             async def get_circuit_breaker(self, breaker_key: str = "global"):
                 raise RuntimeError("transient postgres failover")
 
-        cfg = load_factory_config(REPO_ROOT / "factory.yaml")
+        cfg = _default_test_config()
         degraded_app = create_console_api_app(
             store=_BrokenBreakerStore(),
             controller=_FakeController(),

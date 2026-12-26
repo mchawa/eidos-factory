@@ -15,7 +15,7 @@ import {
   AlertDialogTitle,
 } from "~/components/ui/alert-dialog";
 import { Button } from "~/components/ui/button";
-import { Field, FieldGroup, FieldLabel } from "~/components/ui/field";
+import { Field, FieldDescription, FieldGroup, FieldLabel } from "~/components/ui/field";
 import { Input } from "~/components/ui/input";
 import { NativeSelect } from "~/components/ui/native-select";
 import {
@@ -27,7 +27,13 @@ import {
   SheetTitle,
 } from "~/components/ui/sheet";
 import { Textarea } from "~/components/ui/textarea";
-import type { RepoSummary, SanitizedConfigPayload } from "~/lib/types";
+import {
+  STAGE_TO_AGENT_ROLE,
+  type AgentProfileRecord,
+  type AllocationStage,
+  type RepoSummary,
+  type SanitizedConfigPayload,
+} from "~/lib/types";
 
 const DEFAULT_MODELS: Record<string, string> = {
   anthropic: "claude-sonnet-4-6",
@@ -35,14 +41,24 @@ const DEFAULT_MODELS: Record<string, string> = {
   google: "gemini-2.5-pro",
 };
 
+const OVERRIDE_STAGES: readonly AllocationStage[] = [
+  "triage",
+  "research",
+  "plan",
+  "build",
+  "review",
+];
+
 export function SubmitTicketDrawer({
   onClose,
   repos,
   config,
+  agents = [],
 }: {
   onClose: () => void;
   repos: RepoSummary[];
   config: SanitizedConfigPayload | null;
+  agents?: AgentProfileRecord[];
 }) {
   const submitFetcher = useFetcher<{
     ok?: boolean;
@@ -53,17 +69,27 @@ export function SubmitTicketDrawer({
   const providers = config
     ? Object.keys(config.x_eidos.providers)
     : ["anthropic", "openai", "google"];
-  const [provider, setProvider] = useState(providers[0] || "anthropic");
+  const [providerMode, setProviderMode] = useState<"auto" | "manual">("auto");
+  const [provider, setProvider] = useState(providers[0] || "");
   const [model, setModel] = useState(
-    DEFAULT_MODELS[providers[0] || "anthropic"] || "claude-sonnet-4-6",
+    providers[0] ? DEFAULT_MODELS[providers[0]] || "" : "",
   );
   const [repoId, setRepoId] = useState(String(repos[0]?.id ?? 1));
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
+  const [domainTag, setDomainTag] = useState("");
+  const [labelsText, setLabelsText] = useState("");
   const [filePathsText, setFilePathsText] = useState("");
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
 
-  const isDirty = Boolean(title.trim() || body.trim() || filePathsText.trim());
+  const isDirty = Boolean(
+    title.trim() ||
+      body.trim() ||
+      filePathsText.trim() ||
+      domainTag.trim() ||
+      labelsText.trim() ||
+      providerMode === "manual",
+  );
 
   useEffect(() => {
     if (submitFetcher.state === "idle" && submitFetcher.data?.ok) {
@@ -117,7 +143,7 @@ export function SubmitTicketDrawer({
               Dispatch New Ticket
             </SheetTitle>
             <SheetDescription>
-              Queue a new autonomous PR workflow against a configured repository.
+              Queue a new autonomous PR workflow. Agent routing defaults to Auto allocation rules.
             </SheetDescription>
           </SheetHeader>
 
@@ -195,35 +221,126 @@ export function SubmitTicketDrawer({
 
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <Field>
-                    <FieldLabel htmlFor="ticket-provider">Model Provider Queue</FieldLabel>
-                    <NativeSelect
-                      id="ticket-provider"
-                      name="provider"
-                      value={provider}
-                      onChange={(e) => handleProviderChange(e.target.value)}
-                    >
-                      {providers.map((p) => (
-                        <option key={p} value={p}>
-                          {p} (cap {config?.x_eidos.providers[p]?.max_concurrent_runs ?? "—"})
-                        </option>
-                      ))}
-                    </NativeSelect>
+                    <FieldLabel htmlFor="ticket-domain-tag">Domain Tag (optional)</FieldLabel>
+                    <Input
+                      id="ticket-domain-tag"
+                      name="domain_tag"
+                      type="text"
+                      maxLength={80}
+                      placeholder="e.g. auth, billing"
+                      autoComplete="off"
+                      value={domainTag}
+                      onChange={(e) => setDomainTag(e.target.value)}
+                    />
                   </Field>
                   <Field>
-                    <FieldLabel htmlFor="ticket-model">Model Identifier</FieldLabel>
+                    <FieldLabel htmlFor="ticket-labels">Labels (comma-separated)</FieldLabel>
                     <Input
-                      id="ticket-model"
-                      name="model"
+                      id="ticket-labels"
+                      name="labels"
                       type="text"
-                      className="font-mono text-[12.5px]"
-                      spellCheck={false}
+                      placeholder="e.g. security, urgent"
                       autoComplete="off"
-                      value={model}
-                      onChange={(e) => setModel(e.target.value)}
-                      required
+                      value={labelsText}
+                      onChange={(e) => setLabelsText(e.target.value)}
                     />
                   </Field>
                 </div>
+
+                <Field>
+                  <FieldLabel htmlFor="ticket-routing-mode">Agent &amp; Provider Routing</FieldLabel>
+                  <NativeSelect
+                    id="ticket-routing-mode"
+                    name="routing_mode"
+                    value={providerMode}
+                    onChange={(e) => setProviderMode(e.target.value as "auto" | "manual")}
+                  >
+                    <option value="auto">Auto (use priority allocation rules)</option>
+                    <option value="manual">Manual fallback provider &amp; model</option>
+                  </NativeSelect>
+                  <FieldDescription>
+                    In Auto mode, PostgreSQL allocation rules pick the agent, harness, and MCP
+                    allowlist for every stage.
+                  </FieldDescription>
+                </Field>
+
+                {providerMode === "manual" && (
+                  providers.length === 0 ? (
+                    <Alert variant="warning" role="status">
+                      <AlertDescription>
+                        No providers are configured yet. Add one under{" "}
+                        <strong>Agents → Providers &amp; Concurrency</strong> or switch back to Auto
+                        routing.
+                      </AlertDescription>
+                    </Alert>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <Field>
+                        <FieldLabel htmlFor="ticket-provider">Model Provider Queue</FieldLabel>
+                        <NativeSelect
+                          id="ticket-provider"
+                          name="provider"
+                          value={provider}
+                          onChange={(e) => handleProviderChange(e.target.value)}
+                          required
+                        >
+                          {providers.map((p) => (
+                            <option key={p} value={p}>
+                              {p} (cap {config?.x_eidos.providers[p]?.max_concurrent_runs ?? "—"})
+                            </option>
+                          ))}
+                        </NativeSelect>
+                      </Field>
+                      <Field>
+                        <FieldLabel htmlFor="ticket-model">Model Identifier</FieldLabel>
+                        <Input
+                          id="ticket-model"
+                          name="model"
+                          type="text"
+                          className="font-mono text-[12.5px]"
+                          spellCheck={false}
+                          autoComplete="off"
+                          value={model}
+                          onChange={(e) => setModel(e.target.value)}
+                          required
+                        />
+                      </Field>
+                    </div>
+                  )
+                )}
+
+                {agents.length > 0 && (
+                  <details className="rounded-sm border border-border bg-secondary p-2.5">
+                    <summary className="cursor-pointer text-xs font-semibold text-foreground">
+                      Per-stage agent overrides (optional)
+                    </summary>
+                    <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      {OVERRIDE_STAGES.map((stage) => {
+                        const role = STAGE_TO_AGENT_ROLE[stage];
+                        const matching = agents.filter((a) => a.enabled && a.role === role);
+                        return (
+                          <Field key={stage}>
+                            <FieldLabel htmlFor={`override-${stage}`} className="mono text-[11px]">
+                              {stage} ({role})
+                            </FieldLabel>
+                            <NativeSelect
+                              id={`override-${stage}`}
+                              name={`override_${stage}`}
+                              defaultValue=""
+                            >
+                              <option value="">Auto</option>
+                              {matching.map((a) => (
+                                <option key={a.id} value={a.id}>
+                                  {a.slug} (v{a.version})
+                                </option>
+                              ))}
+                            </NativeSelect>
+                          </Field>
+                        );
+                      })}
+                    </div>
+                  </details>
+                )}
 
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <Field>
@@ -233,7 +350,7 @@ export function SubmitTicketDrawer({
                       name="priority"
                       type="number"
                       className="font-mono text-[12.5px]"
-                      defaultValue={50}
+                      defaultValue={100}
                       min={1}
                       max={1000}
                     />

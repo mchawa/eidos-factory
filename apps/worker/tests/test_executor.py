@@ -13,8 +13,13 @@ from typing import Any
 
 import pytest
 
-from factory_core.config import load_factory_config
-from factory_core.db import InMemoryFactoryStateStore
+from factory_core.config import FactoryConfig
+from factory_core.db import (
+    InMemoryFactoryStateStore,
+    ProviderConfigRecord,
+    RepoRecord,
+    build_factory_config_snapshot,
+)
 from factory_core.forge_broker import (
     CommitStatusReport,
     DraftSpecPRRequest,
@@ -38,6 +43,18 @@ from worker import (
     verify_pinned_spec_approval,
 )
 from worker.services.executor import _parse_review_verdict
+
+
+def _default_test_config() -> FactoryConfig:
+    return build_factory_config_snapshot(
+        repos=[RepoRecord(id=1, slug="mchawa/eidos-factory", forge="github")],
+        providers=[
+            ProviderConfigRecord(name="anthropic", api_key_env="ANTHROPIC_API_KEY", max_concurrent_runs=40),
+            ProviderConfigRecord(name="openai", api_key_env="OPENAI_API_KEY", max_concurrent_runs=60),
+            ProviderConfigRecord(name="google", api_key_env="GEMINI_API_KEY", max_concurrent_runs=60),
+        ],
+    )
+
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PINNED_SHA = "a1b2c3d4" * 5  # 40-char commit SHA
@@ -213,7 +230,7 @@ def test_stage_executor_lifecycle_and_tamper_rejection(tmp_path: Path) -> None:
     for col in ("gate_passed_at", "merged_at", "missed_conflict", "reverted"):
         assert f"ADD COLUMN IF NOT EXISTS {col}" in ddl
 
-    cfg = load_factory_config(REPO_ROOT / "factory.yaml")
+    cfg = _default_test_config()
     contract_hash = compute_delta_contract_hash(VALID_DELTA)
     patch_text = "diff --git a/src/demo.py b/src/demo.py\n+++ b/src/demo.py\n+x = 1\n"
 
@@ -632,7 +649,7 @@ def test_stage_executor_lifecycle_and_tamper_rejection(tmp_path: Path) -> None:
         log_file.write_text("ok", encoding="utf-8")
 
         class _FakeLocalRunner:
-            def run(self, request: Any) -> Any:
+            def run(self, request: Any, *, cancel_event: Any = None) -> Any:
                 from types import SimpleNamespace
 
                 return SimpleNamespace(
@@ -767,7 +784,7 @@ def test_executor_blocker_regressions(tmp_path: Path, monkeypatch: pytest.Monkey
         def __init__(self, adapter: Any, *, config: DockerRunConfig) -> None:
             self._config = config
 
-        def run(self, request: Any) -> Any:
+        def run(self, request: Any, *, cancel_event: Any = None) -> Any:
             from types import SimpleNamespace
 
             assert self._config.artifact_dir is not None
@@ -844,7 +861,7 @@ def test_executor_blocker_regressions(tmp_path: Path, monkeypatch: pytest.Monkey
         assert len(seen_run_dirs) == 3 and not seen_run_dirs[2].exists()
 
         # FactoryStageExecutor.build_and_verify passes uncommitted=True when verifying a patched temp clone
-        cfg = load_factory_config(REPO_ROOT / "factory.yaml")
+        cfg = _default_test_config()
         verifier = _FakeVerifier()
         broker = _FakeBroker({})
         exec_sandbox = _FakeSandboxRunner(
@@ -992,13 +1009,10 @@ def test_seeded_builder_and_patched_reviewer_workspaces_and_db_lifecycle(tmp_pat
         git_repo,
         {
             "src/base.py": "BASE = 1\n",
-            "workers/planner/worker.md": "---\nworkerRole: plan\n---\n# Planner Guide\nPlan carefully.\n",
-            "workers/builder/worker.md": "---\nworkerRole: implement\n---\n# Builder Guide\nBuild cleanly.\n",
-            "workers/reviewer/worker.md": "---\nworkerRole: review\n---\n# Reviewer Guide\nReturn strict JSON.\n",
         },
     )
 
-    cfg = load_factory_config(REPO_ROOT / "factory.yaml")
+    cfg = _default_test_config()
     cfg = cfg.model_copy(update={"x_eidos": cfg.x_eidos.model_copy(update={"base_ref": "HEAD"})})
     contract_hash = compute_delta_contract_hash(VALID_DELTA)
     patch_text = (
@@ -1193,9 +1207,9 @@ def test_seeded_builder_and_patched_reviewer_workspaces_and_db_lifecycle(tmp_pat
         assert observations["builder"]["repo_path"] != git_repo
         assert observations["builder"]["base_ref"] == "HEAD"
         assert observations["builder"]["has_delta"] is True
-        assert "# Planner Guide" in observations["planner"]["prompt"]
+        assert "# Planner Worker" in observations["planner"]["prompt"]
         assert "workerRole:" not in observations["planner"]["prompt"]
-        assert "# Builder Guide" in observations["builder"]["prompt"]
+        assert "# Builder Worker" in observations["builder"]["prompt"]
         assert "Ticket body details" in observations["builder"]["prompt"]
         assert "Approved SpecDelta:" in observations["builder"]["prompt"]
         # Seeded builder temp clone was cleaned up after completion
@@ -1206,7 +1220,7 @@ def test_seeded_builder_and_patched_reviewer_workspaces_and_db_lifecycle(tmp_pat
             1, 10, "DLT-2026-010", plan.pr_number, build_res.patch_sha256, "google"
         )
         assert review_res.approved is True
-        assert "# Reviewer Guide" in observations["reviewer"]["prompt"]
+        assert "# Independent Reviewer Worker" in observations["reviewer"]["prompt"]
         assert "workerRole:" not in observations["reviewer"]["prompt"]
         assert observations["reviewer"]["provider"] == "google"
         assert observations["reviewer"]["api_key_env"] == "GEMINI_API_KEY"
@@ -1293,7 +1307,7 @@ def test_executor_direct_mode_db_tracking_and_safety_guards(tmp_path: Path) -> N
     assert ((clone / "bin/run.sh").stat().st_mode & 0o111) != 0
     assert not (clone / "tmp.txt").exists()
 
-    cfg = load_factory_config(REPO_ROOT / "factory.yaml")
+    cfg = _default_test_config()
     state_store = InMemoryFactoryStateStore()
     artifact_store = PostgresPatchArtifactStore(state_store)
     broker = _FakeBroker({})
@@ -1375,59 +1389,25 @@ def test_executor_direct_mode_db_tracking_and_safety_guards(tmp_path: Path) -> N
     asyncio.run(_run())
 
 
-def test_worker_role_prompt_loader_security_and_frontmatter(tmp_path: Path) -> None:
-    """Verify _load_worker_role_prompt blocks parent/role/file symlinks, strips CRLF/BOM/empty frontmatter safely, and bounds size."""
-    cfg = load_factory_config(REPO_ROOT / "factory.yaml")
+def test_worker_role_prompt_loader_uses_embedded_defaults(tmp_path: Path) -> None:
+    """Verify _load_worker_role_prompt serves embedded seed defaults and ignores filesystem workers/ files."""
+    cfg = _default_test_config()
     broker = _FakeBroker({})
     artifact_store = FilesystemPatchArtifactStore(tmp_path / "artifacts")
     sandbox = _FakeSandboxRunner(
         {"researcher": StageRunOutput(exit_code=0, timed_out=False, patch_text="", stdout="ok")}
     )
-
-    outside = tmp_path / "outside"
-    (outside / "builder").mkdir(parents=True)
-    (outside / "builder" / "worker.md").write_text("SECRET_OUTSIDE_CONTENT", encoding="utf-8")
-
-    # 1. Parent workers/ directory symlink escape must be blocked.
-    repo_parent_link = tmp_path / "repo_parent_link"
-    repo_parent_link.mkdir()
-    (repo_parent_link / "workers").symlink_to(outside)
-    ex_parent = FactoryStageExecutor(
-        config=cfg, repo_path=repo_parent_link, broker=broker, sandbox_runner=sandbox, artifact_store=artifact_store
-    )
-    assert ex_parent._load_worker_role_prompt("builder") == ""
-
-    # 2. Role directory symlink, file symlink, and traversal role names must be blocked.
     repo = tmp_path / "repo"
-    (repo / "workers" / "planner").mkdir(parents=True)
-    (repo / "workers" / "builder").symlink_to(outside / "builder")
-    (repo / "workers" / "planner" / "worker.md").symlink_to(outside / "builder" / "worker.md")
+    (repo / "workers" / "builder").mkdir(parents=True)
+    (repo / "workers" / "builder" / "worker.md").write_text("UNTRUSTED_FS_OVERRIDE", encoding="utf-8")
     ex = FactoryStageExecutor(
         config=cfg, repo_path=repo, broker=broker, sandbox_runner=sandbox, artifact_store=artifact_store
     )
-    assert ex._load_worker_role_prompt("builder") == ""
-    assert ex._load_worker_role_prompt("planner") == ""
+    builder_prompt = ex._load_worker_role_prompt("builder")
+    assert "Builder Worker" in builder_prompt
+    assert "UNTRUSTED_FS_OVERRIDE" not in builder_prompt
     for bad_role in ("../outside", "builder/sub", "UPPER", "", "a" * 40):
         assert ex._load_worker_role_prompt(bad_role) == ""
-
-    # 3. Empty frontmatter, CRLF + UTF-8 BOM, decoy `----`/`---note` lines, and 8192-char / >64KiB capping.
-    (repo / "workers" / "empty_fm").mkdir(parents=True)
-    (repo / "workers" / "empty_fm" / "worker.md").write_text("---\n---\n# Empty FM Body\n", encoding="utf-8")
-    assert ex._load_worker_role_prompt("empty_fm") == "# Empty FM Body"
-
-    (repo / "workers" / "crlf_role").mkdir(parents=True)
-    (repo / "workers" / "crlf_role" / "worker.md").write_bytes(
-        b"\xef\xbb\xbf---\r\nname: crlf\r\n----\r\n---note\r\n---\r\n# CRLF Body\r\n"
-    )
-    assert ex._load_worker_role_prompt("crlf_role") == "# CRLF Body"
-
-    (repo / "workers" / "huge_role").mkdir(parents=True)
-    (repo / "workers" / "huge_role" / "worker.md").write_text(
-        "---\nname: huge\n---\n" + ("X" * 100_000),
-        encoding="utf-8",
-    )
-    loaded_huge = ex._load_worker_role_prompt("huge_role")
-    assert len(loaded_huge) == 8192 and set(loaded_huge) == {"X"}
 
     # 4. Researcher template is composed into run_exploration_spike prompt.
     (repo / "workers" / "researcher").mkdir(parents=True)
@@ -1439,7 +1419,7 @@ def test_worker_role_prompt_loader_security_and_frontmatter(tmp_path: Path) -> N
         ex.run_exploration_spike(1, 55, "EXP-2026-009", "Spike title", "Spike body", "anthropic", "claude-sonnet-4-6")
     )
     assert sandbox.call_details[-1]["role"] == "researcher"
-    assert "# Researcher Rules" in str(sandbox.call_details[-1]["prompt"])
+    assert "# Researcher Worker" in str(sandbox.call_details[-1]["prompt"])
     assert "Run isolated exploration spike EXP-2026-009" in str(sandbox.call_details[-1]["prompt"])
 
 

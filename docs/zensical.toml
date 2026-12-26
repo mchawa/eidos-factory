@@ -24,7 +24,7 @@ nav = [
   ] },
   { "Reference" = [
     "reference/index.md",
-    { "Configuration (factory.yaml)" = "reference/configuration.md" },
+    { "Configuration (PostgreSQL 18)" = "reference/configuration.md" },
     { "Data Model (PostgreSQL)" = "reference/data-model.md" },
     { "CLI & Intake API" = "reference/cli-and-api.md" },
   ] },

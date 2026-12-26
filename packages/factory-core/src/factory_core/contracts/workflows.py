@@ -58,6 +58,55 @@ class TicketWorkflowInput:
     body: str = ""
     priority: int = 100
     reviewer_provider: str | None = None
+    domain_tag: str | None = None
+    labels: tuple[str, ...] = ()
+    agent_overrides: tuple[tuple[str, int], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedMcpSpec:
+    """Immutable non-secret HTTP MCP binding snapshotted into Temporal activity payloads."""
+
+    slug: str
+    transport: Literal["streamable_http", "sse"]
+    url: str
+    allow_private_host: bool = False
+    auth_header_name: str | None = None
+    auth_token_env: str | None = None
+    allowed_tools: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedAgentSpec:
+    """Versioned agent profile snapshot resolved before dispatching a stage activity."""
+
+    stage: Literal["triage", "research", "plan", "build", "review"]
+    agent_profile_id: int | None
+    agent_slug: str
+    agent_version: int | None
+    role: Literal["triage", "researcher", "planner", "builder", "reviewer"]
+    harness_name: Literal["goose", "opencode"]
+    provider_name: str
+    provider_api_key_env: str
+    provider_max_concurrent_runs: int
+    model: str
+    max_concurrent_runs: int
+    prompt_body: str
+    allowed_builtins: tuple[str, ...] = ()
+    allowed_tool_kinds: tuple[str, ...] = ()
+    mcps: tuple[ResolvedMcpSpec, ...] = ()
+    harness_image: str = ""
+    default_timeout_seconds: int = 1800
+    max_turns_per_stage: int = 40
+    backoff_max_retries: int = 5
+
+
+@dataclass(frozen=True, slots=True)
+class TriageOutcome:
+    """Outcome of the optional read-only triage stage."""
+
+    ok: bool
+    summary: str = ""
 
 
 @dataclass(frozen=True, slots=True)

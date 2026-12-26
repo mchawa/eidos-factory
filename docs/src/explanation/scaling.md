@@ -15,7 +15,7 @@ At 1,000 concurrent coding agents, **LLM inference is rarely the bottleneck**—
 
 ## Compute, Git & Index Optimizations
 
-- **Pre-baked sandbox image:** layer dependencies and toolchains on top of `ghcr.io/mchawa/eidos-factory/worker:0.1` (preloading `uv==0.13.13`, `eidos-ai==1.2.0`, SHA-256 verified `goose`, and vendored `.agents/skills` under `/opt/eidos/`).
+- **Pre-baked sandbox image:** layer dependencies and toolchains on top of `ghcr.io/mchawa/eidos-factory/worker:0.1` (preloading `uv==0.13.13`, `orjson==3.13.0`, `eidos-ai==1.2.0`, SHA-256 verified `goose` `v1.64.0` and `opencode` `v2.6.7`, `/opt/eidos/bin/eidos_acp_runner.py`, and vendored `.agents/skills` under `/opt/eidos/`).
 - **Fast clones:** mount read-only cached Git object stores / `git clone --reference` or CoW volume snapshots so 1,000 pods do not pull 1,000 full histories over the network.
 - **Warm read-only Eidos index:** the Read-Only Eidos Index Service builds `eidos/.cache/index.db` once per `(repo, main_sha)` (requiring a writable mount/`emptyDir` at `/repo` for SQLite WAL mode) and serves:
     - Fast triage/blast-radius queries for the dispatcher.
@@ -30,8 +30,8 @@ Before ever enabling automatic merging for Direct Mode or low-risk waves, pair E
 
 | Phase | Deliverable | Status | Exit Criteria |
 | :--- | :--- | :--- | :--- |
-| **Phase 0: Bootstrap** | `eidos init`, Python/`uv` package, Postgres DDL migrations, `factory.yaml` (`x-eidos`) parser & contract tests. | Complete | `eidos drift` clean; schema validation and lock unit tests green. |
-| **Phase 1: Single-Ticket Vertical Slice** | Local `eidos-factory run` driving Docker + `eidos` + Goose harness + Gatekeeper + artifact `patch.diff`. | Complete | 1 real Planned Mode ticket completes Draft `DLT-*` → approval → code → Gatekeeper → independent review cleanly. |
+| **Phase 0: Bootstrap** | `eidos init`, Python/`uv` package, Postgres DDL migrations, strict config models & contract tests. | Complete | `eidos drift` clean; schema validation and lock unit tests green. |
+| **Phase 1: Single-Ticket Vertical Slice** | Local `eidos-factory run` driving Docker + `eidos` + ACP harness (`goose` / `opencode`) + Gatekeeper + artifact `patch.diff`. | Complete | 1 real Planned Mode ticket completes Draft `DLT-*` → approval → code → Gatekeeper → independent review cleanly. |
 | **Phase 2: Option 1 Single-PR & Forge Broker** | GitHub & GitLab Forge Brokers, Postgres `spec_allocations` + `delta_locks`, canonical `mutations`/`expect` hash check (`eidos/spec-approved`), `EXP-*` isolated track, `eidos delta archive` workflow. | Complete | 10+ real issues merged via 1-PR flow with zero ID collisions, zero stale-approval resets, and verified tamper rejection. |
 | **Phase 3: Distributed Scale & GitLab Parity** | Temporal orchestration, K8s `agent-sandbox` + gVisor `RuntimeClass`, Read-Only Eidos Index Service, GitLab REST v4 Forge Broker parity, batched wave merge queue, Docker Compose & Kustomize manifests. | Complete | Synthetic 100-ticket mixed wave (disjoint + colliding) runs cleanly with proper lock serialization and wave bisection. |
 | **Phase 4: Concurrency Ramp** | Python 3.14, SQLModel + Alembic + Psycopg v3, `FactoryStageExecutor`, holdout gate, `metrics` evaluator, and ramp ladder `5 -> 25 -> 100 -> 500 -> 1,000`. | Complete (operational ramp ongoing) | Only increase concurrency when the 4 core metrics below hold steady. |

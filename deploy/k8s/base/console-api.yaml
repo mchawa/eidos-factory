@@ -41,8 +41,6 @@ spec:
           args:
             - "eidos-factory"
             - "serve-console-api"
-            - "--config"
-            - "/config/factory.yaml"
             - "--host"
             - "0.0.0.0"
             - "--port"
@@ -111,12 +109,6 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
-            - name: factory-config
-              mountPath: /config
-              readOnly: true
       volumes:
         - name: tmp
           emptyDir: {}
-        - name: factory-config
-          configMap:
-            name: eidos-factory-yaml

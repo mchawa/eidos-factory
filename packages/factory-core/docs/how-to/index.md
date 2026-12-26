@@ -15,12 +15,9 @@ Emit offline DDL without connecting to PostgreSQL:
 uv run eidos-factory db-upgrade --sql
 ```
 
-## Validate configuration and register a repository
+## Complete first-boot setup via Console API
 
-```bash
-uv run eidos-factory config validate factory.yaml
-uv run eidos-factory register-repo --config factory.yaml
-```
+After running `db-upgrade`, complete initial repository/provider/model setup via `POST /v1/setup/complete` (or the Operator Console Setup Wizard).
 
 ## Run the local test suite
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import timedelta
+from typing import Any, cast
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
@@ -15,10 +16,12 @@ from factory_core.contracts.workflows import (
     DraftSpecPlan,
     LockAttemptResult,
     PublishOutcome,
+    ResolvedAgentSpec,
     ReviewOutcome,
     SpecApprovalSignal,
     TicketWorkflowInput,
     TicketWorkflowResult,
+    TriageOutcome,
     WorkflowMode,
     WorkflowStatus,
     provider_task_queue,
@@ -83,11 +86,56 @@ class SinglePRTicketWorkflow:
         stage_timeout = timedelta(seconds=inp.stage_timeout_seconds)
         build_timeout = timedelta(seconds=inp.stage_timeout_seconds + 600)
         heartbeat_timeout = timedelta(seconds=min(60, max(10, inp.stage_timeout_seconds)))
-        worker_queue = provider_task_queue(inp.provider, base_queue=inp.base_queue)
         review_provider = inp.reviewer_provider or inp.provider
-        review_queue = provider_task_queue(review_provider, base_queue=inp.base_queue)
+
+        # Optional triage stage: executes only when a matching triage allocation rule or override exists.
+        triage_agent = await workflow.execute_activity(
+            "resolve_stage_agent",
+            args=[
+                inp.repo_id,
+                inp.mode,
+                "triage",
+                inp.domain_tag,
+                inp.labels,
+                inp.agent_overrides,
+                inp.provider,
+                inp.model,
+            ],
+            start_to_close_timeout=timedelta(seconds=30),
+            retry_policy=retry,
+            result_type=cast(Any, ResolvedAgentSpec | None),
+        )
+        if triage_agent is not None:
+            self._stage = "triaging"
+            triage_queue = provider_task_queue(triage_agent.provider_name, base_queue=inp.base_queue)
+            await workflow.execute_activity(
+                "triage_ticket",
+                args=[inp.repo_id, inp.ticket_id, inp.title, inp.body, triage_agent],
+                task_queue=triage_queue,
+                start_to_close_timeout=stage_timeout,
+                heartbeat_timeout=heartbeat_timeout,
+                retry_policy=retry,
+                result_type=TriageOutcome,
+            )
 
         if inp.mode == "exploration":
+            research_agent = await workflow.execute_activity(
+                "resolve_stage_agent",
+                args=[
+                    inp.repo_id,
+                    inp.mode,
+                    "research",
+                    inp.domain_tag,
+                    inp.labels,
+                    inp.agent_overrides,
+                    inp.provider,
+                    inp.model,
+                ],
+                start_to_close_timeout=timedelta(seconds=30),
+                retry_policy=retry,
+                result_type=ResolvedAgentSpec,
+            )
+            research_queue = provider_task_queue(research_agent.provider_name, base_queue=inp.base_queue)
             self._stage = "allocating_exp"
             spec_id = await workflow.execute_activity(
                 "allocate_spec_id",
@@ -100,8 +148,17 @@ class SinglePRTicketWorkflow:
             # INV-SPIKE-ISOLATION: exploration spikes never publish or merge onto the 1-PR code track.
             await workflow.execute_activity(
                 "run_exploration_spike",
-                args=[inp.repo_id, inp.ticket_id, spec_id, inp.title, inp.body, inp.provider, inp.model],
-                task_queue=worker_queue,
+                args=[
+                    inp.repo_id,
+                    inp.ticket_id,
+                    spec_id,
+                    inp.title,
+                    inp.body,
+                    research_agent.provider_name,
+                    research_agent.model,
+                    research_agent,
+                ],
+                task_queue=research_queue,
                 start_to_close_timeout=stage_timeout,
                 heartbeat_timeout=heartbeat_timeout,
                 retry_policy=retry,
@@ -122,6 +179,23 @@ class SinglePRTicketWorkflow:
         delta_path = ""
 
         if inp.mode == "planned":
+            plan_agent = await workflow.execute_activity(
+                "resolve_stage_agent",
+                args=[
+                    inp.repo_id,
+                    inp.mode,
+                    "plan",
+                    inp.domain_tag,
+                    inp.labels,
+                    inp.agent_overrides,
+                    inp.provider,
+                    inp.model,
+                ],
+                start_to_close_timeout=timedelta(seconds=30),
+                retry_policy=retry,
+                result_type=ResolvedAgentSpec,
+            )
+            plan_queue = provider_task_queue(plan_agent.provider_name, base_queue=inp.base_queue)
             self._stage = "allocating_dlt"
             spec_id_opt = await workflow.execute_activity(
                 "allocate_spec_id",
@@ -133,8 +207,17 @@ class SinglePRTicketWorkflow:
             self._stage = "planning"
             plan = await workflow.execute_activity(
                 "open_draft_spec_pr",
-                args=[inp.repo_id, inp.ticket_id, spec_id_opt, inp.title, inp.body, inp.provider, inp.model],
-                task_queue=worker_queue,
+                args=[
+                    inp.repo_id,
+                    inp.ticket_id,
+                    spec_id_opt,
+                    inp.title,
+                    inp.body,
+                    plan_agent.provider_name,
+                    plan_agent.model,
+                    plan_agent,
+                ],
+                task_queue=plan_queue,
                 start_to_close_timeout=stage_timeout,
                 heartbeat_timeout=heartbeat_timeout,
                 retry_policy=retry,
@@ -201,6 +284,23 @@ class SinglePRTicketWorkflow:
                     rejected_approvals=tuple(self._rejected_approvals),
                 )
 
+            build_agent = await workflow.execute_activity(
+                "resolve_stage_agent",
+                args=[
+                    inp.repo_id,
+                    inp.mode,
+                    "build",
+                    inp.domain_tag,
+                    inp.labels,
+                    inp.agent_overrides,
+                    inp.provider,
+                    inp.model,
+                ],
+                start_to_close_timeout=timedelta(seconds=30),
+                retry_policy=retry,
+                result_type=ResolvedAgentSpec,
+            )
+            build_queue = provider_task_queue(build_agent.provider_name, base_queue=inp.base_queue)
             self._stage = "building_and_verifying"
             build = await workflow.execute_activity(
                 "build_and_verify",
@@ -212,14 +312,15 @@ class SinglePRTicketWorkflow:
                     branch,
                     base_head_sha,
                     self._expected_contract_hash,
-                    inp.provider,
-                    inp.model,
+                    build_agent.provider_name,
+                    build_agent.model,
                     inp.title,
                     inp.body,
                     inp.file_paths,
                     delta_path,
+                    build_agent,
                 ],
-                task_queue=worker_queue,
+                task_queue=build_queue,
                 start_to_close_timeout=build_timeout,
                 heartbeat_timeout=heartbeat_timeout,
                 retry_policy=retry,
@@ -238,11 +339,37 @@ class SinglePRTicketWorkflow:
                     rejected_approvals=tuple(self._rejected_approvals),
                 )
 
+            review_agent = await workflow.execute_activity(
+                "resolve_stage_agent",
+                args=[
+                    inp.repo_id,
+                    inp.mode,
+                    "review",
+                    inp.domain_tag,
+                    inp.labels,
+                    inp.agent_overrides,
+                    review_provider,
+                    inp.model,
+                    bool(inp.reviewer_provider and inp.reviewer_provider.strip()),
+                ],
+                start_to_close_timeout=timedelta(seconds=30),
+                retry_policy=retry,
+                result_type=ResolvedAgentSpec,
+            )
+            resolved_review_queue = provider_task_queue(review_agent.provider_name, base_queue=inp.base_queue)
             self._stage = "reviewing"
             review = await workflow.execute_activity(
                 "review_changes",
-                args=[inp.repo_id, inp.ticket_id, spec_id_opt, pr_number, build.patch_sha256, review_provider],
-                task_queue=review_queue,
+                args=[
+                    inp.repo_id,
+                    inp.ticket_id,
+                    spec_id_opt,
+                    pr_number,
+                    build.patch_sha256,
+                    review_agent.provider_name,
+                    review_agent,
+                ],
+                task_queue=resolved_review_queue,
                 start_to_close_timeout=stage_timeout,
                 heartbeat_timeout=heartbeat_timeout,
                 retry_policy=retry,

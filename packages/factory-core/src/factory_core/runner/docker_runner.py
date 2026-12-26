@@ -14,12 +14,13 @@ import time
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any, cast
 
 import orjson
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from factory_core.adapters.base import AdapterRequest, AdapterUsage, HarnessAdapter
-from factory_core.adapters.goose import GooseAdapter, parse_goose_usage
+from factory_core.adapters.acp import parse_acp_usage
+from factory_core.adapters.base import AdapterRequest, AdapterResult, AdapterUsage, HarnessAdapter
 
 _IMAGE_REF_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:/@-]*\Z")
 _RESOURCE_RE = re.compile(r"\A[0-9]+(?:\.[0-9]+)?[kmgKMG]?\Z")
@@ -505,7 +506,7 @@ class LocalDockerRunner:
             env_keys=forwarded_keys,
             harness_command=harness_cmd,
             read_only=request.read_only,
-            interactive=(request.mode == "acp"),
+            interactive=True,
         )
         return SandboxRunPlan(
             run_id=resolved_run_id,
@@ -522,6 +523,7 @@ class LocalDockerRunner:
         *,
         host_env: Mapping[str, str] | None = None,
         run_id: str | None = None,
+        cancel_event: Any = None,
     ) -> SandboxRunResult:
         """Clone repo at base_ref, execute Dockerized harness, extract patch.diff via host-only git, and clean up."""
         effective_host_env = os.environ if host_env is None else host_env
@@ -532,9 +534,11 @@ class LocalDockerRunner:
         harness_env = self.adapter.build_env(request, effective_host_env)
         harness_cmd = self.adapter.build_command(request)
         forwarded_keys = sorted(k for k in harness_env if k not in ("PATH", "HOME", "TMPDIR", "LANG", "TERM"))
-        secret_values = [harness_env[k] for k in forwarded_keys if k in harness_env and k == request.api_key_env]
-        if "GOOGLE_API_KEY" in harness_env and harness_env["GOOGLE_API_KEY"] not in secret_values:
-            secret_values.append(harness_env["GOOGLE_API_KEY"])
+        secret_keys = {request.api_key_env, "GOOGLE_API_KEY"}
+        for srv in request.mcp_servers:
+            if srv.auth_token_env:
+                secret_keys.add(srv.auth_token_env)
+        secret_values = [harness_env[k] for k in forwarded_keys if k in harness_env and k in secret_keys]
 
         artifact_root = (
             self.config.artifact_dir.resolve()
@@ -602,54 +606,35 @@ class LocalDockerRunner:
                 env_keys=forwarded_keys,
                 harness_command=harness_cmd,
                 read_only=request.read_only,
-                interactive=(request.mode == "acp"),
+                interactive=True,
                 env_file=env_file_path,
             )
 
             container_started = True
-            if request.mode == "acp":
-                if not isinstance(self.adapter, GooseAdapter):
-                    raise RuntimeError(f"Adapter '{self.adapter.name}' does not support Dockerized ACP stdio mode.")
-                acp_res = self.adapter.run_acp_process(
+            run_acp_fn = getattr(self.adapter, "run_acp_process", None)
+            if not callable(run_acp_fn):
+                raise RuntimeError(f"Adapter '{self.adapter.name}' does not support Dockerized ACP stdio mode.")
+            acp_res = cast(
+                AdapterResult,
+                run_acp_fn(
                     request,
                     docker_cmd,
                     docker_env,
                     cwd=temp_root,
                     session_cwd="/workspace",
+                    secret_env=harness_env,
                     on_timeout=_stop_and_remove_container,
-                )
-                exit_code = acp_res.exit_code
-                timed_out = acp_res.timed_out
-                stdout = acp_res.stdout
-                stderr = acp_res.stderr
-                usage = acp_res.usage
-            else:
-                try:
-                    proc = subprocess.run(
-                        docker_cmd,
-                        env=docker_env,
-                        capture_output=True,
-                        timeout=request.timeout_seconds,
-                        shell=False,
-                        check=False,
-                    )
-                    exit_code = proc.returncode
-                    stdout = proc.stdout.decode("utf-8", errors="replace")
-                    stderr = proc.stderr.decode("utf-8", errors="replace")
-                    usage = parse_goose_usage(stdout)
-                except subprocess.TimeoutExpired as exc:
-                    timed_out = True
-                    exit_code = 124
-                    stdout = (
-                        exc.stdout.decode("utf-8", errors="replace")
-                        if isinstance(exc.stdout, bytes)
-                        else (exc.stdout or "")
-                    )
-                    stderr = (
-                        exc.stderr.decode("utf-8", errors="replace")
-                        if isinstance(exc.stderr, bytes)
-                        else (exc.stderr or "")
-                    )
+                    cancel_event=cancel_event,
+                ),
+            )
+            exit_code = acp_res.exit_code
+            timed_out = acp_res.timed_out
+            stdout = acp_res.stdout
+            stderr = acp_res.stderr
+            usage = acp_res.usage
+            if not usage.input_tokens and not usage.output_tokens:
+                in_t, out_t = parse_acp_usage(stdout)
+                usage = AdapterUsage(input_tokens=in_t, output_tokens=out_t)
 
             # Always stop and remove the named container BEFORE host worktree sync to close TOCTOU symlink-swap races.
             _stop_and_remove_container()

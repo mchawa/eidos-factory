@@ -321,6 +321,7 @@ class ApprovalEvidence(_StrictModel):
     approver: str = Field(min_length=1)
     trigger: Literal["comment_command", "label"]
     head_sha: str | None = None
+    repo_slug: str | None = None
 
 
 class PRClosedEvent(_StrictModel):
@@ -330,6 +331,7 @@ class PRClosedEvent(_StrictModel):
     pr_number: int = Field(ge=1)
     merged: bool
     branch: str | None = None
+    repo_slug: str | None = None
 
 
 class ForgeBroker(Protocol):

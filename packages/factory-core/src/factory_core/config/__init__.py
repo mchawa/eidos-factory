@@ -2,11 +2,11 @@
 
 from factory_core.config.loader import (
     FactoryConfigError,
-    load_factory_config,
     load_unique_yaml_mapping,
-    parse_factory_yaml,
 )
 from factory_core.config.schema import (
+    DEFAULT_ALLOWED_EGRESS_HOSTS,
+    DEFAULT_PROTECTED_PATHS,
     FORBIDDEN_SANDBOX_ENV_KEYS,
     FORBIDDEN_SANDBOX_ENV_PREFIXES,
     FORBIDDEN_SANDBOX_ENV_SUFFIXES,
@@ -22,10 +22,16 @@ from factory_core.config.schema import (
     TemporalConfig,
     WorkerDefaults,
     is_forbidden_sandbox_env_key,
+    parse_allowed_secret_envs,
+    parse_concurrency_ceiling,
+    validate_concurrency_limit,
     validate_sandbox_env_key,
+    validate_secret_env_name,
 )
 
 __all__ = [
+    "DEFAULT_ALLOWED_EGRESS_HOSTS",
+    "DEFAULT_PROTECTED_PATHS",
     "FORBIDDEN_SANDBOX_ENV_KEYS",
     "FORBIDDEN_SANDBOX_ENV_PREFIXES",
     "FORBIDDEN_SANDBOX_ENV_SUFFIXES",
@@ -42,8 +48,10 @@ __all__ = [
     "TemporalConfig",
     "WorkerDefaults",
     "is_forbidden_sandbox_env_key",
-    "load_factory_config",
     "load_unique_yaml_mapping",
-    "parse_factory_yaml",
+    "parse_allowed_secret_envs",
+    "parse_concurrency_ceiling",
+    "validate_concurrency_limit",
     "validate_sandbox_env_key",
+    "validate_secret_env_name",
 ]

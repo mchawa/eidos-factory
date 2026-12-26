@@ -7,7 +7,7 @@ import base64
 import os
 import shutil
 import subprocess
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from factory_core.db.repository import FactoryStateStore, LockRequest
@@ -61,6 +61,7 @@ class GitWaveMergeDriver:
         fetch_remote: bool = False,
         git_token_env: str | None = None,
         branch_resolver: Callable[[int], str | None] | None = None,
+        host_env: Mapping[str, str] | None = None,
     ) -> None:
         if fast_forward_target is None and forge_broker is None:
             raise ValueError(
@@ -85,6 +86,7 @@ class GitWaveMergeDriver:
         self._fetch_remote = fetch_remote
         self._git_token_env = git_token_env
         self._branch_resolver = branch_resolver
+        self._host_env = host_env
 
     async def _resolve_branch(self, ticket_id: int) -> str | None:
         if self._branch_resolver is not None:
@@ -124,7 +126,8 @@ class GitWaveMergeDriver:
         env = dict(base_env)
         if not self._git_token_env or not remote_url.startswith("https://"):
             return env
-        token = os.environ.get(self._git_token_env, "").strip()
+        src_env = os.environ if self._host_env is None else self._host_env
+        token = src_env.get(self._git_token_env, "").strip()
         if not token or "\r" in token or "\n" in token or "\x00" in token:
             return env
         username = (
@@ -151,7 +154,7 @@ class GitWaveMergeDriver:
             remote_url = self._remote_origin_url(git_env) if self._fetch_remote else None
             fetch_env = self._build_remote_fetch_env(git_env, remote_url) if remote_url else git_env
             remote_fetch_flags = (
-                (*_SAFE_GIT_CONFIG_FLAGS, "-c", "protocol.file.allow=never")
+                (*_SAFE_GIT_CONFIG_FLAGS, "-c", "protocol.file.allow=never", "-c", "http.followRedirects=false")
                 if remote_url and remote_url.startswith(("https://", "http://"))
                 else _SAFE_GIT_CONFIG_FLAGS
             )

@@ -424,19 +424,19 @@ def test_postgres_store_sqlmodel_and_advisory_locking() -> None:
         # New Phase 2.1 SQLModel queries compile cleanly against PostgreSQL dialect
         from factory_core.db import Ticket
 
-        session.rows = [
-            {
-                "id": 1,
-                "slug": "mchawa/demo",
-                "forge": "github",
-                "default_branch": "main",
-                "internal_remote_url": None,
-                "created_at": now,
-            }
+        session.scalars = [
+            Repo(
+                id=1,
+                slug="mchawa/demo",
+                forge="github",
+                default_branch="main",
+                internal_remote_url=None,
+                created_at=now,
+            )
         ]
         reg_repo = await store.register_repo("MCHAWA/Demo", "github")
         assert reg_repo.id == 1 and reg_repo.slug == "mchawa/demo"
-        reg_sql, reg_params = session.statements[-1]
+        reg_sql, reg_params = next(s for s in reversed(session.statements) if "INSERT INTO repos" in s[0])
         assert "INSERT INTO repos" in reg_sql and "ON CONFLICT (slug) DO UPDATE" in reg_sql
         assert reg_params["slug"] == "mchawa/demo"
 

@@ -9,7 +9,8 @@ import os
 import re
 import shutil
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,9 +18,17 @@ from typing import Any
 import httpx
 import orjson
 
-from factory_core.config.schema import FactoryConfig
+from factory_core.adapters.base import McpServerSpec
+from factory_core.config.schema import FactoryConfig, parse_concurrency_ceiling
 from factory_core.contracts.index import IndexBlastRadiusProtocol, IndexServiceError, validate_index_service_url
+from factory_core.contracts.workflows import ResolvedAgentSpec, TriageOutcome
 from factory_core.db.repository import FactoryStateStore
+from factory_core.forge_broker import (
+    DEFAULT_GITHUB_API_URL,
+    DEFAULT_GITLAB_API_URL,
+    GitHubForgeBroker,
+    GitLabForgeBroker,
+)
 from factory_core.forge_broker.base import (
     CodePushRequest,
     CommitStatusReport,
@@ -69,6 +78,7 @@ from worker.services.sandboxes import (
     _git_local_commit,
     _minimal_env,
     _write_file_changes_to_clone,
+    clone_remote_repo_isolated,
 )
 from worker.workflows.archive import DeltaArchiveResult
 from worker.workflows.single_pr import (
@@ -361,8 +371,8 @@ class FactoryStageExecutor:
         self,
         *,
         config: FactoryConfig,
-        repo_path: str | Path,
-        broker: ForgeBroker,
+        repo_path: str | Path | None = None,
+        broker: ForgeBroker | None = None,
         sandbox_runner: SandboxRunnerProtocol,
         artifact_store: PatchArtifactStoreProtocol,
         eidos_verifier: EidosVerifierProtocol | None = None,
@@ -372,9 +382,13 @@ class FactoryStageExecutor:
         state_store: FactoryStateStore | None = None,
         expected_repo_id: int | None = None,
         index_service: IndexBlastRadiusProtocol | None = None,
+        worker_id: str | None = None,
+        lease_ttl_seconds: int = 120,
+        lease_wait_seconds: float = 30.0,
+        host_env: Mapping[str, str] | None = None,
     ) -> None:
         self._config = config
-        self._repo_path = Path(repo_path)
+        self._repo_path: Path | None = Path(repo_path) if repo_path is not None else None
         self._broker = broker
         self._sandbox_runner = sandbox_runner
         self._artifact_store = artifact_store
@@ -390,12 +404,304 @@ class FactoryStageExecutor:
         self._state_store = state_store
         self._expected_repo_id = expected_repo_id
         self._index_service = index_service
-        self._repo_owner = config.repositories[0].owner
-        self._repo_name = config.repositories[0].name
+        self._worker_id = worker_id or f"worker-{uuid.uuid4().hex[:12]}"
+        self._lease_ttl_seconds = max(10, int(lease_ttl_seconds))
+        self._lease_wait_seconds = max(0.0, float(lease_wait_seconds))
+        self._host_env = host_env
+        self._repo_owner = config.repositories[0].owner if config.repositories else "unconfigured"
+        self._repo_name = config.repositories[0].name if config.repositories else "unconfigured"
         self._hash_sections = tuple(config.x_eidos.spec_approval.hash_sections)
         self._protected_paths = tuple(config.x_eidos.protected_paths)
         self._status_context = config.x_eidos.spec_approval.status_context
         self._base_ref = config.x_eidos.base_ref
+        self._repo_base_branches: dict[int, str] = {}
+
+    @property
+    def host_env(self) -> Mapping[str, str] | None:
+        """Expose configured host environment mapping for control-plane dynamic repo operations."""
+        return self._host_env
+
+    def _target_base_branch(self, repo_id: int) -> str:
+        raw = self._repo_base_branches.get(repo_id) or self._base_ref
+        return raw.removeprefix("refs/heads/").removeprefix("refs/remotes/origin/").removeprefix("origin/")
+
+    @asynccontextmanager
+    async def _repo_context(self, repo_id: int) -> AsyncGenerator[tuple[Path, ForgeBroker, str, str, str]]:
+        """Yield (repo_path, broker, owner, name, base_ref), cloning dynamically in multi-repo mode."""
+        if self._repo_path is not None and self._broker is not None:
+            yield (self._repo_path, self._broker, self._repo_owner, self._repo_name, self._base_ref)
+            return
+        if self._state_store is None:
+            raise RuntimeError("Dynamic multi-repo execution requires state_store.")
+        rec = await self._state_store.get_repo(repo_id)
+        if rec is None or not rec.enabled:
+            raise ValueError(f"Repository {repo_id} not found or disabled.")
+        owner, _, name = rec.slug.partition("/")
+        if not owner or not name:
+            raise ValueError(f"Repository {repo_id} has invalid slug '{rec.slug}'.")
+        if not rec.clone_url:
+            raise ValueError(f"Repository '{rec.slug}' has no clone_url configured for multi-repo worker mode.")
+        settings = await self._state_store.get_factory_settings()
+        allowed_approvers = (
+            tuple(str(a).strip() for a in (settings.spec_approval.get("allowed_approvers") or ()) if str(a).strip())
+            if settings is not None
+            else ()
+        )
+        base_ref = rec.default_branch or self._base_ref
+        resolved_token_env = rec.token_env or ("GITHUB_TOKEN" if rec.forge == "github" else "GITLAB_TOKEN")
+        clone_dir = await asyncio.to_thread(
+            clone_remote_repo_isolated,
+            rec.clone_url,
+            base_ref,
+            token_env=resolved_token_env,
+            host_env=self._host_env,
+            allow_private_host=False,
+            allow_loopback=False,
+        )
+        broker: ForgeBroker | None = None
+        try:
+            if rec.forge == "github":
+                broker = GitHubForgeBroker(
+                    owner=owner,
+                    repo=name,
+                    token_env=resolved_token_env,
+                    webhook_secret_env=rec.webhook_secret_env or "GITHUB_WEBHOOK_SECRET",
+                    api_base_url=rec.api_base_url or DEFAULT_GITHUB_API_URL,
+                    allowed_approvers=allowed_approvers,
+                    host_env=self._host_env,
+                )
+            elif rec.forge == "gitlab":
+                broker = GitLabForgeBroker(
+                    owner=owner,
+                    repo=name,
+                    token_env=resolved_token_env,
+                    webhook_secret_env=rec.webhook_secret_env or "GITLAB_WEBHOOK_TOKEN",
+                    api_base_url=rec.api_base_url or DEFAULT_GITLAB_API_URL,
+                    allowed_approvers=allowed_approvers,
+                    host_env=self._host_env,
+                )
+            else:
+                raise ValueError(f"Unsupported forge '{rec.forge}' for multi-repo worker mode.")
+            self._repo_base_branches[repo_id] = base_ref
+            yield (clone_dir, broker, owner, name, "HEAD")
+        finally:
+            if broker is not None:
+                aclose_fn = getattr(broker, "aclose", None)
+                if callable(aclose_fn):
+                    await aclose_fn()
+            await asyncio.to_thread(shutil.rmtree, clone_dir.parent, True)
+
+    def _build_mcp_specs_and_snapshot(
+        self, agent_spec: ResolvedAgentSpec | None
+    ) -> tuple[tuple[McpServerSpec, ...], dict[str, Any] | None]:
+        if agent_spec is None or not agent_spec.mcps:
+            return ((), None)
+        provider_key_upper = agent_spec.provider_api_key_env.strip().upper()
+        forbidden_provider_keys = {provider_key_upper}
+        if provider_key_upper == "GEMINI_API_KEY":
+            forbidden_provider_keys.add("GOOGLE_API_KEY")
+        elif provider_key_upper == "GOOGLE_API_KEY":
+            forbidden_provider_keys.add("GEMINI_API_KEY")
+        for m in agent_spec.mcps:
+            if m.auth_token_env and m.auth_token_env.strip().upper() in forbidden_provider_keys:
+                raise ValueError(f"MCP server '{m.slug}' cannot reference provider API key env '{m.auth_token_env}'.")
+        specs = tuple(
+            McpServerSpec(
+                slug=m.slug,
+                transport=m.transport,
+                url=m.url,
+                allow_private_host=m.allow_private_host,
+                auth_header_name=m.auth_header_name,
+                auth_token_env=m.auth_token_env,
+                allowed_tools=m.allowed_tools,
+            )
+            for m in agent_spec.mcps
+        )
+        snapshot = {
+            "servers": [
+                {
+                    "slug": m.slug,
+                    "transport": m.transport,
+                    "url": m.url,
+                    "allowed_tools": list(m.allowed_tools),
+                }
+                for m in agent_spec.mcps
+            ]
+        }
+        return (specs, snapshot)
+
+    async def _run_stage_with_lease(
+        self,
+        *,
+        ticket_id: int,
+        role: str,
+        prompt: str,
+        repo_path: Path,
+        base_ref: str,
+        provider: str,
+        model: str,
+        api_key_env: str,
+        read_only: bool,
+        timeout_seconds: int,
+        max_turns: int,
+        agent_spec: ResolvedAgentSpec | None,
+    ) -> tuple[StageRunOutput, str, dict[str, Any] | None]:
+        harness_name = (
+            agent_spec.harness_name if agent_spec is not None else (self._config.worker_defaults.harness or "goose")
+        )
+        eff_timeout = agent_spec.default_timeout_seconds if agent_spec is not None else timeout_seconds
+        eff_max_turns = agent_spec.max_turns_per_stage if agent_spec is not None else max_turns
+        mcp_specs, mcp_snapshot = self._build_mcp_specs_and_snapshot(agent_spec)
+        allowed_builtins = agent_spec.allowed_builtins if agent_spec is not None else ()
+        allowed_tool_kinds = agent_spec.allowed_tool_kinds if agent_spec is not None else ()
+
+        async def _invoke() -> StageRunOutput:
+            return await self._sandbox_runner.run_stage(
+                role=role,
+                prompt=prompt,
+                repo_path=repo_path,
+                base_ref=base_ref,
+                provider=provider,
+                model=model,
+                api_key_env=api_key_env,
+                read_only=read_only,
+                timeout_seconds=eff_timeout,
+                max_turns=eff_max_turns,
+                harness_name=harness_name,
+                allowed_builtins=allowed_builtins,
+                allowed_tool_kinds=allowed_tool_kinds,
+                mcp_servers=mcp_specs,
+            )
+
+        if self._state_store is None or agent_spec is None:
+            return (await _invoke(), harness_name, mcp_snapshot)
+
+        lease_id = f"lease-{ticket_id}-{role}-{uuid.uuid4().hex[:12]}"
+        env_src = os.environ if self._host_env is None else self._host_env
+        ceiling = parse_concurrency_ceiling(env_src.get("FACTORY_MAX_CONCURRENCY_CEILING"))
+        deadline = asyncio.get_running_loop().time() + self._lease_wait_seconds
+        acquired = False
+        while True:
+            acquired = await self._state_store.acquire_runtime_lease(
+                lease_id,
+                provider_name=provider,
+                provider_max_concurrent=agent_spec.provider_max_concurrent_runs,
+                worker_id=self._worker_id,
+                agent_profile_id=agent_spec.agent_profile_id,
+                agent_max_concurrent=agent_spec.max_concurrent_runs,
+                ceiling=ceiling,
+                ticket_id=ticket_id,
+                ttl_seconds=self._lease_ttl_seconds,
+            )
+            if acquired:
+                break
+            if asyncio.get_running_loop().time() >= deadline:
+                raise RuntimeError(
+                    f"Runtime concurrency lease unavailable for provider='{provider}' agent='{agent_spec.agent_slug}'."
+                )
+            await asyncio.sleep(0.5)
+
+        lost_lease = asyncio.Event()
+        stage_task = asyncio.create_task(_invoke())
+
+        state_store = self._state_store
+        assert state_store is not None
+
+        async def _heartbeat() -> None:
+            interval = max(1.0, self._lease_ttl_seconds / 3.0)
+            last_ok = asyncio.get_running_loop().time()
+            while not stage_task.done():
+                await asyncio.sleep(interval)
+                if stage_task.done():
+                    return
+                try:
+                    alive = await state_store.heartbeat_runtime_lease(
+                        lease_id,
+                        worker_id=self._worker_id,
+                        ttl_seconds=self._lease_ttl_seconds,
+                    )
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("Runtime lease heartbeat failed for %s: %s", lease_id, exc)
+                    if asyncio.get_running_loop().time() - last_ok >= self._lease_ttl_seconds * 0.6:
+                        lost_lease.set()
+                        stage_task.cancel()
+                        return
+                    continue
+                if not alive:
+                    lost_lease.set()
+                    stage_task.cancel()
+                    return
+                last_ok = asyncio.get_running_loop().time()
+
+        hb_task = asyncio.create_task(_heartbeat())
+        try:
+            try:
+                out = await stage_task
+            except asyncio.CancelledError:
+                if lost_lease.is_set():
+                    raise RuntimeError("Runtime lease lost; aborted running sandbox stage.") from None
+                raise
+            return (out, harness_name, mcp_snapshot)
+        finally:
+            hb_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await hb_task
+            with suppress(Exception):
+                await self._state_store.release_runtime_lease(lease_id, worker_id=self._worker_id)
+
+    def _compose_agent_prompt(self, role: str, body: str, agent_spec: ResolvedAgentSpec | None = None) -> str:
+        if agent_spec is not None and agent_spec.prompt_body.strip():
+            return f"{agent_spec.prompt_body.strip()[:8192]}\n\n{body}"
+        return self._compose_stage_prompt(role, body)
+
+    async def triage_ticket(
+        self,
+        repo_id: int,
+        ticket_id: int,
+        title: str,
+        body: str,
+        agent_spec: ResolvedAgentSpec,
+    ) -> TriageOutcome:
+        self._assert_repo_id(repo_id)
+        if self._state_store is not None:
+            await self._state_store.update_ticket_state(ticket_id, "triaging")
+        prompt = f"Triage ticket #{ticket_id} (repo_id={repo_id}): {title}\n\n{body.strip()[:_MAX_PROMPT_DELTA_CHARS]}"
+        async with self._repo_context(repo_id) as (active_repo, _broker, _owner, _name, active_base_ref):
+            output, harness_name, mcp_snapshot = await self._run_stage_with_lease(
+                ticket_id=ticket_id,
+                role="triage",
+                prompt=self._compose_agent_prompt("triage", prompt, agent_spec),
+                repo_path=active_repo,
+                base_ref=active_base_ref,
+                provider=agent_spec.provider_name,
+                model=agent_spec.model,
+                api_key_env=agent_spec.provider_api_key_env,
+                read_only=True,
+                timeout_seconds=agent_spec.default_timeout_seconds,
+                max_turns=agent_spec.max_turns_per_stage,
+                agent_spec=agent_spec,
+            )
+        if self._state_store is not None:
+            await self._state_store.record_worker_run(
+                ticket_id=ticket_id,
+                stage="triage",
+                provider=agent_spec.provider_name,
+                model=agent_spec.model,
+                harness=harness_name,
+                exit_code=output.exit_code,
+                agent_profile_id=agent_spec.agent_profile_id,
+                agent_version=agent_spec.agent_version,
+                mcp_snapshot=mcp_snapshot,
+            )
+            await self._state_store.append_audit_event(
+                ticket_id=ticket_id,
+                actor="worker:triage",
+                event_type="triage_completed",
+                payload={"exit_code": output.exit_code, "timed_out": output.timed_out},
+            )
+        if output.timed_out or output.exit_code != 0:
+            raise RuntimeError(f"Triage failed for ticket #{ticket_id} (exit={output.exit_code}).")
+        return TriageOutcome(ok=True, summary=output.stdout.strip()[:500])
 
     def _assert_repo_id(self, repo_id: int) -> None:
         if self._expected_repo_id is not None and repo_id != self._expected_repo_id:
@@ -433,31 +739,12 @@ class FactoryStageExecutor:
         return find_protected_path_violations(paths, self._protected_paths)
 
     def _load_worker_role_prompt(self, role: str) -> str:
-        """Load optional workers/<role>/worker.md body (stripping YAML frontmatter, rejecting symlinks/traversal)."""
+        """Load embedded default prompt constant from factory_core.db.seed (zero runtime workers/ reads)."""
+        from factory_core.db.seed import DEFAULT_STARTER_PROMPTS
+
         if not re.fullmatch(r"\A[a-z][a-z0-9_-]{0,31}\Z", role):
             return ""
-        workers_dir = self._repo_path / "workers"
-        if workers_dir.is_symlink() or not workers_dir.is_dir():
-            return ""
-        repo_root = self._repo_path.resolve()
-        workers_root = workers_dir.resolve()
-        if workers_root != repo_root / "workers":
-            return ""
-        role_dir = workers_dir / role
-        prompt_path = role_dir / "worker.md"
-        if role_dir.is_symlink() or prompt_path.is_symlink() or not prompt_path.is_file():
-            return ""
-        resolved = prompt_path.resolve()
-        if not resolved.is_relative_to(workers_root):
-            return ""
-        try:
-            with resolved.open("rb") as fh:
-                raw_bytes = fh.read(65_536)
-        except OSError:
-            return ""
-        text = raw_bytes.decode("utf-8", errors="replace").lstrip("\ufeff")
-        text = re.sub(r"\A---[ \t]*\r?\n(?:.*?\r?\n)?---[ \t]*(?:\r?\n|\Z)", "", text, count=1, flags=re.DOTALL)
-        return text.strip()[:8192]
+        return DEFAULT_STARTER_PROMPTS.get(role, "")[:8192]
 
     def _compose_stage_prompt(self, role: str, body: str) -> str:
         template = self._load_worker_role_prompt(role)
@@ -474,9 +761,16 @@ class FactoryStageExecutor:
         body: str,
         provider: str,
         model: str,
+        agent_spec: ResolvedAgentSpec | None = None,
     ) -> None:
         self._assert_repo_id(repo_id)
-        resolved_provider, api_key_env = self._resolve_provider(provider)
+        if agent_spec is not None:
+            resolved_provider = agent_spec.provider_name
+            api_key_env = agent_spec.provider_api_key_env
+            eff_model = agent_spec.model
+        else:
+            resolved_provider, api_key_env = self._resolve_provider(provider)
+            eff_model = model
         if self._state_store is not None:
             await self._state_store.update_ticket_state(ticket_id, "triaging")
         prompt_parts = [
@@ -484,26 +778,32 @@ class FactoryStageExecutor:
         ]
         if body.strip():
             prompt_parts.append(f"\nTicket details:\n{body.strip()[:_MAX_PROMPT_DELTA_CHARS]}")
-        output = await self._sandbox_runner.run_stage(
-            role="researcher",
-            prompt=self._compose_stage_prompt("researcher", "\n".join(prompt_parts)),
-            repo_path=self._repo_path,
-            base_ref=self._base_ref,
-            provider=resolved_provider,
-            model=model,
-            api_key_env=api_key_env,
-            read_only=False,
-            timeout_seconds=self._config.x_eidos.runners.default_timeout_seconds,
-            max_turns=self._config.x_eidos.runners.max_turns_per_stage,
-        )
+        async with self._repo_context(repo_id) as (active_repo, _broker, _owner, _name, active_base_ref):
+            output, harness_name, mcp_snapshot = await self._run_stage_with_lease(
+                ticket_id=ticket_id,
+                role="researcher",
+                prompt=self._compose_agent_prompt("researcher", "\n".join(prompt_parts), agent_spec),
+                repo_path=active_repo,
+                base_ref=active_base_ref,
+                provider=resolved_provider,
+                model=eff_model,
+                api_key_env=api_key_env,
+                read_only=False,
+                timeout_seconds=self._config.x_eidos.runners.default_timeout_seconds,
+                max_turns=self._config.x_eidos.runners.max_turns_per_stage,
+                agent_spec=agent_spec,
+            )
         if self._state_store is not None:
             await self._state_store.record_worker_run(
                 ticket_id=ticket_id,
                 stage="explore",
                 provider=resolved_provider,
-                model=model,
-                harness=self._config.worker_defaults.harness or "goose",
+                model=eff_model,
+                harness=harness_name,
                 exit_code=output.exit_code,
+                agent_profile_id=agent_spec.agent_profile_id if agent_spec is not None else None,
+                agent_version=agent_spec.agent_version if agent_spec is not None else None,
+                mcp_snapshot=mcp_snapshot,
             )
             await self._state_store.append_audit_event(
                 ticket_id=ticket_id,
@@ -525,9 +825,16 @@ class FactoryStageExecutor:
         body: str,
         provider: str,
         model: str,
+        agent_spec: ResolvedAgentSpec | None = None,
     ) -> DraftSpecPlan:
         self._assert_repo_id(repo_id)
-        resolved_provider, api_key_env = self._resolve_provider(provider)
+        if agent_spec is not None:
+            resolved_provider = agent_spec.provider_name
+            api_key_env = agent_spec.provider_api_key_env
+            eff_model = agent_spec.model
+        else:
+            resolved_provider, api_key_env = self._resolve_provider(provider)
+            eff_model = model
         if self._state_store is not None:
             await self._state_store.update_ticket_state(ticket_id, "planning")
         prompt_parts = [
@@ -535,85 +842,93 @@ class FactoryStageExecutor:
         ]
         if body.strip():
             prompt_parts.append(f"\nTicket details:\n{body.strip()[:_MAX_PROMPT_DELTA_CHARS]}")
-        output = await self._sandbox_runner.run_stage(
-            role="planner",
-            prompt=self._compose_stage_prompt("planner", "\n".join(prompt_parts)),
-            repo_path=self._repo_path,
-            base_ref=self._base_ref,
-            provider=resolved_provider,
-            model=model,
-            api_key_env=api_key_env,
-            read_only=False,
-            timeout_seconds=self._config.x_eidos.runners.default_timeout_seconds,
-            max_turns=self._config.x_eidos.runners.max_turns_per_stage,
-        )
-        if self._state_store is not None:
-            await self._state_store.record_worker_run(
+        async with self._repo_context(repo_id) as (active_repo, active_broker, _owner, _name, active_base_ref):
+            output, harness_name, mcp_snapshot = await self._run_stage_with_lease(
                 ticket_id=ticket_id,
-                stage="plan",
+                role="planner",
+                prompt=self._compose_agent_prompt("planner", "\n".join(prompt_parts), agent_spec),
+                repo_path=active_repo,
+                base_ref=active_base_ref,
                 provider=resolved_provider,
-                model=model,
-                harness=self._config.worker_defaults.harness or "goose",
-                exit_code=output.exit_code,
+                model=eff_model,
+                api_key_env=api_key_env,
+                read_only=False,
+                timeout_seconds=self._config.x_eidos.runners.default_timeout_seconds,
+                max_turns=self._config.x_eidos.runners.max_turns_per_stage,
+                agent_spec=agent_spec,
             )
-        if output.timed_out or output.exit_code != 0:
             if self._state_store is not None:
-                await self._state_store.update_ticket_state(ticket_id, "failed")
-            raise RuntimeError(f"Planner failed for {spec_id} (exit={output.exit_code}).")
-        violations = self._check_protected(output.patch_text, output.file_changes)
-        if violations:
-            raise RuntimeError(f"Planner patch touched protected paths: {violations}")
-        delta_change = _extract_unique_delta_change(output.file_changes, spec_id)
-        if delta_change is None:
-            raise RuntimeError(f"Planner output is missing Draft SpecDelta file for '{spec_id}'.")
-        if len(output.file_changes) != 1:
-            raise RuntimeError("Stage 1 Draft Spec PR must contain only the single SpecDelta file (no code changes).")
-        contract_hash = compute_delta_contract_hash(delta_change.content, sections=self._hash_sections)
-        frontmatter = parse_spec_delta_frontmatter(delta_change.content)
-        fm_id = str(frontmatter.get("id", "")).strip().upper()
-        if fm_id != spec_id.strip().upper():
-            raise RuntimeError(f"Stage 1 SpecDelta frontmatter id '{fm_id}' does not match allocated '{spec_id}'.")
-        fm_status = str(frontmatter.get("status", "")).strip().lower()
-        if fm_status not in _VALID_STAGE1_DELTA_STATUSES:
-            raise RuntimeError(
-                f"Stage 1 SpecDelta status '{fm_status}' must be one of {sorted(_VALID_STAGE1_DELTA_STATUSES)}."
-            )
-        direct_targets: list[str] = []
-        for item in extract_delta_mutations(frontmatter):
-            target = item.get("target")
-            if not isinstance(target, str) or not target.strip():
-                raise RuntimeError("SpecDelta mutation entry has missing or non-string 'target'.")
-            cleaned_target = target.strip()
-            if cleaned_target not in direct_targets:
-                direct_targets.append(cleaned_target)
+                await self._state_store.record_worker_run(
+                    ticket_id=ticket_id,
+                    stage="plan",
+                    provider=resolved_provider,
+                    model=eff_model,
+                    harness=harness_name,
+                    exit_code=output.exit_code,
+                    agent_profile_id=agent_spec.agent_profile_id if agent_spec is not None else None,
+                    agent_version=agent_spec.agent_version if agent_spec is not None else None,
+                    mcp_snapshot=mcp_snapshot,
+                )
+            if output.timed_out or output.exit_code != 0:
+                if self._state_store is not None:
+                    await self._state_store.update_ticket_state(ticket_id, "failed")
+                raise RuntimeError(f"Planner failed for {spec_id} (exit={output.exit_code}).")
+            violations = self._check_protected(output.patch_text, output.file_changes)
+            if violations:
+                raise RuntimeError(f"Planner patch touched protected paths: {violations}")
+            delta_change = _extract_unique_delta_change(output.file_changes, spec_id)
+            if delta_change is None:
+                raise RuntimeError(f"Planner output is missing Draft SpecDelta file for '{spec_id}'.")
+            if len(output.file_changes) != 1:
+                raise RuntimeError(
+                    "Stage 1 Draft Spec PR must contain only the single SpecDelta file (no code changes)."
+                )
+            contract_hash = compute_delta_contract_hash(delta_change.content, sections=self._hash_sections)
+            frontmatter = parse_spec_delta_frontmatter(delta_change.content)
+            fm_id = str(frontmatter.get("id", "")).strip().upper()
+            if fm_id != spec_id.strip().upper():
+                raise RuntimeError(f"Stage 1 SpecDelta frontmatter id '{fm_id}' does not match allocated '{spec_id}'.")
+            fm_status = str(frontmatter.get("status", "")).strip().lower()
+            if fm_status not in _VALID_STAGE1_DELTA_STATUSES:
+                raise RuntimeError(
+                    f"Stage 1 SpecDelta status '{fm_status}' must be one of {sorted(_VALID_STAGE1_DELTA_STATUSES)}."
+                )
+            direct_targets: list[str] = []
+            for item in extract_delta_mutations(frontmatter):
+                target = item.get("target")
+                if not isinstance(target, str) or not target.strip():
+                    raise RuntimeError("SpecDelta mutation entry has missing or non-string 'target'.")
+                cleaned_target = target.strip()
+                if cleaned_target not in direct_targets:
+                    direct_targets.append(cleaned_target)
 
-        lock_scopes_list = list(direct_targets)
-        if self._index_service is not None:
-            direct_set = set(direct_targets)
-            seen_blast: set[str] = set()
-            for target in direct_targets:
-                try:
-                    blast_payload = await self._index_service.aget_blast_radius(target, depth=1)
-                except Exception as exc:
-                    logging.getLogger(__name__).warning("Blast-radius lookup failed for '%s': %s", target, exc)
-                    continue
-                for dep_id in _extract_blast_radius_ids(blast_payload):
-                    if dep_id not in direct_set and dep_id not in seen_blast:
-                        seen_blast.add(dep_id)
-                        lock_scopes_list.append(f"blast:{dep_id}")
+            lock_scopes_list = list(direct_targets)
+            if self._index_service is not None:
+                direct_set = set(direct_targets)
+                seen_blast: set[str] = set()
+                for target in direct_targets:
+                    try:
+                        blast_payload = await self._index_service.aget_blast_radius(target, depth=1)
+                    except Exception as exc:
+                        logging.getLogger(__name__).warning("Blast-radius lookup failed for '%s': %s", target, exc)
+                        continue
+                    for dep_id in _extract_blast_radius_ids(blast_payload):
+                        if dep_id not in direct_set and dep_id not in seen_blast:
+                            seen_blast.add(dep_id)
+                            lock_scopes_list.append(f"blast:{dep_id}")
 
-        branch = f"factory/ticket-{ticket_id}"
-        pr_ref = await self._broker.open_draft_pr(
-            DraftSpecPRRequest(
-                branch=branch,
-                base_branch=self._base_ref.removeprefix("origin/"),
-                title=f"[Spec] {spec_id}: {title}",
-                body=f"Draft SpecDelta `{spec_id}` for ticket #{ticket_id} (repo_id={repo_id}).",
-                commit_message=f"spec: propose {spec_id} for ticket #{ticket_id}",
-                files=[delta_change],
-                draft=True,
+            branch = f"factory/ticket-{ticket_id}"
+            pr_ref = await active_broker.open_draft_pr(
+                DraftSpecPRRequest(
+                    branch=branch,
+                    base_branch=self._target_base_branch(repo_id),
+                    title=f"[Spec] {spec_id}: {title}",
+                    body=f"Draft SpecDelta `{spec_id}` for ticket #{ticket_id} (repo_id={repo_id}).",
+                    commit_message=f"spec: propose {spec_id} for ticket #{ticket_id}",
+                    files=[delta_change],
+                    draft=True,
+                )
             )
-        )
         if self._state_store is not None:
             await self._state_store.record_draft_pr(
                 ticket_id,
@@ -660,8 +975,61 @@ class FactoryStageExecutor:
         body: str = "",
         file_paths: Sequence[str] = (),
         delta_path: str = "",
+        agent_spec: ResolvedAgentSpec | None = None,
     ) -> BuildVerifyOutcome:
         self._assert_repo_id(repo_id)
+        async with self._repo_context(repo_id) as (
+            active_repo,
+            active_broker,
+            active_owner,
+            active_name,
+            active_base_ref,
+        ):
+            return await self._build_and_verify_with_repo(
+                repo_id=repo_id,
+                ticket_id=ticket_id,
+                spec_id=spec_id,
+                pr_number=pr_number,
+                branch=branch,
+                base_head_sha=base_head_sha,
+                expected_contract_hash=expected_contract_hash,
+                provider=provider,
+                model=model,
+                title=title,
+                body=body,
+                file_paths=file_paths,
+                delta_path=delta_path,
+                agent_spec=agent_spec,
+                active_repo=active_repo,
+                active_broker=active_broker,
+                active_owner=active_owner,
+                active_name=active_name,
+                active_base_ref=active_base_ref,
+            )
+
+    async def _build_and_verify_with_repo(
+        self,
+        *,
+        repo_id: int,
+        ticket_id: int,
+        spec_id: str | None,
+        pr_number: int | None,
+        branch: str,
+        base_head_sha: str,
+        expected_contract_hash: str,
+        provider: str,
+        model: str,
+        title: str,
+        body: str,
+        file_paths: Sequence[str],
+        delta_path: str,
+        agent_spec: ResolvedAgentSpec | None,
+        active_repo: Path,
+        active_broker: ForgeBroker,
+        active_owner: str,
+        active_name: str,
+        active_base_ref: str,
+    ) -> BuildVerifyOutcome:
 
         async def _fail(error: str) -> BuildVerifyOutcome:
             if self._state_store is not None:
@@ -690,9 +1058,9 @@ class FactoryStageExecutor:
         # Planned mode: verify pinned Draft PR head commit before spending builder compute.
         if is_planned and resolved_delta_path is not None and pr_number is not None:
             pr_ref = PullRequestRef(
-                forge=self._broker.forge,
-                owner=self._repo_owner,
-                repo=self._repo_name,
+                forge=active_broker.forge,
+                owner=active_owner,
+                repo=active_name,
                 number=pr_number,
                 branch=branch,
                 head_sha=base_head_sha,
@@ -700,7 +1068,7 @@ class FactoryStageExecutor:
                 draft=True,
             )
             pre_check, approved_delta_md = await verify_and_fetch_pinned_spec_approval(
-                self._broker,
+                active_broker,
                 pr_ref=pr_ref,
                 delta_path=resolved_delta_path,
                 expected_contract_hash=expected_contract_hash,
@@ -709,7 +1077,13 @@ class FactoryStageExecutor:
             if not pre_check.approved:
                 return await _fail(pre_check.reason)
 
-        resolved_provider, api_key_env = self._resolve_provider(provider)
+        if agent_spec is not None:
+            resolved_provider = agent_spec.provider_name
+            api_key_env = agent_spec.provider_api_key_env
+            eff_model = agent_spec.model
+        else:
+            resolved_provider, api_key_env = self._resolve_provider(provider)
+            eff_model = model
         if self._state_store is not None:
             await self._state_store.update_ticket_state(ticket_id, "building")
 
@@ -730,14 +1104,14 @@ class FactoryStageExecutor:
             prompt_lines.append(f"Approved SpecDelta:\n{approved_delta_md[:_MAX_PROMPT_DELTA_CHARS]}")
 
         seeded_builder_repo: Path | None = None
-        stage_repo = self._repo_path
-        stage_base_ref = self._base_ref
-        if is_planned and resolved_delta_path is not None and approved_delta_md and (self._repo_path / ".git").exists():
+        stage_repo = active_repo
+        stage_base_ref = active_base_ref
+        if is_planned and resolved_delta_path is not None and approved_delta_md and (active_repo / ".git").exists():
             try:
                 seeded_builder_repo = await asyncio.to_thread(
                     _create_seeded_temp_repo,
-                    self._repo_path,
-                    self._base_ref,
+                    active_repo,
+                    active_base_ref,
                     seed_files=(FileChange(path=resolved_delta_path, content=approved_delta_md, action="create"),),
                     prefix="eidos-factory-builder-",
                 )
@@ -748,17 +1122,19 @@ class FactoryStageExecutor:
 
         try:
             try:
-                output = await self._sandbox_runner.run_stage(
+                output, harness_name, mcp_snapshot = await self._run_stage_with_lease(
+                    ticket_id=ticket_id,
                     role="builder",
-                    prompt=self._compose_stage_prompt("builder", "\n\n".join(prompt_lines)),
+                    prompt=self._compose_agent_prompt("builder", "\n\n".join(prompt_lines), agent_spec),
                     repo_path=stage_repo,
                     base_ref=stage_base_ref,
                     provider=resolved_provider,
-                    model=model,
+                    model=eff_model,
                     api_key_env=api_key_env,
                     read_only=False,
                     timeout_seconds=self._config.x_eidos.runners.default_timeout_seconds,
                     max_turns=self._config.x_eidos.runners.max_turns_per_stage,
+                    agent_spec=agent_spec,
                 )
             except (RuntimeError, ValueError) as exc:
                 return await _fail(f"Builder execution/extraction failed: {exc}")
@@ -768,9 +1144,12 @@ class FactoryStageExecutor:
                     ticket_id=ticket_id,
                     stage="build",
                     provider=resolved_provider,
-                    model=model,
-                    harness=self._config.worker_defaults.harness or "goose",
+                    model=eff_model,
+                    harness=harness_name,
                     exit_code=output.exit_code,
+                    agent_profile_id=agent_spec.agent_profile_id if agent_spec is not None else None,
+                    agent_version=agent_spec.agent_version if agent_spec is not None else None,
+                    mcp_snapshot=mcp_snapshot,
                 )
             if output.timed_out or output.exit_code != 0:
                 return await _fail(f"Builder failed (exit={output.exit_code}).")
@@ -925,6 +1304,7 @@ class FactoryStageExecutor:
         pr_number: int | None,
         patch_sha256: str,
         provider: str | None = None,
+        agent_spec: ResolvedAgentSpec | None = None,
     ) -> ReviewOutcome:
         self._assert_repo_id(repo_id)
         artifact = await self._artifact_store.aload(patch_sha256)
@@ -935,59 +1315,69 @@ class FactoryStageExecutor:
             or artifact.pr_number != pr_number
         ):
             raise RuntimeError("Staged patch artifact metadata does not match review target.")
-        resolved_provider, api_key_env = self._provider_api_key_env(provider or self._reviewer_provider)
-        model = self._resolve_reviewer_model()
+        if agent_spec is not None:
+            resolved_provider = agent_spec.provider_name
+            api_key_env = agent_spec.provider_api_key_env
+            model = agent_spec.model
+        else:
+            resolved_provider, api_key_env = self._provider_api_key_env(provider or self._reviewer_provider)
+            model = self._resolve_reviewer_model()
 
-        review_repo: Path | None = None
-        stage_repo = self._repo_path
-        stage_base_ref = self._base_ref
-        if (self._repo_path / ".git").exists() and (artifact.file_changes or artifact.patch_text.strip()):
-            seed_files: list[FileChange] = []
-            if (
-                artifact.spec_verified
-                and artifact.delta_path
-                and artifact.base_head_sha
-                and _HEX_SHA_RE.fullmatch(artifact.base_head_sha.strip())
-            ):
-                delta_md = await self._broker.get_file_contents(artifact.base_head_sha.strip(), artifact.delta_path)
-                seed_files.append(FileChange(path=artifact.delta_path, content=delta_md, action="create"))
-            review_repo = await asyncio.to_thread(
-                _create_seeded_temp_repo,
-                self._repo_path,
-                self._base_ref,
-                seed_files=tuple(seed_files),
-                apply_changes=artifact.file_changes,
-                patch_text="" if artifact.file_changes else artifact.patch_text,
-                prefix="eidos-factory-review-",
-            )
-            stage_repo = review_repo
-            stage_base_ref = "HEAD"
+        async with self._repo_context(repo_id) as (active_repo, active_broker, _owner, _name, active_base_ref):
+            review_repo: Path | None = None
+            stage_repo = active_repo
+            stage_base_ref = active_base_ref
+            if (active_repo / ".git").exists() and (artifact.file_changes or artifact.patch_text.strip()):
+                seed_files: list[FileChange] = []
+                if (
+                    artifact.spec_verified
+                    and artifact.delta_path
+                    and artifact.base_head_sha
+                    and _HEX_SHA_RE.fullmatch(artifact.base_head_sha.strip())
+                ):
+                    delta_md = await active_broker.get_file_contents(
+                        artifact.base_head_sha.strip(), artifact.delta_path
+                    )
+                    seed_files.append(FileChange(path=artifact.delta_path, content=delta_md, action="create"))
+                review_repo = await asyncio.to_thread(
+                    _create_seeded_temp_repo,
+                    active_repo,
+                    active_base_ref,
+                    seed_files=tuple(seed_files),
+                    apply_changes=artifact.file_changes,
+                    patch_text="" if artifact.file_changes else artifact.patch_text,
+                    prefix="eidos-factory-review-",
+                )
+                stage_repo = review_repo
+                stage_base_ref = "HEAD"
 
-        changed_paths = ", ".join(change.path for change in artifact.file_changes) or "(none)"
-        diff_excerpt = artifact.patch_text.strip()[:_MAX_PROMPT_DIFF_CHARS]
-        prompt = (
-            f"Review patch {artifact.patch_sha256} for ticket #{ticket_id} "
-            f"(repo_id={repo_id}, spec_id={spec_id}, pr={pr_number}).\n"
-            f"Changed files: {changed_paths}\n"
-            f"Patch summary:\n{diff_excerpt}\n"
-            'Return strictly JSON: {"approved": bool, "reason": str}.'
-        )
-        try:
-            output = await self._sandbox_runner.run_stage(
-                role="reviewer",
-                prompt=self._compose_stage_prompt("reviewer", prompt),
-                repo_path=stage_repo,
-                base_ref=stage_base_ref,
-                provider=resolved_provider,
-                model=model,
-                api_key_env=api_key_env,
-                read_only=True,
-                timeout_seconds=self._config.x_eidos.runners.default_timeout_seconds,
-                max_turns=self._config.x_eidos.runners.max_turns_per_stage,
+            changed_paths = ", ".join(change.path for change in artifact.file_changes) or "(none)"
+            diff_excerpt = artifact.patch_text.strip()[:_MAX_PROMPT_DIFF_CHARS]
+            prompt = (
+                f"Review patch {artifact.patch_sha256} for ticket #{ticket_id} "
+                f"(repo_id={repo_id}, spec_id={spec_id}, pr={pr_number}).\n"
+                f"Changed files: {changed_paths}\n"
+                f"Patch summary:\n{diff_excerpt}\n"
+                'Return strictly JSON: {"approved": bool, "reason": str}.'
             )
-        finally:
-            if review_repo is not None:
-                await asyncio.to_thread(shutil.rmtree, review_repo.parent, True)
+            try:
+                output, harness_name, mcp_snapshot = await self._run_stage_with_lease(
+                    ticket_id=ticket_id,
+                    role="reviewer",
+                    prompt=self._compose_agent_prompt("reviewer", prompt, agent_spec),
+                    repo_path=stage_repo,
+                    base_ref=stage_base_ref,
+                    provider=resolved_provider,
+                    model=model,
+                    api_key_env=api_key_env,
+                    read_only=True,
+                    timeout_seconds=self._config.x_eidos.runners.default_timeout_seconds,
+                    max_turns=self._config.x_eidos.runners.max_turns_per_stage,
+                    agent_spec=agent_spec,
+                )
+            finally:
+                if review_repo is not None:
+                    await asyncio.to_thread(shutil.rmtree, review_repo.parent, True)
 
         if self._state_store is not None:
             await self._state_store.record_worker_run(
@@ -995,9 +1385,12 @@ class FactoryStageExecutor:
                 stage="review",
                 provider=resolved_provider,
                 model=model,
-                harness=self._config.worker_defaults.harness or "goose",
+                harness=harness_name,
                 exit_code=output.exit_code,
                 patch_sha256=artifact.patch_sha256,
+                agent_profile_id=agent_spec.agent_profile_id if agent_spec is not None else None,
+                agent_version=agent_spec.agent_version if agent_spec is not None else None,
+                mcp_snapshot=mcp_snapshot,
             )
         if output.timed_out or output.exit_code != 0:
             if self._state_store is not None:
@@ -1054,57 +1447,64 @@ class FactoryStageExecutor:
             raise RuntimeError("Refusing to publish patch without passing independent review verdict.")
 
         pr_title = title.strip() or f"feat: implement ticket #{ticket_id}"
-        if pr_number is None:
-            pr_ref = await self._broker.open_draft_pr(
-                DraftSpecPRRequest(
-                    branch=branch,
-                    base_branch=self._base_ref.removeprefix("origin/"),
-                    title=title.strip() or f"fix: ticket #{ticket_id}",
-                    body=f"Direct Mode verified patch `{artifact.patch_sha256[:12]}` (repo_id={repo_id}).",
-                    commit_message=f"feat: implement ticket #{ticket_id}",
+        async with self._repo_context(repo_id) as (
+            _active_repo,
+            active_broker,
+            active_owner,
+            active_name,
+            _active_base_ref,
+        ):
+            if pr_number is None:
+                pr_ref = await active_broker.open_draft_pr(
+                    DraftSpecPRRequest(
+                        branch=branch,
+                        base_branch=self._target_base_branch(repo_id),
+                        title=title.strip() or f"fix: ticket #{ticket_id}",
+                        body=f"Direct Mode verified patch `{artifact.patch_sha256[:12]}` (repo_id={repo_id}).",
+                        commit_message=f"feat: implement ticket #{ticket_id}",
+                        files=list(artifact.file_changes),
+                        draft=False,
+                    )
+                )
+                if self._state_store is not None:
+                    await self._state_store.record_draft_pr(
+                        ticket_id,
+                        pr_number=pr_ref.number,
+                        branch_name=pr_ref.branch,
+                        draft_head_sha=pr_ref.head_sha,
+                        state="awaiting_merge",
+                    )
+                    await self._state_store.append_audit_event(
+                        ticket_id=ticket_id,
+                        actor="worker:publisher",
+                        event_type="pr_published",
+                        payload={"pr_number": pr_ref.number, "head_sha": pr_ref.head_sha, "mode": "direct"},
+                    )
+                return PublishOutcome(pr_number=pr_ref.number, head_sha=pr_ref.head_sha)
+
+            if not artifact.spec_verified:
+                raise RuntimeError("Refusing to push to existing Draft PR without verified Option 1 SpecDelta hash.")
+
+            pr_ref = PullRequestRef(
+                forge=active_broker.forge,
+                owner=active_owner,
+                repo=active_name,
+                number=pr_number,
+                branch=branch,
+                head_sha=base_head_sha,
+                url=f"pr://{pr_number}",
+                draft=True,
+            )
+            pushed = await active_broker.push_and_mark_ready(
+                CodePushRequest(
+                    pr=pr_ref,
+                    expected_head_sha=base_head_sha,
+                    title=pr_title,
+                    commit_message=f"feat: implement ticket #{ticket_id} ({artifact.patch_sha256[:12]})",
                     files=list(artifact.file_changes),
-                    draft=False,
+                    mark_ready=True,
                 )
             )
-            if self._state_store is not None:
-                await self._state_store.record_draft_pr(
-                    ticket_id,
-                    pr_number=pr_ref.number,
-                    branch_name=pr_ref.branch,
-                    draft_head_sha=pr_ref.head_sha,
-                    state="awaiting_merge",
-                )
-                await self._state_store.append_audit_event(
-                    ticket_id=ticket_id,
-                    actor="worker:publisher",
-                    event_type="pr_published",
-                    payload={"pr_number": pr_ref.number, "head_sha": pr_ref.head_sha, "mode": "direct"},
-                )
-            return PublishOutcome(pr_number=pr_ref.number, head_sha=pr_ref.head_sha)
-
-        if not artifact.spec_verified:
-            raise RuntimeError("Refusing to push to existing Draft PR without verified Option 1 SpecDelta hash.")
-
-        pr_ref = PullRequestRef(
-            forge=self._broker.forge,
-            owner=self._repo_owner,
-            repo=self._repo_name,
-            number=pr_number,
-            branch=branch,
-            head_sha=base_head_sha,
-            url=f"pr://{pr_number}",
-            draft=True,
-        )
-        pushed = await self._broker.push_and_mark_ready(
-            CodePushRequest(
-                pr=pr_ref,
-                expected_head_sha=base_head_sha,
-                title=pr_title,
-                commit_message=f"feat: implement ticket #{ticket_id} ({artifact.patch_sha256[:12]})",
-                files=list(artifact.file_changes),
-                mark_ready=True,
-            )
-        )
         if self._state_store is not None:
             await self._state_store.update_ticket_state(ticket_id, "awaiting_merge")
             await self._state_store.append_audit_event(
@@ -1124,23 +1524,24 @@ class FactoryStageExecutor:
         is_planned: bool,
     ) -> None:
         self._assert_repo_id(repo_id)
-        if is_planned:
-            await self._broker.set_commit_status(
+        async with self._repo_context(repo_id) as (_active_repo, active_broker, _owner, _name, _active_base_ref):
+            if is_planned:
+                await active_broker.set_commit_status(
+                    CommitStatusReport(
+                        sha=head_sha,
+                        context=self._status_context,
+                        state="success",
+                        description="Approved SpecDelta hash verified",
+                    )
+                )
+            await active_broker.set_commit_status(
                 CommitStatusReport(
                     sha=head_sha,
-                    context=self._status_context,
+                    context="eidos/review",
                     state="success",
-                    description="Approved SpecDelta hash verified",
+                    description="Independent review passed",
                 )
             )
-        await self._broker.set_commit_status(
-            CommitStatusReport(
-                sha=head_sha,
-                context="eidos/review",
-                state="success",
-                description="Independent review passed",
-            )
-        )
         if self._state_store is not None:
             await self._state_store.append_audit_event(
                 ticket_id=ticket_id,
@@ -1151,40 +1552,41 @@ class FactoryStageExecutor:
 
     async def run_delta_archive(self, repo_id: int, repo_slug: str, keep_recent: int) -> DeltaArchiveResult:
         self._assert_repo_id(repo_id)
-        if not (self._repo_path / ".git").exists():
-            return await asyncio.to_thread(
-                lambda: self._eidos_verifier.archive_deltas(repo_path=self._repo_path, keep_recent=keep_recent)
-            )
-        clone_dir = await asyncio.to_thread(
-            _clone_repo_at_ref, self._repo_path, self._base_ref, prefix="eidos-factory-archive-"
-        )
-        try:
-            archive_res = await asyncio.to_thread(
-                lambda: self._eidos_verifier.archive_deltas(repo_path=clone_dir, keep_recent=keep_recent)
-            )
-            if archive_res.archived_count == 0:
-                return archive_res
-            changes = await asyncio.to_thread(_extract_file_changes_from_clone, clone_dir)
-            if not changes:
-                return archive_res
-            branch = f"factory/archive-deltas-{uuid.uuid4().hex[:8]}"
-            pr_ref = await self._broker.open_draft_pr(
-                DraftSpecPRRequest(
-                    branch=branch,
-                    base_branch=self._base_ref.removeprefix("origin/"),
-                    title=f"chore(eidos): archive {archive_res.archived_count} terminal SpecDeltas",
-                    body=(
-                        f"Automated `eidos delta archive --keep-recent {keep_recent}` maintenance for `{repo_slug}` "
-                        f"({archive_res.archived_count} deltas archived)."
-                    ),
-                    commit_message=f"chore(eidos): archive {archive_res.archived_count} terminal SpecDeltas",
-                    files=list(changes),
-                    draft=False,
+        async with self._repo_context(repo_id) as (active_repo, active_broker, _owner, _name, active_base_ref):
+            if not (active_repo / ".git").exists():
+                return await asyncio.to_thread(
+                    lambda: self._eidos_verifier.archive_deltas(repo_path=active_repo, keep_recent=keep_recent)
                 )
+            clone_dir = await asyncio.to_thread(
+                _clone_repo_at_ref, active_repo, active_base_ref, prefix="eidos-factory-archive-"
             )
-            return DeltaArchiveResult(archived_count=archive_res.archived_count, pr_number=pr_ref.number)
-        finally:
-            await asyncio.to_thread(shutil.rmtree, clone_dir.parent, True)
+            try:
+                archive_res = await asyncio.to_thread(
+                    lambda: self._eidos_verifier.archive_deltas(repo_path=clone_dir, keep_recent=keep_recent)
+                )
+                if archive_res.archived_count == 0:
+                    return archive_res
+                changes = await asyncio.to_thread(_extract_file_changes_from_clone, clone_dir)
+                if not changes:
+                    return archive_res
+                branch = f"factory/archive-deltas-{uuid.uuid4().hex[:8]}"
+                pr_ref = await active_broker.open_draft_pr(
+                    DraftSpecPRRequest(
+                        branch=branch,
+                        base_branch=self._target_base_branch(repo_id),
+                        title=f"chore(eidos): archive {archive_res.archived_count} terminal SpecDeltas",
+                        body=(
+                            f"Automated `eidos delta archive --keep-recent {keep_recent}` maintenance for `{repo_slug}` "
+                            f"({archive_res.archived_count} deltas archived)."
+                        ),
+                        commit_message=f"chore(eidos): archive {archive_res.archived_count} terminal SpecDeltas",
+                        files=list(changes),
+                        draft=False,
+                    )
+                )
+                return DeltaArchiveResult(archived_count=archive_res.archived_count, pr_number=pr_ref.number)
+            finally:
+                await asyncio.to_thread(shutil.rmtree, clone_dir.parent, True)
 
 
 __all__ = [

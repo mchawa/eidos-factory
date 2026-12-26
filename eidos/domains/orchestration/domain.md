@@ -10,4 +10,4 @@ owners:
 ---
 # Domain: Factory Configuration & Distributed Orchestration
 
-Covers repository-native Open Factory Spec v0.1 (`factory.yaml` + `x-eidos`) configuration, PostgreSQL ticket/allocation persistence, conflict-DAG scheduling, sandbox execution, headless ACP/CLI worker adaptation, and brokered forge writes.
+Covers PostgreSQL 18 dynamic factory configuration (settings, repositories, providers, harnesses, HTTP-only MCP servers, versioned agent profiles, allocation rules, and runtime leases), ticket/allocation persistence, conflict-DAG scheduling, sandbox execution, headless ACP worker adaptation, and brokered forge writes.

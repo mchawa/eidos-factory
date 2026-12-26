@@ -30,7 +30,7 @@ export const meta: Route.MetaFunction = () => [
   { title: "Audit Stream & Factory Config — Eidos Factory Console" },
   {
     name: "description",
-    content: "Immutable operational audit_events log, sanitized factory.yaml view, and archive maintenance.",
+    content: "Immutable operational audit_events log, sanitized PostgreSQL 18 settings view, and archive maintenance.",
   },
 ];
 
@@ -112,9 +112,12 @@ export default function AuditAndConfigPage({ loaderData }: Route.ComponentProps)
           Audit Stream &amp; Factory Configuration
         </h1>
         <p className="m-0 mt-1 text-[13px] text-ink-secondary">
-          Append-only operational <code className="mono">audit_events</code> and sanitized{" "}
-          <code className="mono">factory.yaml</code> settings (environment variable references only
-          — zero secret values).
+          Append-only operational <code className="mono">audit_events</code> and sanitized
+          PostgreSQL 18 settings (environment variable references only — zero secret values).{" "}
+          <Link to="/agents?tab=settings" className="text-primary hover:underline">
+            Edit settings &amp; repositories
+          </Link>
+          .
         </p>
       </div>
 
@@ -260,7 +263,7 @@ export default function AuditAndConfigPage({ loaderData }: Route.ComponentProps)
             <CardHeader>
               <CardTitle id="config-heading">
                 <Settings />
-                Sanitized factory.yaml
+                Sanitized Factory Settings (PostgreSQL 18)
               </CardTitle>
               <Badge variant="success">
                 <Shield />

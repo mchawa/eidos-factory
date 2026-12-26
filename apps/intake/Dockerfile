@@ -1,4 +1,4 @@
-# Control-plane image for eidos-factory intake HTTP server (CNT-FACTORY-INTAKE, port 8080) and db-upgrade/register-repo.
+# Control-plane image for eidos-factory intake HTTP server (CNT-FACTORY-INTAKE, port 8080) and db-upgrade.
 # Contains zero LLM SDKs (POL-ZERO-LLM-SDKS) and zero coding-agent harness binaries.
 # eidos-ai is installed under /opt/eidos so mounting writable emptyDir/tmpfs at /home/factory never shadows it.
 FROM python:3.14-slim-bookworm

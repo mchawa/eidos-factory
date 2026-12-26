@@ -8,13 +8,14 @@ source_path:
   - "apps/console-api/src/console_api/services/clients.py"
   - "apps/console-api/src/console_api/services/events.py"
   - "apps/console-api/src/console_api/api/serializers.py"
+  - "apps/console-api/src/console_api/api/config_routes.py"
   - "apps/console-api/src/console_api/api/app.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: Console Ops Starlette HTTP & SSE Application
 
 ## Responsibility
-Modularized across `clients.py` (`ConsoleMutationError`, `ArchiveTriggerReceipt`, `WaveTriggerReceipt`, `ConsoleWorkflowController`, `TemporalConsoleController`, `BlastConfidence`, `BlastRadiusClient`, `SyncBlastRadiusProvider`, `HttpBlastRadiusClient`, `LocalBlastRadiusClient`), `events.py` (`PersistentCircuitBreaker` backed by PostgreSQL `circuit_breaker_state`, `EventBroadcaster`, `run_event_listener_bridge` consuming PostgreSQL `LISTEN/NOTIFY` across replicas), `serializers.py` (payload serialization, sanitized `factory.yaml` view including holdout configuration, and `build_lock_contention_graph`), and `app.py` (`create_console_api_app` with Starlette `lifespan` event-bridge management). Serves fail-closed Bearer-authenticated operator queries (`overview`, `tickets`, `locks`, `waves`, `metrics/readiness`, `audit-events`, sanitized `config`, `events/stream` SSE), blast-radius previews without a hard `index_service` top-level import, and audited mutating controls (`approve-spec`, `cancel`, `retry`, `release-locks`, `flags`, `waves/run`, circuit breaker `trip`/`reset`, and `maintenance/archive`).
+Modularized across `clients.py`, `events.py`, `serializers.py`, `config_routes.py` (PostgreSQL-backed Setup Wizard, settings, `FACTORY_ALLOWED_SECRET_ENVS` allowlist metadata, `FACTORY_MAX_CONCURRENCY_CEILING` caps, repo/provider/harness CRUD, HTTP-only MCP CRUD + revision rollback, agent profile CRUD + revision rollback + live lease utilization, and priority allocation rules + match simulator), and `app.py` (`create_console_api_app` resolving live DB configuration dynamically and keeping `GET /v1/config` backwards-compatible with `x_eidos.protected_paths`). Serves fail-closed Bearer-authenticated operator queries, SSE notifications, blast-radius previews, and audited mutating controls.
 
 ## Public Surface
 - `ArchiveTriggerReceipt`

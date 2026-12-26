@@ -6,6 +6,6 @@ Distribution name: `eidos-factory-core` · Import root: `factory_core` · Source
 
 ## Diátaxis documentation
 
-- **[How-to guides](how-to/index.md)** — run Alembic migrations, register repositories, and validate `factory.yaml`.
+- **[How-to guides](how-to/index.md)** — run Alembic migrations and verify database configuration.
 - **[Reference](reference/index.md)** — subpackages, `factory_core.contracts`, CLI commands, and local tests.
 - **[Explanation](explanation/index.md)** — why `factory_core.contracts` stays free of `temporalio` and how core enforces repository invariants.

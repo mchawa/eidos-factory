@@ -4,25 +4,26 @@ id: MEM-MONOREPO-UV-WORKSPACE-PEP-420-81B6
 title: "Monorepo uv workspace, standalone packages, and per-app Dockerfile gotchas"
 category: project
 status: active
-summary: "Distinct package roots, 5 src roots in ruff.src, own-service Dockerfile copies, and **/Dockerfile* in protectedPaths."
+summary: "Distinct package roots, 5 src roots in ruff.src, own-service Dockerfile copies, and **/Dockerfile* in DEFAULT_PROTECTED_PATHS."
 targets:
   entities:
     - SYS-EIDOS-FACTORY
     - CNT-FACTORY-CLI
     - CMP-FACTORY-CLI-APP
+    - CMP-FACTORY-CONFIG-SCHEMA
   paths:
     - pyproject.toml
-    - factory.yaml
+    - packages/factory-core/src/factory_core/config/schema.py
     - apps/intake/Dockerfile
     - packages/factory-core/src/factory_core/cli.py
 verified_at: "2026-12-26"
-verified_commit: 1d53bf6d1ea20c01b69d340abf03c49fc8477188
+verified_commit: 7316df78c603e61a754882df4db0fbf50c28d002
 ---
 # Memory: Monorepo uv workspace, standalone packages, and per-app Dockerfile gotchas
 
 ## Guidance
 
-Keep distinct package roots (factory_core, intake, index_service, console_api, worker) with zero cross-service imports, list all 5 src roots in [tool.ruff].src, copy only factory-core plus the owning service src in each per-app Dockerfile (keeping all 5 member pyproject.toml files for uv sync --frozen), and guard **/Dockerfile* in factory.yaml.
+Keep distinct package roots (factory_core, intake, index_service, console_api, worker) with zero cross-service imports, list all 5 src roots in [tool.ruff].src, copy only factory-core plus the owning service src in each per-app Dockerfile (keeping all 5 member pyproject.toml files for uv sync --frozen), and guard **/Dockerfile* in DEFAULT_PROTECTED_PATHS / PostgreSQL factory_settings (factory.yaml is retired).
 
 ## Why
 

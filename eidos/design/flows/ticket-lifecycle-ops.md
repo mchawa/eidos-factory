@@ -10,7 +10,7 @@ steps:
     title: "Preview Blast Radius and Submit Ticket"
     screen: SCR-TICKETS-QUEUE
     client: CLT-FACTORY-CONSOLE
-    action: "Enter ticket title, mode, provider, model, and optional file_paths; invoke Blast-Radius Preview before submitting."
+    action: "Enter ticket title, mode, optional domain_tag, labels, Auto routing (or manual provider/model override), per-stage agent overrides, and optional file_paths; invoke Blast-Radius Preview before submitting."
     outcome: "Ticket is persisted in PostgreSQL, SinglePRTicketWorkflow starts in Temporal, and an audit event is recorded."
   - step: 2
     title: "Diagnose Contention or Failure"
@@ -27,4 +27,4 @@ steps:
 ---
 # Flow: Operator Ticket Lifecycle Control Flow
 
-Covers end-to-end operator submission, contention diagnosis, failure recovery, and ramp governance controls across the Operator Console.
+Covers end-to-end operator submission (defaulting to Auto allocation with optional `domain_tag`, labels, and per-stage overrides), contention diagnosis, failure recovery, and ramp governance controls across the Operator Console.

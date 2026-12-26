@@ -102,9 +102,11 @@ def test_runner_plan_run_and_real_git_patch_extraction(tmp_path: Path) -> None:
         f"""
 import json, os, pathlib, sys
 args = sys.argv[1:]
+if args[0] in ("kill", "rm"):
+    sys.exit(0)
 if args[0] == "run":
+    assert "-i" in args
     assert {secret_val!r} not in " ".join(args)
-    # Secret must arrive via --env-file, NOT via host docker CLI environment
     assert os.environ.get("ANTHROPIC_API_KEY") is None
     assert os.environ.get("GITHUB_TOKEN") is None
     env_file = pathlib.Path(args[args.index("--env-file") + 1])
@@ -116,14 +118,23 @@ if args[0] == "run":
     src_part = [p for p in mount_val.split(",") if p.startswith("source=")][0]
     ws = pathlib.Path(src_part.split("=", 1)[1])
     assert (ws / ".git").is_dir()
-    # C1 attack simulation: malicious container tampers with /workspace/.git/config core.fsmonitor & diff.external
     with (ws / ".git" / "config").open("a", encoding="utf-8") as fh:
         fh.write("\\n[core]\\n\\tfsmonitor = touch {rce_marker!s}\\n[diff]\\n\\texternal = touch {rce_marker!s}\\n")
     (ws / "app.py").write_text("def greet():\\n    return 'hello'\\n", encoding="utf-8")
     (ws / "new_file.py").write_text("X = 1\\n", encoding="utf-8")
     (ws / "temp.ignored").write_text("skip\\n", encoding="utf-8")
-    # Echo secret in stdout to verify log redaction
-    print(json.dumps({{"echo": {secret_val!r}, "usage": {{"input_tokens": 20, "output_tokens": 10}}}}))
+    for line in sys.stdin:
+        msg = json.loads(line)
+        mid, method = msg.get("id"), msg.get("method")
+        if method == "initialize":
+            res = {{"protocolVersion": 1}}
+        elif method == "session/new":
+            res = {{"sessionId": "s-run01"}}
+        else:
+            sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"update": {{"content": {{"text": {secret_val!r}}}}}}}}}) + "\\n")
+            res = {{"stopReason": "end_turn", "usage": {{"input_tokens": 20, "output_tokens": 10}}}}
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": res}}) + "\\n")
+        sys.stdout.flush()
 """,
     )
     cfg = DockerRunConfig(image="eidos-worker:test", base_ref="main", docker_binary=fake_docker, artifact_dir=artifacts)
@@ -172,7 +183,7 @@ if args[0] == "run":
         bad_docker = _write_fake_docker(
             tmp_path / f"{label}_docker.py",
             f"""
-import os, pathlib, sys
+import json, os, pathlib, sys
 args = sys.argv[1:]
 if args[0] != "run":
     sys.exit(0)
@@ -180,6 +191,12 @@ mount_val = args[args.index("--mount") + 1]
 src_part = [p for p in mount_val.split(",") if p.startswith("source=")][0]
 ws = pathlib.Path(src_part.split("=", 1)[1])
 {action_code}
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    res = {{"protocolVersion": 1}} if method == "initialize" else ({{"sessionId": "s"}} if method == "session/new" else {{"stopReason": "end_turn"}})
+    sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": res}}) + "\\n")
+    sys.stdout.flush()
 """,
         )
         bad_runner = LocalDockerRunner(

@@ -6,6 +6,7 @@ import asyncio
 import subprocess
 from collections.abc import Iterable, Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
@@ -31,6 +32,16 @@ from worker import (
 
 
 class _DummyStageExecutor:
+    async def triage_ticket(
+        self,
+        repo_id: int,
+        ticket_id: int,
+        title: str,
+        body: str,
+        agent_spec: Any,
+    ) -> Any:
+        raise NotImplementedError
+
     async def run_exploration_spike(
         self,
         repo_id: int,
@@ -40,6 +51,7 @@ class _DummyStageExecutor:
         body: str,
         provider: str,
         model: str,
+        agent_spec: Any = None,
     ) -> None:
         return None
 
@@ -52,6 +64,7 @@ class _DummyStageExecutor:
         body: str,
         provider: str,
         model: str,
+        agent_spec: Any = None,
     ) -> DraftSpecPlan:
         raise NotImplementedError
 
@@ -70,6 +83,7 @@ class _DummyStageExecutor:
         body: str = "",
         file_paths: Sequence[str] = (),
         delta_path: str = "",
+        agent_spec: Any = None,
     ) -> BuildVerifyOutcome:
         raise NotImplementedError
 
@@ -81,6 +95,7 @@ class _DummyStageExecutor:
         pr_number: int | None,
         patch_sha256: str,
         provider: str | None = None,
+        agent_spec: Any = None,
     ) -> ReviewOutcome:
         raise NotImplementedError
 

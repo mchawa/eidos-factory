@@ -1,114 +1,36 @@
-# Configuration (`factory.yaml`)
+# Configuration (PostgreSQL 18)
 
-`eidos-factory` follows `warpdotdev/open-factory-spec` v0.1 (MIT) with Eidos- and factory-specific settings isolated cleanly under the standard `x-eidos` extension key.
+`eidos-factory` stores all runtime configuration in **PostgreSQL 18** as the single source of truth — there is no checked-in `factory.yaml`, `workers/`, or `runners/` file tree.
 
-The checked-in repository config lives at [`factory.yaml`](https://github.com/mchawa/eidos-factory/blob/main/factory.yaml):
+## Bootstrap Environment Variables
 
-```yaml
-schemaVersion: "0.1"
-name: eidos-factory
+Services boot solely from infrastructure environment variables:
 
-repositories:
-  - owner: mchawa
-    name: eidos-factory
+| Variable | Purpose |
+| :--- | :--- |
+| `DATABASE_URL` | PostgreSQL 18 DSN (`postgresql://...` normalized to `postgresql+psycopg://`). |
+| `TEMPORAL_ADDRESS` | Temporal gRPC address (default `localhost:7233`). |
+| `TEMPORAL_NAMESPACE` | Temporal namespace (default `default`). |
+| `FACTORY_API_TOKEN` | Static Bearer token protecting `/v1/*` APIs across `intake`, `console-api`, and `index-service`. |
+| `CONSOLE_SESSION_SECRET` | Cookie signing secret for the React Router Operator Console BFF. |
+| `FACTORY_ALLOWED_SECRET_ENVS` | Optional comma-separated allowlist of env-var names selectable in Setup/Provider/Repo/MCP APIs. |
+| `FACTORY_MAX_CONCURRENCY_CEILING` | Optional cluster-wide integer cap (`1..5000`) bounding UI edits to provider and agent `max_concurrent_runs`. |
 
-workerDefaults:
-  harness: goose
-  runner: k8s-gvisor-small
+Raw API keys, forge tokens, and MCP auth tokens **never** enter PostgreSQL or HTTP responses — database rows store uppercase POSIX environment variable names only.
 
-secrets:
-  - ANTHROPIC_API_KEY
-  - OPENAI_API_KEY
-  - GEMINI_API_KEY
+## First-Boot Seeding & Setup Wizard
 
-networkPolicy:
-  allowEgressHosts:
-    - api.anthropic.com
-    - api.openai.com
-    - generativelanguage.googleapis.com
+Running `eidos-factory db-upgrade` (or starting `serve-intake`, `serve-console-api`, or `serve-worker`) idempotently seeds:
 
-x-eidos:
-  baseRef: origin/main
-  strictDrift: true
-  failOnWarnings: true
-  specApproval:
-    label: spec:approved
-    command: /approve-spec
-    statusContext: eidos/spec-approved
-    hashSections:
-      - mutations
-      - expect
-  protectedPaths:
-    - "eidos/policies/**"
-    - "eidos/eidos.yaml"
-    - ".github/workflows/**"
-    - ".github/actions/**"
-    - ".github/CODEOWNERS"
-    - "docs/CODEOWNERS"
-    - ".gitlab-ci.yml"
-    - ".gitlab-ci.yaml"
-    - ".gitattributes"
-    - "CODEOWNERS"
-    - "factory.yaml"
-    - "workers/**"
-    - "runners/**"
-    - "**/Dockerfile"
-    - "**/Dockerfile.*"
-    - ".dockerignore"
-    - "deploy/**"
-    - ".devcontainer/**"
-  mergePolicy:
-    mode: human              # human | direct_mode_auto | wave_auto (enable only after calibration)
-    waveBatchSize: 15
-    requireIndependentReview: true
-  providers:
-    anthropic:
-      apiKeyEnv: ANTHROPIC_API_KEY
-      maxConcurrentRuns: 40
-      backoffMaxRetries: 5
-    openai:
-      apiKeyEnv: OPENAI_API_KEY
-      maxConcurrentRuns: 60
-      backoffMaxRetries: 5
-    google:
-      apiKeyEnv: GEMINI_API_KEY
-      maxConcurrentRuns: 60
-      backoffMaxRetries: 5
-  runners:
-    defaultTimeoutSeconds: 1800
-    maxTurnsPerStage: 40
-    prebakedImage: ghcr.io/mchawa/eidos-factory/worker:0.1
-```
+- Singleton `factory_settings` (`setup_completed=false`, default `protected_paths`, `spec_approval`, `merge_policy`, `allowed_egress_hosts`).
+- `harness_configs` for `goose` (Apache-2.0) and `opencode` (MIT).
+- Starter `agent_profiles` (`default-triage`, `default-researcher`, `default-planner`, `default-builder`, `default-reviewer`) with embedded starter prompts migrated from the former role templates.
+- Default `allocation_rules` mapping each stage to its starter agent profile.
 
-## Secret References & Out-of-Repo Holdout Verification
+Complete initial onboarding via `POST /v1/setup/complete` (or the Operator Console Setup Wizard), supplying your first repository, provider/env-var name, and default model.
 
-`secrets` and `x-eidos.providers.*.apiKeyEnv` list **environment variable names only**—never literal API keys. Validation rejects invalid or duplicate keys via `eidos-factory config validate`:
+## Out-of-Repo Holdout Verification
 
-```bash
-uv run eidos-factory config validate factory.yaml
-uv run eidos-factory config show factory.yaml
-```
+Optional holdout suites are configured inside `factory_settings.holdout` (strictly validated by `HoldoutSuiteConfig` with `extra="forbid"`, excluding `allow_unsafe_host_exec`) or via `serve-worker --holdout-dir/--holdout-command/--holdout-timeout`. Holdout execution fails closed under `--runner k8s` and rejects directories inside the target repository.
 
-You can optionally declare an out-of-repo holdout verification suite under `x-eidos.holdout` (`suiteDir`, `command`, `timeoutSeconds`, `image`, `cpus`, `memory`, `pidsLimit`; presence of `x-eidos.holdout` enables holdout verification) or override it via `serve-worker --holdout-dir/--holdout-command/--holdout-timeout`. Host-mode execution (`allow_unsafe_host_exec`) is strictly excluded from `HoldoutSuiteConfig` (`extra="forbid"`), holdout directories inside the target repository are rejected, and `serve-worker --runner k8s` fails closed whenever holdout is enabled.
-
-## Worker Roles & Runner Specs
-
-- Worker role prompts live alongside `factory.yaml` in [`workers/{triage,planner,builder,researcher,reviewer}/worker.md`](https://github.com/mchawa/eidos-factory/tree/main/workers).
-- Runner specs live in [`runners/`](https://github.com/mchawa/eidos-factory/tree/main/runners). For example, [`runners/k8s-gvisor-small.yaml`](https://github.com/mchawa/eidos-factory/blob/main/runners/k8s-gvisor-small.yaml):
-
-```yaml
-platform:
-  os: linux
-  linux:
-    dockerImage: ghcr.io/mchawa/eidos-factory/worker:0.1
-    runtimeClass: gvisor
-resources:
-  cpu: "2"
-  memory: 4Gi
-  ephemeralStorage: 10Gi
-security:
-  runAsNonRoot: true
-  allowForgeCredentials: false
-```
-
-For schema validation details, see [`packages/factory-core/src/factory_core/config/schema.py`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/factory_core/config/schema.py).
+For validation helpers, see [`packages/factory-core/src/factory_core/config/schema.py`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/factory_core/config/schema.py) and [`packages/factory-core/src/factory_core/contracts/mcp.py`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/factory_core/contracts/mcp.py).

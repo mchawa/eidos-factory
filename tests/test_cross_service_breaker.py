@@ -14,8 +14,8 @@ from console_api import (
     WaveTriggerReceipt,
     create_console_api_app,
 )
-from factory_core.config import load_factory_config
-from factory_core.db import InMemoryFactoryStateStore, RepoRecord
+from factory_core.db import InMemoryFactoryStateStore, ProviderConfigRecord, RepoRecord
+from factory_core.db.seed import build_factory_config_snapshot
 from factory_core.scheduler import LockManager
 from intake import CircuitBreakerOpenError, TemporalTicketDispatcher, TicketSubmission
 from worker import select_disjoint_wave_tickets
@@ -62,7 +62,13 @@ class _NoopController:
 
 
 def _make_console_client(store: InMemoryFactoryStateStore) -> TestClient:
-    cfg = load_factory_config(REPO_ROOT / "factory.yaml")
+    cfg = build_factory_config_snapshot(
+        repos=[RepoRecord(id=1, slug="mchawa/eidos-factory", forge="github")],
+        providers=[
+            ProviderConfigRecord(name="anthropic", api_key_env="ANTHROPIC_API_KEY", max_concurrent_runs=40),
+            ProviderConfigRecord(name="openai", api_key_env="OPENAI_API_KEY", max_concurrent_runs=60),
+        ],
+    )
     app = create_console_api_app(
         store=store,
         controller=_NoopController(),

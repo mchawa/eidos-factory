@@ -5,7 +5,7 @@
 | Path | Responsibility |
 | --- | --- |
 | `src/factory_core/adapters/` | Harness CLI adapter (`GooseAdapter`, ACP transport) |
-| `src/factory_core/config/` | Pydantic `FactoryConfig` loader (`factory.yaml`) |
+| `src/factory_core/config/` | Pydantic config models, secret allowlists, concurrency ceilings, and YAML 1.2.2 frontmatter loader |
 | `src/factory_core/contracts/` | `temporalio`-free workflow DTOs, names, queue helper, and index protocols |
 | `src/factory_core/db/` | Alembic migrations, SQLModel tables, Psycopg v3 engine, `PostgresFactoryStateStore` |
 | `src/factory_core/forge_broker/` | GitHub/GitLab webhook verification, PR/MR, and commit status brokers |

@@ -7,4 +7,4 @@ role_type: human_engineer
 ---
 # Persona: Factory Operator & Maintainer
 
-Configures `factory.yaml`, sets provider concurrency caps and merge policy, reviews Draft PR SpecDeltas (`DLT-*`), applies `spec:approved` approvals, and monitors wave convergence metrics.
+Configures repositories, providers, concurrency caps, harnesses, HTTP-only MCP servers, agent profiles, allocation rules, and merge policy via the Operator Console backed by PostgreSQL 18, reviews Draft PR SpecDeltas (`DLT-*`), applies `spec:approved` approvals, and monitors wave convergence metrics.

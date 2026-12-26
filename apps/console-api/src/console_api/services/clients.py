@@ -75,6 +75,9 @@ class ConsoleWorkflowController(Protocol):
         model: str,
         priority: int,
         file_paths: tuple[str, ...],
+        domain_tag: str | None = None,
+        labels: tuple[str, ...] = (),
+        agent_overrides: tuple[tuple[str, int], ...] = (),
     ) -> str:
         """Start a SinglePRTicketWorkflow and return workflow_id."""
         ...
@@ -151,6 +154,9 @@ class TemporalConsoleController:
         model: str,
         priority: int,
         file_paths: tuple[str, ...],
+        domain_tag: str | None = None,
+        labels: tuple[str, ...] = (),
+        agent_overrides: tuple[tuple[str, int], ...] = (),
     ) -> str:
         wf_input = TicketWorkflowInput(
             repo_id=repo_id,
@@ -163,6 +169,9 @@ class TemporalConsoleController:
             model=model,
             base_queue=self._base_queue,
             file_paths=file_paths,
+            domain_tag=domain_tag,
+            labels=labels,
+            agent_overrides=agent_overrides,
         )
         try:
             await self._client.start_workflow(

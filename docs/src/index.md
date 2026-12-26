@@ -11,7 +11,7 @@ These docs follow [Diátaxis](https://diataxis.fr/), scaled to the sections that
 | Section | Purpose | Start here |
 | :--- | :--- | :--- |
 | **How-to guides** | Task-oriented recipes for operators | [How-to overview](how-to/index.md) — Compose, Kubernetes, and concurrency ramp |
-| **Reference** | Lookup material for configuration, schema, and interfaces | [Reference overview](reference/index.md) — `factory.yaml`, PostgreSQL schema, CLI & Intake API |
+| **Reference** | Lookup material for configuration, schema, and interfaces | [Reference overview](reference/index.md) — PostgreSQL configuration, schema, CLI & Intake API |
 | **Explanation** | Architecture, workflows, security model, scaling, and rationale | [Overview & Goals](explanation/index.md) — migrated from the original `design.md` blueprint |
 
 *A **Tutorials** quadrant will be added once an end-to-end local ticket walkthrough is authored.*

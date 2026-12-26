@@ -184,7 +184,9 @@ def test_k8s_job_manifest_hardening_and_single_secret_ref(tmp_path: Path) -> Non
     assert any(e == {"name": "REPO_BASE_SHA", "value": base_sha} for e in ro_init["env"])
     assert any(v["name"] == "repo-seed" for v in ro_pod["volumes"])
 
-    # Defense-in-depth: reject control-plane Secrets, forbidden control-plane api_key_env, and ACP mode.
+    # Defense-in-depth: reject control-plane Secrets, forbidden control-plane api_key_env; support ACP + MCP secretKeyRef.
+    from factory_core.adapters import McpServerSpec
+
     with pytest.raises(ValidationError):
         K8sRunConfig(worker_secret_name="eidos-factory-control-secrets")
     bypassed_cfg = K8sRunConfig.model_construct(worker_secret_name="eidos-factory-control-secrets")
@@ -194,9 +196,33 @@ def test_k8s_job_manifest_hardening_and_single_secret_ref(tmp_path: Path) -> Non
         bad_req = req.model_copy(update={"api_key_env": bad_key})
         with pytest.raises(ValueError):
             build_k8s_job_manifest(bad_req, config=cfg, job_name="eidos-sandbox-1", patch_nonce=nonce)
-    acp_req = req.model_copy(update={"mode": "acp"})
-    with pytest.raises(ValueError, match="mode='cli'"):
-        build_k8s_job_manifest(acp_req, config=cfg, job_name="eidos-sandbox-1", patch_nonce=nonce)
+    acp_mcp_req = req.model_copy(
+        update={
+            "mode": "acp",
+            "mcp_servers": (
+                McpServerSpec(
+                    slug="docs",
+                    transport="streamable_http",
+                    url="https://docs.example.com/mcp",
+                    auth_header_name="Authorization",
+                    auth_token_env="DOCS_API_KEY",
+                    allowed_tools=("search",),
+                ),
+            ),
+        }
+    )
+    acp_manifest = build_k8s_job_manifest(
+        acp_mcp_req,
+        config=cfg,
+        job_name="eidos-sandbox-acp1",
+        patch_nonce=nonce,
+        acp_configmap_name="eidos-acp-1",
+    )
+    acp_worker = acp_manifest["spec"]["template"]["spec"]["containers"][0]
+    assert "/opt/eidos/bin/eidos_acp_runner.py" in acp_worker["command"]
+    acp_secrets = {e["name"] for e in acp_worker["env"] if "valueFrom" in e}
+    assert acp_secrets == {"GEMINI_API_KEY", "GOOGLE_API_KEY", "DOCS_API_KEY"}
+    assert any(m["mountPath"] == "/acp-req" and m["readOnly"] is True for m in acp_worker["volumeMounts"])
     with pytest.raises(ValueError, match="Invalid Kubernetes job name"):
         build_k8s_job_manifest(req, config=cfg, job_name="BAD_JOB", patch_nonce=nonce)
     with pytest.raises(ValueError, match="patch_nonce"):
@@ -280,8 +306,17 @@ def test_k8s_sandbox_runner_http_lifecycle_token_rotation_and_stderr_isolation(t
         seen_auth_headers.append(request.headers.get("Authorization", ""))
         if request.method == "POST" and path.endswith("/configmaps"):
             body = orjson.loads(request.content)
-            assert "repo.bundle" in body["binaryData"]
-            assert base64.b64decode(body["binaryData"]["repo.bundle"]).startswith(b"# v2 git bundle")
+            cm_name = body["metadata"]["name"]
+            if cm_name.startswith("eidos-acp-"):
+                assert "request.json" in body["data"]
+                parsed = orjson.loads(body["data"]["request.json"])
+                assert parsed["command"] == ["goose", "acp"]
+                assert parsed["session_cwd"] == "/workspace"
+                assert parsed["secret_env_keys"] == ["ANTHROPIC_API_KEY"]
+                assert "sk-ant" not in body["data"]["request.json"]
+            else:
+                assert "repo.bundle" in body["binaryData"]
+                assert base64.b64decode(body["binaryData"]["repo.bundle"]).startswith(b"# v2 git bundle")
             return httpx.Response(201, json={"metadata": body["metadata"]})
         if request.method == "POST" and path.endswith("/jobs"):
             body = orjson.loads(request.content)
@@ -414,10 +449,11 @@ def test_k8s_sandbox_runner_http_lifecycle_token_rotation_and_stderr_isolation(t
     assert "Bearer sa-token-v1" in seen_auth_headers
     assert "Bearer sa-token-v2" in seen_auth_headers
 
-    # Confirm both Job and ConfigMap deletions happened unconditionally.
+    # Confirm Job, bundle ConfigMap, and ACP request ConfigMap deletions happened unconditionally.
     deleted_paths = [p for m, p in events if m == "DELETE"]
     assert any("/jobs/eidos-sandbox-" in p for p in deleted_paths)
     assert any("/configmaps/eidos-bundle-" in p for p in deleted_paths)
+    assert any("/configmaps/eidos-acp-" in p for p in deleted_paths)
 
 
 def test_k8s_sandbox_runner_deadline_exceeded_seed_and_fail_closed_logs(tmp_path: Path) -> None:
@@ -435,7 +471,11 @@ def test_k8s_sandbox_runner_deadline_exceeded_seed_and_fail_closed_logs(tmp_path
         seen.append((request.method, request.url.path))
         if request.method == "POST" and request.url.path.endswith("/configmaps"):
             body = orjson.loads(request.content)
-            assert "seed.diff" in body["binaryData"]
+            cm_name = body["metadata"]["name"]
+            if cm_name.startswith("eidos-acp-"):
+                assert "request.json" in body["data"]
+            else:
+                assert "seed.diff" in body["binaryData"]
             return httpx.Response(201, json={"metadata": body["metadata"]})
         if request.method == "POST" and request.url.path.endswith("/jobs"):
             return httpx.Response(201, json={"metadata": {"name": "j"}})
@@ -478,6 +518,7 @@ def test_k8s_sandbox_runner_deadline_exceeded_seed_and_fail_closed_logs(tmp_path
     deleted = [p for m, p in seen if m == "DELETE"]
     assert any("/jobs/eidos-sandbox-" in p for p in deleted)
     assert any("/configmaps/eidos-seed-" in p for p in deleted)
+    assert any("/configmaps/eidos-acp-" in p for p in deleted)
 
     # Non-200 /log fetch or missing PATCH marker on exit_code=0 fails closed instead of silently returning empty patch.
     def _missing_patch_handler(request: httpx.Request) -> httpx.Response:

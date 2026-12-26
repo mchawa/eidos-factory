@@ -43,13 +43,24 @@ decisions:
     rejected_alternatives:
       - option: "Deploy LiteLLM or Agent Router proxy"
         reason_rejected: "Explicit non-goal for this project; adds operational components not required for the initial architecture."
+  - id: DEC-SYS-ACP-DUAL-HARNESS
+    title: "Standardize on ACP-Only Dual Harnesses (Goose v1.64.0 + OpenCode v2.6.7), Standalone Runner Shim, and PG runtime_leases"
+    decision: "Retire legacy headless CLI execution universally in favor of ACP JSON-RPC 2.0 over stdio across Goose (Apache-2.0, v1.64.0) and OpenCode (MIT, v2.6.7), sharing self-contained acp.py (stdlib + orjson==3.13.0, zero factory_core imports) copied into Dockerfile.sandbox as /opt/eidos/bin/eidos_acp_runner.py. Enforce deny-by-default built-in and HTTP MCP tool allowlists inside request_permission, coordinate cross-replica provider/agent concurrency via atomic PostgreSQL runtime_leases (sorted global -> provider -> agent advisory locks), and allow dynamic multi-repo serve-worker pods without static --repo mounts."
+    rationale: "Unifies local, Docker, and Kubernetes gVisor sandboxes under one enforceable permission protocol, gives operators dual permissive Apache-2.0/MIT harnesses for independent builder/reviewer diversity, enforces live per-agent and per-provider concurrency limits across replicas, and eliminates single-repo pod coupling."
+    rejected_alternatives:
+      - option: "Keep legacy headless CLI mode alongside ACP"
+        reason_rejected: "Cannot intercept individual built-in or HTTP MCP tool calls via deny-by-default request_permission gating."
+      - option: "Install factory-core inside Dockerfile.sandbox for K8s ACP runs"
+        reason_rejected: "Bloats the untrusted sandbox image with control-plane DB/Temporal/forge code instead of a minimal self-contained stdlib+orjson shim."
+      - option: "Allow stdio MCP servers or widen FORBIDDEN_SANDBOX_ENV_SUFFIXES"
+        reason_rejected: "Expands sandbox RCE/secret-exfiltration surface; HTTP-only MCPs with declared *_API_KEY secretKeyRef keep strict isolation."
   - id: DEC-SYS-HARNESS-GOOSE
     title: "Select Goose (aaif-goose/goose, Apache-2.0) as Default Coding Agent Harness"
-    decision: "Adopt Goose under the Linux Foundation Agentic AI Foundation (AAIF) as the default headless coding harness, supporting both goose run JSON mode and goose acp JSON-RPC 2.0 stdio behind HarnessAdapter."
+    decision: "Adopt Goose under the Linux Foundation Agentic AI Foundation (AAIF) as the default headless coding harness, executing over ACP JSON-RPC 2.0 stdio behind HarnessAdapter alongside optional OpenCode (MIT, v2.6.7)."
     rationale: "Apache-2.0 license with neutral Linux Foundation governance alongside MCP, lean Rust binary footprint suited to 1,000+ concurrent gVisor pods, native AGENTS.md and .agents/skills/ SKILL.md discovery, and declarative turn/compaction controls."
     rejected_alternatives:
       - option: "OpenCode as default primary harness"
-        reason_rejected: "Strong MIT alternative (potential future secondary reviewer adapter), but heavier TypeScript runtime footprint and hosted Console/share surface outside neutral foundation governance."
+        reason_rejected: "Strong MIT alternative (shipped as secondary ACP adapter), but heavier TypeScript runtime footprint and hosted Console/share surface disabled by default outside neutral foundation governance."
       - option: "Custom raw model API tool loop in control plane"
         reason_rejected: "Duplicates battle-tested diff patching, context compaction, and skills loading while violating POL-ZERO-LLM-SDKS."
   - id: DEC-SYS-ORCHESTRATOR-TEMPORAL
@@ -98,6 +109,6 @@ decisions:
 ## Technical Profile
 
 - **Monorepo Layout**: Root `uv` workspace coordinating `packages/factory-core/` (`eidos-factory-core` -> `factory_core`) and deployable services under `apps/{intake,index-service,console-api,worker,console}/` (`intake`, `index_service`, `console_api`, `worker`, `@eidos-factory/console`) with zero cross-service imports, localized per-member `tests/` and Diátaxis `docs/`, co-located `apps/<app>/Dockerfile` recipes, and unified `eidos/`, `docs/`, and `deploy/` at repo root.
-- **Languages & Frameworks**: Python 3.14 (`uv`, Typer, Rich, Pydantic v2, `fastyaml-rs`, `orjson`, `alembic`, `sqlalchemy[asyncio]`, `sqlmodel`, `psycopg[binary]`, `httpx`, `temporalio`, `starlette`, `uvicorn`), Node 22 / TypeScript / React Router v8 SSR (`apps/console/`), PostgreSQL 18 with Alembic migrations over single-source SQL DDL in parity with SQLModel, Open Factory Spec v0.1 (`factory.yaml`)
+- **Languages & Frameworks**: Python 3.14 (`uv`, Typer, Rich, Pydantic v2, `fastyaml-rs`, `orjson`, `alembic`, `sqlalchemy[asyncio]`, `sqlmodel`, `psycopg[binary]`, `httpx`, `temporalio`, `starlette`, `uvicorn`), Node 22 / TypeScript / React Router v8 SSR (`apps/console/`), PostgreSQL 18 as single source of truth (settings, repositories, providers, harnesses, HTTP-only MCPs, versioned agent profiles, allocation rules, and runtime leases) with Alembic migrations over single-source SQL DDL in parity with SQLModel
 - **Governance**: Eidos living specifications (`eidos/`), Git-native verification (`eidos validate`, `eidos drift`)
-- **Target Execution Stack**: Temporal (`temporalio`, MIT), Docker Compose & cloud-agnostic Kustomize + `agent-sandbox` / gVisor, headless Goose (`aaif-goose/goose`, Apache-2.0) CLI / ACP agents, GitHub & GitLab Forge Brokers
+- **Target Execution Stack**: Temporal (`temporalio`, MIT), Docker Compose & cloud-agnostic Kustomize + `agent-sandbox` / gVisor, ACP-only dual harnesses — Goose (`aaif-goose/goose`, Apache-2.0, `v1.64.0`) and OpenCode (`anomalyco/opencode`, MIT, `v2.6.7`) — dynamic multi-repo worker pods, GitHub & GitLab Forge Brokers

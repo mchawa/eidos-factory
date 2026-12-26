@@ -9,7 +9,7 @@ export DATABASE_URL="postgresql://eidos:password@127.0.0.1:5432/eidos_factory"
 export FACTORY_API_TOKEN="replace-with-random-token"
 uv run python -m intake --host 127.0.0.1 --port 8080
 # or:
-uv run eidos-factory serve-intake --config factory.yaml --host 127.0.0.1 --port 8080
+uv run eidos-factory serve-intake --host 127.0.0.1 --port 8080
 ```
 
 ## Submit a ticket

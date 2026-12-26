@@ -58,6 +58,13 @@ FORBIDDEN_SANDBOX_ENV_KEYS: frozenset[str] = frozenset(
         "USER",
         "LOGNAME",
         "SHELL",
+        "OPENCODE_CONFIG",
+        "OPENCODE_CONFIG_DIR",
+        "OPENCODE_CONFIG_CONTENT",
+        "OPENCODE_PERMISSION",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
     }
 )
 FORBIDDEN_SANDBOX_ENV_PREFIXES: tuple[str, ...] = (
@@ -73,6 +80,8 @@ FORBIDDEN_SANDBOX_ENV_PREFIXES: tuple[str, ...] = (
     "AZURE_",
     "KUBERNETES_",
     "TEMPORAL_",
+    "OPENCODE_",
+    "XDG_",
 )
 FORBIDDEN_SANDBOX_ENV_SUFFIXES: tuple[str, ...] = (
     "_TOKEN",
@@ -123,6 +132,101 @@ def _validate_env_var_reference(value: str) -> str:
         raise ValueError(
             f"Secret reference '{value}' must be an uppercase environment variable name (e.g. OPENAI_API_KEY)."
         )
+    return value
+
+
+DEFAULT_PROTECTED_PATHS: tuple[str, ...] = (
+    "eidos/policies/**",
+    "eidos/eidos.yaml",
+    ".github/workflows/**",
+    ".github/actions/**",
+    ".github/CODEOWNERS",
+    "docs/CODEOWNERS",
+    ".gitlab-ci.yml",
+    ".gitlab-ci.yaml",
+    ".gitattributes",
+    "CODEOWNERS",
+    "**/Dockerfile",
+    "**/Dockerfile.*",
+    ".dockerignore",
+    "deploy/**",
+    ".devcontainer/**",
+)
+
+DEFAULT_ALLOWED_EGRESS_HOSTS: tuple[str, ...] = (
+    "api.anthropic.com",
+    "api.openai.com",
+    "generativelanguage.googleapis.com",
+)
+
+
+def parse_allowed_secret_envs(raw: str | None) -> tuple[str, ...] | None:
+    """Parse optional FACTORY_ALLOWED_SECRET_ENVS comma-separated env-var allowlist (None when unset/blank)."""
+    if raw is None or not raw.strip():
+        return None
+    names: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        candidate = part.strip()
+        if not candidate:
+            continue
+        _validate_env_var_reference(candidate)
+        if candidate not in seen:
+            seen.add(candidate)
+            names.append(candidate)
+    if not names:
+        return None
+    return tuple(names)
+
+
+def validate_secret_env_name(
+    name: str,
+    *,
+    allowed_envs: frozenset[str] | set[str] | tuple[str, ...] | None = None,
+    sandbox_secret: bool = True,
+    extra_forbidden: frozenset[str] | set[str] = frozenset(),
+) -> str:
+    """Validate an env-var secret reference against format, allowlist, and sandbox denylist rules.
+
+    - Repo forge credentials (``sandbox_secret=False``) may reference e.g. ``GITHUB_TOKEN`` /
+      ``GITHUB_WEBHOOK_SECRET`` / ``GITLAB_TOKEN`` / ``GITLAB_WEBHOOK_TOKEN``.
+    - Sandbox-forwarded secrets (``sandbox_secret=True``: provider ``api_key_env`` and MCP ``auth_token_env``)
+      additionally enforce ``validate_sandbox_env_key(..., allow_api_key=True, extra_forbidden=...)``.
+    """
+    cleaned = _validate_env_var_reference(name)
+    if allowed_envs is not None and cleaned not in set(allowed_envs):
+        raise ValueError(f"Secret env var '{cleaned}' is not permitted by FACTORY_ALLOWED_SECRET_ENVS.")
+    if sandbox_secret:
+        return validate_sandbox_env_key(cleaned, allow_api_key=True, extra_forbidden=extra_forbidden)
+    if cleaned.upper() in {k.upper() for k in extra_forbidden}:
+        raise ValueError(
+            f"Secret env var '{cleaned}' conflicts with a reserved control-plane, provider, or MCP secret."
+        )
+    return cleaned
+
+
+def parse_concurrency_ceiling(raw: str | None) -> int | None:
+    """Parse optional FACTORY_MAX_CONCURRENCY_CEILING positive integer cap (None when unset/blank)."""
+    if raw is None or not raw.strip():
+        return None
+    cleaned = raw.strip()
+    try:
+        value = int(cleaned)
+    except ValueError as exc:
+        raise ValueError("FACTORY_MAX_CONCURRENCY_CEILING must be a positive integer.") from exc
+    if value < 1 or value > 5000:
+        raise ValueError("FACTORY_MAX_CONCURRENCY_CEILING must be between 1 and 5000.")
+    return value
+
+
+def validate_concurrency_limit(
+    value: int, *, ceiling: int | None = None, field_name: str = "max_concurrent_runs"
+) -> int:
+    """Validate a concurrency cap against hard bounds and optional FACTORY_MAX_CONCURRENCY_CEILING."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1 or value > 5000:
+        raise ValueError(f"'{field_name}' must be an integer between 1 and 5000.")
+    if ceiling is not None and value > ceiling:
+        raise ValueError(f"'{field_name}' ({value}) exceeds FACTORY_MAX_CONCURRENCY_CEILING ({ceiling}).")
     return value
 
 

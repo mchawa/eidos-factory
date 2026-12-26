@@ -27,9 +27,8 @@ spec:
         - name: migrate
           image: ghcr.io/mchawa/eidos-factory/intake:0.1
           command:
-            - sh
-            - -c
-            - set -eu; eidos-factory db-upgrade && eidos-factory register-repo --config /config/factory.yaml
+            - eidos-factory
+            - db-upgrade
           env:
             - name: DATABASE_URL
               valueFrom:
@@ -53,12 +52,6 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
-            - name: factory-config
-              mountPath: /config
-              readOnly: true
       volumes:
         - name: tmp
           emptyDir: {}
-        - name: factory-config
-          configMap:
-            name: eidos-factory-yaml

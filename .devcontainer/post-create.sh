@@ -45,11 +45,7 @@ elif command -v git >/dev/null 2>&1; then
     echo "==> Warning: failed to clone ${COMPANION_EIDOS_DIR} (continuing)."
 fi
 
-# 7. Validate factory.yaml and Eidos living specifications
-if [ -x ".venv/bin/eidos-factory" ]; then
-  echo "==> Validating factory.yaml..."
-  .venv/bin/eidos-factory config validate factory.yaml || true
-fi
+# 7. Validate Eidos living specifications
 if command -v eidos >/dev/null 2>&1; then
   echo "==> Validating Eidos living specifications..."
   eidos validate eidos --fail-on-warnings || true

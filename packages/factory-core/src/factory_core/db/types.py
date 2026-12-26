@@ -12,16 +12,41 @@ from typing import Any, Literal, Protocol, cast
 import orjson
 
 from factory_core.db.models import (
+    AgentProfile,
+    AgentProfileMcp,
+    AgentProfileRevision,
+    AllocationRule,
     AuditEvent,
     CircuitBreakerState,
     DeltaLock,
+    FactorySettings,
+    HarnessConfigRow,
+    McpServer,
+    ProviderConfigRow,
     Repo,
+    RuntimeLease,
     Ticket,
     WaveBatch,
     WorkerRun,
 )
 
 ForgeKind = Literal["github", "gitlab", "bare_git"]
+HarnessName = Literal["goose", "opencode"]
+AgentRole = Literal["triage", "researcher", "planner", "builder", "reviewer"]
+AllocationStage = Literal["triage", "research", "plan", "build", "review"]
+RevisionEntityKind = Literal["agent_profile", "mcp_server"]
+McpTransport = Literal["streamable_http", "sse"]
+McpRiskLevel = Literal["read_only", "mutating", "external"]
+VALID_HARNESS_NAMES: frozenset[str] = frozenset({"goose", "opencode"})
+VALID_AGENT_ROLES: frozenset[str] = frozenset({"triage", "researcher", "planner", "builder", "reviewer"})
+VALID_ALLOCATION_STAGES: frozenset[str] = frozenset({"triage", "research", "plan", "build", "review"})
+STAGE_TO_AGENT_ROLE: dict[AllocationStage, AgentRole] = {
+    "triage": "triage",
+    "research": "researcher",
+    "plan": "planner",
+    "build": "builder",
+    "review": "reviewer",
+}
 SpecPrefix = Literal["DLT", "EXP"]
 TicketMode = Literal["direct", "planned", "exploration"]
 TicketState = Literal[
@@ -167,7 +192,155 @@ class RepoRecord:
     default_branch: str = "main"
     internal_remote_url: str | None = None
     indexed_main_sha: str | None = None
+    enabled: bool = True
+    clone_url: str | None = None
+    token_env: str | None = None
+    webhook_secret_env: str | None = None
+    api_base_url: str | None = None
     created_at: datetime = field(default_factory=_utc_now)
+
+
+@dataclass(frozen=True, slots=True)
+class FactorySettingsRecord:
+    """Singleton global control-plane settings row from factory_settings."""
+
+    id: int = 1
+    factory_name: str = "eidos-factory"
+    setup_completed: bool = False
+    base_ref: str = "origin/main"
+    strict_drift: bool = True
+    fail_on_warnings: bool = True
+    spec_approval: dict[str, Any] = field(default_factory=dict)
+    protected_paths: tuple[str, ...] = ()
+    merge_policy: dict[str, Any] = field(default_factory=dict)
+    temporal_address: str = "localhost:7233"
+    temporal_namespace: str = "default"
+    temporal_task_queue: str = "eidos-factory"
+    holdout: dict[str, Any] | None = None
+    allowed_egress_hosts: tuple[str, ...] = ()
+    updated_by: str | None = None
+    updated_at: datetime = field(default_factory=_utc_now)
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderConfigRecord:
+    """Model provider configuration row from provider_configs."""
+
+    name: str
+    api_key_env: str
+    max_concurrent_runs: int = 20
+    backoff_max_retries: int = 5
+    enabled: bool = True
+    updated_by: str | None = None
+    updated_at: datetime = field(default_factory=_utc_now)
+
+
+@dataclass(frozen=True, slots=True)
+class HarnessConfigRecord:
+    """Harness configuration row from harness_configs."""
+
+    name: HarnessName
+    image: str = "ghcr.io/mchawa/eidos-factory/worker:0.1"
+    default_timeout_seconds: int = 1800
+    max_turns_per_stage: int = 40
+    enabled: bool = True
+    updated_by: str | None = None
+    updated_at: datetime = field(default_factory=_utc_now)
+
+
+@dataclass(frozen=True, slots=True)
+class McpServerRecord:
+    """Versioned HTTP-only MCP server record from mcp_servers."""
+
+    id: int
+    slug: str
+    display_name: str
+    transport: McpTransport
+    url: str
+    allow_private_host: bool = False
+    auth_header_name: str | None = None
+    auth_token_env: str | None = None
+    risk_level: McpRiskLevel = "read_only"
+    declared_tools: tuple[str, ...] = ()
+    version: int = 1
+    enabled: bool = True
+    created_at: datetime = field(default_factory=_utc_now)
+    updated_at: datetime = field(default_factory=_utc_now)
+
+
+@dataclass(frozen=True, slots=True)
+class AgentMcpBinding:
+    """MCP attachment for an agent profile with deny-by-default allowed_tools."""
+
+    mcp_server_id: int
+    allowed_tools: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class AgentProfileRecord:
+    """Versioned agent profile record from agent_profiles plus attached MCP bindings."""
+
+    id: int
+    slug: str
+    display_name: str
+    role: AgentRole
+    harness_name: HarnessName
+    provider_name: str | None
+    model: str | None
+    max_concurrent_runs: int
+    prompt_body: str
+    allowed_builtins: tuple[str, ...] = ()
+    allowed_tool_kinds: tuple[str, ...] = ()
+    mcps: tuple[AgentMcpBinding, ...] = ()
+    version: int = 1
+    enabled: bool = True
+    created_at: datetime = field(default_factory=_utc_now)
+    updated_at: datetime = field(default_factory=_utc_now)
+
+
+@dataclass(frozen=True, slots=True)
+class RevisionRecord:
+    """Immutable revision snapshot from agent_profile_revisions."""
+
+    id: int
+    entity_kind: RevisionEntityKind
+    entity_id: int
+    version: int
+    snapshot: dict[str, Any]
+    change_summary: str = ""
+    changed_by: str = "system"
+    created_at: datetime = field(default_factory=_utc_now)
+
+
+@dataclass(frozen=True, slots=True)
+class AllocationRuleRecord:
+    """Priority-ordered routing rule from allocation_rules."""
+
+    id: int
+    stage: AllocationStage
+    agent_profile_id: int
+    repo_id: int | None = None
+    mode: TicketMode | None = None
+    domain_tag: str | None = None
+    label_tag: str | None = None
+    priority: int = 100
+    enabled: bool = True
+    created_at: datetime = field(default_factory=_utc_now)
+    updated_at: datetime = field(default_factory=_utc_now)
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeLeaseRecord:
+    """Active cross-replica concurrency lease row from runtime_leases."""
+
+    lease_id: str
+    provider_name: str
+    worker_id: str
+    expires_at: datetime
+    agent_profile_id: int | None = None
+    ticket_id: int | None = None
+    acquired_at: datetime = field(default_factory=_utc_now)
+    heartbeat_at: datetime = field(default_factory=_utc_now)
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,6 +423,9 @@ class WorkerRunRecord:
     output_tokens: int | None = None
     patch_sha256: str | None = None
     artifact_uri: str | None = None
+    agent_profile_id: int | None = None
+    agent_version: int | None = None
+    mcp_snapshot: dict[str, Any] | None = None
     started_at: datetime = field(default_factory=_utc_now)
     finished_at: datetime | None = None
 
@@ -332,8 +508,231 @@ def _repo_model_to_record(row: Repo) -> RepoRecord:
         default_branch=str(row.default_branch),
         internal_remote_url=row.internal_remote_url,
         indexed_main_sha=row.indexed_main_sha,
+        enabled=bool(row.enabled),
+        clone_url=row.clone_url,
+        token_env=row.token_env,
+        webhook_secret_env=row.webhook_secret_env,
+        api_base_url=row.api_base_url,
         created_at=row.created_at or _utc_now(),
     )
+
+
+def _settings_model_to_record(row: FactorySettings) -> FactorySettingsRecord:
+    return FactorySettingsRecord(
+        id=int(row.id),
+        factory_name=str(row.factory_name),
+        setup_completed=bool(row.setup_completed),
+        base_ref=str(row.base_ref),
+        strict_drift=bool(row.strict_drift),
+        fail_on_warnings=bool(row.fail_on_warnings),
+        spec_approval=dict(row.spec_approval or {}),
+        protected_paths=tuple(row.protected_paths or ()),
+        merge_policy=dict(row.merge_policy or {}),
+        temporal_address=str(row.temporal_address),
+        temporal_namespace=str(row.temporal_namespace),
+        temporal_task_queue=str(row.temporal_task_queue),
+        holdout=dict(row.holdout) if row.holdout is not None else None,
+        allowed_egress_hosts=tuple(row.allowed_egress_hosts or ()),
+        updated_by=row.updated_by,
+        updated_at=row.updated_at or _utc_now(),
+    )
+
+
+def _provider_model_to_record(row: ProviderConfigRow) -> ProviderConfigRecord:
+    return ProviderConfigRecord(
+        name=str(row.name),
+        api_key_env=str(row.api_key_env),
+        max_concurrent_runs=int(row.max_concurrent_runs),
+        backoff_max_retries=int(row.backoff_max_retries),
+        enabled=bool(row.enabled),
+        updated_by=row.updated_by,
+        updated_at=row.updated_at or _utc_now(),
+    )
+
+
+def _harness_model_to_record(row: HarnessConfigRow) -> HarnessConfigRecord:
+    return HarnessConfigRecord(
+        name=cast(HarnessName, row.name),
+        image=str(row.image),
+        default_timeout_seconds=int(row.default_timeout_seconds),
+        max_turns_per_stage=int(row.max_turns_per_stage),
+        enabled=bool(row.enabled),
+        updated_by=row.updated_by,
+        updated_at=row.updated_at or _utc_now(),
+    )
+
+
+def _mcp_model_to_record(row: McpServer) -> McpServerRecord:
+    return McpServerRecord(
+        id=int(row.id or 0),
+        slug=str(row.slug),
+        display_name=str(row.display_name),
+        transport=cast(McpTransport, row.transport),
+        url=str(row.url),
+        allow_private_host=bool(row.allow_private_host),
+        auth_header_name=row.auth_header_name,
+        auth_token_env=row.auth_token_env,
+        risk_level=cast(McpRiskLevel, row.risk_level),
+        declared_tools=tuple(row.declared_tools or ()),
+        version=int(row.version),
+        enabled=bool(row.enabled),
+        created_at=row.created_at or _utc_now(),
+        updated_at=row.updated_at or _utc_now(),
+    )
+
+
+def _agent_model_to_record(
+    row: AgentProfile, mcps: Sequence[AgentProfileMcp | AgentMcpBinding] = ()
+) -> AgentProfileRecord:
+    bindings: list[AgentMcpBinding] = []
+    for item in mcps:
+        if isinstance(item, AgentMcpBinding):
+            bindings.append(item)
+        else:
+            bindings.append(
+                AgentMcpBinding(
+                    mcp_server_id=int(item.mcp_server_id),
+                    allowed_tools=tuple(item.allowed_tools or ()),
+                )
+            )
+    bindings.sort(key=lambda b: b.mcp_server_id)
+    return AgentProfileRecord(
+        id=int(row.id or 0),
+        slug=str(row.slug),
+        display_name=str(row.display_name),
+        role=cast(AgentRole, row.role),
+        harness_name=cast(HarnessName, row.harness_name),
+        provider_name=row.provider_name,
+        model=row.model,
+        max_concurrent_runs=int(row.max_concurrent_runs),
+        prompt_body=str(row.prompt_body),
+        allowed_builtins=tuple(row.allowed_builtins or ()),
+        allowed_tool_kinds=tuple(row.allowed_tool_kinds or ()),
+        mcps=tuple(bindings),
+        version=int(row.version),
+        enabled=bool(row.enabled),
+        created_at=row.created_at or _utc_now(),
+        updated_at=row.updated_at or _utc_now(),
+    )
+
+
+def _revision_model_to_record(row: AgentProfileRevision) -> RevisionRecord:
+    return RevisionRecord(
+        id=int(row.id or 0),
+        entity_kind=cast(RevisionEntityKind, row.entity_kind),
+        entity_id=int(row.entity_id),
+        version=int(row.version),
+        snapshot=dict(row.snapshot or {}),
+        change_summary=str(row.change_summary),
+        changed_by=str(row.changed_by),
+        created_at=row.created_at or _utc_now(),
+    )
+
+
+def _allocation_model_to_record(row: AllocationRule) -> AllocationRuleRecord:
+    return AllocationRuleRecord(
+        id=int(row.id or 0),
+        repo_id=int(row.repo_id) if row.repo_id is not None else None,
+        mode=cast(TicketMode, row.mode) if row.mode is not None else None,
+        stage=cast(AllocationStage, row.stage),
+        domain_tag=row.domain_tag,
+        label_tag=row.label_tag,
+        priority=int(row.priority),
+        agent_profile_id=int(row.agent_profile_id),
+        enabled=bool(row.enabled),
+        created_at=row.created_at or _utc_now(),
+        updated_at=row.updated_at or _utc_now(),
+    )
+
+
+def _lease_model_to_record(row: RuntimeLease) -> RuntimeLeaseRecord:
+    return RuntimeLeaseRecord(
+        lease_id=str(row.lease_id),
+        provider_name=str(row.provider_name),
+        agent_profile_id=int(row.agent_profile_id) if row.agent_profile_id is not None else None,
+        ticket_id=int(row.ticket_id) if row.ticket_id is not None else None,
+        worker_id=str(row.worker_id),
+        acquired_at=row.acquired_at or _utc_now(),
+        heartbeat_at=row.heartbeat_at or _utc_now(),
+        expires_at=row.expires_at,
+    )
+
+
+def mcp_snapshot_dict(record: McpServerRecord) -> dict[str, Any]:
+    """Serialize an McpServerRecord into a JSONB-safe revision snapshot."""
+    return {
+        "slug": record.slug,
+        "display_name": record.display_name,
+        "transport": record.transport,
+        "url": record.url,
+        "allow_private_host": record.allow_private_host,
+        "auth_header_name": record.auth_header_name,
+        "auth_token_env": record.auth_token_env,
+        "risk_level": record.risk_level,
+        "declared_tools": list(record.declared_tools),
+        "enabled": record.enabled,
+    }
+
+
+def agent_snapshot_dict(record: AgentProfileRecord) -> dict[str, Any]:
+    """Serialize an AgentProfileRecord into a JSONB-safe revision snapshot."""
+    return {
+        "slug": record.slug,
+        "display_name": record.display_name,
+        "role": record.role,
+        "harness_name": record.harness_name,
+        "provider_name": record.provider_name,
+        "model": record.model,
+        "max_concurrent_runs": record.max_concurrent_runs,
+        "prompt_body": record.prompt_body,
+        "allowed_builtins": list(record.allowed_builtins),
+        "allowed_tool_kinds": list(record.allowed_tool_kinds),
+        "mcps": [{"mcp_server_id": b.mcp_server_id, "allowed_tools": list(b.allowed_tools)} for b in record.mcps],
+        "enabled": record.enabled,
+    }
+
+
+def match_allocation_rule(
+    rules: Sequence[AllocationRuleRecord],
+    *,
+    stage: AllocationStage,
+    repo_id: int | None = None,
+    mode: TicketMode | None = None,
+    domain_tag: str | None = None,
+    labels: Sequence[str] = (),
+) -> AllocationRuleRecord | None:
+    """Select the highest-priority enabled rule matching (repo, mode, stage, domain_tag, labels).
+
+    Lower ``priority`` integer wins; ties break by specificity (count of non-null matchers) then id ASC.
+    """
+    norm_domain = domain_tag.strip().lower() if domain_tag and domain_tag.strip() else None
+    norm_labels = {lbl.strip().lower() for lbl in labels if lbl and lbl.strip()}
+    candidates: list[tuple[int, int, int, AllocationRuleRecord]] = []
+    for rule in rules:
+        if not rule.enabled or rule.stage != stage:
+            continue
+        specificity = 0
+        if rule.repo_id is not None:
+            if repo_id is None or rule.repo_id != repo_id:
+                continue
+            specificity += 1
+        if rule.mode is not None:
+            if mode is None or rule.mode != mode:
+                continue
+            specificity += 1
+        if rule.domain_tag is not None:
+            if norm_domain is None or rule.domain_tag.strip().lower() != norm_domain:
+                continue
+            specificity += 1
+        if rule.label_tag is not None:
+            if rule.label_tag.strip().lower() not in norm_labels:
+                continue
+            specificity += 1
+        candidates.append((rule.priority, -specificity, rule.id, rule))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    return candidates[0][3]
 
 
 def _worker_run_model_to_record(row: WorkerRun) -> WorkerRunRecord:
@@ -350,6 +749,9 @@ def _worker_run_model_to_record(row: WorkerRun) -> WorkerRunRecord:
         output_tokens=row.output_tokens,
         patch_sha256=row.patch_sha256,
         artifact_uri=row.artifact_uri,
+        agent_profile_id=int(row.agent_profile_id) if row.agent_profile_id is not None else None,
+        agent_version=int(row.agent_version) if row.agent_version is not None else None,
+        mcp_snapshot=dict(row.mcp_snapshot) if row.mcp_snapshot is not None else None,
         started_at=row.started_at or _utc_now(),
         finished_at=row.finished_at,
     )
@@ -412,6 +814,11 @@ class FactoryStateStore(Protocol):
         *,
         default_branch: str = "main",
         internal_remote_url: str | None = None,
+        enabled: bool = True,
+        clone_url: str | None = None,
+        token_env: str | None = None,
+        webhook_secret_env: str | None = None,
+        api_base_url: str | None = None,
     ) -> RepoRecord:
         """Idempotently register or update a repository row in repos and return its RepoRecord."""
         ...
@@ -472,6 +879,9 @@ class FactoryStateStore(Protocol):
         patch_sha256: str | None = None,
         artifact_uri: str | None = None,
         sandbox_name: str | None = None,
+        agent_profile_id: int | None = None,
+        agent_version: int | None = None,
+        mcp_snapshot: Mapping[str, Any] | None = None,
     ) -> int:
         """Record one sandboxed worker stage execution receipt in worker_runs."""
         ...
@@ -770,4 +1180,345 @@ class FactoryStateStore(Protocol):
 
     async def is_dispatch_allowed(self, breaker_key: str = DEFAULT_BREAKER_KEY) -> bool:
         """Return True when persisted circuit breaker permits new ticket/wave dispatches."""
+        ...
+
+    # --- Settings, repos, providers, harnesses ---
+
+    async def ensure_default_settings(self, **defaults: Any) -> FactorySettingsRecord:
+        """Insert singleton factory_settings row (id=1) if missing and return current row."""
+        ...
+
+    async def get_factory_settings(self) -> FactorySettingsRecord | None:
+        """Return singleton factory_settings row or None if uninitialized."""
+        ...
+
+    async def update_factory_settings(
+        self,
+        *,
+        actor: str,
+        factory_name: str | None = None,
+        setup_completed: bool | None = None,
+        base_ref: str | None = None,
+        strict_drift: bool | None = None,
+        fail_on_warnings: bool | None = None,
+        spec_approval: Mapping[str, Any] | None = None,
+        protected_paths: Sequence[str] | None = None,
+        merge_policy: Mapping[str, Any] | None = None,
+        temporal_address: str | None = None,
+        temporal_namespace: str | None = None,
+        temporal_task_queue: str | None = None,
+        holdout: Mapping[str, Any] | None = None,
+        clear_holdout: bool = False,
+        allowed_egress_hosts: Sequence[str] | None = None,
+    ) -> FactorySettingsRecord:
+        """Update singleton factory_settings and emit compact settings_updated notification."""
+        ...
+
+    async def update_repo(
+        self,
+        repo_id: int,
+        *,
+        forge: ForgeKind | None = None,
+        default_branch: str | None = None,
+        enabled: bool | None = None,
+        clone_url: str | None = None,
+        clear_clone_url: bool = False,
+        token_env: str | None = None,
+        clear_token_env: bool = False,
+        webhook_secret_env: str | None = None,
+        clear_webhook_secret_env: bool = False,
+        api_base_url: str | None = None,
+        clear_api_base_url: bool = False,
+        actor: str = "system",
+    ) -> RepoRecord:
+        """Update repository metadata/credential env refs and emit compact repo_updated notification."""
+        ...
+
+    async def delete_repo(self, repo_id: int, *, actor: str = "system") -> bool:
+        """Delete a repository if no tickets/waves reference it."""
+        ...
+
+    async def list_providers(self, *, include_disabled: bool = True) -> list[ProviderConfigRecord]:
+        """List configured model providers ordered by name."""
+        ...
+
+    async def get_provider(self, name: str) -> ProviderConfigRecord | None:
+        """Return a single provider configuration by name."""
+        ...
+
+    async def upsert_provider(
+        self,
+        name: str,
+        *,
+        api_key_env: str,
+        max_concurrent_runs: int = 20,
+        backoff_max_retries: int = 5,
+        enabled: bool = True,
+        actor: str = "system",
+    ) -> ProviderConfigRecord:
+        """Create or update a provider_configs row and emit compact provider_updated notification."""
+        ...
+
+    async def delete_provider(self, name: str, *, actor: str = "system") -> bool:
+        """Delete a provider_configs row (raises ValueError if referenced by agents)."""
+        ...
+
+    async def ensure_default_harness(
+        self,
+        *,
+        name: HarnessName,
+        image: str,
+        default_timeout_seconds: int = 1800,
+        max_turns_per_stage: int = 40,
+        enabled: bool = True,
+    ) -> HarnessConfigRecord:
+        """Insert a default harness_configs row if missing and return current row."""
+        ...
+
+    async def list_harnesses(self, *, include_disabled: bool = True) -> list[HarnessConfigRecord]:
+        """List configured harnesses ordered by name."""
+        ...
+
+    async def get_harness(self, name: HarnessName) -> HarnessConfigRecord | None:
+        """Return a single harness configuration by name."""
+        ...
+
+    async def update_harness(
+        self,
+        name: HarnessName,
+        *,
+        image: str | None = None,
+        default_timeout_seconds: int | None = None,
+        max_turns_per_stage: int | None = None,
+        enabled: bool | None = None,
+        actor: str = "system",
+    ) -> HarnessConfigRecord:
+        """Update a harness_configs row and emit compact harness_updated notification."""
+        ...
+
+    # --- HTTP-only MCP servers & revisions ---
+
+    async def list_mcp_servers(self, *, include_disabled: bool = True) -> list[McpServerRecord]:
+        """List MCP servers ordered by id."""
+        ...
+
+    async def get_mcp_server(self, mcp_id: int) -> McpServerRecord | None:
+        """Return one MCP server by id."""
+        ...
+
+    async def create_mcp_server(
+        self,
+        *,
+        slug: str,
+        display_name: str,
+        transport: McpTransport,
+        url: str,
+        allow_private_host: bool = False,
+        auth_header_name: str | None = None,
+        auth_token_env: str | None = None,
+        risk_level: McpRiskLevel = "read_only",
+        declared_tools: Sequence[str] = (),
+        enabled: bool = True,
+        actor: str = "system",
+        change_summary: str = "Created MCP server",
+    ) -> McpServerRecord:
+        """Create an MCP server, append revision 1, write audit_events, and notify."""
+        ...
+
+    async def update_mcp_server(
+        self,
+        mcp_id: int,
+        *,
+        display_name: str | None = None,
+        transport: McpTransport | None = None,
+        url: str | None = None,
+        allow_private_host: bool | None = None,
+        auth_header_name: str | None = None,
+        clear_auth_header: bool = False,
+        auth_token_env: str | None = None,
+        clear_auth_token_env: bool = False,
+        risk_level: McpRiskLevel | None = None,
+        declared_tools: Sequence[str] | None = None,
+        enabled: bool | None = None,
+        actor: str = "system",
+        change_summary: str = "Updated MCP server",
+    ) -> McpServerRecord:
+        """Update an MCP server, increment version, append revision, audit, and notify."""
+        ...
+
+    async def delete_mcp_server(self, mcp_id: int, *, actor: str = "system") -> bool:
+        """Delete an MCP server (raises ValueError if bound to any agent profile)."""
+        ...
+
+    async def list_revisions(self, entity_kind: RevisionEntityKind, entity_id: int) -> list[RevisionRecord]:
+        """List immutable revision snapshots newest-first for an agent profile or MCP server."""
+        ...
+
+    async def rollback_mcp_server(
+        self,
+        mcp_id: int,
+        *,
+        target_version: int,
+        actor: str = "system",
+    ) -> McpServerRecord:
+        """Restore an MCP server to target_version as a new incremented revision, audit, and notify."""
+        ...
+
+    # --- Agent profiles, bindings & revisions ---
+
+    async def list_agent_profiles(self, *, include_disabled: bool = True) -> list[AgentProfileRecord]:
+        """List agent profiles with attached MCP bindings ordered by id."""
+        ...
+
+    async def get_agent_profile(self, agent_id: int) -> AgentProfileRecord | None:
+        """Return one agent profile with MCP bindings by id."""
+        ...
+
+    async def create_agent_profile(
+        self,
+        *,
+        slug: str,
+        display_name: str,
+        role: AgentRole,
+        harness_name: HarnessName,
+        provider_name: str | None,
+        model: str | None,
+        max_concurrent_runs: int,
+        prompt_body: str,
+        allowed_builtins: Sequence[str] = (),
+        allowed_tool_kinds: Sequence[str] = (),
+        mcps: Sequence[AgentMcpBinding] = (),
+        enabled: bool = True,
+        actor: str = "system",
+        change_summary: str = "Created agent profile",
+    ) -> AgentProfileRecord:
+        """Create an agent profile, append revision 1, write audit_events, and notify."""
+        ...
+
+    async def update_agent_profile(
+        self,
+        agent_id: int,
+        *,
+        display_name: str | None = None,
+        role: AgentRole | None = None,
+        harness_name: HarnessName | None = None,
+        provider_name: str | None = None,
+        clear_provider: bool = False,
+        model: str | None = None,
+        clear_model: bool = False,
+        max_concurrent_runs: int | None = None,
+        prompt_body: str | None = None,
+        allowed_builtins: Sequence[str] | None = None,
+        allowed_tool_kinds: Sequence[str] | None = None,
+        mcps: Sequence[AgentMcpBinding] | None = None,
+        enabled: bool | None = None,
+        actor: str = "system",
+        change_summary: str = "Updated agent profile",
+    ) -> AgentProfileRecord:
+        """Update an agent profile, increment version, append revision, audit, and notify."""
+        ...
+
+    async def delete_agent_profile(self, agent_id: int, *, actor: str = "system") -> bool:
+        """Delete an agent profile (raises ValueError if referenced by allocation rules)."""
+        ...
+
+    async def rollback_agent_profile(
+        self,
+        agent_id: int,
+        *,
+        target_version: int,
+        actor: str = "system",
+    ) -> AgentProfileRecord:
+        """Restore an agent profile to target_version as a new incremented revision, audit, and notify."""
+        ...
+
+    # --- Allocation rules & utilization ---
+
+    async def list_allocation_rules(
+        self,
+        *,
+        stage: AllocationStage | None = None,
+        repo_id: int | None = None,
+        include_disabled: bool = True,
+    ) -> list[AllocationRuleRecord]:
+        """List allocation rules ordered by priority ASC, id ASC."""
+        ...
+
+    async def get_allocation_rule(self, rule_id: int) -> AllocationRuleRecord | None:
+        """Return one allocation rule by id."""
+        ...
+
+    async def create_allocation_rule(
+        self,
+        *,
+        repo_id: int | None,
+        mode: TicketMode | None,
+        stage: AllocationStage,
+        domain_tag: str | None,
+        label_tag: str | None,
+        priority: int,
+        agent_profile_id: int,
+        enabled: bool = True,
+        actor: str = "system",
+    ) -> AllocationRuleRecord:
+        """Create an allocation rule and emit compact allocation_updated notification."""
+        ...
+
+    async def update_allocation_rule(
+        self,
+        rule_id: int,
+        *,
+        repo_id: int | None = None,
+        clear_repo: bool = False,
+        mode: TicketMode | None = None,
+        clear_mode: bool = False,
+        stage: AllocationStage | None = None,
+        domain_tag: str | None = None,
+        clear_domain_tag: bool = False,
+        label_tag: str | None = None,
+        clear_label_tag: bool = False,
+        priority: int | None = None,
+        agent_profile_id: int | None = None,
+        enabled: bool | None = None,
+        actor: str = "system",
+    ) -> AllocationRuleRecord:
+        """Update an allocation rule and emit compact allocation_updated notification."""
+        ...
+
+    async def delete_allocation_rule(self, rule_id: int, *, actor: str = "system") -> bool:
+        """Delete an allocation rule."""
+        ...
+
+    async def list_active_runtime_leases(self) -> list[RuntimeLeaseRecord]:
+        """Return unexpired runtime_leases rows for utilization bars."""
+        ...
+
+    async def acquire_runtime_lease(
+        self,
+        lease_id: str,
+        *,
+        provider_name: str,
+        provider_max_concurrent: int,
+        worker_id: str,
+        agent_profile_id: int | None = None,
+        agent_max_concurrent: int | None = None,
+        ceiling: int | None = None,
+        ticket_id: int | None = None,
+        ttl_seconds: int = 120,
+    ) -> bool:
+        """Atomically reclaim expired leases and acquire a lease honoring provider, agent, and ceiling caps."""
+        ...
+
+    async def heartbeat_runtime_lease(
+        self,
+        lease_id: str,
+        *,
+        worker_id: str,
+        ttl_seconds: int = 120,
+    ) -> bool:
+        """Extend an active lease owned by worker_id; return False if missing or expired/reclaimed."""
+        ...
+
+    async def release_runtime_lease(self, lease_id: str, *, worker_id: str | None = None) -> bool:
+        """Release a runtime lease (optionally scoped by worker_id) and emit lease_changed."""
         ...

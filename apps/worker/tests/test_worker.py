@@ -26,6 +26,19 @@ class _FakeStageExecutor:
     def __init__(self) -> None:
         self.calls: list[str] = []
 
+    async def triage_ticket(
+        self,
+        repo_id: int,
+        ticket_id: int,
+        title: str,
+        body: str,
+        agent_spec: Any,
+    ) -> Any:
+        from factory_core.contracts import TriageOutcome
+
+        self.calls.append(f"triage:{agent_spec.provider_name}")
+        return TriageOutcome(ok=True, summary="triaged")
+
     async def run_exploration_spike(
         self,
         repo_id: int,
@@ -35,6 +48,7 @@ class _FakeStageExecutor:
         body: str,
         provider: str,
         model: str,
+        agent_spec: Any = None,
     ) -> None:
         self.calls.append(f"explore:{spec_id}:{provider}")
 
@@ -47,6 +61,7 @@ class _FakeStageExecutor:
         body: str,
         provider: str,
         model: str,
+        agent_spec: Any = None,
     ) -> DraftSpecPlan:
         self.calls.append(f"draft:{spec_id}:{provider}")
         return DraftSpecPlan(
@@ -72,6 +87,7 @@ class _FakeStageExecutor:
         body: str = "",
         file_paths: Any = (),
         delta_path: str = "",
+        agent_spec: Any = None,
     ) -> BuildVerifyOutcome:
         self.calls.append(f"build:{provider}")
         return BuildVerifyOutcome(ok=True, patch_sha256="p1")
@@ -84,6 +100,7 @@ class _FakeStageExecutor:
         pr_number: int | None,
         patch_sha256: str,
         provider: str | None = None,
+        agent_spec: Any = None,
     ) -> ReviewOutcome:
         self.calls.append(f"review:{provider}")
         return ReviewOutcome(approved=True)

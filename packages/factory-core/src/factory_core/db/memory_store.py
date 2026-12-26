@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, cast
 
 import orjson
@@ -16,16 +16,31 @@ from factory_core.db.types import (
     DEFAULT_BREAKER_KEY,
     RETRYABLE_TICKET_STATES,
     WRITE_LOCK_OPERATIONS,
+    AgentMcpBinding,
+    AgentProfileRecord,
+    AgentRole,
+    AllocationRuleRecord,
+    AllocationStage,
     AuditEventRecord,
     BreakerState,
     CircuitBreakerRecord,
     DeltaLockRecord,
+    FactorySettingsRecord,
     ForgeKind,
+    HarnessConfigRecord,
+    HarnessName,
     LockAcquireResult,
     LockRequest,
     LockScopeKind,
     LockState,
+    McpRiskLevel,
+    McpServerRecord,
+    McpTransport,
+    ProviderConfigRecord,
     RepoRecord,
+    RevisionEntityKind,
+    RevisionRecord,
+    RuntimeLeaseRecord,
     SpecPrefix,
     TicketMode,
     TicketRecord,
@@ -38,8 +53,10 @@ from factory_core.db.types import (
     _utc_now,
     _validate_breaker_args,
     _validate_spec_seq_args,
+    agent_snapshot_dict,
     encode_factory_event,
     locks_conflict,
+    mcp_snapshot_dict,
 )
 
 
@@ -59,6 +76,18 @@ class InMemoryFactoryStateStore:
         self._audit_events: list[AuditEventRecord] = []
         self._circuit_breakers: dict[str, CircuitBreakerRecord] = {}
         self._event_listeners: set[Callable[[dict[str, Any]], None]] = set()
+        self._settings: FactorySettingsRecord | None = None
+        self._providers: dict[str, ProviderConfigRecord] = {}
+        self._harnesses: dict[HarnessName, HarnessConfigRecord] = {}
+        self._mcp_servers: dict[int, McpServerRecord] = {}
+        self._next_mcp_id = 1
+        self._agent_profiles: dict[int, AgentProfileRecord] = {}
+        self._next_agent_id = 1
+        self._revisions: list[RevisionRecord] = []
+        self._next_revision_id = 1
+        self._allocation_rules: dict[int, AllocationRuleRecord] = {}
+        self._next_rule_id = 1
+        self._runtime_leases: dict[str, RuntimeLeaseRecord] = {}
 
     def add_event_listener(self, callback: Callable[[dict[str, Any]], None]) -> Callable[[], None]:
         """Register a local listener receiving encoded factory events (mirrors PostgreSQL LISTEN/NOTIFY)."""
@@ -117,6 +146,11 @@ class InMemoryFactoryStateStore:
         *,
         default_branch: str = "main",
         internal_remote_url: str | None = None,
+        enabled: bool = True,
+        clone_url: str | None = None,
+        token_env: str | None = None,
+        webhook_secret_env: str | None = None,
+        api_base_url: str | None = None,
     ) -> RepoRecord:
         norm_slug = slug.strip("/").lower()
         async with self._guard:
@@ -128,21 +162,35 @@ class InMemoryFactoryStateStore:
                         forge=forge,
                         default_branch=default_branch,
                         internal_remote_url=internal_remote_url,
+                        indexed_main_sha=existing.indexed_main_sha,
+                        enabled=enabled,
+                        clone_url=clone_url,
+                        token_env=token_env,
+                        webhook_secret_env=webhook_secret_env,
+                        api_base_url=api_base_url,
                         created_at=existing.created_at,
                     )
                     self._repos[existing.id] = updated
-                    return updated
-            repo_id = self._next_repo_id
-            self._next_repo_id += 1
-            rec = RepoRecord(
-                id=repo_id,
-                slug=norm_slug,
-                forge=forge,
-                default_branch=default_branch,
-                internal_remote_url=internal_remote_url,
-            )
-            self._repos[repo_id] = rec
-            return rec
+                    rec = updated
+                    break
+            else:
+                repo_id = self._next_repo_id
+                self._next_repo_id += 1
+                rec = RepoRecord(
+                    id=repo_id,
+                    slug=norm_slug,
+                    forge=forge,
+                    default_branch=default_branch,
+                    internal_remote_url=internal_remote_url,
+                    enabled=enabled,
+                    clone_url=clone_url,
+                    token_env=token_env,
+                    webhook_secret_env=webhook_secret_env,
+                    api_base_url=api_base_url,
+                )
+                self._repos[repo_id] = rec
+        self._emit_event("repo_updated", {"repo_id": rec.id, "slug": rec.slug, "enabled": rec.enabled})
+        return rec
 
     async def get_repo_by_forge_slug(self, forge: ForgeKind, slug: str) -> RepoRecord | None:
         norm = slug.strip("/").lower()
@@ -270,6 +318,9 @@ class InMemoryFactoryStateStore:
         patch_sha256: str | None = None,
         artifact_uri: str | None = None,
         sandbox_name: str | None = None,
+        agent_profile_id: int | None = None,
+        agent_version: int | None = None,
+        mcp_snapshot: Mapping[str, Any] | None = None,
     ) -> int:
         async with self._guard:
             run_id = len(self._worker_runs) + 1
@@ -288,6 +339,9 @@ class InMemoryFactoryStateStore:
                     patch_sha256=patch_sha256,
                     artifact_uri=artifact_uri,
                     sandbox_name=sandbox_name,
+                    agent_profile_id=agent_profile_id,
+                    agent_version=agent_version,
+                    mcp_snapshot=dict(mcp_snapshot) if mcp_snapshot is not None else None,
                     started_at=now,
                     finished_at=now,
                 )
@@ -978,3 +1032,984 @@ class InMemoryFactoryStateStore:
     async def is_dispatch_allowed(self, breaker_key: str = DEFAULT_BREAKER_KEY) -> bool:
         rec = await self.get_circuit_breaker(breaker_key)
         return rec.state != "open"
+
+    # --- Settings, repos, providers, harnesses ---
+
+    async def ensure_default_settings(self, **defaults: Any) -> FactorySettingsRecord:
+        async with self._guard:
+            if self._settings is None:
+                self._settings = FactorySettingsRecord(
+                    id=1,
+                    factory_name=str(defaults.get("factory_name", "eidos-factory")),
+                    setup_completed=bool(defaults.get("setup_completed", False)),
+                    base_ref=str(defaults.get("base_ref", "origin/main")),
+                    strict_drift=bool(defaults.get("strict_drift", True)),
+                    fail_on_warnings=bool(defaults.get("fail_on_warnings", True)),
+                    spec_approval=dict(defaults.get("spec_approval") or {}),
+                    protected_paths=tuple(defaults.get("protected_paths") or ()),
+                    merge_policy=dict(defaults.get("merge_policy") or {}),
+                    temporal_address=str(defaults.get("temporal_address", "localhost:7233")),
+                    temporal_namespace=str(defaults.get("temporal_namespace", "default")),
+                    temporal_task_queue=str(defaults.get("temporal_task_queue", "eidos-factory")),
+                    holdout=dict(defaults["holdout"]) if isinstance(defaults.get("holdout"), Mapping) else None,
+                    allowed_egress_hosts=tuple(defaults.get("allowed_egress_hosts") or ()),
+                    updated_by="system:seed",
+                    updated_at=_utc_now(),
+                )
+            return self._settings
+
+    async def get_factory_settings(self) -> FactorySettingsRecord | None:
+        async with self._guard:
+            return self._settings
+
+    async def update_factory_settings(
+        self,
+        *,
+        actor: str,
+        factory_name: str | None = None,
+        setup_completed: bool | None = None,
+        base_ref: str | None = None,
+        strict_drift: bool | None = None,
+        fail_on_warnings: bool | None = None,
+        spec_approval: Mapping[str, Any] | None = None,
+        protected_paths: Sequence[str] | None = None,
+        merge_policy: Mapping[str, Any] | None = None,
+        temporal_address: str | None = None,
+        temporal_namespace: str | None = None,
+        temporal_task_queue: str | None = None,
+        holdout: Mapping[str, Any] | None = None,
+        clear_holdout: bool = False,
+        allowed_egress_hosts: Sequence[str] | None = None,
+    ) -> FactorySettingsRecord:
+        async with self._guard:
+            base = self._settings or FactorySettingsRecord()
+            new_holdout = None if clear_holdout else (dict(holdout) if holdout is not None else base.holdout)
+            updated = replace(
+                base,
+                factory_name=factory_name if factory_name is not None else base.factory_name,
+                setup_completed=setup_completed if setup_completed is not None else base.setup_completed,
+                base_ref=base_ref if base_ref is not None else base.base_ref,
+                strict_drift=strict_drift if strict_drift is not None else base.strict_drift,
+                fail_on_warnings=fail_on_warnings if fail_on_warnings is not None else base.fail_on_warnings,
+                spec_approval=dict(spec_approval) if spec_approval is not None else base.spec_approval,
+                protected_paths=tuple(protected_paths) if protected_paths is not None else base.protected_paths,
+                merge_policy=dict(merge_policy) if merge_policy is not None else base.merge_policy,
+                temporal_address=temporal_address if temporal_address is not None else base.temporal_address,
+                temporal_namespace=temporal_namespace if temporal_namespace is not None else base.temporal_namespace,
+                temporal_task_queue=temporal_task_queue
+                if temporal_task_queue is not None
+                else base.temporal_task_queue,
+                holdout=new_holdout,
+                allowed_egress_hosts=(
+                    tuple(allowed_egress_hosts) if allowed_egress_hosts is not None else base.allowed_egress_hosts
+                ),
+                updated_by=actor[:120],
+                updated_at=_utc_now(),
+            )
+            self._settings = updated
+        self._emit_event(
+            "settings_updated",
+            {"setup_completed": updated.setup_completed, "actor": updated.updated_by},
+        )
+        return updated
+
+    async def update_repo(
+        self,
+        repo_id: int,
+        *,
+        forge: ForgeKind | None = None,
+        default_branch: str | None = None,
+        enabled: bool | None = None,
+        clone_url: str | None = None,
+        clear_clone_url: bool = False,
+        token_env: str | None = None,
+        clear_token_env: bool = False,
+        webhook_secret_env: str | None = None,
+        clear_webhook_secret_env: bool = False,
+        api_base_url: str | None = None,
+        clear_api_base_url: bool = False,
+        actor: str = "system",
+    ) -> RepoRecord:
+        async with self._guard:
+            existing = self._repos.get(repo_id)
+            if existing is None:
+                raise KeyError(f"Repository {repo_id} not found.")
+            updated = replace(
+                existing,
+                forge=forge if forge is not None else existing.forge,
+                default_branch=default_branch if default_branch is not None else existing.default_branch,
+                enabled=enabled if enabled is not None else existing.enabled,
+                clone_url=None if clear_clone_url else (clone_url if clone_url is not None else existing.clone_url),
+                token_env=None if clear_token_env else (token_env if token_env is not None else existing.token_env),
+                webhook_secret_env=(
+                    None
+                    if clear_webhook_secret_env
+                    else (webhook_secret_env if webhook_secret_env is not None else existing.webhook_secret_env)
+                ),
+                api_base_url=(
+                    None
+                    if clear_api_base_url
+                    else (api_base_url if api_base_url is not None else existing.api_base_url)
+                ),
+            )
+            self._repos[repo_id] = updated
+        self._emit_event(
+            "repo_updated",
+            {"repo_id": updated.id, "slug": updated.slug, "enabled": updated.enabled, "actor": actor[:120]},
+        )
+        return updated
+
+    async def delete_repo(self, repo_id: int, *, actor: str = "system") -> bool:
+        async with self._guard:
+            if repo_id not in self._repos:
+                return False
+            if any(t.repo_id == repo_id for t in self._tickets.values()):
+                raise ValueError(f"Repository {repo_id} has existing tickets and cannot be deleted.")
+            if any(w.repo_id == repo_id for w in self._wave_batches):
+                raise ValueError(f"Repository {repo_id} has existing wave batches and cannot be deleted.")
+            for rid, rule in list(self._allocation_rules.items()):
+                if rule.repo_id == repo_id:
+                    del self._allocation_rules[rid]
+            for skey in [k for k in self._spec_allocations if k[0] == repo_id]:
+                del self._spec_allocations[skey]
+            del self._repos[repo_id]
+        self._emit_event("repo_updated", {"repo_id": repo_id, "deleted": True, "actor": actor[:120]})
+        return True
+
+    async def list_providers(self, *, include_disabled: bool = True) -> list[ProviderConfigRecord]:
+        async with self._guard:
+            items = [p for p in self._providers.values() if include_disabled or p.enabled]
+            return sorted(items, key=lambda p: p.name)
+
+    async def get_provider(self, name: str) -> ProviderConfigRecord | None:
+        async with self._guard:
+            return self._providers.get(name)
+
+    async def upsert_provider(
+        self,
+        name: str,
+        *,
+        api_key_env: str,
+        max_concurrent_runs: int = 20,
+        backoff_max_retries: int = 5,
+        enabled: bool = True,
+        actor: str = "system",
+    ) -> ProviderConfigRecord:
+        rec = ProviderConfigRecord(
+            name=name,
+            api_key_env=api_key_env,
+            max_concurrent_runs=max_concurrent_runs,
+            backoff_max_retries=backoff_max_retries,
+            enabled=enabled,
+            updated_by=actor[:120],
+            updated_at=_utc_now(),
+        )
+        async with self._guard:
+            self._providers[name] = rec
+        self._emit_event(
+            "provider_updated",
+            {"provider": name, "enabled": enabled, "max_concurrent_runs": max_concurrent_runs, "actor": actor[:120]},
+        )
+        return rec
+
+    async def delete_provider(self, name: str, *, actor: str = "system") -> bool:
+        async with self._guard:
+            if name not in self._providers:
+                return False
+            if any(a.provider_name == name for a in self._agent_profiles.values()):
+                raise ValueError(f"Provider '{name}' is referenced by one or more agent profiles.")
+            del self._providers[name]
+        self._emit_event("provider_updated", {"provider": name, "deleted": True, "actor": actor[:120]})
+        return True
+
+    async def ensure_default_harness(
+        self,
+        *,
+        name: HarnessName,
+        image: str,
+        default_timeout_seconds: int = 1800,
+        max_turns_per_stage: int = 40,
+        enabled: bool = True,
+    ) -> HarnessConfigRecord:
+        async with self._guard:
+            existing = self._harnesses.get(name)
+            if existing is None:
+                existing = HarnessConfigRecord(
+                    name=name,
+                    image=image,
+                    default_timeout_seconds=default_timeout_seconds,
+                    max_turns_per_stage=max_turns_per_stage,
+                    enabled=enabled,
+                    updated_by="system:seed",
+                    updated_at=_utc_now(),
+                )
+                self._harnesses[name] = existing
+            return existing
+
+    async def list_harnesses(self, *, include_disabled: bool = True) -> list[HarnessConfigRecord]:
+        async with self._guard:
+            items = [h for h in self._harnesses.values() if include_disabled or h.enabled]
+            return sorted(items, key=lambda h: h.name)
+
+    async def get_harness(self, name: HarnessName) -> HarnessConfigRecord | None:
+        async with self._guard:
+            return self._harnesses.get(name)
+
+    async def update_harness(
+        self,
+        name: HarnessName,
+        *,
+        image: str | None = None,
+        default_timeout_seconds: int | None = None,
+        max_turns_per_stage: int | None = None,
+        enabled: bool | None = None,
+        actor: str = "system",
+    ) -> HarnessConfigRecord:
+        async with self._guard:
+            existing = self._harnesses.get(name)
+            if existing is None:
+                raise KeyError(f"Harness '{name}' not found.")
+            updated = replace(
+                existing,
+                image=image if image is not None else existing.image,
+                default_timeout_seconds=(
+                    default_timeout_seconds if default_timeout_seconds is not None else existing.default_timeout_seconds
+                ),
+                max_turns_per_stage=(
+                    max_turns_per_stage if max_turns_per_stage is not None else existing.max_turns_per_stage
+                ),
+                enabled=enabled if enabled is not None else existing.enabled,
+                updated_by=actor[:120],
+                updated_at=_utc_now(),
+            )
+            self._harnesses[name] = updated
+        self._emit_event("harness_updated", {"harness": name, "enabled": updated.enabled, "actor": actor[:120]})
+        return updated
+
+    # --- HTTP-only MCP servers & revisions ---
+
+    def _append_revision_locked(
+        self,
+        *,
+        entity_kind: RevisionEntityKind,
+        entity_id: int,
+        version: int,
+        snapshot: dict[str, Any],
+        change_summary: str,
+        changed_by: str,
+    ) -> None:
+        rev = RevisionRecord(
+            id=self._next_revision_id,
+            entity_kind=entity_kind,
+            entity_id=entity_id,
+            version=version,
+            snapshot=snapshot,
+            change_summary=change_summary[:300],
+            changed_by=changed_by[:120],
+            created_at=_utc_now(),
+        )
+        self._next_revision_id += 1
+        self._revisions.append(rev)
+
+    def _append_audit_locked(
+        self,
+        *,
+        ticket_id: int | None,
+        actor: str,
+        event_type: str,
+        payload: Mapping[str, Any],
+    ) -> None:
+        ev = AuditEventRecord(
+            id=len(self._audit_events) + 1,
+            ticket_id=ticket_id,
+            actor=actor[:120],
+            event_type=event_type,
+            payload=dict(payload),
+            created_at=_utc_now(),
+        )
+        self._audit_events.append(ev)
+
+    async def list_mcp_servers(self, *, include_disabled: bool = True) -> list[McpServerRecord]:
+        async with self._guard:
+            items = [m for m in self._mcp_servers.values() if include_disabled or m.enabled]
+            return sorted(items, key=lambda m: m.id)
+
+    async def get_mcp_server(self, mcp_id: int) -> McpServerRecord | None:
+        async with self._guard:
+            return self._mcp_servers.get(mcp_id)
+
+    async def create_mcp_server(
+        self,
+        *,
+        slug: str,
+        display_name: str,
+        transport: McpTransport,
+        url: str,
+        allow_private_host: bool = False,
+        auth_header_name: str | None = None,
+        auth_token_env: str | None = None,
+        risk_level: McpRiskLevel = "read_only",
+        declared_tools: Sequence[str] = (),
+        enabled: bool = True,
+        actor: str = "system",
+        change_summary: str = "Created MCP server",
+    ) -> McpServerRecord:
+        norm_slug = slug.strip().lower()
+        now = _utc_now()
+        async with self._guard:
+            if any(m.slug == norm_slug for m in self._mcp_servers.values()):
+                raise ValueError(f"MCP server slug '{norm_slug}' already exists.")
+            mcp_id = self._next_mcp_id
+            self._next_mcp_id += 1
+            rec = McpServerRecord(
+                id=mcp_id,
+                slug=norm_slug,
+                display_name=display_name,
+                transport=transport,
+                url=url,
+                allow_private_host=allow_private_host,
+                auth_header_name=auth_header_name,
+                auth_token_env=auth_token_env,
+                risk_level=risk_level,
+                declared_tools=tuple(declared_tools),
+                version=1,
+                enabled=enabled,
+                created_at=now,
+                updated_at=now,
+            )
+            self._mcp_servers[mcp_id] = rec
+            self._append_revision_locked(
+                entity_kind="mcp_server",
+                entity_id=mcp_id,
+                version=1,
+                snapshot=mcp_snapshot_dict(rec),
+                change_summary=change_summary,
+                changed_by=actor,
+            )
+            self._append_audit_locked(
+                ticket_id=None,
+                actor=actor,
+                event_type="mcp_server_created",
+                payload={"mcp_id": mcp_id, "slug": norm_slug, "version": 1},
+            )
+        self._emit_event("mcp_updated", {"mcp_id": rec.id, "slug": rec.slug, "version": rec.version})
+        return rec
+
+    async def update_mcp_server(
+        self,
+        mcp_id: int,
+        *,
+        display_name: str | None = None,
+        transport: McpTransport | None = None,
+        url: str | None = None,
+        allow_private_host: bool | None = None,
+        auth_header_name: str | None = None,
+        clear_auth_header: bool = False,
+        auth_token_env: str | None = None,
+        clear_auth_token_env: bool = False,
+        risk_level: McpRiskLevel | None = None,
+        declared_tools: Sequence[str] | None = None,
+        enabled: bool | None = None,
+        actor: str = "system",
+        change_summary: str = "Updated MCP server",
+    ) -> McpServerRecord:
+        async with self._guard:
+            existing = self._mcp_servers.get(mcp_id)
+            if existing is None:
+                raise KeyError(f"MCP server {mcp_id} not found.")
+            new_version = existing.version + 1
+            rec = replace(
+                existing,
+                display_name=display_name if display_name is not None else existing.display_name,
+                transport=transport if transport is not None else existing.transport,
+                url=url if url is not None else existing.url,
+                allow_private_host=allow_private_host
+                if allow_private_host is not None
+                else existing.allow_private_host,
+                auth_header_name=(
+                    None
+                    if clear_auth_header
+                    else (auth_header_name if auth_header_name is not None else existing.auth_header_name)
+                ),
+                auth_token_env=(
+                    None
+                    if clear_auth_token_env
+                    else (auth_token_env if auth_token_env is not None else existing.auth_token_env)
+                ),
+                risk_level=risk_level if risk_level is not None else existing.risk_level,
+                declared_tools=tuple(declared_tools) if declared_tools is not None else existing.declared_tools,
+                version=new_version,
+                enabled=enabled if enabled is not None else existing.enabled,
+                updated_at=_utc_now(),
+            )
+            self._mcp_servers[mcp_id] = rec
+            self._append_revision_locked(
+                entity_kind="mcp_server",
+                entity_id=mcp_id,
+                version=new_version,
+                snapshot=mcp_snapshot_dict(rec),
+                change_summary=change_summary,
+                changed_by=actor,
+            )
+            self._append_audit_locked(
+                ticket_id=None,
+                actor=actor,
+                event_type="mcp_server_updated",
+                payload={"mcp_id": mcp_id, "slug": rec.slug, "version": new_version, "summary": change_summary[:200]},
+            )
+        self._emit_event("mcp_updated", {"mcp_id": rec.id, "slug": rec.slug, "version": rec.version})
+        return rec
+
+    async def delete_mcp_server(self, mcp_id: int, *, actor: str = "system") -> bool:
+        async with self._guard:
+            if mcp_id not in self._mcp_servers:
+                return False
+            if any(b.mcp_server_id == mcp_id for a in self._agent_profiles.values() for b in a.mcps):
+                raise ValueError(f"MCP server {mcp_id} is attached to one or more agent profiles.")
+            slug = self._mcp_servers[mcp_id].slug
+            del self._mcp_servers[mcp_id]
+            self._append_audit_locked(
+                ticket_id=None,
+                actor=actor,
+                event_type="mcp_server_deleted",
+                payload={"mcp_id": mcp_id, "slug": slug},
+            )
+        self._emit_event("mcp_updated", {"mcp_id": mcp_id, "deleted": True})
+        return True
+
+    async def list_revisions(self, entity_kind: RevisionEntityKind, entity_id: int) -> list[RevisionRecord]:
+        async with self._guard:
+            items = [r for r in self._revisions if r.entity_kind == entity_kind and r.entity_id == entity_id]
+            items.sort(key=lambda r: r.version, reverse=True)
+            return items
+
+    async def rollback_mcp_server(
+        self,
+        mcp_id: int,
+        *,
+        target_version: int,
+        actor: str = "system",
+    ) -> McpServerRecord:
+        async with self._guard:
+            existing = self._mcp_servers.get(mcp_id)
+            if existing is None:
+                raise KeyError(f"MCP server {mcp_id} not found.")
+            rev = next(
+                (
+                    r
+                    for r in self._revisions
+                    if r.entity_kind == "mcp_server" and r.entity_id == mcp_id and r.version == target_version
+                ),
+                None,
+            )
+            if rev is None:
+                raise KeyError(f"MCP server {mcp_id} revision {target_version} not found.")
+            snap = rev.snapshot
+            new_version = existing.version + 1
+            rec = replace(
+                existing,
+                display_name=str(snap["display_name"]),
+                transport=cast(McpTransport, snap["transport"]),
+                url=str(snap["url"]),
+                allow_private_host=bool(snap.get("allow_private_host", False)),
+                auth_header_name=snap.get("auth_header_name"),
+                auth_token_env=snap.get("auth_token_env"),
+                risk_level=cast(McpRiskLevel, snap.get("risk_level", "read_only")),
+                declared_tools=tuple(snap.get("declared_tools") or ()),
+                enabled=bool(snap.get("enabled", True)),
+                version=new_version,
+                updated_at=_utc_now(),
+            )
+            self._mcp_servers[mcp_id] = rec
+            summary = f"Rolled back to version {target_version}"
+            self._append_revision_locked(
+                entity_kind="mcp_server",
+                entity_id=mcp_id,
+                version=new_version,
+                snapshot=mcp_snapshot_dict(rec),
+                change_summary=summary,
+                changed_by=actor,
+            )
+            self._append_audit_locked(
+                ticket_id=None,
+                actor=actor,
+                event_type="mcp_server_rolled_back",
+                payload={"mcp_id": mcp_id, "target_version": target_version, "version": new_version},
+            )
+        self._emit_event("mcp_updated", {"mcp_id": rec.id, "slug": rec.slug, "version": rec.version})
+        return rec
+
+    # --- Agent profiles, bindings & revisions ---
+
+    async def list_agent_profiles(self, *, include_disabled: bool = True) -> list[AgentProfileRecord]:
+        async with self._guard:
+            items = [a for a in self._agent_profiles.values() if include_disabled or a.enabled]
+            return sorted(items, key=lambda a: a.id)
+
+    async def get_agent_profile(self, agent_id: int) -> AgentProfileRecord | None:
+        async with self._guard:
+            return self._agent_profiles.get(agent_id)
+
+    async def create_agent_profile(
+        self,
+        *,
+        slug: str,
+        display_name: str,
+        role: AgentRole,
+        harness_name: HarnessName,
+        provider_name: str | None,
+        model: str | None,
+        max_concurrent_runs: int,
+        prompt_body: str,
+        allowed_builtins: Sequence[str] = (),
+        allowed_tool_kinds: Sequence[str] = (),
+        mcps: Sequence[AgentMcpBinding] = (),
+        enabled: bool = True,
+        actor: str = "system",
+        change_summary: str = "Created agent profile",
+    ) -> AgentProfileRecord:
+        norm_slug = slug.strip().lower()
+        now = _utc_now()
+        async with self._guard:
+            if any(a.slug == norm_slug for a in self._agent_profiles.values()):
+                raise ValueError(f"Agent profile slug '{norm_slug}' already exists.")
+            if harness_name not in self._harnesses:
+                raise KeyError(f"Harness '{harness_name}' not found.")
+            if provider_name is not None and provider_name not in self._providers:
+                raise KeyError(f"Provider '{provider_name}' not found.")
+            for binding in mcps:
+                if binding.mcp_server_id not in self._mcp_servers:
+                    raise KeyError(f"MCP server {binding.mcp_server_id} not found.")
+            agent_id = self._next_agent_id
+            self._next_agent_id += 1
+            dedup_mcps = tuple(sorted({b.mcp_server_id: b for b in mcps}.values(), key=lambda b: b.mcp_server_id))
+            rec = AgentProfileRecord(
+                id=agent_id,
+                slug=norm_slug,
+                display_name=display_name,
+                role=role,
+                harness_name=harness_name,
+                provider_name=provider_name,
+                model=model,
+                max_concurrent_runs=max_concurrent_runs,
+                prompt_body=prompt_body,
+                allowed_builtins=tuple(allowed_builtins),
+                allowed_tool_kinds=tuple(allowed_tool_kinds),
+                mcps=dedup_mcps,
+                version=1,
+                enabled=enabled,
+                created_at=now,
+                updated_at=now,
+            )
+            self._agent_profiles[agent_id] = rec
+            self._append_revision_locked(
+                entity_kind="agent_profile",
+                entity_id=agent_id,
+                version=1,
+                snapshot=agent_snapshot_dict(rec),
+                change_summary=change_summary,
+                changed_by=actor,
+            )
+            self._append_audit_locked(
+                ticket_id=None,
+                actor=actor,
+                event_type="agent_profile_created",
+                payload={"agent_id": agent_id, "slug": norm_slug, "role": role, "version": 1},
+            )
+        self._emit_event("agent_updated", {"agent_id": rec.id, "slug": rec.slug, "version": rec.version})
+        return rec
+
+    async def update_agent_profile(
+        self,
+        agent_id: int,
+        *,
+        display_name: str | None = None,
+        role: AgentRole | None = None,
+        harness_name: HarnessName | None = None,
+        provider_name: str | None = None,
+        clear_provider: bool = False,
+        model: str | None = None,
+        clear_model: bool = False,
+        max_concurrent_runs: int | None = None,
+        prompt_body: str | None = None,
+        allowed_builtins: Sequence[str] | None = None,
+        allowed_tool_kinds: Sequence[str] | None = None,
+        mcps: Sequence[AgentMcpBinding] | None = None,
+        enabled: bool | None = None,
+        actor: str = "system",
+        change_summary: str = "Updated agent profile",
+    ) -> AgentProfileRecord:
+        async with self._guard:
+            existing = self._agent_profiles.get(agent_id)
+            if existing is None:
+                raise KeyError(f"Agent profile {agent_id} not found.")
+            next_harness = harness_name if harness_name is not None else existing.harness_name
+            if next_harness not in self._harnesses:
+                raise KeyError(f"Harness '{next_harness}' not found.")
+            next_provider = (
+                None if clear_provider else (provider_name if provider_name is not None else existing.provider_name)
+            )
+            if next_provider is not None and next_provider not in self._providers:
+                raise KeyError(f"Provider '{next_provider}' not found.")
+            if mcps is not None:
+                for binding in mcps:
+                    if binding.mcp_server_id not in self._mcp_servers:
+                        raise KeyError(f"MCP server {binding.mcp_server_id} not found.")
+                next_mcps = tuple(sorted({b.mcp_server_id: b for b in mcps}.values(), key=lambda b: b.mcp_server_id))
+            else:
+                next_mcps = existing.mcps
+            new_version = existing.version + 1
+            rec = replace(
+                existing,
+                display_name=display_name if display_name is not None else existing.display_name,
+                role=role if role is not None else existing.role,
+                harness_name=next_harness,
+                provider_name=next_provider,
+                model=None if clear_model else (model if model is not None else existing.model),
+                max_concurrent_runs=(
+                    max_concurrent_runs if max_concurrent_runs is not None else existing.max_concurrent_runs
+                ),
+                prompt_body=prompt_body if prompt_body is not None else existing.prompt_body,
+                allowed_builtins=(
+                    tuple(allowed_builtins) if allowed_builtins is not None else existing.allowed_builtins
+                ),
+                allowed_tool_kinds=(
+                    tuple(allowed_tool_kinds) if allowed_tool_kinds is not None else existing.allowed_tool_kinds
+                ),
+                mcps=next_mcps,
+                version=new_version,
+                enabled=enabled if enabled is not None else existing.enabled,
+                updated_at=_utc_now(),
+            )
+            self._agent_profiles[agent_id] = rec
+            self._append_revision_locked(
+                entity_kind="agent_profile",
+                entity_id=agent_id,
+                version=new_version,
+                snapshot=agent_snapshot_dict(rec),
+                change_summary=change_summary,
+                changed_by=actor,
+            )
+            self._append_audit_locked(
+                ticket_id=None,
+                actor=actor,
+                event_type="agent_profile_updated",
+                payload={
+                    "agent_id": agent_id,
+                    "slug": rec.slug,
+                    "version": new_version,
+                    "summary": change_summary[:200],
+                },
+            )
+        self._emit_event("agent_updated", {"agent_id": rec.id, "slug": rec.slug, "version": rec.version})
+        return rec
+
+    async def delete_agent_profile(self, agent_id: int, *, actor: str = "system") -> bool:
+        async with self._guard:
+            if agent_id not in self._agent_profiles:
+                return False
+            if any(r.agent_profile_id == agent_id for r in self._allocation_rules.values()):
+                raise ValueError(f"Agent profile {agent_id} is referenced by one or more allocation rules.")
+            slug = self._agent_profiles[agent_id].slug
+            del self._agent_profiles[agent_id]
+            self._append_audit_locked(
+                ticket_id=None,
+                actor=actor,
+                event_type="agent_profile_deleted",
+                payload={"agent_id": agent_id, "slug": slug},
+            )
+        self._emit_event("agent_updated", {"agent_id": agent_id, "deleted": True})
+        return True
+
+    async def rollback_agent_profile(
+        self,
+        agent_id: int,
+        *,
+        target_version: int,
+        actor: str = "system",
+    ) -> AgentProfileRecord:
+        async with self._guard:
+            existing = self._agent_profiles.get(agent_id)
+            if existing is None:
+                raise KeyError(f"Agent profile {agent_id} not found.")
+            rev = next(
+                (
+                    r
+                    for r in self._revisions
+                    if r.entity_kind == "agent_profile" and r.entity_id == agent_id and r.version == target_version
+                ),
+                None,
+            )
+            if rev is None:
+                raise KeyError(f"Agent profile {agent_id} revision {target_version} not found.")
+            snap = rev.snapshot
+            bindings: list[AgentMcpBinding] = []
+            for raw_b in snap.get("mcps") or ():
+                mid = int(raw_b["mcp_server_id"])
+                if mid not in self._mcp_servers:
+                    raise ValueError(f"Cannot rollback: MCP server {mid} no longer exists.")
+                bindings.append(
+                    AgentMcpBinding(mcp_server_id=mid, allowed_tools=tuple(raw_b.get("allowed_tools") or ()))
+                )
+            prov = snap.get("provider_name")
+            if prov is not None and prov not in self._providers:
+                raise ValueError(f"Cannot rollback: provider '{prov}' no longer exists.")
+            new_version = existing.version + 1
+            rec = replace(
+                existing,
+                display_name=str(snap["display_name"]),
+                role=cast(AgentRole, snap["role"]),
+                harness_name=cast(HarnessName, snap["harness_name"]),
+                provider_name=prov,
+                model=snap.get("model"),
+                max_concurrent_runs=int(snap["max_concurrent_runs"]),
+                prompt_body=str(snap["prompt_body"]),
+                allowed_builtins=tuple(snap.get("allowed_builtins") or ()),
+                allowed_tool_kinds=tuple(snap.get("allowed_tool_kinds") or ()),
+                mcps=tuple(sorted(bindings, key=lambda b: b.mcp_server_id)),
+                enabled=bool(snap.get("enabled", True)),
+                version=new_version,
+                updated_at=_utc_now(),
+            )
+            self._agent_profiles[agent_id] = rec
+            summary = f"Rolled back to version {target_version}"
+            self._append_revision_locked(
+                entity_kind="agent_profile",
+                entity_id=agent_id,
+                version=new_version,
+                snapshot=agent_snapshot_dict(rec),
+                change_summary=summary,
+                changed_by=actor,
+            )
+            self._append_audit_locked(
+                ticket_id=None,
+                actor=actor,
+                event_type="agent_profile_rolled_back",
+                payload={"agent_id": agent_id, "target_version": target_version, "version": new_version},
+            )
+        self._emit_event("agent_updated", {"agent_id": rec.id, "slug": rec.slug, "version": rec.version})
+        return rec
+
+    # --- Allocation rules & utilization ---
+
+    async def list_allocation_rules(
+        self,
+        *,
+        stage: AllocationStage | None = None,
+        repo_id: int | None = None,
+        include_disabled: bool = True,
+    ) -> list[AllocationRuleRecord]:
+        async with self._guard:
+            items = [
+                r
+                for r in self._allocation_rules.values()
+                if (include_disabled or r.enabled)
+                and (stage is None or r.stage == stage)
+                and (repo_id is None or r.repo_id == repo_id)
+            ]
+            items.sort(key=lambda r: (r.priority, r.id))
+            return items
+
+    async def get_allocation_rule(self, rule_id: int) -> AllocationRuleRecord | None:
+        async with self._guard:
+            return self._allocation_rules.get(rule_id)
+
+    async def create_allocation_rule(
+        self,
+        *,
+        repo_id: int | None,
+        mode: TicketMode | None,
+        stage: AllocationStage,
+        domain_tag: str | None,
+        label_tag: str | None,
+        priority: int,
+        agent_profile_id: int,
+        enabled: bool = True,
+        actor: str = "system",
+    ) -> AllocationRuleRecord:
+        now = _utc_now()
+        async with self._guard:
+            if repo_id is not None and repo_id not in self._repos:
+                raise KeyError(f"Repository {repo_id} not found.")
+            if agent_profile_id not in self._agent_profiles:
+                raise KeyError(f"Agent profile {agent_profile_id} not found.")
+            rid = self._next_rule_id
+            self._next_rule_id += 1
+            rec = AllocationRuleRecord(
+                id=rid,
+                repo_id=repo_id,
+                mode=mode,
+                stage=stage,
+                domain_tag=domain_tag,
+                label_tag=label_tag,
+                priority=priority,
+                agent_profile_id=agent_profile_id,
+                enabled=enabled,
+                created_at=now,
+                updated_at=now,
+            )
+            self._allocation_rules[rid] = rec
+        self._emit_event("allocation_updated", {"rule_id": rec.id, "stage": rec.stage, "actor": actor[:120]})
+        return rec
+
+    async def update_allocation_rule(
+        self,
+        rule_id: int,
+        *,
+        repo_id: int | None = None,
+        clear_repo: bool = False,
+        mode: TicketMode | None = None,
+        clear_mode: bool = False,
+        stage: AllocationStage | None = None,
+        domain_tag: str | None = None,
+        clear_domain_tag: bool = False,
+        label_tag: str | None = None,
+        clear_label_tag: bool = False,
+        priority: int | None = None,
+        agent_profile_id: int | None = None,
+        enabled: bool | None = None,
+        actor: str = "system",
+    ) -> AllocationRuleRecord:
+        async with self._guard:
+            existing = self._allocation_rules.get(rule_id)
+            if existing is None:
+                raise KeyError(f"Allocation rule {rule_id} not found.")
+            next_repo = None if clear_repo else (repo_id if repo_id is not None else existing.repo_id)
+            if next_repo is not None and next_repo not in self._repos:
+                raise KeyError(f"Repository {next_repo} not found.")
+            next_agent = agent_profile_id if agent_profile_id is not None else existing.agent_profile_id
+            if next_agent not in self._agent_profiles:
+                raise KeyError(f"Agent profile {next_agent} not found.")
+            rec = replace(
+                existing,
+                repo_id=next_repo,
+                mode=None if clear_mode else (mode if mode is not None else existing.mode),
+                stage=stage if stage is not None else existing.stage,
+                domain_tag=None
+                if clear_domain_tag
+                else (domain_tag if domain_tag is not None else existing.domain_tag),
+                label_tag=None if clear_label_tag else (label_tag if label_tag is not None else existing.label_tag),
+                priority=priority if priority is not None else existing.priority,
+                agent_profile_id=next_agent,
+                enabled=enabled if enabled is not None else existing.enabled,
+                updated_at=_utc_now(),
+            )
+            self._allocation_rules[rule_id] = rec
+        self._emit_event("allocation_updated", {"rule_id": rec.id, "stage": rec.stage, "actor": actor[:120]})
+        return rec
+
+    async def delete_allocation_rule(self, rule_id: int, *, actor: str = "system") -> bool:
+        async with self._guard:
+            if rule_id not in self._allocation_rules:
+                return False
+            del self._allocation_rules[rule_id]
+        self._emit_event("allocation_updated", {"rule_id": rule_id, "deleted": True, "actor": actor[:120]})
+        return True
+
+    async def list_active_runtime_leases(self) -> list[RuntimeLeaseRecord]:
+        now = _utc_now()
+        async with self._guard:
+            return [lease for lease in self._runtime_leases.values() if lease.expires_at > now]
+
+    async def acquire_runtime_lease(
+        self,
+        lease_id: str,
+        *,
+        provider_name: str,
+        provider_max_concurrent: int,
+        worker_id: str,
+        agent_profile_id: int | None = None,
+        agent_max_concurrent: int | None = None,
+        ceiling: int | None = None,
+        ticket_id: int | None = None,
+        ttl_seconds: int = 120,
+    ) -> bool:
+        if not lease_id.strip() or not provider_name.strip() or not worker_id.strip():
+            raise ValueError("lease_id, provider_name, and worker_id must be non-empty.")
+        if ttl_seconds < 1:
+            raise ValueError("ttl_seconds must be >= 1.")
+        if provider_max_concurrent < 1:
+            return False
+        if agent_profile_id is not None and agent_max_concurrent is not None and agent_max_concurrent < 1:
+            return False
+        eff_provider_cap = min(provider_max_concurrent, ceiling) if ceiling is not None else provider_max_concurrent
+        eff_agent_cap = (
+            min(agent_max_concurrent, ceiling)
+            if (agent_max_concurrent is not None and ceiling is not None)
+            else agent_max_concurrent
+        )
+        now = _utc_now()
+        async with self._guard:
+            for key in [k for k, v in self._runtime_leases.items() if v.expires_at <= now]:
+                del self._runtime_leases[key]
+            existing = self._runtime_leases.get(lease_id)
+            if existing is not None:
+                if existing.worker_id == worker_id:
+                    self._runtime_leases[lease_id] = replace(
+                        existing,
+                        heartbeat_at=now,
+                        expires_at=now + timedelta(seconds=ttl_seconds),
+                    )
+                    return True
+                return False
+            if ceiling is not None and len(self._runtime_leases) >= ceiling:
+                return False
+            provider_active = sum(1 for v in self._runtime_leases.values() if v.provider_name == provider_name)
+            if provider_active >= eff_provider_cap:
+                return False
+            if agent_profile_id is not None and eff_agent_cap is not None:
+                agent_active = sum(1 for v in self._runtime_leases.values() if v.agent_profile_id == agent_profile_id)
+                if agent_active >= eff_agent_cap:
+                    return False
+            self._runtime_leases[lease_id] = RuntimeLeaseRecord(
+                lease_id=lease_id,
+                provider_name=provider_name,
+                agent_profile_id=agent_profile_id,
+                ticket_id=ticket_id,
+                worker_id=worker_id,
+                acquired_at=now,
+                heartbeat_at=now,
+                expires_at=now + timedelta(seconds=ttl_seconds),
+            )
+        self._emit_event(
+            "lease_changed",
+            {"provider": provider_name, "agent_profile_id": agent_profile_id, "action": "acquired"},
+        )
+        return True
+
+    async def heartbeat_runtime_lease(
+        self,
+        lease_id: str,
+        *,
+        worker_id: str,
+        ttl_seconds: int = 120,
+    ) -> bool:
+        if ttl_seconds < 1:
+            raise ValueError("ttl_seconds must be >= 1.")
+        now = _utc_now()
+        async with self._guard:
+            existing = self._runtime_leases.get(lease_id)
+            if existing is None or existing.expires_at <= now or existing.worker_id != worker_id:
+                if existing is not None and existing.expires_at <= now:
+                    del self._runtime_leases[lease_id]
+                return False
+            self._runtime_leases[lease_id] = replace(
+                existing,
+                heartbeat_at=now,
+                expires_at=now + timedelta(seconds=ttl_seconds),
+            )
+            return True
+
+    async def release_runtime_lease(self, lease_id: str, *, worker_id: str | None = None) -> bool:
+        async with self._guard:
+            existing = self._runtime_leases.get(lease_id)
+            if existing is None:
+                return False
+            if worker_id is not None and existing.worker_id != worker_id:
+                return False
+            del self._runtime_leases[lease_id]
+        self._emit_event(
+            "lease_changed",
+            {"provider": existing.provider_name, "agent_profile_id": existing.agent_profile_id, "action": "released"},
+        )
+        return True

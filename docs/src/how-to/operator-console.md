@@ -19,7 +19,7 @@ The **Eidos Factory Operator Console** (`apps/console/`, `CNT-FACTORY-CONSOLE-WE
 | **Ticket Inspector** | `/tickets/:id` | Lifecycle stepper, contract metadata, parent/child lineage, `worker_runs` receipts, `delta_locks`, scoped `audit_events`, plus **Approve Spec**, **Cancel**, **Retry**, **Force Release Locks**, and **Save Metric Flags (`missed_conflict` / `reverted`)**. |
 | **Conflict Graph** | `/locks` | Interactive SVG contention topology (`holding -> scope_key -> waiting`), hot-entity contention leaderboard, and **Force Release Locks** overrides. |
 | **Wave Merge Queue** | `/waves` | Paginated active and historical `wave_batches` with **Trigger Wave Merge** (`WaveMergeWorkflow` via `POST /v1/waves/run`) and interactive binary-bisection tree visualization isolating failing culprits from clean PRs. |
-| **Audit & Config** | `/audit` | Filterable `audit_events` stream, sanitized `factory.yaml` inspector (env-var names only, zero secret values), and archive maintenance trigger. |
+| **Audit & Config** | `/audit` | Filterable `audit_events` stream, sanitized PostgreSQL-backed config inspector (env-var names only, zero secret values), and archive maintenance trigger. |
 
 ## Running Locally (Development)
 
@@ -28,7 +28,6 @@ The **Eidos Factory Operator Console** (`apps/console/`, `CNT-FACTORY-CONSOLE-WE
 export DATABASE_URL="postgresql://eidos:<password>@127.0.0.1:5432/eidos_factory"
 export FACTORY_API_TOKEN="replace-with-random-bearer-token"
 uv run eidos-factory serve-console-api \
-  --config factory.yaml \
   --index-service-url http://127.0.0.1:8081 \
   --port 8082
 

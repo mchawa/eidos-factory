@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import orjson
 
-from factory_core.adapters.base import AdapterRequest, HarnessAdapter
+from factory_core.adapters.base import AdapterRequest, HarnessAdapter, McpServerSpec
 from factory_core.adapters.goose import GooseAdapter
+from factory_core.adapters.registry import get_harness_adapter
+from factory_core.contracts.mcp import validate_clone_url
 from factory_core.forge_broker.base import FileChange, normalize_repo_file_path
 from factory_core.gatekeeper.protected_paths import extract_patch_symlink_paths
 from factory_core.runner.docker_runner import (
@@ -315,6 +318,95 @@ class StageRunOutput:
     delta_path: str | None = None
 
 
+def clone_remote_repo_isolated(
+    clone_url: str,
+    base_ref: str = "origin/main",
+    *,
+    token_env: str | None = None,
+    host_env: Mapping[str, str] | None = None,
+    allow_private_host: bool = False,
+    allow_loopback: bool = False,
+    keep_origin: bool = False,
+    prefix: str = "eidos-factory-remote-",
+) -> Path:
+    """Clone a validated remote Git repository into an isolated temp dir with ephemeral GIT_ASKPASS.
+
+    Never embeds credentials in URLs, argv, git config, or sandbox env, disables HTTP redirects,
+    and strips origin before returning unless keep_origin=True (control-plane wave merges only).
+    """
+    validated_url = validate_clone_url(clone_url, allow_private_host=allow_private_host, allow_loopback=allow_loopback)
+    if not _SAFE_REF_RE.fullmatch(base_ref) or ".." in base_ref:
+        raise ValueError(f"Unsafe base_ref: '{base_ref}'.")
+    temp_dir = Path(tempfile.mkdtemp(prefix=prefix))
+    clone_dir = temp_dir / "workspace"
+    askpass_path: Path | None = None
+    git_env = _minimal_git_env()
+    try:
+        src_env = os.environ if host_env is None else host_env
+        token_val = src_env.get(token_env, "").strip() if token_env else ""
+        if token_val:
+            if "\x00" in token_val or "\n" in token_val or "\r" in token_val:
+                raise ValueError(f"Invalid control character in repo token env '{token_env}'.")
+            askpass_path = temp_dir / "git-askpass.sh"
+            askpass_path.write_text(
+                '#!/bin/sh\ncase "$1" in *Username*) printf "x-access-token\\n" ;; *) printf "%s\\n" "$EIDOS_GIT_TOKEN" ;; esac\n',
+                encoding="utf-8",
+            )
+            os.chmod(askpass_path, 0o700)
+            git_env["GIT_ASKPASS"] = str(askpass_path)
+            git_env["GIT_TERMINAL_PROMPT"] = "0"
+            git_env["EIDOS_GIT_TOKEN"] = token_val
+        branch = base_ref.removeprefix("refs/remotes/origin/").removeprefix("origin/").removeprefix("refs/heads/")
+        clone_cmd = [
+            "git",
+            *_SAFE_GIT_CONFIG_FLAGS,
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "protocol.file.allow=never",
+            "-c",
+            "http.followRedirects=false",
+            *(("-c", "protocol.http.allow=never") if not allow_loopback else ()),
+            "clone",
+            "--depth",
+            "1",
+            "--branch",
+            branch,
+            "--",
+            validated_url,
+            str(clone_dir),
+        ]
+        proc = subprocess.run(
+            clone_cmd,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            shell=False,
+            timeout=120,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"git clone failed: {(proc.stderr.strip() or proc.stdout.strip())[:300]}")
+        if not keep_origin:
+            subprocess.run(
+                ["git", *_SAFE_GIT_CONFIG_FLAGS, "-C", str(clone_dir), "remote", "remove", "origin"],
+                env=_minimal_git_env(),
+                capture_output=True,
+                text=True,
+                shell=False,
+                timeout=15,
+                check=False,
+            )
+        return clone_dir
+    except Exception:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
+    finally:
+        if askpass_path is not None:
+            with contextlib.suppress(OSError):
+                askpass_path.unlink()
+
+
 class SandboxRunnerProtocol(Protocol):
     """Abstraction over Docker/Kubernetes sandbox runners emitting patch artifacts without forge creds."""
 
@@ -331,6 +423,10 @@ class SandboxRunnerProtocol(Protocol):
         read_only: bool,
         timeout_seconds: int,
         max_turns: int,
+        harness_name: str = "goose",
+        allowed_builtins: Sequence[str] = (),
+        allowed_tool_kinds: Sequence[str] = (),
+        mcp_servers: Sequence[McpServerSpec] = (),
     ) -> StageRunOutput: ...
 
 
@@ -370,6 +466,8 @@ class LocalDockerSandboxRunner:
         repo_path: Path,
         base_ref: str,
         read_only: bool,
+        harness_name: str = "goose",
+        cancel_event: Any = None,
     ) -> StageRunOutput:
         run_dir: Path | None = None
         if self._runner is None:
@@ -378,11 +476,19 @@ class LocalDockerSandboxRunner:
             else:
                 run_dir = Path(tempfile.mkdtemp(prefix="eidos-factory-run-"))
             cfg = self._docker_config.model_copy(update={"base_ref": base_ref, "artifact_dir": run_dir})
-            active_runner = LocalDockerRunner(self._adapter, config=cfg)
+            active_adapter = (
+                self._adapter
+                if getattr(self._adapter, "name", "") == harness_name
+                else get_harness_adapter(harness_name)
+            )
+            active_runner = LocalDockerRunner(active_adapter, config=cfg)
         else:
             active_runner = self._runner
         try:
-            result = active_runner.run(request)
+            if isinstance(active_runner, LocalDockerRunner):
+                result = active_runner.run(request, cancel_event=cancel_event)
+            else:
+                result = active_runner.run(request)
             patch_file = Path(result.patch_path)
             stdout_file = Path(result.stdout_path)
             stderr_file = Path(result.stderr_path)
@@ -421,6 +527,10 @@ class LocalDockerSandboxRunner:
         read_only: bool,
         timeout_seconds: int,
         max_turns: int,
+        harness_name: str = "goose",
+        allowed_builtins: Sequence[str] = (),
+        allowed_tool_kinds: Sequence[str] = (),
+        mcp_servers: Sequence[McpServerSpec] = (),
     ) -> StageRunOutput:
         request = AdapterRequest(
             prompt=f"[role={role}]\n{prompt}",
@@ -431,14 +541,31 @@ class LocalDockerSandboxRunner:
             max_turns=max_turns,
             timeout_seconds=timeout_seconds,
             read_only=read_only,
+            allowed_builtins=tuple(allowed_builtins),
+            allowed_tool_kinds=tuple(allowed_tool_kinds),
+            mcp_servers=tuple(mcp_servers),
         )
-        return await asyncio.to_thread(
-            self._run_sync,
-            request,
-            repo_path=repo_path,
-            base_ref=base_ref,
-            read_only=read_only,
+        import threading
+
+        cancel_event = threading.Event()
+        task = asyncio.create_task(
+            asyncio.to_thread(
+                self._run_sync,
+                request,
+                repo_path=repo_path,
+                base_ref=base_ref,
+                read_only=read_only,
+                harness_name=harness_name,
+                cancel_event=cancel_event,
+            )
         )
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancel_event.set()
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(task)
+            raise
 
 
 class KubernetesStageSandboxRunner:
@@ -451,10 +578,13 @@ class KubernetesStageSandboxRunner:
         adapter: HarnessAdapter | None = None,
         runner: KubernetesSandboxRunner | None = None,
     ) -> None:
+        self._k8s_config = k8s_config
+        self._adapter = adapter or GooseAdapter()
+        self._injected_runner = runner
         if runner is not None:
             self._runner = runner
         else:
-            self._runner = KubernetesSandboxRunner(adapter=adapter or GooseAdapter(), config=k8s_config)
+            self._runner = KubernetesSandboxRunner(adapter=self._adapter, config=k8s_config)
 
     async def aclose(self) -> None:
         await self._runner.aclose()
@@ -472,6 +602,10 @@ class KubernetesStageSandboxRunner:
         read_only: bool,
         timeout_seconds: int,
         max_turns: int,
+        harness_name: str = "goose",
+        allowed_builtins: Sequence[str] = (),
+        allowed_tool_kinds: Sequence[str] = (),
+        mcp_servers: Sequence[McpServerSpec] = (),
     ) -> StageRunOutput:
         request = AdapterRequest(
             prompt=f"[role={role}]\n{prompt}",
@@ -482,8 +616,20 @@ class KubernetesStageSandboxRunner:
             max_turns=max_turns,
             timeout_seconds=timeout_seconds,
             read_only=read_only,
+            allowed_builtins=tuple(allowed_builtins),
+            allowed_tool_kinds=tuple(allowed_tool_kinds),
+            mcp_servers=tuple(mcp_servers),
         )
-        result = await self._runner.run(request, base_ref=base_ref)
+        active_runner = self._runner
+        temp_runner: KubernetesSandboxRunner | None = None
+        if self._injected_runner is None and getattr(self._adapter, "name", "") != harness_name:
+            temp_runner = KubernetesSandboxRunner(adapter=get_harness_adapter(harness_name), config=self._k8s_config)
+            active_runner = temp_runner
+        try:
+            result = await active_runner.run(request, base_ref=base_ref)
+        finally:
+            if temp_runner is not None:
+                await temp_runner.aclose()
         file_changes: tuple[FileChange, ...] = ()
         if not read_only and not result.timed_out and result.exit_code == 0 and result.patch_text.strip():
             clone_dir = await asyncio.to_thread(_apply_patch_to_temp_clone, repo_path, base_ref, result.patch_text)

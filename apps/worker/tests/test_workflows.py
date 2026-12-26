@@ -75,9 +75,29 @@ def test_workflows_prepare_inside_temporal_sandbox() -> None:
 def test_planned_single_pr_workflow_and_lock_release_invariant(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify INV-WORKFLOW-RELEASES-LOCKS across payload round-trips, timeouts, cancels, direct, and exploration."""
     from datetime import timedelta
+    from typing import cast
 
+    from factory_core.contracts.workflows import ResolvedAgentSpec
     from worker.workflows import archive as archive_mod
     from worker.workflows import single_pr as mod
+
+    def _stub_agent(stage: str, provider: str, model: str) -> ResolvedAgentSpec | None:
+        if stage == "triage":
+            return None
+        return ResolvedAgentSpec(
+            stage=cast(Any, stage),
+            agent_profile_id=1,
+            agent_slug=f"{stage}-agent",
+            agent_version=1,
+            role="reviewer" if stage == "review" else ("planner" if stage == "plan" else "builder"),
+            harness_name="goose",
+            provider_name=provider,
+            provider_api_key_env=f"{provider.upper()}_API_KEY",
+            provider_max_concurrent_runs=2,
+            model=model,
+            max_concurrent_runs=2,
+            prompt_body="Test prompt",
+        )
 
     def _run_scenario(
         inp: TicketWorkflowInput,
@@ -100,6 +120,8 @@ def test_planned_single_pr_workflow_and_lock_release_invariant(monkeypatch: pyte
         async def _fake_exec(name: str, *, args: list[Any], result_type: Any = None, **kwargs: Any) -> Any:
             calls.append(name)
             call_meta[name] = {"args": list(args), **kwargs}
+            if name == "resolve_stage_agent":
+                return _roundtrip(_stub_agent(args[2], args[6], args[7]), result_type)
             if name == "allocate_spec_id":
                 return _roundtrip(f"{args[1]}-2026-001", result_type)
             if name == "open_draft_spec_pr":
@@ -199,6 +221,8 @@ def test_planned_single_pr_workflow_and_lock_release_invariant(monkeypatch: pyte
 
         async def _status_fail_exec(name: str, *, args: list[Any], result_type: Any = None, **kwargs: Any) -> Any:
             seen_after_push.append(name)
+            if name == "resolve_stage_agent":
+                return _roundtrip(_stub_agent(args[2], args[6], args[7]), result_type)
             if name == "acquire_locks":
                 return _roundtrip(LockAttemptResult(acquired=True), result_type)
             if name == "build_and_verify":
@@ -243,6 +267,8 @@ def test_planned_single_pr_workflow_and_lock_release_invariant(monkeypatch: pyte
 
         async def _exc_exec(name: str, *, args: list[Any], result_type: Any = None, **kwargs: Any) -> Any:
             observed_calls.append(name)
+            if name == "resolve_stage_agent":
+                return _roundtrip(_stub_agent(args[2], args[6], args[7]), result_type)
             if name == "acquire_locks":
                 if run_kwargs.get("cancel_on_acquire"):
                     raise asyncio.CancelledError()
@@ -289,7 +315,12 @@ def test_planned_single_pr_workflow_and_lock_release_invariant(monkeypatch: pyte
     res_exp, calls_exp, _, meta_exp = _run_scenario(_base_input(mode="exploration", body="Spike details"))
     assert res_exp.status == "exploration_complete"
     assert res_exp.spec_id == "EXP-2026-001"
-    assert calls_exp == ["allocate_spec_id", "run_exploration_spike"]
+    assert calls_exp == [
+        "resolve_stage_agent",
+        "resolve_stage_agent",
+        "allocate_spec_id",
+        "run_exploration_spike",
+    ]
     assert meta_exp["run_exploration_spike"]["args"][3:6] == ["Add billing guard", "Spike details", "anthropic"]
 
     # 9. DeltaArchiveWorkflow round-trips DeltaArchiveResult cleanly via result_type.

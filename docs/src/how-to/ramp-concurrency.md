@@ -7,7 +7,7 @@ Use these commands before stepping concurrency up along the Phase 4 ramp ladder 
 Verify per-provider task-queue routing and secret-collision guards without connecting to Temporal, PostgreSQL, or Docker:
 
 ```bash
-uv run eidos-factory serve-worker --config factory.yaml --dry-run
+uv run eidos-factory serve-worker --dry-run
 ```
 
 ## 2. Evaluate Readiness Metrics

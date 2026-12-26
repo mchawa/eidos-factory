@@ -17,11 +17,13 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+import orjson
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from factory_core.adapters.base import AdapterRequest, HarnessAdapter
 from factory_core.adapters.goose import GooseAdapter
 from factory_core.config.schema import validate_sandbox_env_key
+from factory_core.contracts.mcp import validate_clone_url
 from factory_core.runner.docker_runner import (
     _IMAGE_REF_RE,
     _SAFE_GIT_CONFIG_FLAGS,
@@ -114,15 +116,7 @@ class K8sRunConfig(_StrictModel):
     def _validate_clone_url(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        cleaned = value.strip()
-        if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
-            raise ValueError("repo_clone_url must not be empty or contain whitespace/control characters.")
-        parsed = urlsplit(cleaned)
-        if parsed.scheme != "https" or not parsed.netloc:
-            raise ValueError("repo_clone_url must use https:// with an explicit host.")
-        if parsed.username or parsed.password:
-            raise ValueError("repo_clone_url must not embed credentials.")
-        return cleaned
+        return validate_clone_url(value.strip(), allow_private_host=False, allow_loopback=False)
 
     @field_validator("api_server_url")
     @classmethod
@@ -408,11 +402,10 @@ def build_k8s_job_manifest(
     patch_nonce: str,
     bundle_configmap_name: str | None = None,
     seed_configmap_name: str | None = None,
+    acp_configmap_name: str | None = None,
     clone_base_sha: str | None = None,
 ) -> dict[str, Any]:
-    """Build a hardened batch/v1 Job manifest with adapter env, single-provider secretKeyRef, and read-only rootfs."""
-    if request.mode != "cli":
-        raise ValueError("KubernetesSandboxRunner only supports mode='cli' (ACP stdio requires interactive stdin).")
+    """Build a hardened batch/v1 Job manifest running ACP via /opt/eidos/bin/eidos_acp_runner.py with declared secretKeyRef keys."""
     if not _DNS_LABEL_RE.fullmatch(job_name):
         raise ValueError(f"Invalid Kubernetes job name '{job_name}'.")
     if not re.fullmatch(r"\A[0-9a-f]{16,64}\Z", patch_nonce):
@@ -423,6 +416,8 @@ def build_k8s_job_manifest(
         raise ValueError(f"Invalid bundle ConfigMap name '{bundle_configmap_name}'.")
     if seed_configmap_name is not None and not _DNS_SUBDOMAIN_RE.fullmatch(seed_configmap_name):
         raise ValueError(f"Invalid seed ConfigMap name '{seed_configmap_name}'.")
+    if acp_configmap_name is not None and not _DNS_SUBDOMAIN_RE.fullmatch(acp_configmap_name):
+        raise ValueError(f"Invalid ACP request ConfigMap name '{acp_configmap_name}'.")
     if clone_base_sha is not None and not _HEX_SHA_RE.fullmatch(clone_base_sha):
         raise ValueError(f"Invalid clone_base_sha '{clone_base_sha}'.")
 
@@ -432,17 +427,26 @@ def build_k8s_job_manifest(
     if not harness_cmd:
         raise ValueError("Harness adapter returned an empty command.")
 
-    # Populate all non-secret harness configuration env vars (GOOSE_PROVIDER, GOOSE_MODEL, GOOSE_MODE,
-    # GOOSE_MAX_TURNS, GOOSE_MAX_TOOL_REPETITIONS, validated extra_env) while replacing ONLY the single
-    # active provider key (and GOOGLE_API_KEY alias for GEMINI_API_KEY) with K8s secretKeyRef.
-    adapter_env = active_adapter.build_env(request, host_env={api_key_env: _SECRET_REF_SENTINEL})
-    secret_env_keys = {api_key_env}
-    if api_key_env == "GEMINI_API_KEY":
-        secret_env_keys.add("GOOGLE_API_KEY")
+    # Populate non-secret harness configuration env vars while binding ONLY the active provider key
+    # (plus GOOGLE_API_KEY alias for GEMINI_API_KEY) and explicitly declared MCP auth_token_env keys
+    # via kubelet secretKeyRef (zero envFrom, zero control-plane Secret refs).
+    host_sentinels: dict[str, str] = {api_key_env: _SECRET_REF_SENTINEL}
+    secret_env_to_key: dict[str, str] = {api_key_env: api_key_env}
+    if api_key_env == "GEMINI_API_KEY" and active_adapter.name == "goose":
+        secret_env_to_key["GOOGLE_API_KEY"] = api_key_env
+    for srv in request.mcp_servers:
+        if srv.auth_token_env:
+            validated_mcp_env = validate_sandbox_env_key(srv.auth_token_env, allow_api_key=True)
+            if validated_mcp_env not in secret_env_to_key:
+                host_sentinels[validated_mcp_env] = _SECRET_REF_SENTINEL
+                secret_env_to_key[validated_mcp_env] = validated_mcp_env
+
+    adapter_env = active_adapter.build_env(request, host_env=host_sentinels)
 
     fixed_paths: dict[str, str] = {
         "HOME": "/home/worker",
         "XDG_CONFIG_HOME": "/home/worker/.config",
+        "XDG_DATA_HOME": "/home/worker/.local/share",
         "XDG_CACHE_HOME": "/home/worker/.cache",
         "TMPDIR": _CONTAINER_TMP_DIR,
     }
@@ -451,14 +455,14 @@ def build_k8s_job_manifest(
     for key in sorted(adapter_env):
         if key in emitted_keys:
             continue
-        if key in secret_env_keys:
+        if key in secret_env_to_key:
             container_env.append(
                 {
                     "name": key,
                     "valueFrom": {
                         "secretKeyRef": {
                             "name": config.worker_secret_name,
-                            "key": api_key_env,
+                            "key": secret_env_to_key[key],
                         }
                     },
                 }
@@ -470,7 +474,7 @@ def build_k8s_job_manifest(
                 raise ValueError(f"Refusing to emit literal secret sentinel for env key '{key}'.")
             container_env.append({"name": key, "value": val})
             emitted_keys.add(key)
-    for key in sorted(secret_env_keys):
+    for key in sorted(secret_env_to_key):
         if key not in emitted_keys:
             container_env.append(
                 {
@@ -478,12 +482,14 @@ def build_k8s_job_manifest(
                     "valueFrom": {
                         "secretKeyRef": {
                             "name": config.worker_secret_name,
-                            "key": api_key_env,
+                            "key": secret_env_to_key[key],
                         }
                     },
                 }
             )
             emitted_keys.add(key)
+
+    runner_cmd = ["python3", "/opt/eidos/bin/eidos_acp_runner.py", "/acp-req/request.json"]
 
     stdout_begin, stdout_end = _section_markers("STDOUT", patch_nonce)
     stderr_begin, stderr_end = _section_markers("STDERR", patch_nonce)
@@ -606,6 +612,11 @@ def build_k8s_job_manifest(
             }
         )
 
+    worker_mounts = list(base_mounts)
+    if acp_configmap_name is not None:
+        volumes.append({"name": "acp-req", "configMap": {"name": acp_configmap_name}})
+        worker_mounts.append({"name": "acp-req", "mountPath": "/acp-req", "readOnly": True})
+
     pod_spec: dict[str, Any] = {
         "automountServiceAccountToken": False,
         "restartPolicy": "Never",
@@ -620,7 +631,7 @@ def build_k8s_job_manifest(
             {
                 "name": "worker",
                 "image": config.image,
-                "command": ["bash", "-c", main_script, "--", *harness_cmd],
+                "command": ["bash", "-c", main_script, "--", *runner_cmd],
                 "workingDir": "/workspace",
                 "env": container_env,
                 "securityContext": container_security,
@@ -635,7 +646,7 @@ def build_k8s_job_manifest(
                         "ephemeral-storage": config.ephemeral_storage_limit,
                     },
                 },
-                "volumeMounts": base_mounts,
+                "volumeMounts": worker_mounts,
             }
         ],
         "volumes": volumes,
@@ -845,6 +856,48 @@ class KubernetesSandboxRunner:
                     raise RuntimeError(f"Kubernetes seed ConfigMap create failed (HTTP {seed_resp.status_code}).")
                 created_configmaps.append(seed_cm_name)
 
+            acp_cm_name = f"eidos-acp-{run_id}"
+            acp_payload = orjson.dumps(
+                {
+                    "command": list(self._adapter.build_command(request)),
+                    "prompt": request.prompt,
+                    "session_cwd": "/workspace",
+                    "timeout_seconds": request.timeout_seconds,
+                    "read_only": request.read_only,
+                    "allowed_builtins": list(request.allowed_builtins),
+                    "allowed_tool_kinds": list(request.allowed_tool_kinds),
+                    "mcp_servers": [srv.model_dump(mode="json") for srv in request.mcp_servers],
+                    "secret_env_keys": sorted(
+                        {
+                            request.api_key_env,
+                            *(("GOOGLE_API_KEY",) if request.api_key_env == "GEMINI_API_KEY" else ()),
+                            *(srv.auth_token_env for srv in request.mcp_servers if srv.auth_token_env),
+                        }
+                    ),
+                }
+            )
+            if len(acp_payload) > _MAX_CONFIGMAP_BUNDLE_BYTES:
+                raise RuntimeError(
+                    f"ACP request payload ({len(acp_payload)} bytes) exceeds {_MAX_CONFIGMAP_BUNDLE_BYTES}-byte ConfigMap limit."
+                )
+            acp_body = {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": acp_cm_name,
+                    "namespace": ns,
+                    "labels": {
+                        "app.kubernetes.io/managed-by": "eidos-factory",
+                        "eidos.factory/job": job_name,
+                    },
+                },
+                "data": {"request.json": acp_payload.decode("utf-8")},
+            }
+            acp_resp = await client.post(f"/api/v1/namespaces/{ns}/configmaps", json=acp_body)
+            if acp_resp.status_code not in (200, 201):
+                raise RuntimeError(f"Kubernetes ACP request ConfigMap create failed (HTTP {acp_resp.status_code}).")
+            created_configmaps.append(acp_cm_name)
+
             manifest = build_k8s_job_manifest(
                 request,
                 config=self._config,
@@ -853,6 +906,7 @@ class KubernetesSandboxRunner:
                 patch_nonce=patch_nonce,
                 bundle_configmap_name=bundle_cm_name,
                 seed_configmap_name=seed_cm_name,
+                acp_configmap_name=acp_cm_name,
                 clone_base_sha=clone_base_sha,
             )
             job_resp = await client.post(f"/apis/batch/v1/namespaces/{ns}/jobs", json=manifest)

@@ -59,8 +59,8 @@ decisions:
 ```mermaid
 C4Context
   title System Context for Eidos Factory (C4 Level 1)
-  Person(operator, "Factory Operator", "Approves Draft PR SpecDeltas and configures factory.yaml")
-  Person_Ext(worker, "Autonomous Worker", "Headless ACP/CLI agent executing in isolated gVisor sandbox")
+  Person(operator, "Factory Operator", "Approves Draft PR SpecDeltas and manages factory configuration in PostgreSQL 18")
+  Person_Ext(worker, "Autonomous Worker", "Headless ACP agent executing in isolated gVisor sandbox")
   System(factory, "Eidos Factory", "High-concurrency control plane, conflict locks, and gatekeeper")
   System_Ext(eidos, "Eidos CLI", "Deterministic living spec, AST index, and drift engine")
   System_Ext(forge, "Git Forge", "GitHub, GitLab, or internal bare Git remote")

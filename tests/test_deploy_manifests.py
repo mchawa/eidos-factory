@@ -44,7 +44,14 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert re.search(r"\|\s*(?:bash|sh)\b", worker_df) is None
     assert "ARG TARGETARCH" in worker_df
     assert "COPY --chown=1000:1000 .agents/skills /opt/eidos/skills" in worker_df
+    assert (
+        "COPY --chown=1000:1000 --chmod=0555 packages/factory-core/src/factory_core/adapters/acp.py /opt/eidos/bin/eidos_acp_runner.py"
+        in worker_df
+    )
     assert "/opt/eidos/bin/goose" in worker_df
+    assert "/opt/eidos/bin/opencode" in worker_df
+    assert "ARG OPENCODE_VERSION=v2.6.7" in worker_df
+    assert "ARG ORJSON_VERSION=3.13.0" in worker_df
     assert worker_df.index("chown -R 1000:1000 /workspace /home/worker /opt/eidos") < worker_df.index("USER 1000:1000")
 
     # All four Python service Dockerfiles install only their workspace package with --no-editable --no-cache under /opt/eidos.
@@ -57,17 +64,16 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert "alembic.ini" not in all_python_dfs["apps/intake/Dockerfile"]
     assert "alembic.ini" not in all_python_dfs["apps/worker/Dockerfile"]
 
-    # factory.yaml x-eidos.protectedPaths must protect all six relocated Dockerfiles and .dockerignore.
-    from factory_core.config import load_factory_config
+    # Default protectedPaths seeded in PostgreSQL must protect all six Dockerfiles and .dockerignore.
+    from factory_core.config import DEFAULT_PROTECTED_PATHS
     from factory_core.gatekeeper import find_protected_path_violations
 
-    factory_cfg = load_factory_config(REPO_ROOT / "factory.yaml")
     guarded_docker_files = [
         *all_python_dfs,
         "apps/console/Dockerfile",
         ".dockerignore",
     ]
-    assert set(find_protected_path_violations(guarded_docker_files, factory_cfg.x_eidos.protected_paths)) == set(
+    assert set(find_protected_path_violations(guarded_docker_files, DEFAULT_PROTECTED_PATHS)) == set(
         guarded_docker_files
     )
 
@@ -148,12 +154,13 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     for llm_key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
         assert llm_key not in cp_worker_env
 
-    # Migration Job runs db-upgrade && register-repo with readOnlyRootFilesystem and automountServiceAccountToken=false.
+    # Migration Job runs db-upgrade (idempotent seeding) with readOnlyRootFilesystem and automountServiceAccountToken=false.
     migrate_job_spec = parsed["deploy/k8s/base/migrate-job.yaml"][0]["spec"]["template"]["spec"]
     assert migrate_job_spec["automountServiceAccountToken"] is False
     assert migrate_job_spec["securityContext"]["runAsNonRoot"] is True
     migrate_cmd = " ".join(migrate_job_spec["containers"][0]["command"])
-    assert "eidos-factory db-upgrade" in migrate_cmd and "eidos-factory register-repo" in migrate_cmd
+    assert "eidos-factory db-upgrade" in migrate_cmd
+    assert "register-repo" not in migrate_cmd
     assert migrate_job_spec["containers"][0]["securityContext"]["readOnlyRootFilesystem"] is True
 
     # intake uses least-privilege secretKeyRef env vars (no Forge write tokens) and numeric UID.
@@ -295,7 +302,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         "/console-api:0.1"
     )
 
-    # Docker Compose: Temporal healthcheck, migrate runs register-repo, per-app Dockerfiles, hardened worker & console.
+    # Docker Compose: Temporal healthcheck, migrate runs db-upgrade, per-app Dockerfiles, hardened worker & console.
     compose = parsed["deploy/compose/docker-compose.yml"][0]
     expected_compose_dockerfiles = {
         "migrate": "apps/intake/Dockerfile",
@@ -310,9 +317,12 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert compose["services"]["postgres"]["image"] == "postgres:18-alpine"
     assert "postgres_data:/var/lib/postgresql" in compose["services"]["postgres"]["volumes"]
     assert "healthcheck" in compose["services"]["temporal"]
+    assert compose["services"]["temporal-ui"]["depends_on"]["temporal"]["condition"] == "service_healthy"
+    assert "127.0.0.1:8233:8080" in compose["services"]["temporal-ui"]["ports"]
     migrate_svc = compose["services"]["migrate"]
     migrate_compose_cmd = " ".join(migrate_svc["command"])
-    assert "eidos-factory db-upgrade" in migrate_compose_cmd and "eidos-factory register-repo" in migrate_compose_cmd
+    assert "eidos-factory db-upgrade" in migrate_compose_cmd
+    assert "register-repo" not in migrate_compose_cmd
     assert migrate_svc["restart"] == "no"
     assert ":?" in migrate_svc["environment"]["DATABASE_URL"]
     assert compose["services"]["intake"]["depends_on"]["migrate"]["condition"] == "service_completed_successfully"
@@ -424,7 +434,6 @@ def test_devcontainer_config_and_post_create_valid() -> None:
     assert bash_check.returncode == 0, bash_check.stderr
 
     # Autonomous workers must not be able to tamper with .devcontainer bootstrap scripts.
-    from factory_core.config import load_factory_config
+    from factory_core.config import DEFAULT_PROTECTED_PATHS
 
-    factory_cfg = load_factory_config(REPO_ROOT / "factory.yaml")
-    assert ".devcontainer/**" in factory_cfg.x_eidos.protected_paths
+    assert ".devcontainer/**" in DEFAULT_PROTECTED_PATHS

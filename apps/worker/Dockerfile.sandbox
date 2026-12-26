@@ -1,12 +1,17 @@
-# Worker sandbox image preloading pinned uv, eidos-ai, local Eidos skills, and checksum-verified goose (Apache-2.0).
+# Worker sandbox image preloading pinned uv, orjson, eidos-ai, local Eidos skills,
+# shared ACP runner shim, checksum-verified goose (Apache-2.0), and opencode (MIT).
 # Tools and skills live under /opt/eidos so mounting writable emptyDir at /home/worker never shadows them.
 FROM python:3.14-slim-bookworm
 
 ARG TARGETARCH
 ARG UV_VERSION=0.13.13
+ARG ORJSON_VERSION=3.13.0
 ARG GOOSE_VERSION=v1.64.0
 ARG GOOSE_SHA256_AMD64=60d18abe7a93a38b4986192e317e11346761c4d25a5bd6faf831a1fc3246f4ad
 ARG GOOSE_SHA256_ARM64=0249f932e4018d6989e6ab5333c4fbfc6c886e1e2fffe9f250610008737da0f2
+ARG OPENCODE_VERSION=v2.6.7
+ARG OPENCODE_SHA256_AMD64=528ca8f31e1260ac12e3a1898227637fec5254fd0286f0b56dbe740b8ba87217
+ARG OPENCODE_SHA256_ARM64=0dfa90d9c80b232d017b6d14432306e47ed491eb9e99efdf2a8c2b4e261ee184
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         git ca-certificates curl tar bzip2 libxcb1 \
@@ -16,6 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && chown -R 1000:1000 /workspace /home/worker /opt/eidos
 
 COPY --chown=1000:1000 .agents/skills /opt/eidos/skills
+COPY --chown=1000:1000 --chmod=0555 packages/factory-core/src/factory_core/adapters/acp.py /opt/eidos/bin/eidos_acp_runner.py
 
 USER 1000:1000
 WORKDIR /workspace
@@ -26,21 +32,31 @@ ENV HOME="/home/worker" \
     UV_TOOL_BIN_DIR="/opt/eidos/bin" \
     EIDOS_SKILLS_DIR="/opt/eidos/skills" \
     PATH="/opt/eidos/bin:/opt/eidos/python-user/bin:${PATH}" \
-    GOOSE_DISABLE_KEYRING="1"
+    GOOSE_DISABLE_KEYRING="1" \
+    OPENCODE_DISABLE_AUTOUPDATE="1"
 
 RUN set -eu; \
-    pip install --no-cache-dir --user "uv==${UV_VERSION}"; \
+    pip install --no-cache-dir --user "uv==${UV_VERSION}" "orjson==${ORJSON_VERSION}"; \
     uv tool install eidos-ai==1.2.0; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     case "${arch}" in \
-        amd64) triple="x86_64-unknown-linux-gnu"; expected_sha="${GOOSE_SHA256_AMD64}" ;; \
-        arm64) triple="aarch64-unknown-linux-gnu"; expected_sha="${GOOSE_SHA256_ARM64}" ;; \
+        amd64) \
+            goose_triple="x86_64-unknown-linux-gnu"; goose_sha="${GOOSE_SHA256_AMD64}"; \
+            oc_arch="x64"; oc_sha="${OPENCODE_SHA256_AMD64}" ;; \
+        arm64) \
+            goose_triple="aarch64-unknown-linux-gnu"; goose_sha="${GOOSE_SHA256_ARM64}"; \
+            oc_arch="arm64"; oc_sha="${OPENCODE_SHA256_ARM64}" ;; \
         *) echo "Unsupported TARGETARCH: ${arch}" >&2; exit 1 ;; \
     esac; \
-    tarball="goose-${triple}.tar.bz2"; \
-    url="https://github.com/aaif-goose/goose/releases/download/${GOOSE_VERSION}/${tarball}"; \
-    curl -fsSL "${url}" -o "/tmp/${tarball}"; \
-    printf '%s  %s\n' "${expected_sha}" "/tmp/${tarball}" | sha256sum -c -; \
-    tar -xjf "/tmp/${tarball}" -C /opt/eidos/bin goose; \
+    goose_tar="goose-${goose_triple}.tar.bz2"; \
+    curl -fsSL "https://github.com/aaif-goose/goose/releases/download/${GOOSE_VERSION}/${goose_tar}" -o "/tmp/${goose_tar}"; \
+    printf '%s  %s\n' "${goose_sha}" "/tmp/${goose_tar}" | sha256sum -c -; \
+    tar -xjf "/tmp/${goose_tar}" -C /opt/eidos/bin goose; \
     chmod 0755 /opt/eidos/bin/goose; \
-    rm -f "/tmp/${tarball}"
+    rm -f "/tmp/${goose_tar}"; \
+    oc_tar="opencode-linux-${oc_arch}.tar.gz"; \
+    curl -fsSL "https://github.com/anomalyco/opencode/releases/download/${OPENCODE_VERSION}/${oc_tar}" -o "/tmp/${oc_tar}"; \
+    printf '%s  %s\n' "${oc_sha}" "/tmp/${oc_tar}" | sha256sum -c -; \
+    tar -xzf "/tmp/${oc_tar}" -C /opt/eidos/bin opencode; \
+    chmod 0755 /opt/eidos/bin/opencode; \
+    rm -f "/tmp/${oc_tar}"

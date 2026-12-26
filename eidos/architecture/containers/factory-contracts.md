@@ -32,8 +32,9 @@ Owns cross-service wire contracts shared across `intake`, `console_api`, `index_
 Explicitly excludes `temporalio` runtime imports (such as `build_retry_policy`), HTTP transport clients, and service implementations.
 
 ## Internal Structure & Key Mechanisms
-- `workflows.py`: stdlib-only dataclasses, literal enums, workflow/signal name constants, and `provider_task_queue`.
-- `index.py`: shared `ContextTier`, `BlastConfidence`, `IndexServiceError`, and `IndexBlastRadiusProtocol`.
+- `workflows.py`: stdlib-only dataclasses, literal enums, workflow/signal name constants, and `provider_task_queue` (with optional `domain_tag`, `labels`, and immutable tuple `agent_overrides` on `TicketWorkflowInput`, plus `ResolvedMcpSpec`, `ResolvedAgentSpec`, and `TriageOutcome`).
+- `index.py`: shared `ContextTier`, `BlastConfidence`, `IndexServiceError`, `IndexBlastRadiusProtocol`, and `validate_index_service_url`.
+- `mcp.py`: HTTP-only MCP transport/risk types and fail-closed `validate_mcp_url` / `validate_clone_url` SSRF guards.
 - `__init__.py`: curated re-export barrel for callers.
 
 ## Public Surface
@@ -46,6 +47,9 @@ Explicitly excludes `temporalio` runtime imports (such as `build_retry_policy`),
 - `WorkflowStatus`
 - `WaveMergeState`
 - `TicketWorkflowInput`
+- `ResolvedMcpSpec`
+- `ResolvedAgentSpec`
+- `TriageOutcome`
 - `SpecApprovalSignal`
 - `DraftSpecPlan`
 - `LockAttemptResult`
@@ -63,6 +67,12 @@ Explicitly excludes `temporalio` runtime imports (such as `build_retry_policy`),
 - `IndexServiceError`
 - `IndexBlastRadiusProtocol`
 - `validate_index_service_url`
+- `McpTransport`
+- `McpRiskLevel`
+- `VALID_MCP_TRANSPORTS`
+- `VALID_MCP_RISK_LEVELS`
+- `validate_mcp_url`
+- `validate_clone_url`
 
 ## Quality Attributes & Operational Policies
 - **Zero transitive SDK overhead**: stdlib-only imports guarantee `factory-core` and `index-service` never pull in `temporalio`.

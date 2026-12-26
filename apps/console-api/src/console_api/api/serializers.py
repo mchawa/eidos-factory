@@ -143,6 +143,11 @@ def _serialize_repo(repo: RepoRecord) -> dict[str, Any]:
         "forge": repo.forge,
         "default_branch": repo.default_branch,
         "indexed_main_sha": repo.indexed_main_sha,
+        "enabled": repo.enabled,
+        "clone_url": repo.clone_url,
+        "token_env": repo.token_env,
+        "webhook_secret_env": repo.webhook_secret_env,
+        "api_base_url": repo.api_base_url,
         "created_at": repo.created_at.isoformat(),
     }
 
@@ -262,7 +267,7 @@ def _serialize_sanitized_config(
     gitlab_enabled: bool,
     index_enabled: bool,
 ) -> dict[str, Any]:
-    """Serialize factory.yaml metadata strictly with env-var names and zero secret values."""
+    """Serialize live DB-backed factory configuration strictly with env-var names and zero secret values."""
     holdout_cfg = config.x_eidos.holdout
     return {
         "schema_version": config.schema_version,

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Eidos Factory Intake API
-  version: 0.4.1
+  version: 0.5.0
 components:
   securitySchemes:
     bearerAuth:
@@ -10,20 +10,29 @@ components:
   schemas:
     TicketRequest:
       type: object
-      required: [ticket_id, title, provider, model]
+      required: [ticket_id, title]
       properties:
         repo_id: { type: integer, minimum: 1, maximum: 9223372036854775807, default: 1 }
         ticket_id: { type: integer, minimum: 1, maximum: 9223372036854775807 }
         title: { type: string, minLength: 1, maxLength: 300 }
         body: { type: string, maxLength: 65536, default: "", description: "Up to 65536 UTF-8 bytes" }
         mode: { type: string, enum: [planned, direct, exploration], default: planned }
-        provider: { type: string, minLength: 1 }
-        model: { type: string, minLength: 1, maxLength: 200 }
+        provider: { type: string, minLength: 1, description: "Optional when an allocation rule supplies provider" }
+        model: { type: string, minLength: 1, maxLength: 200, description: "Optional when an allocation rule supplies model" }
         priority: { type: integer, minimum: -2147483648, maximum: 2147483647, default: 100 }
         file_paths:
           type: array
           maxItems: 200
           items: { type: string }
+        domain_tag: { type: string, maxLength: 80 }
+        labels:
+          type: array
+          maxItems: 50
+          items: { type: string, maxLength: 80 }
+        agent_overrides:
+          type: object
+          description: "Optional map of stage name to agent_profile_id override"
+          additionalProperties: { type: integer, minimum: 1 }
     TicketReceipt:
       type: object
       required: [ticket_id, workflow_id, mode]
@@ -34,7 +43,7 @@ components:
 paths:
   /healthz:
     get:
-      summary: Liveness and configured-forge health check
+      summary: Liveness, database, setup_completed, and dynamic forge status health check
       responses:
         "200":
           description: Healthy

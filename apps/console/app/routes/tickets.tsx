@@ -97,8 +97,35 @@ export async function action({ request }: Route.ActionArgs) {
       }
       const body = String(formData.get("body") || "");
       const mode = String(formData.get("mode") || "planned") as TicketMode;
-      const provider = String(formData.get("provider") || "anthropic").trim();
-      const model = String(formData.get("model") || "claude-sonnet-4-6").trim();
+      const routingMode = String(formData.get("routing_mode") || "auto");
+      const rawProvider = String(formData.get("provider") || "").trim();
+      const rawModel = String(formData.get("model") || "").trim();
+      if (routingMode === "manual" && (!rawProvider || !rawModel)) {
+        return Response.json(
+          { error: "Manual routing requires both a provider and a model identifier." },
+          { status: 400 },
+        );
+      }
+      const provider = routingMode === "manual" ? rawProvider : undefined;
+      const model = routingMode === "manual" ? rawModel : undefined;
+      const domainTag = String(formData.get("domain_tag") || "").trim() || null;
+      const labels = String(formData.get("labels") || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const agentOverrides: Record<string, number> = {};
+      for (const st of ["triage", "research", "plan", "build", "review"] as const) {
+        const rawOv = String(formData.get(`override_${st}`) || "").trim();
+        if (!rawOv) continue;
+        const parsedOv = parseIntStrict(rawOv, { min: 1, max: 1_000_000_000 });
+        if (parsedOv === null) {
+          return Response.json(
+            { error: `Invalid agent override for stage '${st}'.` },
+            { status: 400 },
+          );
+        }
+        agentOverrides[st] = parsedOv;
+      }
       const rawPaths = String(formData.get("file_paths") || "");
       const filePaths = rawPaths
         .split(/\r?\n|,/)
@@ -114,6 +141,9 @@ export async function action({ request }: Route.ActionArgs) {
         model,
         priority,
         file_paths: filePaths,
+        domain_tag: domainTag,
+        labels,
+        agent_overrides: Object.keys(agentOverrides).length > 0 ? agentOverrides : undefined,
       });
       return {
         ok: true,
