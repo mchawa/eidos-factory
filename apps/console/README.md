@@ -1,4 +1,4 @@
-# Eidos Factory Operator Console (`web/`)
+# Eidos Factory Operator Console (`apps/console/`)
 
 Standalone full-stack React Router SSR operator control tower (`CNT-FACTORY-CONSOLE-WEB`) communicating over the internal network with `CNT-FACTORY-CONSOLE-API` (`eidos-factory serve-console-api`, default `:8082`).
 

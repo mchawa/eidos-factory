@@ -5,10 +5,10 @@
 .mypy_cache
 **/__pycache__
 *.pyc
-web/node_modules
-web/build
-web/.react-router
-web/coverage
+apps/console/node_modules
+apps/console/build
+apps/console/.react-router
+apps/console/coverage
 docs/site
 eidos/.cache
 deploy/compose/.env

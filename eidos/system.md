@@ -9,9 +9,18 @@ archetypes:
   - web_app
 
 decisions:
+  - id: DEC-SYS-MONOREPO-APPS-PACKAGES
+    title: "Full Service-Split Polyglot Monorepo Under apps/ and packages/ With Unified Root Specs"
+    decision: "Organize eidos-factory as a polyglot monorepo with a root uv workspace coordinating packages/factory-core (eidos-factory-core, PEP 420 implicit eidos_factory namespace) and deployable apps under apps/{intake,index-service,console-api,worker,console}, co-locating each app's Dockerfile inside apps/<app>/ while keeping unified eidos/, docs/, and deploy/ at repo root."
+    rationale: "Isolates each deployable service's Python/Node dependencies and container build recipe while keeping a single cross-container Eidos living-spec graph, single uv.lock, and backwards-compatible eidos_factory.* imports and eidos-factory CLI."
+    rejected_alternatives:
+      - option: "Keep a single top-level packages/factory-core/src/eidos_factory/ package with a shared docker/Dockerfile.control-plane"
+        reason_rejected: "Couples all service dependencies together and obscures clear per-app ownership and build recipes."
+      - option: "Split eidos/ into per-app eidos/ directories"
+        reason_rejected: "Fragments cross-container contracts, shared invariants, and architectural blast-radius queries across apps that operate on one factory domain."
   - id: DEC-SYS-CONSOLE-REACT-ROUTER-BFF
     title: "Separate Full-Stack React Router v8 Operator Console Backed by Dedicated Console Ops API"
-    decision: "Deliver the operator UI as a standalone React Router v8 SSR application (web/, CNT-FACTORY-CONSOLE-WEB) talking over the internal network to a dedicated Python Starlette Console Ops API (CNT-FACTORY-CONSOLE-API, serve-console-api on port 8082) rather than embedding a UI into CNT-FACTORY-INTAKE."
+    decision: "Deliver the operator UI as a standalone React Router v8 SSR application (apps/console/, CNT-FACTORY-CONSOLE-WEB) talking over the internal network to a dedicated Python Starlette Console Ops API (apps/console-api/, CNT-FACTORY-CONSOLE-API, serve-console-api on port 8082) rather than embedding a UI into CNT-FACTORY-INTAKE."
     rationale: "Keeps external forge webhook ingress isolated from operator lifecycle mutations, keeps FACTORY_API_TOKEN strictly server-side behind HttpOnly SameSite=Strict session cookies, and reuses Python SQLModel, Ramp Gate, and Temporal orchestration logic without duplication."
     rejected_alternatives:
       - option: "Serve a static SPA from CNT-FACTORY-INTAKE on port 8080"
@@ -88,6 +97,7 @@ decisions:
 
 ## Technical Profile
 
-- **Languages & Frameworks**: Python 3.14 (`uv`, Typer, Rich, Pydantic v2, `fastyaml-rs`, `orjson`, `alembic`, `sqlalchemy[asyncio]`, `sqlmodel`, `psycopg[binary]`, `httpx`, `temporalio`, `starlette`, `uvicorn`), Node 22 / TypeScript / React Router v8 SSR (`web/`), Alembic PostgreSQL migrations over single-source SQL DDL in parity with SQLModel, Open Factory Spec v0.1 (`factory.yaml`)
+- **Monorepo Layout**: Root `uv` workspace coordinating `packages/factory-core/` (`eidos-factory-core`) and deployable services under `apps/{intake,index-service,console-api,worker,console}/`, with co-located `apps/<app>/Dockerfile` recipes and unified `eidos/`, `docs/`, and `deploy/` at repo root.
+- **Languages & Frameworks**: Python 3.14 (`uv`, Typer, Rich, Pydantic v2, `fastyaml-rs`, `orjson`, `alembic`, `sqlalchemy[asyncio]`, `sqlmodel`, `psycopg[binary]`, `httpx`, `temporalio`, `starlette`, `uvicorn`), Node 22 / TypeScript / React Router v8 SSR (`apps/console/`), Alembic PostgreSQL migrations over single-source SQL DDL in parity with SQLModel, Open Factory Spec v0.1 (`factory.yaml`)
 - **Governance**: Eidos living specifications (`eidos/`), Git-native verification (`eidos validate`, `eidos drift`)
 - **Target Execution Stack**: Temporal (`temporalio`, MIT), Docker Compose & cloud-agnostic Kustomize + `agent-sandbox` / gVisor, headless Goose (`aaif-goose/goose`, Apache-2.0) CLI / ACP agents, GitHub & GitLab Forge Brokers

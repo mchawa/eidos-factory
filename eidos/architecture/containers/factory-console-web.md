@@ -5,7 +5,7 @@ title: "React Router Full-Stack Operator Console"
 status: active
 container_type: web_app
 runtime: "Node 22 / React Router v8 SSR / React 19 / TypeScript"
-source_path: "web/app"
+source_path: "apps/console/app"
 domain: DOM-ORCHESTRATION
 tier: presentation
 
@@ -17,7 +17,7 @@ contracts:
 # Container: React Router Full-Stack Operator Console
 
 ## Architectural Boundary
-Standalone full-stack React Router v8 SSR web application (`web/`, default port `3000`, packaged via `docker/Dockerfile.console`) rendering `CLT-FACTORY-CONSOLE` (`SCR-MISSION-CONTROL`, `SCR-APPROVAL-INBOX`, `SCR-TICKETS-QUEUE`, `SCR-TICKET-DETAIL`, `SCR-CONFLICT-GRAPH`, `SCR-WAVE-QUEUE`, `SCR-AUDIT-CONFIG`). Uses server `loader`s, server `action`s, signed `HttpOnly; SameSite=Strict` cookie sessions, and an authenticated SSE proxy (`/api/events`) so `FACTORY_API_TOKEN` never reaches browser JavaScript (`INV-CONSOLE-WEB-NO-TOKEN-EXPOSURE`).
+Standalone full-stack React Router v8 SSR web application (`apps/console/`, default port `3000`, packaged via `apps/console/Dockerfile`) rendering `CLT-FACTORY-CONSOLE` (`SCR-MISSION-CONTROL`, `SCR-APPROVAL-INBOX`, `SCR-TICKETS-QUEUE`, `SCR-TICKET-DETAIL`, `SCR-CONFLICT-GRAPH`, `SCR-WAVE-QUEUE`, `SCR-AUDIT-CONFIG`). Uses server `loader`s, server `action`s, signed `HttpOnly; SameSite=Strict` cookie sessions, and an authenticated SSE proxy (`/api/events`) so `FACTORY_API_TOKEN` never reaches browser JavaScript (`INV-CONSOLE-WEB-NO-TOKEN-EXPOSURE`).
 
 ## Public Surface
 - `ConsoleApiClient`

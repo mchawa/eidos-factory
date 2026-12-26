@@ -6,20 +6,20 @@ version: 1
 
 workspace:
   exclude:
-    - "web/node_modules/**"
-    - "web/build/**"
-    - "web/.react-router/**"
-    - "web/coverage/**"
+    - "apps/console/node_modules/**"
+    - "apps/console/build/**"
+    - "apps/console/.react-router/**"
+    - "apps/console/coverage/**"
   tests:
     include:
-      - "web/tests/**/*.test.ts"
-      - "web/tests/**/*.test.tsx"
+      - "apps/console/tests/**/*.test.ts"
+      - "apps/console/tests/**/*.test.tsx"
 
 drift:
   ignore_paths:
     - ".agents/skills/**"
-    - "web/pnpm-lock.yaml"
-    - "web/package-lock.json"
+    - "apps/console/pnpm-lock.yaml"
+    - "apps/console/package-lock.json"
 #   base_ref: null
 #   strict: false
 #   warn_only: false

@@ -62,19 +62,19 @@ C4Context
 
 | Container ID | Tier | Status | Source Path |
 | :--- | :--- | :--- | :--- |
-| `CNT-FACTORY-CLI` | `presentation` | `active` | `src/eidos_factory/cli.py` |
-| `CNT-FACTORY-ADAPTERS` | `extensibility` | `active` | `src/eidos_factory/adapters` |
-| `CNT-FACTORY-RUNNER` | `core` | `active` | `src/eidos_factory/runner` |
-| `CNT-FACTORY-CONFIG` | `core` | `active` | `src/eidos_factory/config` |
-| `CNT-FACTORY-GATEKEEPER` | `core` | `active` | `src/eidos_factory/gatekeeper` |
-| `CNT-FACTORY-DB` | `persistence` | `active` | `src/eidos_factory/db` |
-| `CNT-FACTORY-SCHEDULER` | `core` | `active` | `src/eidos_factory/scheduler` |
-| `CNT-FACTORY-FORGE-BROKER` | `extensibility` | `active` | `src/eidos_factory/forge_broker` |
-| `CNT-FACTORY-WORKFLOWS` | `service` | `active` | `src/eidos_factory/workflows` |
-| `CNT-FACTORY-INTAKE` | `presentation` | `active` | `src/eidos_factory/intake` |
-| `CNT-FACTORY-CONSOLE-API` | `presentation` | `active` | `src/eidos_factory/console_api` |
-| `CNT-FACTORY-CONSOLE-WEB` | `presentation` | `active` | `web/app` |
-| `CNT-FACTORY-INDEX-SERVICE` | `service` | `active` | `src/eidos_factory/index_service` |
-| `CNT-FACTORY-METRICS` | `core` | `active` | `src/eidos_factory/metrics` |
+| `CNT-FACTORY-CLI` | `presentation` | `active` | `packages/factory-core/src/eidos_factory/cli.py` |
+| `CNT-FACTORY-ADAPTERS` | `extensibility` | `active` | `packages/factory-core/src/eidos_factory/adapters` |
+| `CNT-FACTORY-RUNNER` | `core` | `active` | `packages/factory-core/src/eidos_factory/runner` |
+| `CNT-FACTORY-CONFIG` | `core` | `active` | `packages/factory-core/src/eidos_factory/config` |
+| `CNT-FACTORY-GATEKEEPER` | `core` | `active` | `packages/factory-core/src/eidos_factory/gatekeeper` |
+| `CNT-FACTORY-DB` | `persistence` | `active` | `packages/factory-core/src/eidos_factory/db` |
+| `CNT-FACTORY-SCHEDULER` | `core` | `active` | `packages/factory-core/src/eidos_factory/scheduler` |
+| `CNT-FACTORY-FORGE-BROKER` | `extensibility` | `active` | `packages/factory-core/src/eidos_factory/forge_broker` |
+| `CNT-FACTORY-WORKFLOWS` | `service` | `active` | `apps/worker/src/eidos_factory/workflows` |
+| `CNT-FACTORY-INTAKE` | `presentation` | `active` | `apps/intake/src/eidos_factory/intake` |
+| `CNT-FACTORY-CONSOLE-API` | `presentation` | `active` | `apps/console-api/src/eidos_factory/console_api` |
+| `CNT-FACTORY-CONSOLE-WEB` | `presentation` | `active` | `apps/console/app` |
+| `CNT-FACTORY-INDEX-SERVICE` | `service` | `active` | `apps/index-service/src/eidos_factory/index_service` |
+| `CNT-FACTORY-METRICS` | `core` | `active` | `packages/factory-core/src/eidos_factory/metrics` |
 
 See [`docs/src/explanation/architecture.md`](../../docs/src/explanation/architecture.md) for the narrative architecture guide, [`workflows.md`](../../docs/src/explanation/workflows.md) for the Option 1 sequence diagram, [`data-model.md`](../../docs/src/reference/data-model.md) for the PostgreSQL schema overview, and [`scaling.md`](../../docs/src/explanation/scaling.md) for the scaling roadmap.

@@ -63,7 +63,7 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: clone-repo
-          image: ghcr.io/mchawa/eidos-factory/control-plane:0.1
+          image: ghcr.io/mchawa/eidos-factory/worker-control:0.1
           command:
             - sh
             - -c
@@ -126,7 +126,7 @@ spec:
               mountPath: /tmp
       containers:
         - name: worker
-          image: ghcr.io/mchawa/eidos-factory/control-plane:0.1
+          image: ghcr.io/mchawa/eidos-factory/worker-control:0.1
           # Override --reviewer-provider / --reviewer-model as needed; defaults fall back to workerDefaults.model.
           args:
             - eidos-factory

@@ -4,7 +4,7 @@ id: CMP-METRICS-RAMP-GATE
 title: "Readiness Metrics, Ramp Gate & Wave Circuit Breaker"
 container: CNT-FACTORY-METRICS
 status: active
-source_path: "src/eidos_factory/metrics/ramp.py"
+source_path: "packages/factory-core/src/eidos_factory/metrics/ramp.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: Readiness Metrics, Ramp Gate & Wave Circuit Breaker

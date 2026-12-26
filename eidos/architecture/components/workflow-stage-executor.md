@@ -4,7 +4,7 @@ id: CMP-WORKFLOW-STAGE-EXECUTOR
 title: "Concrete Zero-LLM-SDK StageExecutor & Artifact Store"
 container: CNT-FACTORY-WORKFLOWS
 status: active
-source_path: "src/eidos_factory/workflows/executor.py"
+source_path: "apps/worker/src/eidos_factory/workflows/executor.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: Concrete Zero-LLM-SDK StageExecutor & Artifact Store

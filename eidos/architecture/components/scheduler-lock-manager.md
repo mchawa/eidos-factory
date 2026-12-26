@@ -4,7 +4,7 @@ id: CMP-SCHEDULER-LOCK-MANAGER
 title: "Single-Repo Conflict Lock & Wave Scheduler"
 container: CNT-FACTORY-SCHEDULER
 status: active
-source_path: "src/eidos_factory/scheduler/locks.py"
+source_path: "packages/factory-core/src/eidos_factory/scheduler/locks.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: Single-Repo Conflict Lock & Wave Scheduler

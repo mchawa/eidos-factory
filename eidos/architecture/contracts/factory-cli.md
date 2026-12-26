@@ -5,7 +5,7 @@ title: "Eidos Factory CLI Contract"
 status: active
 version: "0.9.0"
 container: CNT-FACTORY-CLI
-specification_file: "src/eidos_factory/cli.py"
+specification_file: "packages/factory-core/src/eidos_factory/cli.py"
 protocol: cli_args
 ---
 # Contract: Eidos Factory CLI Interface

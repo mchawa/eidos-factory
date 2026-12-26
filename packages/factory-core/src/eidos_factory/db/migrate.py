@@ -121,7 +121,7 @@ def split_sql_statements(sql_text: str) -> list[str]:
 
 
 def load_sql_statements(filename: str) -> list[str]:
-    """Load and split a single-source SQL DDL file from src/eidos_factory/db/migrations/."""
+    """Load and split a single-source SQL DDL file from packages/factory-core/src/eidos_factory/db/migrations/."""
     if "/" in filename or "\\" in filename or ".." in filename or not filename.endswith(".sql"):
         raise ValueError(f"Unsafe migration SQL filename: '{filename}'.")
     target = (MIGRATIONS_DIR / filename).resolve()

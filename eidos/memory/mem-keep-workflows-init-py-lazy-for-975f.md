@@ -9,7 +9,7 @@ targets:
   entities:
     - CNT-FACTORY-WORKFLOWS
   paths:
-    - src/eidos_factory/workflows/__init__.py
+    - apps/worker/src/eidos_factory/workflows/__init__.py
 verified_at: "2026-12-25"
 verified_commit: 21790ce26b9fb1450b34fa45ddc12bacdb07ed23
 ---
@@ -17,7 +17,7 @@ verified_commit: 21790ce26b9fb1450b34fa45ddc12bacdb07ed23
 
 ## Guidance
 
-Never eagerly import executor.py, worker.py, subprocess, httpx, sqlalchemy, or runner modules at top level in src/eidos_factory/workflows/__init__.py. Export workflow classes directly and expose activity/executor/runner helpers through _LAZY_EXPORTS and PEP 562 __getattr__ (with TYPE_CHECKING imports for ty).
+Never eagerly import executor.py, worker.py, subprocess, httpx, sqlalchemy, or runner modules at top level in apps/worker/src/eidos_factory/workflows/__init__.py. Export workflow classes directly and expose activity/executor/runner helpers through _LAZY_EXPORTS and PEP 562 __getattr__ (with TYPE_CHECKING imports for ty).
 
 ## Why
 

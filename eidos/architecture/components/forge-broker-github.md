@@ -4,7 +4,7 @@ id: CMP-FORGE-BROKER-GITHUB
 title: "GitHub REST Forge Broker"
 container: CNT-FACTORY-FORGE-BROKER
 status: active
-source_path: "src/eidos_factory/forge_broker/github.py"
+source_path: "packages/factory-core/src/eidos_factory/forge_broker/github.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: GitHub REST Forge Broker

@@ -10,9 +10,9 @@ targets:
     - CNT-FACTORY-CONSOLE-WEB
     - CMP-CONSOLE-API-APP
   paths:
-    - web/app/routes/login.tsx
-    - web/app/routes/console-layout.tsx
-    - src/eidos_factory/console_api/app.py
+    - apps/console/app/routes/login.tsx
+    - apps/console/app/routes/console-layout.tsx
+    - apps/console-api/src/eidos_factory/console_api/app.py
     - deploy/k8s/base/console-api.yaml
 verified_at: "2026-12-25"
 verified_commit: b8fc5f64198ffc92a3264cea179cbd859eb2b215

@@ -4,7 +4,7 @@ id: CMP-FORGE-BROKER-GITLAB
 title: "GitLab REST v4 Forge Broker"
 container: CNT-FACTORY-FORGE-BROKER
 status: active
-source_path: "src/eidos_factory/forge_broker/gitlab.py"
+source_path: "packages/factory-core/src/eidos_factory/forge_broker/gitlab.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: GitLab REST v4 Forge Broker

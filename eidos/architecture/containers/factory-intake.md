@@ -5,7 +5,7 @@ title: "Ticket & Forge Webhook Intake HTTP Server"
 status: active
 container_type: service
 runtime: "Python 3.14 / Starlette / Uvicorn"
-source_path: "src/eidos_factory/intake"
+source_path: "apps/intake/src/eidos_factory/intake"
 domain: DOM-ORCHESTRATION
 tier: presentation
 

@@ -4,7 +4,7 @@ id: CMP-WORKFLOW-SINGLE-PR
 title: "Temporal Single-PR Ticket Workflow"
 container: CNT-FACTORY-WORKFLOWS
 status: active
-source_path: "src/eidos_factory/workflows/single_pr.py"
+source_path: "apps/worker/src/eidos_factory/workflows/single_pr.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: Temporal Single-PR Ticket Workflow

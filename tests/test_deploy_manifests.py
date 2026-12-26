@@ -17,32 +17,59 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 @pytest.mark.invariant
 def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     """Verify INV-DEPLOY-ISOLATION across Dockerfiles, Compose, K8s manifests/RBAC/NetworkPolicies, and environment.json."""
-    # Both Dockerfiles pin uv==0.13.13, use Python 3.14, numeric UID 1000:1000, and install eidos-ai==1.2.0 as non-root.
-    worker_df = (REPO_ROOT / "docker/Dockerfile").read_text(encoding="utf-8")
-    cp_df = (REPO_ROOT / "docker/Dockerfile.control-plane").read_text(encoding="utf-8")
-    for df_text in (worker_df, cp_df):
-        assert "FROM python:3.14-slim-bookworm" in df_text
-        assert "ARG UV_VERSION=0.13.13" in df_text
-        assert "USER 1000:1000" in df_text
-        assert "eidos-ai==1.2.0" in df_text
-        assert df_text.index("USER 1000:1000") < df_text.index("uv tool install eidos-ai==1.2.0")
+    # All Python Dockerfiles pin uv==0.13.13, use Python 3.14, numeric UID 1000:1000, and install eidos-ai==1.2.0 as non-root.
+    worker_df = (REPO_ROOT / "apps/worker/Dockerfile.sandbox").read_text(encoding="utf-8")
+    service_dockerfiles = {
+        "apps/worker/Dockerfile": "eidos-factory-worker",
+        "apps/intake/Dockerfile": "eidos-factory-intake",
+        "apps/index-service/Dockerfile": "eidos-factory-index-service",
+        "apps/console-api/Dockerfile": "eidos-factory-console-api",
+    }
+    all_python_dfs = {"apps/worker/Dockerfile.sandbox": worker_df}
+    for df_name in service_dockerfiles:
+        all_python_dfs[df_name] = (REPO_ROOT / df_name).read_text(encoding="utf-8")
 
-    # Worker Dockerfile installs tools under /opt/eidos (never shadowed by /home/worker emptyDir), starts RUN with set -eu,
+    for df_name, df_text in all_python_dfs.items():
+        assert "FROM python:3.14-slim-bookworm" in df_text, df_name
+        assert "ARG UV_VERSION=0.13.13" in df_text, df_name
+        assert "USER 1000:1000" in df_text, df_name
+        assert "eidos-ai==1.2.0" in df_text, df_name
+        assert df_text.index("USER 1000:1000") < df_text.index("uv tool install eidos-ai==1.2.0"), df_name
+        assert 'UV_TOOL_BIN_DIR="/opt/eidos/bin"' in df_text, df_name
+
+    # Worker sandbox Dockerfile installs tools under /opt/eidos (never shadowed by /home/worker emptyDir), starts RUN with set -eu,
     # verifies Goose release tarball with sha256sum (zero pipe-to-shell), and chowns /workspace + /opt/eidos before USER.
     assert "RUN set -eu;" in worker_df
     assert "sha256sum -c -" in worker_df
     assert re.search(r"\|\s*(?:bash|sh)\b", worker_df) is None
     assert "ARG TARGETARCH" in worker_df
     assert "COPY --chown=1000:1000 .agents/skills /opt/eidos/skills" in worker_df
-    assert 'UV_TOOL_BIN_DIR="/opt/eidos/bin"' in worker_df
     assert "/opt/eidos/bin/goose" in worker_df
     assert worker_df.index("chown -R 1000:1000 /workspace /home/worker /opt/eidos") < worker_df.index("USER 1000:1000")
 
-    # Control-plane Dockerfile installs eidos-ai under /opt/eidos, sets SETUPTOOLS_SCM_PRETEND_VERSION, --no-editable, and bundles alembic.ini.
-    assert 'UV_TOOL_BIN_DIR="/opt/eidos/bin"' in cp_df
-    assert "SETUPTOOLS_SCM_PRETEND_VERSION" in cp_df
-    assert "--no-editable" in cp_df
-    assert "alembic.ini" in cp_df
+    # All four Python service Dockerfiles install only their workspace package with --no-editable --no-cache under /opt/eidos.
+    for df_name, expected_pkg in service_dockerfiles.items():
+        df_text = all_python_dfs[df_name]
+        assert f"uv sync --frozen --no-dev --no-editable --no-cache --package {expected_pkg}" in df_text, df_name
+        assert df_text.index("chown -R 1000:1000 /app /home/factory /opt/eidos") < df_text.index("USER 1000:1000"), (
+            df_name
+        )
+    assert "alembic.ini" in all_python_dfs["apps/intake/Dockerfile"]
+    assert "alembic.ini" in all_python_dfs["apps/worker/Dockerfile"]
+
+    # factory.yaml x-eidos.protectedPaths must protect all six relocated Dockerfiles and .dockerignore.
+    from eidos_factory.config import load_factory_config
+    from eidos_factory.gatekeeper import find_protected_path_violations
+
+    factory_cfg = load_factory_config(REPO_ROOT / "factory.yaml")
+    guarded_docker_files = [
+        *all_python_dfs,
+        "apps/console/Dockerfile",
+        ".dockerignore",
+    ]
+    assert set(find_protected_path_violations(guarded_docker_files, factory_cfg.x_eidos.protected_paths)) == set(
+        guarded_docker_files
+    )
 
     deploy_dir = REPO_ROOT / "deploy"
     yaml_files = sorted(deploy_dir.rglob("*.yaml")) + sorted(deploy_dir.rglob("*.yml"))
@@ -142,17 +169,17 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     repo_mount = next(m for m in idx_spec["containers"][0]["volumeMounts"] if m["name"] == "repo-mirror")
     assert repo_mount.get("readOnly") is not True
 
-    # Dockerfile.console runs React Router SSR as non-root UID 1000:1000 without npx writes or broad web/ copy.
-    console_df = (REPO_ROOT / "docker/Dockerfile.console").read_text(encoding="utf-8")
+    # apps/console/Dockerfile runs React Router SSR as non-root UID 1000:1000 without npx writes or broad apps/console/ copy.
+    console_df = (REPO_ROOT / "apps/console/Dockerfile").read_text(encoding="utf-8")
     assert "FROM node:22-slim" in console_df
     assert "USER 1000:1000" in console_df
     assert "react-router-serve" in console_df
-    assert "COPY web/ ./" not in console_df
-    assert "COPY web/app ./app" in console_df
+    assert "COPY apps/console/ ./" not in console_df
+    assert "COPY apps/console/app ./app" in console_df
 
     # Root .dockerignore excludes host node_modules, virtualenvs, and local .env secrets.
     root_dockerignore = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8")
-    for pattern in ("web/node_modules", ".venv", "deploy/compose/.env"):
+    for pattern in ("apps/console/node_modules", ".venv", "deploy/compose/.env"):
         assert pattern in root_dockerignore
 
     # console-api runs single-replica with Recreate while circuit breaker and SSE broadcaster are in-process.
@@ -245,8 +272,33 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         == "gvisor"
     )
 
-    # Docker Compose: Temporal healthcheck, migrate runs register-repo, intake/console-api wait on migrate/temporal, hardened worker & console.
+    # K8s control-plane workloads use dedicated per-app images (worker-control stays distinct from sandbox worker:0.1).
+    assert parsed["deploy/k8s/base/migrate-job.yaml"][0]["spec"]["template"]["spec"]["containers"][0]["image"].endswith(
+        "/intake:0.1"
+    )
+    assert parsed["deploy/k8s/base/intake.yaml"][1]["spec"]["template"]["spec"]["containers"][0]["image"].endswith(
+        "/intake:0.1"
+    )
+    assert cp_worker_container["image"].endswith("/worker-control:0.1")
+    assert parsed["deploy/k8s/base/index-service.yaml"][1]["spec"]["template"]["spec"]["containers"][0][
+        "image"
+    ].endswith("/index-service:0.1")
+    assert parsed["deploy/k8s/base/console-api.yaml"][1]["spec"]["template"]["spec"]["containers"][0]["image"].endswith(
+        "/console-api:0.1"
+    )
+
+    # Docker Compose: Temporal healthcheck, migrate runs register-repo, per-app Dockerfiles, hardened worker & console.
     compose = parsed["deploy/compose/docker-compose.yml"][0]
+    expected_compose_dockerfiles = {
+        "migrate": "apps/intake/Dockerfile",
+        "intake": "apps/intake/Dockerfile",
+        "worker": "apps/worker/Dockerfile",
+        "index-service": "apps/index-service/Dockerfile",
+        "console-api": "apps/console-api/Dockerfile",
+        "console": "apps/console/Dockerfile",
+    }
+    for svc_name, expected_df in expected_compose_dockerfiles.items():
+        assert compose["services"][svc_name]["build"]["dockerfile"] == expected_df
     assert "healthcheck" in compose["services"]["temporal"]
     migrate_svc = compose["services"]["migrate"]
     migrate_compose_cmd = " ".join(migrate_svc["command"])
@@ -256,6 +308,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert compose["services"]["intake"]["depends_on"]["migrate"]["condition"] == "service_completed_successfully"
     assert compose["services"]["intake"]["depends_on"]["temporal"]["condition"] == "service_healthy"
     assert compose["services"]["console-api"]["depends_on"]["migrate"]["condition"] == "service_completed_successfully"
+    assert compose["services"]["console-api"]["depends_on"]["temporal"]["condition"] == "service_healthy"
     assert "GITHUB_TOKEN" not in compose["services"]["intake"]["environment"]
     assert "GITLAB_TOKEN" not in compose["services"]["intake"]["environment"]
     assert "DATABASE_URL" not in compose["services"]["console"]["environment"]

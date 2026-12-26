@@ -45,7 +45,9 @@ x-eidos:
     - "factory.yaml"
     - "workers/**"
     - "runners/**"
-    - "docker/**"
+    - "**/Dockerfile"
+    - "**/Dockerfile.*"
+    - ".dockerignore"
     - "deploy/**"
   mergePolicy:
     mode: human

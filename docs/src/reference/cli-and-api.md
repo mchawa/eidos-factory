@@ -6,7 +6,7 @@
     - CLI contract: [`CTR-FACTORY-CLI`](https://github.com/mchawa/eidos-factory/blob/main/eidos/architecture/contracts/factory-cli.md)
     - Intake HTTP API contract: [`CTR-FACTORY-INTAKE-API`](https://github.com/mchawa/eidos-factory/blob/main/eidos/architecture/contracts/factory-intake-api.md)
     - Console Ops HTTP API contract: [`CTR-FACTORY-CONSOLE-API`](https://github.com/mchawa/eidos-factory/blob/main/eidos/architecture/contracts/factory-console-api.md)
-    - OpenAPI 3.1.0 specs: [`intake/openapi.yaml`](https://github.com/mchawa/eidos-factory/blob/main/src/eidos_factory/intake/openapi.yaml), [`console_api/openapi.yaml`](https://github.com/mchawa/eidos-factory/blob/main/src/eidos_factory/console_api/openapi.yaml)
+    - OpenAPI 3.1.0 specs: [`intake/openapi.yaml`](https://github.com/mchawa/eidos-factory/blob/main/apps/intake/src/eidos_factory/intake/openapi.yaml), [`console_api/openapi.yaml`](https://github.com/mchawa/eidos-factory/blob/main/apps/console-api/src/eidos_factory/console_api/openapi.yaml)
 
 ## CLI Commands (`eidos-factory`)
 
@@ -51,8 +51,8 @@ uv run eidos-factory config validate factory.yaml
 uv run eidos-factory spec-hash eidos/deltas/dlt-2026-002-add-temporal-9ee1.md
 
 # Lint, format, typecheck, and test
-uv run ruff check src tests
-uv run ruff format --check src tests
+uv run ruff check packages apps tests
+uv run ruff format --check packages apps tests
 uv run ty check
 uv run pytest --cov --cov-report=term-missing
 ```

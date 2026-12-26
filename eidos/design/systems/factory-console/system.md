@@ -18,7 +18,7 @@ theme_capabilities:
 decisions:
   - id: DEC-DS-VANILLA-CSS-TOKENS
     title: "Use W3C Design Tokens Over Vanilla CSS Custom Properties"
-    decision: "Drive light and slate-dark themes in web/app/styles/ from CSS custom properties aligned with eidos/design/systems/factory-console/tokens.json without introducing TailwindCSS."
+    decision: "Drive light and slate-dark themes in apps/console/app/styles/ from CSS custom properties aligned with eidos/design/systems/factory-console/tokens.json without introducing TailwindCSS."
     rationale: "Keeps the operator console styling transparent, deterministic, high-contrast, and free of utility-class bloat while matching Zensical's light/slate color ergonomics."
     rejected_alternatives:
       - option: "Adopt TailwindCSS + component library bundle"

@@ -4,7 +4,7 @@ id: CMP-WORKFLOW-WORKER
 title: "Temporal Worker Daemon & Activities"
 container: CNT-FACTORY-WORKFLOWS
 status: active
-source_path: "src/eidos_factory/workflows/worker.py"
+source_path: "apps/worker/src/eidos_factory/workflows/worker.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: Temporal Worker Daemon & Activities

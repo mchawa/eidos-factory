@@ -11,8 +11,8 @@ targets:
     - CMP-GATEKEEPER-CONTRACT-HASH
   paths:
     - pyproject.toml
-    - src/eidos_factory/config/loader.py
-    - src/eidos_factory/gatekeeper/contract_hash.py
+    - packages/factory-core/src/eidos_factory/config/loader.py
+    - packages/factory-core/src/eidos_factory/gatekeeper/contract_hash.py
 verified_at: "2026-12-25"
 verified_commit: 21790ce26b9fb1450b34fa45ddc12bacdb07ed23
 ---

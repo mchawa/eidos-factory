@@ -4,7 +4,7 @@ id: CMP-CONSOLE-API-APP
 title: "Console Ops Starlette HTTP & SSE Application"
 container: CNT-FACTORY-CONSOLE-API
 status: active
-source_path: "src/eidos_factory/console_api/app.py"
+source_path: "apps/console-api/src/eidos_factory/console_api/app.py"
 domain: DOM-ORCHESTRATION
 ---
 # Component: Console Ops Starlette HTTP & SSE Application
