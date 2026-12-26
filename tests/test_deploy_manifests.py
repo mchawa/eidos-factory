@@ -416,6 +416,10 @@ def test_devcontainer_config_and_post_create_valid() -> None:
     assert "uv sync --locked --all-groups" in post_text
     assert "eidos-ai==1.2.0" in post_text
     assert "(cd apps/console && pnpm install --frozen-lockfile)" in post_text
+    assert 'COMPANION_EIDOS_DIR=".companion_repos/eidos"' in post_text
+    assert 'COMPANION_EIDOS_URL="https://github.com/mchawa/eidos.git"' in post_text
+    assert ".companion_repos/" in (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+    assert ".companion_repos" in (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8")
     bash_check = subprocess.run(["bash", "-n", str(post_create)], capture_output=True, text=True, check=False)
     assert bash_check.returncode == 0, bash_check.stderr
 

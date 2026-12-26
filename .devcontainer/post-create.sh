@@ -31,7 +31,21 @@ if [ -f "prek.toml" ] && command -v prek >/dev/null 2>&1 && git rev-parse --git-
   prek install || true
 fi
 
-# 6. Validate factory.yaml and Eidos living specifications
+# 6. Clone companion eidos repository for reference (gitignored)
+COMPANION_EIDOS_DIR=".companion_repos/eidos"
+COMPANION_EIDOS_URL="https://github.com/mchawa/eidos.git"
+if [ -e "${COMPANION_EIDOS_DIR}/.git" ]; then
+  echo "==> Companion repo ${COMPANION_EIDOS_DIR} already present; skipping clone."
+elif [ -e "${COMPANION_EIDOS_DIR}" ]; then
+  echo "==> Warning: ${COMPANION_EIDOS_DIR} exists but is not a git repo; skipping clone."
+elif command -v git >/dev/null 2>&1; then
+  echo "==> Cloning companion repo ${COMPANION_EIDOS_URL} into ${COMPANION_EIDOS_DIR}..."
+  mkdir -p .companion_repos
+  git clone "${COMPANION_EIDOS_URL}" "${COMPANION_EIDOS_DIR}" || \
+    echo "==> Warning: failed to clone ${COMPANION_EIDOS_DIR} (continuing)."
+fi
+
+# 7. Validate factory.yaml and Eidos living specifications
 if [ -x ".venv/bin/eidos-factory" ]; then
   echo "==> Validating factory.yaml..."
   .venv/bin/eidos-factory config validate factory.yaml || true
@@ -50,4 +64,5 @@ echo "   - node:   $(node --version 2>/dev/null || echo 'not on PATH')"
 echo "   - pnpm:   $(pnpm --version 2>/dev/null || echo 'not on PATH')"
 echo "   - prek:   $(prek --version 2>/dev/null || echo 'not on PATH')"
 echo "   - docker: $(docker --version 2>/dev/null || echo 'not on PATH')"
+echo "   - companion: $([ -e "${COMPANION_EIDOS_DIR}/.git" ] && echo "${COMPANION_EIDOS_DIR}" || echo 'not cloned')"
 echo "========================================================"

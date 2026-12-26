@@ -11,4 +11,5 @@ apps/console/.react-router
 apps/console/coverage
 docs/site
 eidos/.cache
+.companion_repos
 deploy/compose/.env

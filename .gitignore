@@ -14,6 +14,9 @@ htmlcov/
 # Eidos local cache
 eidos/.cache/
 
+# Companion repositories (cloned locally / via devcontainer)
+.companion_repos/
+
 # Zensical built site, cache, and synced per-service docs
 docs/.cache/
 docs/site/
