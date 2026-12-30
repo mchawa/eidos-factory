@@ -7,11 +7,11 @@ status: active
 summary: "In Python 3.14 ipaddress, 100.64.0.1 has is_private=False and is_global=False, fec0::1 has is_private=False and is_global=True, and mixed Teredo pairs like 2001:0000:0808:0808:0000:0000:f5ff:fffe mix public+private..."
 targets:
   entities:
-    - CMP-CORE-CONTRACTS
+    - CMP-SECURITY-GUARDS
   paths:
-    - packages/factory-core/src/factory_core/contracts/mcp.py
-verified_at: "2026-12-26"
-verified_commit: 7316df78c603e61a754882df4db0fbf50c28d002
+    - packages/factory-core/src/factory_core/security/guards.py
+verified_at: "2026-12-30"
+verified_commit: 64ab986b7f3002846aed119d847e6a53d7301ccb
 ---
 # Memory: ipaddress CGNAT and Teredo traps in SSRF guards
 

@@ -1,0 +1,644 @@
+"""Test-only in-memory WorkerIndexerRepository fake mirroring PostgreSQL job queue & fencing semantics."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncGenerator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+
+from factory_core.db.types import (
+    POLLER_LEADER_LOCK_KEY,
+    ForgeKind,
+    IndexJobRecord,
+    JobStateConflictError,
+    QueueStats,
+    RepoRecord,
+    ServerSettingsRecord,
+    SnapshotCreate,
+    SnapshotRecord,
+    TriggerSource,
+    ensure_utc,
+    normalize_repo_slug,
+    truncate_error_message,
+    validate_forge,
+    validate_repo_bounds,
+    validate_server_settings_bounds,
+    validate_trigger_source,
+)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class InMemoryWorkerIndexerRepository:
+    """Test-only in-memory implementation of WorkerIndexerRepository with PG constraint parity."""
+
+    def __init__(self, *, clock: Callable[[], datetime] = _utc_now) -> None:
+        self._clock = clock
+        self._healthy: bool = True
+        self._settings: ServerSettingsRecord | None = None
+
+        self._repo_seq: int = 0
+        self._repos: dict[int, RepoRecord] = {}
+        self._repos_by_key: dict[tuple[str, str], int] = {}
+
+        self._snapshot_seq: int = 0
+        self._snapshots: dict[int, SnapshotRecord] = {}
+
+        self._job_seq: int = 0
+        self._jobs: dict[int, IndexJobRecord] = {}
+
+        self._held_leader_locks: set[int] = set()
+
+    def _now(self) -> datetime:
+        return ensure_utc(self._clock()) or _utc_now()
+
+    def set_healthy(self, healthy: bool) -> None:
+        self._healthy = healthy
+
+    async def check_health(self) -> bool:
+        return self._healthy
+
+    # --- Test Fixtures: Settings & Repos ---
+
+    async def get_server_settings(self) -> ServerSettingsRecord | None:
+        return self._settings
+
+    async def update_server_settings(
+        self,
+        *,
+        enable_embeddings: bool | None = None,
+        default_history_depth: int | None = None,
+        default_max_snapshots: int | None = None,
+        default_poll_interval_seconds: int | None = None,
+        public_api_url: str | None = None,
+        default_rate_limit_rpm: int | None = None,
+        presigned_redirect_enabled: bool | None = None,
+        presigned_ttl_seconds: int | None = None,
+    ) -> ServerSettingsRecord:
+        validate_server_settings_bounds(
+            default_history_depth=default_history_depth,
+            default_max_snapshots=default_max_snapshots,
+            default_poll_interval_seconds=default_poll_interval_seconds,
+            default_rate_limit_rpm=default_rate_limit_rpm,
+            presigned_ttl_seconds=presigned_ttl_seconds,
+        )
+        now = self._now()
+        base = self._settings or ServerSettingsRecord(
+            id=1,
+            enable_embeddings=True,
+            default_history_depth=500,
+            default_max_snapshots=5,
+            default_poll_interval_seconds=300,
+            public_api_url=None,
+            default_rate_limit_rpm=120,
+            presigned_redirect_enabled=False,
+            presigned_ttl_seconds=300,
+            updated_at=now,
+        )
+        self._settings = ServerSettingsRecord(
+            id=1,
+            enable_embeddings=base.enable_embeddings if enable_embeddings is None else enable_embeddings,
+            default_history_depth=(
+                base.default_history_depth if default_history_depth is None else default_history_depth
+            ),
+            default_max_snapshots=(
+                base.default_max_snapshots if default_max_snapshots is None else default_max_snapshots
+            ),
+            default_poll_interval_seconds=(
+                base.default_poll_interval_seconds
+                if default_poll_interval_seconds is None
+                else default_poll_interval_seconds
+            ),
+            public_api_url=public_api_url if public_api_url is not None else base.public_api_url,
+            default_rate_limit_rpm=(
+                base.default_rate_limit_rpm if default_rate_limit_rpm is None else default_rate_limit_rpm
+            ),
+            presigned_redirect_enabled=(
+                base.presigned_redirect_enabled if presigned_redirect_enabled is None else presigned_redirect_enabled
+            ),
+            presigned_ttl_seconds=(
+                base.presigned_ttl_seconds if presigned_ttl_seconds is None else presigned_ttl_seconds
+            ),
+            updated_at=now,
+        )
+        return self._settings
+
+    async def create_repo(
+        self,
+        *,
+        forge: ForgeKind,
+        slug: str,
+        default_branch: str = "main",
+        clone_url: str | None = None,
+        token_env: str | None = None,
+        webhook_secret_env: str | None = None,
+        enabled: bool = True,
+        index_enabled: bool = True,
+        history_depth: int | None = None,
+        max_snapshots: int | None = None,
+        poll_interval_seconds: int | None = None,
+    ) -> RepoRecord:
+        valid_forge = validate_forge(forge)
+        norm_slug = normalize_repo_slug(slug)
+        validate_repo_bounds(
+            history_depth=history_depth,
+            max_snapshots=max_snapshots,
+            poll_interval_seconds=poll_interval_seconds,
+        )
+        key = (valid_forge, norm_slug)
+        if key in self._repos_by_key:
+            raise ValueError(f"Repository '{valid_forge}:{norm_slug}' already exists.")
+        self._repo_seq += 1
+        now = self._now()
+        rec = RepoRecord(
+            id=self._repo_seq,
+            forge=valid_forge,
+            slug=norm_slug,
+            default_branch=default_branch.strip() or "main",
+            clone_url=clone_url,
+            token_env=token_env,
+            webhook_secret_env=webhook_secret_env,
+            enabled=enabled,
+            index_enabled=index_enabled,
+            history_depth=history_depth,
+            max_snapshots=max_snapshots,
+            poll_interval_seconds=poll_interval_seconds,
+            last_polled_at=None,
+            last_remote_sha=None,
+            poll_failure_count=0,
+            next_poll_at=None,
+            created_at=now,
+            updated_at=now,
+        )
+        self._repos[rec.id] = rec
+        self._repos_by_key[key] = rec.id
+        return rec
+
+    async def get_repo(self, repo_id: int) -> RepoRecord | None:
+        return self._repos.get(repo_id)
+
+    async def list_repos_due_for_poll(self, *, now: datetime | None = None, limit: int = 100) -> list[RepoRecord]:
+        cutoff = ensure_utc(now) or self._now()
+        due = [
+            repo
+            for repo in self._repos.values()
+            if repo.enabled and repo.index_enabled and (repo.next_poll_at is None or repo.next_poll_at <= cutoff)
+        ]
+        due.sort(key=lambda r: (r.next_poll_at is not None, r.next_poll_at or cutoff, r.id))
+        return due[:limit]
+
+    async def record_repo_poll_result(
+        self,
+        repo_id: int,
+        *,
+        next_poll_at: datetime,
+        last_remote_sha: str | None = None,
+        failed: bool = False,
+        polled_at: datetime | None = None,
+    ) -> RepoRecord:
+        existing = self._repos.get(repo_id)
+        if existing is None:
+            raise KeyError(f"Repository {repo_id} not found.")
+        when = ensure_utc(polled_at) or self._now()
+        next_at = ensure_utc(next_poll_at) or when
+        updated = replace(
+            existing,
+            last_polled_at=when,
+            last_remote_sha=last_remote_sha if last_remote_sha is not None else existing.last_remote_sha,
+            poll_failure_count=(existing.poll_failure_count + 1) if failed else 0,
+            next_poll_at=next_at,
+            updated_at=when,
+        )
+        self._repos[repo_id] = updated
+        return updated
+
+    # --- Snapshots ---
+
+    def _upsert_snapshot_locked(self, snapshot: SnapshotCreate, *, update_latest: bool) -> SnapshotRecord:
+        if snapshot.repo_id not in self._repos:
+            raise KeyError(f"Repository {snapshot.repo_id} not found.")
+        if (
+            snapshot.uncompressed_bytes < 0
+            or snapshot.zstd_bytes < 0
+            or snapshot.gzip_bytes < 0
+            or snapshot.build_duration_ms < 0
+        ):
+            raise ValueError("Snapshot byte counts and build_duration_ms must be non-negative.")
+
+        built_at = ensure_utc(snapshot.built_at) or self._now()
+        if update_latest:
+            for sid, existing in list(self._snapshots.items()):
+                if existing.repo_id == snapshot.repo_id and existing.is_latest:
+                    self._snapshots[sid] = replace(existing, is_latest=False)
+
+        existing_match: SnapshotRecord | None = None
+        for existing in self._snapshots.values():
+            if (
+                existing.repo_id == snapshot.repo_id
+                and existing.commit_sha == snapshot.commit_sha
+                and existing.schema_version == snapshot.schema_version
+                and existing.embedding_schema_version == snapshot.embedding_schema_version
+            ):
+                existing_match = existing
+                break
+
+        if existing_match is not None:
+            rec = SnapshotRecord(
+                id=existing_match.id,
+                repo_id=snapshot.repo_id,
+                commit_sha=snapshot.commit_sha,
+                branch=snapshot.branch,
+                schema_version=snapshot.schema_version,
+                embedding_schema_version=snapshot.embedding_schema_version,
+                uncompressed_sha256=snapshot.uncompressed_sha256,
+                uncompressed_bytes=snapshot.uncompressed_bytes,
+                zstd_object_key=snapshot.zstd_object_key,
+                zstd_sha256=snapshot.zstd_sha256,
+                zstd_bytes=snapshot.zstd_bytes,
+                gzip_object_key=snapshot.gzip_object_key,
+                gzip_sha256=snapshot.gzip_sha256,
+                gzip_bytes=snapshot.gzip_bytes,
+                has_embeddings=snapshot.has_embeddings,
+                embedding_warning=snapshot.embedding_warning,
+                is_latest=True if update_latest else existing_match.is_latest,
+                built_at=built_at,
+                build_duration_ms=snapshot.build_duration_ms,
+            )
+            self._snapshots[rec.id] = rec
+            return rec
+
+        self._snapshot_seq += 1
+        rec = SnapshotRecord(
+            id=self._snapshot_seq,
+            repo_id=snapshot.repo_id,
+            commit_sha=snapshot.commit_sha,
+            branch=snapshot.branch,
+            schema_version=snapshot.schema_version,
+            embedding_schema_version=snapshot.embedding_schema_version,
+            uncompressed_sha256=snapshot.uncompressed_sha256,
+            uncompressed_bytes=snapshot.uncompressed_bytes,
+            zstd_object_key=snapshot.zstd_object_key,
+            zstd_sha256=snapshot.zstd_sha256,
+            zstd_bytes=snapshot.zstd_bytes,
+            gzip_object_key=snapshot.gzip_object_key,
+            gzip_sha256=snapshot.gzip_sha256,
+            gzip_bytes=snapshot.gzip_bytes,
+            has_embeddings=snapshot.has_embeddings,
+            embedding_warning=snapshot.embedding_warning,
+            is_latest=update_latest,
+            built_at=built_at,
+            build_duration_ms=snapshot.build_duration_ms,
+        )
+        self._snapshots[rec.id] = rec
+        return rec
+
+    async def get_latest_snapshot(self, repo_id: int) -> SnapshotRecord | None:
+        for snap in self._snapshots.values():
+            if snap.repo_id == repo_id and snap.is_latest:
+                return snap
+        return None
+
+    async def commit_snapshot(
+        self,
+        snapshot: SnapshotCreate,
+        *,
+        update_latest: bool = True,
+    ) -> SnapshotRecord:
+        return self._upsert_snapshot_locked(snapshot, update_latest=update_latest)
+
+    async def list_all_snapshot_object_keys(self) -> set[str]:
+        keys: set[str] = set()
+        for snap in self._snapshots.values():
+            keys.add(snap.zstd_object_key)
+            keys.add(snap.gzip_object_key)
+        return keys
+
+    async def prune_old_snapshots(self, repo_id: int, *, max_snapshots: int) -> list[str]:
+        if max_snapshots < 1:
+            raise ValueError("max_snapshots must be >= 1.")
+        rows = [s for s in self._snapshots.values() if s.repo_id == repo_id]
+        rows.sort(key=lambda s: (s.is_latest, s.built_at, s.id), reverse=True)
+        keep = rows[:max_snapshots]
+        prune = rows[max_snapshots:]
+        if not prune:
+            return []
+        keep_keys = {k for s in keep for k in (s.zstd_object_key, s.gzip_object_key)}
+        pruned_ids = {s.id for s in prune}
+        pruned_keys: set[str] = set()
+        for snap in prune:
+            del self._snapshots[snap.id]
+            for key in (snap.zstd_object_key, snap.gzip_object_key):
+                if key not in keep_keys:
+                    pruned_keys.add(key)
+        for jid, job in list(self._jobs.items()):
+            if job.snapshot_id in pruned_ids:
+                self._jobs[jid] = replace(job, snapshot_id=None)
+        return sorted(pruned_keys)
+
+    # --- Index Jobs ---
+
+    def _find_queued_job_for_repo(self, repo_id: int) -> IndexJobRecord | None:
+        for job in self._jobs.values():
+            if job.repo_id == repo_id and job.status == "queued":
+                return job
+        return None
+
+    def _has_running_job_for_repo(self, repo_id: int) -> bool:
+        return any(job.repo_id == repo_id and job.status == "running" for job in self._jobs.values())
+
+    async def enqueue_job(
+        self,
+        repo_id: int,
+        *,
+        requested_sha: str | None = None,
+        branch: str | None = None,
+        trigger_source: TriggerSource = "poll",
+        priority: int = 100,
+        max_attempts: int = 3,
+        run_after: datetime | None = None,
+    ) -> IndexJobRecord:
+        repo = self._repos.get(repo_id)
+        if repo is None:
+            raise KeyError(f"Repository {repo_id} not found.")
+        valid_source = validate_trigger_source(trigger_source)
+        if not (1 <= max_attempts <= 20):
+            raise ValueError("max_attempts must be between 1 and 20.")
+        now = self._now()
+        target_branch = (branch or repo.default_branch).strip() or repo.default_branch
+        target_run_after = ensure_utc(run_after) or now
+
+        existing = self._find_queued_job_for_repo(repo_id)
+        if existing is not None:
+            updated = replace(
+                existing,
+                requested_sha=requested_sha,
+                branch=target_branch,
+                trigger_source=valid_source,
+                priority=min(existing.priority, priority),
+                attempts=0,
+                max_attempts=max_attempts,
+                run_after=min(existing.run_after, target_run_after),
+                error_message=None,
+                updated_at=now,
+            )
+            self._jobs[existing.id] = updated
+            return updated
+
+        self._job_seq += 1
+        job = IndexJobRecord(
+            id=self._job_seq,
+            repo_id=repo_id,
+            requested_sha=requested_sha,
+            branch=target_branch,
+            trigger_source=valid_source,
+            status="queued",
+            priority=priority,
+            attempts=0,
+            max_attempts=max_attempts,
+            run_after=target_run_after,
+            worker_id=None,
+            lease_expires_at=None,
+            started_at=None,
+            finished_at=None,
+            snapshot_id=None,
+            error_message=None,
+            created_at=now,
+            updated_at=now,
+        )
+        self._jobs[job.id] = job
+        return job
+
+    async def claim_next_job(self, worker_id: str, *, lease_seconds: int = 300) -> IndexJobRecord | None:
+        clean_worker = worker_id.strip()
+        if not clean_worker:
+            raise ValueError("worker_id must not be empty.")
+        if lease_seconds < 1:
+            raise ValueError("lease_seconds must be >= 1.")
+        now = self._now()
+        candidates = [
+            job
+            for job in self._jobs.values()
+            if job.status == "queued" and job.run_after <= now and not self._has_running_job_for_repo(job.repo_id)
+        ]
+        if not candidates:
+            return None
+        candidates.sort(key=lambda j: (j.priority, j.id))
+        chosen = candidates[0]
+        claimed = replace(
+            chosen,
+            status="running",
+            attempts=chosen.attempts + 1,
+            worker_id=clean_worker,
+            lease_expires_at=now + timedelta(seconds=lease_seconds),
+            started_at=now,
+            updated_at=now,
+        )
+        self._jobs[claimed.id] = claimed
+        return claimed
+
+    async def heartbeat_job(
+        self,
+        job_id: int,
+        worker_id: str,
+        attempts: int,
+        *,
+        lease_seconds: int = 300,
+    ) -> bool:
+        if lease_seconds < 1:
+            raise ValueError("lease_seconds must be >= 1.")
+        job = self._jobs.get(job_id)
+        if job is None or job.status != "running" or job.worker_id != worker_id or job.attempts != attempts:
+            return False
+        now = self._now()
+        self._jobs[job_id] = replace(
+            job,
+            lease_expires_at=now + timedelta(seconds=lease_seconds),
+            updated_at=now,
+        )
+        return True
+
+    async def commit_snapshot_and_complete_job(
+        self,
+        job_id: int,
+        worker_id: str,
+        attempts: int,
+        snapshot: SnapshotCreate,
+        *,
+        update_latest: bool = True,
+    ) -> SnapshotRecord | None:
+        job = self._jobs.get(job_id)
+        if job is None:
+            return None
+        if snapshot.repo_id != job.repo_id:
+            raise ValueError(f"Snapshot repo_id {snapshot.repo_id} does not match job repo_id {job.repo_id}.")
+        if job.status != "running" or job.worker_id != worker_id or job.attempts != attempts:
+            return None
+        snap = self._upsert_snapshot_locked(snapshot, update_latest=update_latest)
+        now = self._now()
+        self._jobs[job_id] = replace(
+            job,
+            status="succeeded",
+            snapshot_id=snap.id,
+            finished_at=now,
+            lease_expires_at=None,
+            error_message=None,
+            updated_at=now,
+        )
+        return snap
+
+    async def fail_job(
+        self,
+        job_id: int,
+        worker_id: str,
+        attempts: int,
+        error_message: str,
+        *,
+        retry_delay_seconds: int = 30,
+    ) -> bool:
+        job = self._jobs.get(job_id)
+        if job is None or job.status != "running" or job.worker_id != worker_id or job.attempts != attempts:
+            return False
+        now = self._now()
+        err = truncate_error_message(error_message)
+        if job.attempts >= job.max_attempts:
+            self._jobs[job_id] = replace(
+                job,
+                status="failed",
+                error_message=err,
+                finished_at=now,
+                lease_expires_at=None,
+                updated_at=now,
+            )
+            return True
+        if self._find_queued_job_for_repo(job.repo_id) is not None:
+            self._jobs[job_id] = replace(
+                job,
+                status="cancelled",
+                error_message=truncate_error_message(f"Superseded by newer queued job: {err}"),
+                finished_at=now,
+                lease_expires_at=None,
+                updated_at=now,
+            )
+            return True
+        delay = max(0, retry_delay_seconds)
+        self._jobs[job_id] = replace(
+            job,
+            status="queued",
+            error_message=err,
+            worker_id=None,
+            lease_expires_at=None,
+            run_after=now + timedelta(seconds=delay),
+            updated_at=now,
+        )
+        return True
+
+    async def reclaim_expired_jobs(
+        self,
+        *,
+        base_backoff_seconds: int = 30,
+        max_backoff_seconds: int = 3600,
+    ) -> int:
+        now = self._now()
+        expired = sorted(
+            (
+                job
+                for job in self._jobs.values()
+                if job.status == "running" and job.lease_expires_at is not None and job.lease_expires_at <= now
+            ),
+            key=lambda j: j.id,
+        )
+        reclaimed = 0
+        for job in expired:
+            if job.attempts >= job.max_attempts:
+                self._jobs[job.id] = replace(
+                    job,
+                    status="failed",
+                    error_message=f"Worker lease expired after {job.attempts}/{job.max_attempts} attempts",
+                    finished_at=now,
+                    lease_expires_at=None,
+                    updated_at=now,
+                )
+            elif self._find_queued_job_for_repo(job.repo_id) is not None:
+                self._jobs[job.id] = replace(
+                    job,
+                    status="cancelled",
+                    error_message="Worker lease expired; superseded by newer queued job",
+                    finished_at=now,
+                    lease_expires_at=None,
+                    updated_at=now,
+                )
+            else:
+                delay = min(max_backoff_seconds, max(0, base_backoff_seconds) * (2 ** max(0, job.attempts - 1)))
+                self._jobs[job.id] = replace(
+                    job,
+                    status="queued",
+                    worker_id=None,
+                    lease_expires_at=None,
+                    run_after=now + timedelta(seconds=delay),
+                    error_message=f"Worker lease expired (attempt {job.attempts}); requeued with {delay}s backoff",
+                    updated_at=now,
+                )
+            reclaimed += 1
+        return reclaimed
+
+    async def get_job(self, job_id: int) -> IndexJobRecord | None:
+        return self._jobs.get(job_id)
+
+    async def list_jobs(self, *, repo_id: int | None = None) -> list[IndexJobRecord]:
+        rows = [j for j in self._jobs.values() if repo_id is None or j.repo_id == repo_id]
+        rows.sort(key=lambda j: (j.created_at, j.id), reverse=True)
+        return rows
+
+    async def cancel_job(self, job_id: int, *, reason: str = "Cancelled by admin") -> IndexJobRecord:
+        job = self._jobs.get(job_id)
+        if job is None:
+            raise KeyError(f"Index job {job_id} not found.")
+        if job.status not in ("queued", "running"):
+            raise JobStateConflictError(f"Job {job_id} in state '{job.status}' cannot be cancelled.")
+        now = self._now()
+        updated = replace(
+            job,
+            status="cancelled",
+            finished_at=now,
+            lease_expires_at=None,
+            error_message=truncate_error_message(reason),
+            updated_at=now,
+        )
+        self._jobs[job_id] = updated
+        return updated
+
+    async def get_queue_stats(self) -> QueueStats:
+        counts = {"queued": 0, "running": 0, "succeeded": 0, "failed": 0, "cancelled": 0}
+        for job in self._jobs.values():
+            counts[job.status] += 1
+        return QueueStats(
+            repos_total=len(self._repos),
+            repos_enabled=sum(1 for r in self._repos.values() if r.enabled),
+            snapshots_total=len(self._snapshots),
+            active_tokens=0,
+            jobs_queued=counts["queued"],
+            jobs_running=counts["running"],
+            jobs_succeeded=counts["succeeded"],
+            jobs_failed=counts["failed"],
+            jobs_cancelled=counts["cancelled"],
+        )
+
+    def leader_lock(self, lock_key: int = POLLER_LEADER_LOCK_KEY) -> AbstractAsyncContextManager[bool]:
+        @asynccontextmanager
+        async def _ctx() -> AsyncGenerator[bool]:
+            if lock_key in self._held_leader_locks:
+                yield False
+                return
+            self._held_leader_locks.add(lock_key)
+            try:
+                yield True
+            finally:
+                self._held_leader_locks.discard(lock_key)
+
+        return _ctx()
+
+
+__all__ = ["InMemoryWorkerIndexerRepository"]

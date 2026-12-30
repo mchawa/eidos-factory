@@ -1,109 +1,144 @@
 # eidos-factory
 
-Open-source (MIT) high-concurrency software factory control plane built around [Eidos](https://github.com/mchawa/eidos) living specifications, declarative SpecDeltas (`DLT-*`), and deterministic drift gates.
+Open-source (MIT), horizontally scalable multi-repository [Eidos](https://github.com/mchawa/eidos) remote index snapshot and warm Harrier ONNX embedding platform designed for **100+ repositories**.
 
-This repository is itself governed by Eidos under [`eidos/`](eidos/) and follows the same Python / `uv` / `ruff` / `ty` / `pytest` / `prek` conventions as `mchawa/eidos`.
+This repository is governed by Eidos living specifications under [`eidos/`](eidos/) and follows modern Python 3.14 (`uv`, `ruff`, `ty`, `pytest`, `prek`) and React Router v8 SSR (`pnpm`, Tailwind v4, shadcn/ui, Vitest) conventions.
 
-> **Status:** Phase 4 + Operator Console complete in a polyglot monorepo (`packages/` + `apps/`) on Python 3.14 (`fastyaml-rs`, `orjson`, `SQLModel`, `Alembic` + `SQLAlchemy[asyncio]` + `Psycopg v3`) and full-stack React Router SSR (`apps/console/`). Includes local Docker and Kubernetes ephemeral Job (`gVisor`) `goose` runners, Temporal workflows & worker daemon, concrete `FactoryStageExecutor` + holdout gate + readiness metrics/ramp, GitHub + GitLab Forge Brokers, single-repo conflict locks & wave-bisect coordinator, `intake` HTTP server, dedicated `console-api` + React Router `console` web app with mutating controls, read-only `index_service`, Docker Compose, and cloud-agnostic Kustomize manifests. See [`docs/src/`](docs/src/index.md) for the full documentation (Zensical + scaled Diátaxis).
+## Architecture at a Glance
+
+Four focused, stateless, horizontally scalable services backed by **PostgreSQL 18** and **S3-compatible object storage (Apache-2.0 RustFS, AWS S3, GCS, or Cloudflare R2)**:
+
+- **`apps/api-index` (`:8081`)** — Stateless client, webhook, embed-proxy, and admin HTTP API. Serves immutable SQLite index snapshots (direct streaming or optional `302` presigned S3 redirects with `ETag`/`304`), proxies `POST /v1/embed`, verifies GitHub/GitLab push webhooks, and exposes `/v1/admin/*` for the Web Console. Contains **zero `git`, zero `eidos` CLI, and zero ONNX weights**.
+- **`apps/svc-embed` (`:8082`)** — 100% PostgreSQL-free stateless warm Harrier ONNX embedding pool. Runs `K` persistent isolated `/opt/eidos` (`eidos-ai[semantic]==1.4.0`) worker subprocesses authenticated via `EMBED_INTERNAL_TOKEN`, with bounded backpressure queues, crash respawn, and optional startup model-cache sync from RustFS/S3.
+- **`apps/worker-indexer` (`:8083` ops/metrics)** — Stateless background Git + Eidos indexer and leader-elected repository poller. Claims coalesced jobs from PostgreSQL via `FOR UPDATE SKIP LOCKED`, seeds incremental builds from prior snapshots, runs `git` + plain `eidos-ai==1.4.0` (zero local ONNX weights; offloads embeddings to `svc-embed`), publishes content-addressed `.zst`/`.gz` snapshots to RustFS/S3, and runs retention pruning + grace-aged orphan GC.
+- **`apps/web-console` (`:3000`)** — React Router v8 SSR Operator Web Console talking directly to `api-index` `/v1/admin/*` over server-side AEAD-encrypted `HttpOnly; SameSite=Strict` session cookies. Manages 100+ repositories (including bulk JSON/YAML import), indexing jobs, repo-scoped SHA-256 API tokens, global settings, live storage/embed health, and audit logs.
 
 ## Core Principles
 
-- **Open-source stack (MIT / Apache-2.0 / BSD-3-Clause; `orjson` is MPL-2.0 AND (Apache-2.0 OR MIT), `psycopg` v3 is LGPL-3.0-only)** — no open-core SaaS control planes or vendor lock-in.
-- **Zero modifications to `eidos-ai` core** — Eidos stays a deterministic, zero-AI CLI substrate (`DEC-SYS-ZERO-AI-SUBSTRATE` / `POL-ZERO-AI-CALL-DEPENDENCY`).
-- **Zero LLM SDKs in the control plane** — enforced by `POL-ZERO-LLM-SDKS` (`INV-POL-ZERO-LLM-SDKS`); models run in spawned headless `goose` (`aaif-goose/goose`, Apache-2.0) workers with env-referenced API keys.
-- **Single-PR Spec Approval (Option 1)** — Draft PR/MR with `DLT-*` spec (`status: in_review`) → human approval bound to canonical SHA-256 hash of `mutations` + `expect` → Stage 2 code + `status: applied` pushed to the same PR/MR → verify, review, and merge.
-- **Both GitHub & GitLab** — scoped `GitHubForgeBroker` (REST v3 + GraphQL ready toggle + `X-Hub-Signature-256`) and `GitLabForgeBroker` (REST v4 + `X-Gitlab-Token`).
-- **Designed for 1,000+ parallel issues** — Temporal orchestration, gVisor-isolated Kubernetes sandboxes, central PostgreSQL queue & blast-radius locks, brokered Git writes, wave-bisect merging, and a standalone React Router Operator Console.
+- **Open-source stack (MIT / Apache-2.0 / BSD-3-Clause)** — PostgreSQL 18, RustFS (Apache-2.0), Python 3.14 (`FastAPI`, `Pydantic v2`, `SQLModel`, `Alembic`, `SQLAlchemy[asyncio]`, `Psycopg v3`, `orjson`, `fastyaml-rs`, `httpx`), and React Router v8 SSR.
+- **Zero LLM or ML/ONNX SDKs in workspace manifests** — enforced by `POL-ZERO-LLM-SDKS` (`INV-POL-ZERO-LLM-SDKS`); Harrier ONNX stays isolated inside `/opt/eidos` in `apps/svc-embed/Dockerfile`.
+- **Zero cross-service imports** — enforced by `INV-ARCH-NO-CROSS-SERVICE-IMPORTS`; `api_index`, `svc_embed`, and `worker_indexer` share only `packages/factory-core/`, and `svc_embed` never imports `factory_core.db`.
+- **Repo-scoped SHA-256 API tokens** — DB-managed `api_tokens` + `api_token_repos` (`read`|`admin`, `all_repos`|`selected_repos`, expiration, revocation, per-token rate limiting) plus bootstrap `ADMIN_API_TOKEN`.
+- **Client-side local query execution** — developers pull immutable `index.db` snapshots once per commit and run `eidos context`, `eidos index`, and `blast-radius` locally with millisecond latency; `api-index` never executes remote context or blast-radius queries server-side.
 
 ## Repository Layout
 
 ```text
 eidos-factory/
 ├── .devcontainer/              # VS Code / Codespaces Dev Container (Ubuntu 26.04, Python 3.14, uv, Node 22/pnpm, prek, DinD)
-├── pyproject.toml              # Root uv workspace coordinating packages/* and apps/* (standalone package roots)
+├── pyproject.toml              # Root uv workspace coordinating packages/* and apps/*
 ├── docs/                       # Zensical documentation site (docs/zensical.toml + docs/src/)
 ├── eidos/                      # Living specifications, SpecDeltas, design tokens, policies, team memory & eidos.yaml
 ├── packages/
-│   └── factory-core/           # Shared Python core package (eidos-factory-core -> factory_core): CLI, contracts, config,
-│                               # adapters, local/K8s runners, gatekeeper, db (0001-0004, alembic.ini), scheduler, forge_broker, metrics & docs/
+│   └── factory-core/           # Table-free shared Python substrate (eidos-factory-core, optional [db] extra):
+│                               # db (PostgreSQL 18 engine/session, generic Alembic helpers, immutable record types — zero tables/migrations),
+│                               # storage (S3/RustFS SigV4 + FS), security (SSRF guard, secret-env denylist/allowlist, redaction),
+│                               # observability (Prometheus + JSON logs) & docs/
 ├── apps/
-│   ├── intake/                 # Starlette ticket API + GitHub/GitLab webhook ASGI server (:8080), tests/, docs/ & Dockerfile
-│   ├── index-service/          # Read-only Eidos context & blast-radius HTTP service (:8081), tests/, docs/ & Dockerfile
-│   ├── console-api/            # Dedicated Console Ops API: reads, SSE, blast-radius & mutations (:8082), tests/, docs/ & Dockerfile
-│   ├── worker/                 # Temporal workflows, stage executor & worker daemon, tests/, docs/ & Dockerfiles
-│   └── console/                # Standalone full-stack React Router SSR Operator Console (:3000), docs/ & Dockerfile
+│   ├── api-index/              # Stateless HTTP API (:8081): openapi.yaml, alembic/{alembic.ini,migrations/}, scripts/{migrate.sh,makemigrations.sh}, src/api_index/{config,api,services,repositories,db}/, config/.env.example, tests/, docs/, Dockerfile
+│   ├── svc-embed/              # DB-free warm Harrier ONNX pool (:8082): openapi.yaml, scripts/, src/svc_embed/{config,api,services}/, config/.env.example, tests/, docs/, Dockerfile
+│   ├── worker-indexer/         # Stateless Git + Eidos indexer & poller (:8083): alembic/{alembic.ini,migrations/}, scripts/{migrate.sh,makemigrations.sh}, src/worker_indexer/{config,api,services,repositories,db}/, config/.env.example, tests/, docs/, Dockerfile
+│   └── web-console/            # React Router v8 SSR Operator Web Console (:3000): scripts/, app/{config,routes,components,lib}/, config/.env.example, tests/, docs/, Dockerfile
 ├── deploy/
-│   ├── compose/                # Local / single-VPS Docker Compose stack + .env.example
-│   └── k8s/                    # Cloud-agnostic Kustomize base (incl. migrate Job & worker RBAC) + gVisor overlay
-├── prek.toml                   # Pre-commit hook configuration
-└── tests/                      # Cross-service boundary, policy, manifest, and shared-breaker tests (unit tests live per member)
+│   ├── compose/                # Split Docker Compose stacks (docker-compose.infra.yml + docker-compose.apps.yml & .env.{infra,apps}.example)
+│   └── k8s/                    # Cloud-agnostic Kustomize base (Deployments, HPA, PDB, NetworkPolicies, RustFS) + overlays/external-s3/
+├── prek.toml                   # Pre-commit hooks (ruff, uv-lock, gitleaks, typos, shellcheck, actionlint, zizmor)
+└── tests/                      # Cross-service boundary, zero-SDK policy, and deployment isolation tests
 ```
 
 ## Quickstart (Development)
 
-Open the repository in a **Dev Container** / **GitHub Codespace** (`.devcontainer/devcontainer.json` installs Python 3.14 via `uv`, locked Python workspace + dev/docs groups, pinned `eidos-ai==1.4.0`, Node 22 / `pnpm 12.21.0` for `apps/console/`, `prek`, and Docker-in-Docker), or run locally:
+Open the repository in a **Dev Container** / **GitHub Codespace** (`.devcontainer/devcontainer.json` installs Python 3.14 via `uv 0.13.13`, locked Python workspace + dev/docs groups, pinned `eidos-ai==1.4.0`, Node 22 / `pnpm 12.21.0`, `prek`, and Docker-in-Docker), or run locally:
 
 ```bash
-uv sync
-uv run eidos-factory info
-uv run eidos-factory spec-hash eidos/deltas/dlt-2026-002-add-temporal-9ee1.md
+uv sync --all-groups
+uv run python -m api_index.db.migrate --help
+uv run python -m worker_indexer.db.migrate --help
+uv run python -m api_index --help
 
-# Lint, format, typecheck, and test
+# Lint, format, typecheck, and test Python workspace
 uv run ruff check packages apps tests
 uv run ruff format --check packages apps tests
 uv run ty check
 uv run pytest --cov --cov-report=term-missing
+
+# Typecheck, test, and build Web Console
+pnpm --dir apps/web-console install --frozen-lockfile
+pnpm --dir apps/web-console run typecheck
+pnpm --dir apps/web-console run test
+pnpm --dir apps/web-console run build
+
+# Build documentation site locally
+uv run python docs/sync_service_docs.py
+uv run zensical build -f docs/zensical.toml --clean --strict
 ```
 
 ## Hosting
 
-### Option A: Docker Compose (Local / Single-VPS)
+### Option A: Docker Compose (Split Infra + Apps Stacks)
+
+Infrastructure (PostgreSQL 18 + RustFS) and application services live in two separate Compose files connected by the shared `eidos-factory` Docker network:
 
 ```bash
-cp deploy/compose/.env.example deploy/compose/.env
-# Edit .env (set POSTGRES_PASSWORD, DATABASE_URL, FACTORY_API_TOKEN, and GitHub/GitLab creds)
-docker compose -f deploy/compose/docker-compose.yml up --build -d
+# 1. Start infrastructure (PostgreSQL 18 + RustFS)
+cp deploy/compose/.env.infra.example deploy/compose/.env.infra
+# Edit deploy/compose/.env.infra (POSTGRES_PASSWORD, RUSTFS_ACCESS_KEY, RUSTFS_SECRET_KEY)
+docker compose --env-file deploy/compose/.env.infra -f deploy/compose/docker-compose.infra.yml up -d
+
+# 2. Start application services (migrate-api-index, migrate-worker-indexer, api-index, svc-embed, worker-indexer, web-console)
+cp deploy/compose/.env.apps.example deploy/compose/.env.apps
+# Edit deploy/compose/.env.apps (DATABASE_URL, S3_*, ADMIN_API_TOKEN, EMBED_INTERNAL_TOKEN, CONSOLE_SESSION_SECRET >= 32 chars)
+docker compose --env-file deploy/compose/.env.apps -f deploy/compose/docker-compose.apps.yml up --build -d
+
+# Or run both together in one command with a combined .env file:
+# docker compose --env-file deploy/compose/.env \
+#   -f deploy/compose/docker-compose.infra.yml \
+#   -f deploy/compose/docker-compose.apps.yml up --build -d
 ```
 
-The `migrate` service automatically runs `eidos-factory db-upgrade` (applying Alembic migrations and idempotently seeding defaults), and `intake` waits until both `migrate` completes and `temporal` passes its healthcheck. Complete initial repository, provider, and model setup via the Setup Wizard (`POST /v1/setup/complete` on `console-api` or the Console UI). Override `DATABASE_URL`, `TEMPORAL_ADDRESS`, and `TEMPORAL_NAMESPACE` in `.env` to point at existing external PostgreSQL or Temporal instances. For local Docker sandboxes, run `uv run eidos-factory serve-worker --repo . --runner local-docker --reviewer-provider openai --reviewer-model gpt-5` directly on the Docker host against the Compose stack.
+Each service also ships its own standalone `apps/<service>/config/.env.example` template and `apps/<service>/scripts/` folder (`migrate.sh` and `makemigrations.sh` for `api-index` and `worker-indexer`). `migrate-api-index` (`/app/apps/api-index/scripts/migrate.sh`) and `migrate-worker-indexer` (`/app/apps/worker-indexer/scripts/migrate.sh`) independently apply each service's autogenerated Alembic migrations against isolated version tables (`alembic_version_api_index`, `alembic_version_worker_indexer`), seed singleton `server_settings`, and ensure the `eidos-snapshots` bucket exists in RustFS (`:9000` S3 API / `:9001` Console). Sign into the Web Console at `http://127.0.0.1:3000/login` using `ADMIN_API_TOKEN`, onboard repositories (single or bulk JSON/YAML), and mint repo-scoped `read` API tokens for developers and CI.
 
 ### Option B: Kubernetes (Cloud-Agnostic Kustomize)
 
 ```bash
-# 1. Create namespace and control-plane/worker secrets (never commit real values)
-kubectl create namespace eidos-factory
-# Set REPO_CLONE_URL in deploy/k8s/base/configmap.yaml for the index-service and worker clone-repo initContainers
-# Populate and apply deploy/k8s/base/secret.example.yaml (or use External Secrets / sealed-secrets)
+# 1. Create namespace and partitioned least-privilege Secrets (never commit real values)
+kubectl apply -f deploy/k8s/base/namespace.yaml
+# Populate and apply deploy/k8s/base/secret.example.yaml via External Secrets / sealed-secrets / kubectl
 
-# 2. Apply base manifests (includes migrate-job.yaml, least-privilege worker.yaml RBAC, and NetworkPolicies)
+# 2. Deploy with bundled PostgreSQL 18 + RustFS StatefulSet (includes Deployments, HPA, PDB, NetworkPolicies, migrate Job):
 kubectl apply -k deploy/k8s/base
-kubectl apply -k deploy/k8s/overlays/gvisor
 
-# 3. Or run migrations and default seeding directly from a workstation:
-DATABASE_URL="postgresql://eidos:<password>@<host>:5432/eidos_factory" uv run eidos-factory db-upgrade
-# Upgrading an existing pre-Alembic initdb.d/psql database? Stamp once first:
-# DATABASE_URL="postgresql://eidos:<password>@<host>:5432/eidos_factory" uv run alembic -c packages/factory-core/alembic.ini stamp 0002  # or 0001 if only 001 ran
+# Or deploy against external AWS S3 / Google Cloud Storage / Cloudflare R2 / external RustFS:
+kubectl apply -k deploy/k8s/overlays/external-s3
 ```
 
-### Phase 4: Concurrency Ramp & Worker Topology
+## Developer Client Usage (`mchawa/eidos`)
+
+Once repositories are indexed, developers configure `eidos/eidos.yaml` and export a repo-scoped read token:
+
+```yaml
+index:
+  remote:
+    url: https://index.example.com
+    repo_id: 42
+    token_env: EIDOS_INDEX_REMOTE_TOKEN
+    encoding: zstd
+```
 
 ```bash
-# Inspect env-driven worker runner topology without connecting
-uv run eidos-factory serve-worker --runner k8s --dry-run
-
-# Evaluate the 4 core readiness metrics and ramp ladder (5 -> 25 -> 100 -> 500 -> 1000)
-uv run eidos-factory metrics --input samples.json --current-concurrency 5 --json
+export EIDOS_INDEX_REMOTE_TOKEN="eidos_rk_..."
 ```
 
-*(Note: `index-service` and `worker` use writable `emptyDir` mounts at `/repo` populated by their `clone-repo` initContainers for `eidos/.cache/index.db` WAL mode. PostgreSQL 18 + Alembic + Psycopg v3 integration tests run live in GitHub Actions; `docker build`, `docker compose up`, and `kubectl apply -k` require a live Docker/Kubernetes runtime and are validated structurally in unit tests.)*
+See the full **[Client Contract & `mchawa/eidos` Integration Guide](docs/src/how-to/client-integration.md)** for the exact snapshot pull (`GET /v1/repos/{repo_id}/index-snapshot`), warm embedding (`POST /v1/embed`), and companion `mchawa/eidos` CLI follow-up contracts (`embed-worker` stdio protocol and remote semantic sync flags).
 
-## Living Specifications (`eidos/`)
+## Documentation & Living Specifications
 
+- Human-facing Diátaxis docs: [`docs/src/index.md`](docs/src/index.md)
 - System definition: [`eidos/system.md`](eidos/system.md) (`SYS-EIDOS-FACTORY`)
 - Architecture blueprint: [`eidos/architecture/system-architecture.md`](eidos/architecture/system-architecture.md) (`ARCH-EIDOS-FACTORY`)
-- Policies: [`POL-ZERO-LLM-SDKS`](eidos/policies/zero-llm-sdks.md)
-- Domains: [`DOM-ORCHESTRATION`](eidos/domains/orchestration/domain.md), [`DOM-GOVERNANCE`](eidos/domains/governance/domain.md)
-- Contracts: [`CTR-FACTORY-CLI`](eidos/architecture/contracts/factory-cli.md), [`CTR-FACTORY-INTAKE-API`](eidos/architecture/contracts/factory-intake-api.md)
+- Zero-SDK policy: [`eidos/policies/zero-llm-sdks.md`](eidos/policies/zero-llm-sdks.md) (`POL-ZERO-LLM-SDKS`)
+- Core domain: [`eidos/domains/remote-indexing/domain.md`](eidos/domains/remote-indexing/domain.md) (`DOM-REMOTE-INDEXING`)
+- Contracts: [`CTR-API-INDEX`](eidos/architecture/contracts/api-index.md), [`CTR-SVC-EMBED`](eidos/architecture/contracts/svc-embed.md)
 
 ## License
 

@@ -32,45 +32,45 @@
     3000,
     5173,
     8000,
-    8080,
     8081,
     8082,
-    8233,
-    7233,
+    8083,
+    9000,
+    9001,
     5432
   ],
   "portsAttributes": {
     "3000": {
-      "label": "Operator Console (SSR) / Eidos Portal",
+      "label": "Web Console (SSR) / Eidos Portal",
       "onAutoForward": "notify"
     },
     "5173": {
-      "label": "Operator Console (Vite Dev)",
+      "label": "Web Console (Vite Dev)",
       "onAutoForward": "notify"
     },
     "8000": {
       "label": "Eidos Factory Documentation (Zensical)",
       "onAutoForward": "notify"
     },
-    "8080": {
-      "label": "Eidos Factory Intake API",
-      "onAutoForward": "notify"
-    },
     "8081": {
-      "label": "Eidos Factory Index Service",
+      "label": "API Index Service (api-index)",
       "onAutoForward": "notify"
     },
     "8082": {
-      "label": "Eidos Factory Console Ops API",
-      "onAutoForward": "notify"
-    },
-    "8233": {
-      "label": "Temporal Web UI",
-      "onAutoForward": "notify"
-    },
-    "7233": {
-      "label": "Temporal Server (gRPC)",
+      "label": "Embedding Service (svc-embed)",
       "onAutoForward": "silent"
+    },
+    "8083": {
+      "label": "Indexer Worker Health (worker-indexer)",
+      "onAutoForward": "silent"
+    },
+    "9000": {
+      "label": "RustFS S3 API",
+      "onAutoForward": "silent"
+    },
+    "9001": {
+      "label": "RustFS Console",
+      "onAutoForward": "notify"
     },
     "5432": {
       "label": "PostgreSQL 18",
@@ -105,7 +105,7 @@
         // --- Containers & Kubernetes ---
         "ms-azuretools.vscode-containers",
         "ms-kubernetes-tools.vscode-kubernetes-tools",
-        // --- Operator Console Frontend (React Router / Vite) ---
+        // --- Web Console Frontend (React Router / Vite) ---
         "dbaeumer.vscode-eslint",
         // --- Living Architecture & Specifications ---
         "bierner.markdown-mermaid",

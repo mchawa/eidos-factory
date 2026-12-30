@@ -1,0 +1,114 @@
+# Stateless React Router v8 SSR Web Console (port 3000).
+# Calls api-index (/v1/admin/*) directly using server-side AEAD-encrypted session cookies.
+# NEVER mount DATABASE_URL, ADMIN_API_TOKEN, storage credentials, or Forge tokens here.
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-console
+spec:
+  selector:
+    app: web-console
+  ports:
+    - name: http
+      port: 3000
+      targetPort: 3000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-console
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: web-console
+  template:
+    metadata:
+      labels:
+        app: web-console
+        app.kubernetes.io/component: web-console
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web-console
+          image: ghcr.io/mchawa/eidos-factory/web-console:0.1
+          ports:
+            - name: http
+              containerPort: 3000
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 3000
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 3000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: PORT
+              value: "3000"
+            - name: API_INDEX_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: API_INDEX_URL
+            - name: CONSOLE_SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-console-secrets
+                  key: CONSOLE_SESSION_SECRET
+            - name: CONSOLE_COOKIE_SECURE
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: CONSOLE_COOKIE_SECURE
+            - name: TMPDIR
+              value: /tmp
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: web-console
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: web-console

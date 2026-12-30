@@ -1,40 +1,106 @@
-# Configuration (PostgreSQL 18)
+# Configuration & Environment Variables
 
-`eidos-factory` stores all runtime configuration in **PostgreSQL 18** as the single source of truth — there is no checked-in `factory.yaml`, `workers/`, or `runners/` file tree.
+`eidos-factory` separates **bootstrap/infrastructure configuration** (environment variables and Kubernetes `ConfigMap`/`Secret`) from **runtime platform settings** (PostgreSQL `server_settings` singleton editable live via `/settings` or `PUT /v1/admin/settings`).
 
-## Bootstrap Environment Variables
+## Environment Templates
 
-Services boot solely from infrastructure environment variables:
+- **Docker Compose (split stacks)**:
+  - `deploy/compose/.env.infra.example` — infrastructure backing stores (`docker-compose.infra.yml`)
+  - `deploy/compose/.env.apps.example` — application services (`docker-compose.apps.yml`)
+- **Per-service local development templates** (strictly scoped to each service's trust boundary):
+  - `apps/api-index/config/.env.example`
+  - `apps/svc-embed/config/.env.example` (zero `DATABASE_URL`)
+  - `apps/worker-indexer/config/.env.example`
+  - `apps/web-console/config/.env.example` (zero `DATABASE_URL` or Forge tokens)
 
-| Variable | Purpose |
-| :--- | :--- |
-| `DATABASE_URL` | PostgreSQL 18 DSN (`postgresql://...` normalized to `postgresql+psycopg://`). Never passed to `index-service`. |
-| `TEMPORAL_ADDRESS` | Temporal gRPC address (default `localhost:7233`; unused in `index_only` mode). |
-| `TEMPORAL_NAMESPACE` | Temporal namespace (default `default`; unused in `index_only` mode). |
-| `FACTORY_DEPLOYMENT_MODE` | Optional `full` (default) or `index_only` mode for `serve-console-api` (equivalent to `--mode index-only`). |
-| `FACTORY_API_TOKEN` | Static administrative Bearer token protecting `/v1/*` APIs across `intake`, `console-api`, and `index-service` admin/rebuild routes. |
-| `INDEX_READ_TOKEN` | Dedicated read-only Bearer token for `index-service` snapshot downloads, repo listing, context, blast-radius, and `POST /v1/embed` (rejected `403` on `/rebuild` and `/v1/admin/config`). |
-| `INDEX_SERVICE_URL` | Internal HTTP base URL of `index-service` (e.g., `http://index-service:8081`) used by `console-api`, `intake`, and `worker`. |
-| `EIDOS_SEMANTIC_MODEL_DIR` | Directory storing Harrier ONNX weights inside `index-service` (default `/models`). |
-| `CONSOLE_SESSION_SECRET` | Cookie signing secret for the React Router Operator Console BFF. |
-| `FACTORY_ALLOWED_SECRET_ENVS` | Optional comma-separated allowlist of env-var names selectable in Setup/Provider/Repo/MCP APIs. |
-| `FACTORY_MAX_CONCURRENCY_CEILING` | Optional cluster-wide integer cap (`1..5000`) bounding UI edits to provider and agent `max_concurrent_runs`. |
+## PostgreSQL 18
 
-Raw API keys, forge tokens, and MCP auth tokens **never** enter PostgreSQL or HTTP responses — database rows store uppercase POSIX environment variable names only.
+| Variable | Default | Required On | Purpose |
+| :--- | :--- | :--- | :--- |
+| `DATABASE_URL` | — | `migrate-api-index`, `migrate-worker-indexer`, `api-index`, `worker-indexer` | PostgreSQL 18 connection URI (`postgresql://...` normalized to Psycopg v3 async driver). **Never set on `svc-embed` or `web-console`.** |
+| `POSTGRES_USER` | `eidos` | `postgres` | Database superuser / owner |
+| `POSTGRES_PASSWORD` | — | `postgres` | Database password |
+| `POSTGRES_DB` | `eidos_factory` | `postgres` | Database name |
 
-## First-Boot Seeding & Setup Wizard
+## Object Storage (RustFS / S3 / Filesystem)
 
-Running `eidos-factory db-upgrade` (or starting `serve-intake`, `serve-console-api`, or `serve-worker`) idempotently seeds:
+| Variable | Default | Required On | Purpose |
+| :--- | :--- | :--- | :--- |
+| `STORAGE_BACKEND` | `s3` (if `S3_ENDPOINT_URL` set) else `filesystem` | `migrate`, `api-index`, `worker-indexer`, `svc-embed` | `s3` or `filesystem` |
+| `S3_ENDPOINT_URL` | `http://rustfs:9000` | `s3` backend | Internal S3/RustFS API endpoint |
+| `S3_PUBLIC_ENDPOINT_URL` | `S3_ENDPOINT_URL` | `api-index` | Public endpoint used when signing `302` presigned GET URLs for external clients |
+| `S3_BUCKET` | `eidos-snapshots` | `s3` backend | Target bucket for immutable snapshots & optional model cache |
+| `S3_REGION` | `us-east-1` | `s3` backend | AWS SigV4 credential scope region |
+| `S3_ACCESS_KEY_ID` | — | `s3` backend | S3 / RustFS access key |
+| `S3_SECRET_ACCESS_KEY` | — | `s3` backend | S3 / RustFS secret key |
+| `S3_FORCE_PATH_STYLE` | `true` | `s3` backend | Must be `true` for RustFS (`:9000`); set `false` for virtual-hosted AWS S3 |
+| `SNAPSHOT_LOCAL_DIR` | `.eidos-factory-snapshots` | `filesystem` backend | Local directory for unit tests and dev setups |
+| `RUSTFS_ACCESS_KEY` / `RUSTFS_SECRET_KEY` | — | `rustfs` | Root credentials for bundled RustFS container (UID `10001`) |
 
-- Singleton `factory_settings` (`setup_completed=false`, `deployment_mode='full'` or `'index_only'`, `remote_index_config`, default `protected_paths`, `spec_approval`, `merge_policy`, `allowed_egress_hosts`).
-- `harness_configs` for `goose` (Apache-2.0) and `opencode` (MIT).
-- Starter `agent_profiles` (`default-triage`, `default-researcher`, `default-planner`, `default-builder`, `default-reviewer`) with embedded starter prompts migrated from the former role templates.
-- Default `allocation_rules` mapping each stage to its starter agent profile.
+## `api-index` (`:8081`)
 
-Complete initial onboarding via `POST /v1/setup/complete` (or the Operator Console Setup Wizard), choosing either **Full Software Factory** (first repository, provider/env-var name, and default model) or **Remote Index Only** (first repository only; zero LLM provider or model required).
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `ADMIN_API_TOKEN` | — (required) | Bootstrap admin Bearer token (never persisted in DB; also accepted at Web Console `/login`) |
+| `EMBED_SERVICE_URL` | `http://svc-embed:8082` | Internal URL for `svc-embed` proxy and health checks |
+| `EMBED_INTERNAL_TOKEN` | — (required when `EMBED_SERVICE_URL` set) | Internal Bearer token sent to `svc-embed` (client tokens are never forwarded) |
+| `EMBED_PROXY_TIMEOUT_SECONDS` | `35` | Upstream embed proxy timeout (strictly greater than `svc-embed`'s `30s` `EMBED_REQUEST_TIMEOUT_SECONDS` so `504` propagates cleanly) |
+| `ALLOWED_SECRET_ENVS` | unset (uses built-in denylist) | Optional comma-separated allowlist restricting env var names accepted for repo `token_env` and `webhook_secret_env` |
+| `GITHUB_WEBHOOK_SECRET` | `""` | Default GitHub HMAC-SHA256 webhook secret (referenced via repo `webhook_secret_env`) |
+| `GITLAB_WEBHOOK_TOKEN` | `""` | Default GitLab webhook token (referenced via repo `webhook_secret_env`) |
+| `LOG_LEVEL` | `INFO` | Structured JSON log level |
 
-## Out-of-Repo Holdout Verification
+## `svc-embed` (`:8082`, DB-Free)
 
-Optional holdout suites are configured inside `factory_settings.holdout` (strictly validated by `HoldoutSuiteConfig` with `extra="forbid"`, excluding `allow_unsafe_host_exec`) or via `serve-worker --holdout-dir/--holdout-command/--holdout-timeout`. Holdout execution fails closed under `--runner k8s` and rejects directories inside the target repository.
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `EMBED_INTERNAL_TOKEN` | — (required) | Shared internal Bearer token required on `POST /v1/embed` (fail-closed `401` if unset) |
+| `EMBED_ENABLED` | `true` | Set `false` to run without ONNX workers (`/readyz` returns `200`, `POST /v1/embed` returns `503`) |
+| `EMBED_WORKERS` | `2` | Number of persistent warm `/opt/eidos` embed-worker subprocesses |
+| `EMBED_MAX_QUEUE_DEPTH` | `32` | Bounded pending request queue depth; overflow fails fast with `503` + `Retry-After: 1` |
+| `EMBED_STARTUP_TIMEOUT_SECONDS` | `120` | Startup/model-load timeout per worker subprocess |
+| `EMBED_REQUEST_TIMEOUT_SECONDS` | `30` | Per-batch inference timeout (`504` + worker respawn; kept lower than `api-index`'s `35s` `EMBED_PROXY_TIMEOUT_SECONDS`) |
+| `EIDOS_SEMANTIC_MODEL_DIR` | `/models` | Writable directory storing Harrier ONNX model artifacts |
+| `EIDOS_SEMANTIC_VARIANT` | `quantized` | Model variant passed to `eidos index embed-worker` |
+| `EMBED_MODEL_S3_PREFIX` | `""` | Optional S3/RustFS object prefix synced into `EIDOS_SEMANTIC_MODEL_DIR` on startup |
+| `LOG_LEVEL` | `INFO` | Structured JSON log level |
 
-For validation helpers, see [`packages/factory-core/src/factory_core/config/schema.py`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/factory_core/config/schema.py) and [`packages/factory-core/src/factory_core/contracts/mcp.py`](https://github.com/mchawa/eidos-factory/blob/main/packages/factory-core/src/factory_core/contracts/mcp.py).
+## `worker-indexer` (`:8083`)
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `EMBED_SERVICE_URL` | `http://svc-embed:8082` | Internal URL passed to `eidos index semantic sync` |
+| `EMBED_INTERNAL_TOKEN` | — | Internal Bearer token passed to `eidos index semantic sync` |
+| `ALLOWED_SECRET_ENVS` | unset | Optional comma-separated allowlist for repo `token_env` resolution |
+| `INDEXER_WORK_DIR` | `/work` | Ephemeral workspace holding LRU bare Git mirrors and detached worktrees |
+| `INDEXER_MAX_CONCURRENCY` | `2` | Concurrent indexing job slots per worker replica |
+| `INDEXER_MAX_MIRROR_DISK_MB` | `4096` | LRU disk budget for bare Git mirrors before oldest mirrors are evicted |
+| `INDEXER_LEASE_SECONDS` | `300` | PostgreSQL job lease TTL (heartbeats renew every `lease_seconds / 3`) |
+| `INDEXER_ORPHAN_GC_INTERVAL_SECONDS` | `3600` | Interval between leader-elected unreferenced S3 object GC sweeps |
+| `INDEXER_ORPHAN_MIN_AGE_SECONDS` | `3600` | Minimum age before deleting unreferenced S3 objects (clamped to `>= max(3600, 2 * lease_seconds)`) |
+| `INDEXER_POLLER_ENABLED` | `true` | Enable leader-elected concurrent `git ls-remote` repository polling |
+| `INDEXER_POLL_CONCURRENCY` | `8` | Maximum concurrent `git ls-remote` checks on the leader replica |
+| `GITHUB_TOKEN` / `GITLAB_TOKEN` | `""` | Read-only Forge PATs referenced via repo `token_env` (ephemeral `0o700` `GIT_ASKPASS`) |
+| `LOG_LEVEL` | `INFO` | Structured JSON log level |
+
+## `web-console` (`:3000`)
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `API_INDEX_URL` | `http://api-index:8081` | Upstream `api-index` base URL |
+| `CONSOLE_SESSION_SECRET` | — (required, `>= 32` chars) | Secret key for HKDF-SHA256 + AES-256-GCM HttpOnly cookies (fails closed if unset or `< 32` chars) |
+| `CONSOLE_COOKIE_SECURE` | `true` (prod) / `false` (local Compose) | Sets `Secure` attribute on session cookies |
+| `PORT` | `3000` | SSR HTTP listen port |
+
+## Runtime Platform Settings (`server_settings` Table)
+
+Editable live in `/settings` or `PUT /v1/admin/settings`:
+
+- `enable_embeddings` (`bool`, default `true`)
+- `default_history_depth` (`1..100000`, default `500`)
+- `default_max_snapshots` (`1..100`, default `5`)
+- `default_poll_interval_seconds` (`0..86400`, default `300`; `0` disables polling by default)
+- `public_api_url` (`string | null`, rendered in Web Console developer snippets)
+- `default_rate_limit_rpm` (`1..100000`, default `120`)
+- `presigned_redirect_enabled` (`bool`, default `false`)
+- `presigned_ttl_seconds` (`30..3600`, default `300`)

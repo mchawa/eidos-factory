@@ -1,0 +1,1496 @@
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Cpu,
+  Database,
+  FileUp,
+  Loader2,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Search,
+  Server,
+  Shield,
+  Terminal,
+  Trash2,
+  Upload,
+  Webhook,
+} from "lucide-react";
+import { useEffect, useId, useMemo, useState } from "react";
+import {
+  Form,
+  Link,
+  useFetcher,
+  useOutletContext,
+  useSearchParams,
+} from "react-router";
+
+import type { ConsoleOutletContext } from "./console-layout";
+import type { Route } from "./+types/repos";
+import { ConfirmActionButton } from "~/components/ConfirmActionButton";
+import { CopySnippetButton } from "~/components/CopySnippetButton";
+import { StatusBadge } from "~/components/StatusBadge";
+import { Alert, AlertDescription } from "~/components/ui/alert";
+import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "~/components/ui/card";
+import { Empty, EmptyDescription } from "~/components/ui/empty";
+import { Field, FieldDescription, FieldGroup, FieldLabel } from "~/components/ui/field";
+import { Input } from "~/components/ui/input";
+import { NativeSelect } from "~/components/ui/native-select";
+import { Separator } from "~/components/ui/separator";
+import {
+  Sheet,
+  SheetBody,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "~/components/ui/sheet";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "~/components/ui/table";
+import { Textarea } from "~/components/ui/textarea";
+import { ApiIndexError, createApiIndexClient, rethrowIfAuthError } from "~/lib/api.server";
+import {
+  MAX_BULK_REPOS,
+  parseBulkReposInput,
+  SAMPLE_BULK_JSON,
+  SAMPLE_BULK_YAML,
+} from "~/lib/bulk-import";
+import { formatBytes, formatNumber, formatRelativeAge, shortHash } from "~/lib/format";
+import { requireAdminSession } from "~/lib/session.server";
+import type { AdminRepoItem, RepoForge, ServerSettingsRecord } from "~/lib/types";
+import {
+  parseIntStrict,
+  validateBranchName,
+  validateEnvVarRef,
+  validateHttpsCloneUrl,
+  validateRepoSlug,
+} from "~/lib/validation";
+
+const DEFAULT_PUBLIC_API_URL = "http://localhost:8081";
+const PAGE_SIZE = 50;
+
+export const meta: Route.MetaFunction = ({ loaderData }) => [
+  {
+    title:
+      loaderData && typeof loaderData.total === "number"
+        ? `Repositories (${loaderData.total}) — Eidos Remote Index Console`
+        : "Repositories & Snapshots — Eidos Remote Index Console",
+  },
+  {
+    name: "description",
+    content:
+      "Manage 100+ indexed repositories, bulk JSON/YAML imports, snapshot rebuilds, and developer eidos/eidos.yaml configuration.",
+  },
+];
+
+export function resolvePublicApiBaseUrl(publicUrl: string | null | undefined): string {
+  const cleaned = (publicUrl ?? "").trim().replace(/\/+$/, "");
+  return cleaned || DEFAULT_PUBLIC_API_URL;
+}
+
+export function buildEidosYamlSnippet(
+  publicApiUrl: string | null | undefined,
+  repoId: number | null | undefined,
+): string {
+  const baseUrl = resolvePublicApiBaseUrl(publicApiUrl);
+  const safeRepoId =
+    typeof repoId === "number" && Number.isInteger(repoId) && repoId > 0 ? repoId : 1;
+  return [
+    "version: 1",
+    "context:",
+    "  index:",
+    `    remote_url: ${JSON.stringify(baseUrl)}`,
+    `    repo_id: ${safeRepoId}`,
+    "    auto_seed: true",
+    "  semantic:",
+    "    remote_embed_docs: false",
+  ].join("\n");
+}
+
+export function buildDeveloperPullSnippet(): string {
+  return [
+    'export EIDOS_INDEX_REMOTE_TOKEN="<PASTE_SCOPED_READ_TOKEN>"',
+    "eidos index pull",
+  ].join("\n");
+}
+
+function parseOptionalIntField(
+  raw: FormDataEntryValue | null,
+  opts: { min: number; max: number },
+): { ok: true; value: number | null } | { ok: false } {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) {
+    return { ok: true, value: null };
+  }
+  const parsed = parseIntStrict(trimmed, opts);
+  if (parsed === null) {
+    return { ok: false };
+  }
+  return { ok: true, value: parsed };
+}
+
+export async function loader({ request }: Route.LoaderArgs) {
+  const session = requireAdminSession(request);
+  const url = new URL(request.url);
+  const q = (url.searchParams.get("q") ?? "").trim();
+  const forgeParam = (url.searchParams.get("forge") ?? "").trim();
+  const forge =
+    forgeParam === "github" || forgeParam === "gitlab" || forgeParam === "bare_git"
+      ? forgeParam
+      : "";
+  const enabledParam = (url.searchParams.get("enabled") ?? "").trim();
+  const enabled =
+    enabledParam === "true" ? true : enabledParam === "false" ? false : undefined;
+  const page = Math.max(1, parseIntStrict(url.searchParams.get("page"), { min: 1, defaultValue: 1 }) ?? 1);
+  const offset = (page - 1) * PAGE_SIZE;
+
+  const client = createApiIndexClient({
+    apiToken: session.token,
+    actor: session.actor,
+  });
+
+  try {
+    const [reposPage, settings] = await Promise.all([
+      client.listRepos({
+        q: q || undefined,
+        forge: forge || undefined,
+        enabled,
+        limit: PAGE_SIZE,
+        offset,
+      }),
+      client.getSettings().catch((): ServerSettingsRecord | null => null),
+    ]);
+
+    return {
+      repos: reposPage.items,
+      total: reposPage.total,
+      page,
+      pageSize: PAGE_SIZE,
+      filters: { q, forge, enabled: enabledParam },
+      settings,
+      serverNowMs: Date.now(),
+    };
+  } catch (err) {
+    rethrowIfAuthError(err, request);
+    throw err;
+  }
+}
+
+export interface ReposActionResult {
+  ok?: boolean;
+  message?: string;
+  warning?: string;
+  error?: string;
+}
+
+export async function action({ request }: Route.ActionArgs) {
+  const session = requireAdminSession(request);
+  const formData = await request.formData();
+  const intent = String(formData.get("intent") ?? "").trim();
+  const client = createApiIndexClient({
+    apiToken: session.token,
+    actor: session.actor,
+  });
+
+  try {
+    if (intent === "rebuild_repo") {
+      const repoId = parseIntStrict(formData.get("repo_id"), { min: 1 });
+      if (repoId === null) {
+        return Response.json({ error: "Invalid repo_id." }, { status: 400 });
+      }
+      const sha = String(formData.get("sha") ?? "").trim() || undefined;
+      const branch = String(formData.get("branch") ?? "").trim() || undefined;
+      const res = await client.rebuildRepo(repoId, {
+        ...(sha ? { sha } : {}),
+        ...(branch ? { branch } : {}),
+      });
+      return {
+        ok: true,
+        message: `Queued rebuild job #${res.job.id} (${res.job.status}) for repository #${repoId}.`,
+      } satisfies ReposActionResult;
+    }
+
+    if (intent === "save_repo") {
+      const idRaw = String(formData.get("repo_id") ?? "").trim();
+      const isEdit = Boolean(idRaw);
+
+      const forgeRaw = String(formData.get("forge") ?? "github").trim().toLowerCase();
+      if (forgeRaw !== "github" && forgeRaw !== "gitlab" && forgeRaw !== "bare_git") {
+        return Response.json(
+          { error: "forge must be github, gitlab, or bare_git." },
+          { status: 400 },
+        );
+      }
+      const forge: RepoForge = forgeRaw;
+
+      const branchRes = validateBranchName(String(formData.get("default_branch") ?? "main"));
+      if (!branchRes.ok) {
+        return Response.json({ error: branchRes.error }, { status: 400 });
+      }
+
+      const cloneUrlRes = validateHttpsCloneUrl(String(formData.get("clone_url") ?? ""), {
+        required: forge === "bare_git",
+      });
+      if (!cloneUrlRes.ok) {
+        return Response.json({ error: cloneUrlRes.error }, { status: 400 });
+      }
+
+      const tokenEnvRes = validateEnvVarRef(
+        String(formData.get("token_env") ?? ""),
+        "token_env",
+      );
+      if (!tokenEnvRes.ok) {
+        return Response.json({ error: tokenEnvRes.error }, { status: 400 });
+      }
+
+      const webhookEnvRes = validateEnvVarRef(
+        String(formData.get("webhook_secret_env") ?? ""),
+        "webhook_secret_env",
+      );
+      if (!webhookEnvRes.ok) {
+        return Response.json({ error: webhookEnvRes.error }, { status: 400 });
+      }
+
+      const depthRes = parseOptionalIntField(formData.get("history_depth"), {
+        min: 1,
+        max: 100_000,
+      });
+      if (!depthRes.ok) {
+        return Response.json(
+          { error: "history_depth must be blank or an integer between 1 and 100000." },
+          { status: 400 },
+        );
+      }
+
+      const maxSnapRes = parseOptionalIntField(formData.get("max_snapshots"), {
+        min: 1,
+        max: 100,
+      });
+      if (!maxSnapRes.ok) {
+        return Response.json(
+          { error: "max_snapshots must be blank or an integer between 1 and 100." },
+          { status: 400 },
+        );
+      }
+
+      const pollRes = parseOptionalIntField(formData.get("poll_interval_seconds"), {
+        min: 0,
+        max: 86_400,
+      });
+      if (!pollRes.ok) {
+        return Response.json(
+          { error: "poll_interval_seconds must be blank or an integer between 0 and 86400." },
+          { status: 400 },
+        );
+      }
+
+      const enabled = formData.get("enabled") === "on";
+      const indexEnabled = formData.get("index_enabled") === "on";
+
+      if (isEdit) {
+        const rid = parseIntStrict(idRaw, { min: 1 });
+        if (rid === null) {
+          return Response.json({ error: "Invalid repo_id." }, { status: 400 });
+        }
+        await client.updateRepo(rid, {
+          forge,
+          default_branch: branchRes.value,
+          clone_url: cloneUrlRes.value,
+          token_env: tokenEnvRes.value,
+          webhook_secret_env: webhookEnvRes.value,
+          enabled,
+          index_enabled: indexEnabled,
+          history_depth: depthRes.value,
+          max_snapshots: maxSnapRes.value,
+          poll_interval_seconds: pollRes.value,
+        });
+        return {
+          ok: true,
+          message: `Updated repository #${rid}.`,
+        } satisfies ReposActionResult;
+      }
+
+      const slugRes = validateRepoSlug(String(formData.get("slug") ?? ""));
+      if (!slugRes.ok) {
+        return Response.json({ error: slugRes.error }, { status: 400 });
+      }
+      const triggerRebuild = formData.get("trigger_rebuild") === "on";
+
+      const created = await client.createRepo({
+        slug: slugRes.value,
+        forge,
+        default_branch: branchRes.value,
+        clone_url: cloneUrlRes.value,
+        token_env: tokenEnvRes.value,
+        webhook_secret_env: webhookEnvRes.value,
+        enabled,
+        index_enabled: indexEnabled,
+        history_depth: depthRes.value,
+        max_snapshots: maxSnapRes.value,
+        poll_interval_seconds: pollRes.value,
+        trigger_rebuild: triggerRebuild,
+      });
+      return {
+        ok: true,
+        message: `Registered repository '${created.slug}' (#${created.id}).`,
+      } satisfies ReposActionResult;
+    }
+
+    if (intent === "delete_repo") {
+      const rid = parseIntStrict(formData.get("repo_id"), { min: 1 });
+      if (rid === null) {
+        return Response.json({ error: "Invalid repo_id." }, { status: 400 });
+      }
+      await client.deleteRepo(rid);
+      return {
+        ok: true,
+        message: `Deleted repository #${rid}.`,
+      } satisfies ReposActionResult;
+    }
+
+    if (intent === "bulk_import") {
+      const rawManifest = String(formData.get("manifest") ?? "");
+      const defaultTriggerRebuild = formData.get("trigger_rebuild") === "on";
+      const parsed = parseBulkReposInput(rawManifest, defaultTriggerRebuild);
+      if (!parsed.ok) {
+        return Response.json({ error: parsed.error }, { status: 400 });
+      }
+      const result = await client.bulkUpsertRepos(parsed.payload);
+      const jobsNote =
+        typeof result.jobs_enqueued === "number" && result.jobs_enqueued > 0
+          ? `, ${result.jobs_enqueued} rebuild job(s) enqueued`
+          : "";
+      const summary = `Bulk import complete: ${result.created} created, ${result.updated} updated${jobsNote}.`;
+      if (result.errors && result.errors.length > 0) {
+        return {
+          ok: true,
+          warning: `${summary} ${result.errors.length} item(s) had warnings.`,
+        } satisfies ReposActionResult;
+      }
+      return {
+        ok: true,
+        message: summary,
+      } satisfies ReposActionResult;
+    }
+
+    return Response.json({ error: `Unsupported action: ${intent}` }, { status: 400 });
+  } catch (err) {
+    rethrowIfAuthError(err, request);
+    const message = err instanceof ApiIndexError ? err.message : "Operation failed.";
+    return Response.json(
+      { error: message },
+      { status: err instanceof ApiIndexError ? err.status : 500 },
+    );
+  }
+}
+
+function RepoEditorSheet({
+  repo,
+  onSuccess,
+  onClose,
+}: {
+  repo: AdminRepoItem | null;
+  onSuccess: (message: string) => void;
+  onClose: () => void;
+}) {
+  const fetcher = useFetcher<ReposActionResult>();
+  const isEdit = repo !== null;
+  const [forge, setForge] = useState<RepoForge>(repo?.forge ?? "github");
+  const [tokenEnv, setTokenEnv] = useState(repo ? (repo.token_env ?? "") : "GITHUB_TOKEN");
+  const [webhookSecretEnv, setWebhookSecretEnv] = useState(
+    repo ? (repo.webhook_secret_env ?? "") : "GITHUB_WEBHOOK_SECRET",
+  );
+
+  const busy = fetcher.state !== "idle";
+
+  useEffect(() => {
+    if (fetcher.state === "idle" && fetcher.data?.ok && fetcher.data.message) {
+      onSuccess(fetcher.data.message);
+      onClose();
+    }
+  }, [fetcher.state, fetcher.data, onSuccess, onClose]);
+
+  return (
+    <Sheet open onOpenChange={(open) => !open && onClose()}>
+      <SheetContent side="right" closeLabel="Close repository editor">
+        <SheetHeader>
+          <SheetTitle>
+            <Database className="size-4" aria-hidden="true" />
+            {isEdit ? `Edit Repository: ${repo.slug}` : "Add Indexed Repository"}
+          </SheetTitle>
+          <SheetDescription>
+            Store HTTPS clone URLs and uppercase environment variable references only — never raw
+            tokens or webhook secrets.
+          </SheetDescription>
+        </SheetHeader>
+        <SheetBody>
+          {fetcher.data?.error && (
+            <Alert variant="danger" role="alert">
+              <AlertDescription>{fetcher.data.error}</AlertDescription>
+            </Alert>
+          )}
+          <fetcher.Form method="post" action="/?index" className="flex flex-col gap-4">
+            <input type="hidden" name="intent" value="save_repo" />
+            {isEdit && <input type="hidden" name="repo_id" value={repo.id} />}
+            <FieldGroup>
+              <Field>
+                <FieldLabel htmlFor="repo-slug">Repository Slug (owner/name)</FieldLabel>
+                <Input
+                  id="repo-slug"
+                  name="slug"
+                  defaultValue={repo?.slug ?? ""}
+                  placeholder="acme/payments"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  readOnly={isEdit}
+                  required
+                />
+              </Field>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Field>
+                  <FieldLabel htmlFor="repo-forge">Git Forge</FieldLabel>
+                  <NativeSelect
+                    id="repo-forge"
+                    name="forge"
+                    value={forge}
+                    onChange={(e) => {
+                      const next = e.target.value as RepoForge;
+                      setForge(next);
+                      if (!isEdit) {
+                        if (next === "gitlab") {
+                          setTokenEnv("GITLAB_TOKEN");
+                          setWebhookSecretEnv("GITLAB_WEBHOOK_TOKEN");
+                        } else if (next === "github") {
+                          setTokenEnv("GITHUB_TOKEN");
+                          setWebhookSecretEnv("GITHUB_WEBHOOK_SECRET");
+                        } else {
+                          setTokenEnv("");
+                          setWebhookSecretEnv("");
+                        }
+                      }
+                    }}
+                  >
+                    <option value="github">GitHub</option>
+                    <option value="gitlab">GitLab</option>
+                    <option value="bare_git">Bare Git (HTTPS)</option>
+                  </NativeSelect>
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="repo-branch">Default Branch</FieldLabel>
+                  <Input
+                    id="repo-branch"
+                    name="default_branch"
+                    className="font-mono text-xs"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    defaultValue={repo?.default_branch ?? "main"}
+                  />
+                </Field>
+              </div>
+              <Field>
+                <FieldLabel htmlFor="repo-clone-url">
+                  Clone URL (HTTPS{forge === "bare_git" ? ", required" : ", optional"})
+                </FieldLabel>
+                <Input
+                  id="repo-clone-url"
+                  name="clone_url"
+                  type="url"
+                  className="font-mono text-xs"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  defaultValue={repo?.clone_url ?? ""}
+                  placeholder="https://github.com/acme/payments.git"
+                  required={forge === "bare_git"}
+                />
+                <FieldDescription>
+                  Must use <code className="mono">https://</code> with zero embedded credentials.
+                </FieldDescription>
+              </Field>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Field>
+                  <FieldLabel htmlFor="repo-token-env">Git Token Env Var</FieldLabel>
+                  <Input
+                    id="repo-token-env"
+                    name="token_env"
+                    className="font-mono text-xs"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    value={tokenEnv}
+                    onChange={(e) => setTokenEnv(e.target.value)}
+                    placeholder="GITHUB_TOKEN"
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="repo-webhook-env">Webhook Secret Env Var</FieldLabel>
+                  <Input
+                    id="repo-webhook-env"
+                    name="webhook_secret_env"
+                    className="font-mono text-xs"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    value={webhookSecretEnv}
+                    onChange={(e) => setWebhookSecretEnv(e.target.value)}
+                    placeholder="GITHUB_WEBHOOK_SECRET"
+                  />
+                </Field>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <Field>
+                  <FieldLabel htmlFor="repo-history-depth">History Depth</FieldLabel>
+                  <Input
+                    id="repo-history-depth"
+                    name="history_depth"
+                    type="number"
+                    min={1}
+                    max={100000}
+                    className="font-mono text-xs"
+                    defaultValue={repo?.history_depth ?? ""}
+                    placeholder="Default"
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="repo-max-snapshots">Max Snapshots</FieldLabel>
+                  <Input
+                    id="repo-max-snapshots"
+                    name="max_snapshots"
+                    type="number"
+                    min={1}
+                    max={100}
+                    className="font-mono text-xs"
+                    defaultValue={repo?.max_snapshots ?? ""}
+                    placeholder="Default"
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="repo-poll-interval">Poll Interval (s)</FieldLabel>
+                  <Input
+                    id="repo-poll-interval"
+                    name="poll_interval_seconds"
+                    type="number"
+                    min={0}
+                    max={86400}
+                    className="font-mono text-xs"
+                    defaultValue={repo?.poll_interval_seconds ?? ""}
+                    placeholder="Default"
+                  />
+                </Field>
+              </div>
+              <div className="flex flex-wrap gap-4 pt-1">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-foreground">
+                  <input
+                    id="repo-index-enabled"
+                    type="checkbox"
+                    name="index_enabled"
+                    defaultChecked={repo?.index_enabled ?? true}
+                    className="accent-primary"
+                  />
+                  Index snapshots enabled
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-foreground">
+                  <input
+                    id="repo-enabled"
+                    type="checkbox"
+                    name="enabled"
+                    defaultChecked={repo?.enabled ?? true}
+                    className="accent-primary"
+                  />
+                  Repository enabled
+                </label>
+                {!isEdit && (
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-foreground">
+                    <input
+                      id="repo-trigger-rebuild"
+                      type="checkbox"
+                      name="trigger_rebuild"
+                      defaultChecked
+                      className="accent-primary"
+                    />
+                    Enqueue initial rebuild
+                  </label>
+                )}
+              </div>
+            </FieldGroup>
+
+            <div className="flex items-center justify-end gap-2 border-t border-border pt-3">
+              <Button type="button" variant="outline" size="sm" onClick={onClose}>
+                Cancel
+              </Button>
+              <Button type="submit" variant="default" size="sm" disabled={busy}>
+                {busy
+                  ? isEdit
+                    ? "Saving…"
+                    : "Registering…"
+                  : isEdit
+                    ? "Save Repository"
+                    : "Register Repository"}
+              </Button>
+            </div>
+          </fetcher.Form>
+        </SheetBody>
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+function BulkImportSheet({
+  onSuccess,
+  onClose,
+}: {
+  onSuccess: (message: string, kind?: "success" | "warning") => void;
+  onClose: () => void;
+}) {
+  const fetcher = useFetcher<ReposActionResult>();
+  const [manifest, setManifest] = useState("");
+  const [triggerRebuild, setTriggerRebuild] = useState(true);
+  const busy = fetcher.state !== "idle";
+
+  const preview = useMemo(() => {
+    if (!manifest.trim()) return null;
+    return parseBulkReposInput(manifest, triggerRebuild);
+  }, [manifest, triggerRebuild]);
+
+  useEffect(() => {
+    if (fetcher.state === "idle" && fetcher.data?.ok) {
+      if (fetcher.data.warning) {
+        onSuccess(fetcher.data.warning, "warning");
+      } else if (fetcher.data.message) {
+        onSuccess(fetcher.data.message, "success");
+      }
+      onClose();
+    }
+  }, [fetcher.state, fetcher.data, onSuccess, onClose]);
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    setManifest(text);
+  };
+
+  return (
+    <Sheet open onOpenChange={(open) => !open && onClose()}>
+      <SheetContent side="right" closeLabel="Close bulk import modal">
+        <SheetHeader>
+          <SheetTitle>
+            <Upload className="size-4" aria-hidden="true" />
+            Bulk Repository Import (JSON / YAML)
+          </SheetTitle>
+          <SheetDescription>
+            Upsert up to {MAX_BULK_REPOS} repositories in one atomic{" "}
+            <code className="mono">POST /v1/admin/repos/bulk</code> request. HTTPS clone URLs and
+            env-var references only.
+          </SheetDescription>
+        </SheetHeader>
+        <SheetBody>
+          {fetcher.data?.error && (
+            <Alert variant="danger" role="alert" id="bulk-import-server-error">
+              <AlertDescription>{fetcher.data.error}</AlertDescription>
+            </Alert>
+          )}
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setManifest(SAMPLE_BULK_JSON)}
+            >
+              Load JSON Example
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setManifest(SAMPLE_BULK_YAML)}
+            >
+              Load YAML Example
+            </Button>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-sm border border-input bg-card px-2.5 py-1 text-xs font-medium text-foreground hover:bg-accent">
+              <FileUp className="size-3.5" aria-hidden="true" />
+              <span>Load File</span>
+              <input
+                type="file"
+                accept=".json,.yaml,.yml,application/json,text/yaml"
+                className="sr-only"
+                onChange={handleFileChange}
+              />
+            </label>
+          </div>
+
+          <fetcher.Form method="post" action="/?index" className="flex flex-col gap-4">
+            <input type="hidden" name="intent" value="bulk_import" />
+            <FieldGroup>
+              <Field data-invalid={preview && !preview.ok ? true : undefined}>
+                <FieldLabel htmlFor="bulk-import-manifest">
+                  Repositories Manifest (JSON or YAML)
+                </FieldLabel>
+                <Textarea
+                  id="bulk-import-manifest"
+                  name="manifest"
+                  rows={14}
+                  className="font-mono text-xs leading-relaxed"
+                  placeholder="Paste JSON array, { repos: [...] }, or YAML list of repositories…"
+                  spellCheck={false}
+                  value={manifest}
+                  onChange={(e) => setManifest(e.target.value)}
+                  aria-invalid={preview && !preview.ok ? true : undefined}
+                  required
+                />
+                {preview && preview.ok && (
+                  <FieldDescription className="text-success">
+                    Validated {preview.payload.repos.length}{" "}
+                    {preview.payload.repos.length === 1 ? "repository" : "repositories"} ready to import.
+                  </FieldDescription>
+                )}
+                {preview && !preview.ok && (
+                  <FieldDescription className="text-destructive" role="alert">
+                    {preview.error}
+                  </FieldDescription>
+                )}
+              </Field>
+
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-foreground">
+                <input
+                  id="bulk-trigger-rebuild"
+                  type="checkbox"
+                  name="trigger_rebuild"
+                  checked={triggerRebuild}
+                  onChange={(e) => setTriggerRebuild(e.target.checked)}
+                  className="accent-primary"
+                />
+                Enqueue initial snapshot rebuild jobs for imported repositories
+              </label>
+            </FieldGroup>
+
+            <div className="flex items-center justify-end gap-2 border-t border-border pt-3">
+              <Button type="button" variant="outline" size="sm" onClick={onClose}>
+                Cancel
+              </Button>
+              <Button
+                id="bulk-import-submit-btn"
+                type="submit"
+                variant="default"
+                size="sm"
+                disabled={busy || !preview || !preview.ok}
+              >
+                <Upload data-icon="inline-start" />
+                {busy
+                  ? "Importing…"
+                  : preview && preview.ok
+                    ? `Import ${preview.payload.repos.length} Repo${preview.payload.repos.length === 1 ? "" : "s"}`
+                    : "Import Repositories"}
+              </Button>
+            </div>
+          </fetcher.Form>
+        </SheetBody>
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) {
+  const { repos, total, page, pageSize, filters, settings, serverNowMs } = loaderData;
+  const { overview } = useOutletContext<ConsoleOutletContext>();
+  const [, setSearchParams] = useSearchParams();
+  const rebuildFetcher = useFetcher<ReposActionResult>();
+  const deleteFetcher = useFetcher<ReposActionResult>();
+
+  const [banner, setBanner] = useState<{
+    kind: "success" | "warning" | "danger";
+    text: string;
+  } | null>(null);
+  const [repoDialog, setRepoDialog] = useState<"new" | AdminRepoItem | null>(null);
+  const [bulkOpen, setBulkOpen] = useState(false);
+  const [selectedSnippetRepoId, setSelectedSnippetRepoId] = useState<string>(
+    String(repos[0]?.id ?? ""),
+  );
+
+  const reposHeadingId = useId();
+  const snippetsHeadingId = useId();
+
+  useEffect(() => {
+    if (repos.length > 0 && !repos.some((r) => String(r.id) === selectedSnippetRepoId)) {
+      setSelectedSnippetRepoId(String(repos[0]?.id ?? ""));
+    }
+  }, [repos, selectedSnippetRepoId]);
+
+  useEffect(() => {
+    if (rebuildFetcher.state === "idle" && rebuildFetcher.data) {
+      if (rebuildFetcher.data.error) {
+        setBanner({ kind: "danger", text: rebuildFetcher.data.error });
+      } else if (rebuildFetcher.data.message) {
+        setBanner({ kind: "success", text: rebuildFetcher.data.message });
+      }
+    }
+  }, [rebuildFetcher.state, rebuildFetcher.data]);
+
+  useEffect(() => {
+    if (deleteFetcher.state === "idle" && deleteFetcher.data) {
+      if (deleteFetcher.data.error) {
+        setBanner({ kind: "danger", text: deleteFetcher.data.error });
+      } else if (deleteFetcher.data.message) {
+        setBanner({ kind: "success", text: deleteFetcher.data.message });
+      }
+    }
+  }, [deleteFetcher.state, deleteFetcher.data]);
+
+  const rebuildingRepoId =
+    rebuildFetcher.state !== "idle" ? String(rebuildFetcher.formData?.get("repo_id") ?? "") : "";
+
+  const effectiveSettings = settings ?? overview?.settings ?? null;
+  const publicBaseUrl = resolvePublicApiBaseUrl(effectiveSettings?.public_api_url);
+  const snippetRepo =
+    repos.find((r) => String(r.id) === selectedSnippetRepoId) ?? repos[0] ?? null;
+  const eidosYamlSnippet = buildEidosYamlSnippet(
+    effectiveSettings?.public_api_url,
+    snippetRepo?.id ?? null,
+  );
+  const devPullSnippet = buildDeveloperPullSnippet();
+  const githubWebhookUrl = `${publicBaseUrl}/webhooks/github`;
+  const gitlabWebhookUrl = `${publicBaseUrl}/webhooks/gitlab`;
+
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const hasFilters = Boolean(filters.q || filters.forge || filters.enabled);
+
+  const goToPage = (nextPage: number) => {
+    const next = new URLSearchParams();
+    if (filters.q) next.set("q", filters.q);
+    if (filters.forge) next.set("forge", filters.forge);
+    if (filters.enabled) next.set("enabled", filters.enabled);
+    if (nextPage > 1) next.set("page", String(nextPage));
+    setSearchParams(next);
+  };
+
+  return (
+    <>
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="m-0 text-[21px] font-semibold tracking-[-0.02em] text-foreground">
+            Repositories &amp; Snapshots
+          </h1>
+          <p className="m-0 mt-1 text-[13px] text-ink-secondary">
+            Manage indexed repositories, RustFS/S3 snapshots, bulk JSON/YAML onboarding, and
+            developer CLI sync configuration.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            id="bulk-import-open-btn"
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setBulkOpen(true)}
+          >
+            <Upload data-icon="inline-start" />
+            Bulk Import
+          </Button>
+          <Button
+            id="add-repo-btn"
+            type="button"
+            variant="default"
+            size="sm"
+            onClick={() => setRepoDialog("new")}
+          >
+            <Plus data-icon="inline-start" />
+            Add Repository
+          </Button>
+        </div>
+      </div>
+
+      {banner && (
+        <Alert
+          id="repos-feedback"
+          variant={banner.kind}
+          role={banner.kind === "danger" ? "alert" : "status"}
+        >
+          {banner.kind === "success" ? <CheckCircle2 /> : <AlertTriangle />}
+          <AlertDescription>{banner.text}</AlertDescription>
+        </Alert>
+      )}
+
+      {/* Overview Telemetry KPI Strip */}
+      <section
+        className="grid grid-cols-[repeat(auto-fit,minmax(200px,1fr))] gap-3"
+        aria-label="Platform overview metrics"
+      >
+        <Card>
+          <CardContent className="flex min-w-0 flex-col gap-1 px-4 py-3.5">
+            <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+              Indexed Repositories
+            </span>
+            <span className="mono text-2xl font-semibold leading-tight tracking-[-0.02em] text-foreground">
+              {overview ? `${formatNumber(overview.repos_indexed)} / ${formatNumber(overview.repos_total)}` : formatNumber(total)}
+            </span>
+            <span className="text-xs text-ink-secondary">
+              {overview
+                ? `${formatNumber(overview.repos_enabled)} enabled for sync`
+                : "Registered repositories"}
+            </span>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardContent className="flex min-w-0 flex-col gap-1.5 px-4 py-3.5">
+            <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+              Object Storage &amp; Snapshots
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="mono text-2xl font-semibold leading-tight tracking-[-0.02em] text-foreground">
+                {overview ? formatNumber(overview.snapshots_total) : "—"}
+              </span>
+              {overview?.storage && (
+                <StatusBadge
+                  value={overview.storage.healthy ? "healthy" : "degraded"}
+                  label={
+                    overview.storage.backend === "s3"
+                      ? overview.storage.healthy
+                        ? "rustfs / s3"
+                        : "s3 degraded"
+                      : overview.storage.healthy
+                        ? "filesystem"
+                        : "fs degraded"
+                  }
+                />
+              )}
+            </div>
+            <span
+              className="mono truncate text-xs text-ink-secondary"
+              title={overview?.storage?.error ?? overview?.storage?.bucket ?? undefined}
+            >
+              {overview?.storage?.error
+                ? overview.storage.error
+                : overview?.storage?.bucket
+                  ? `bucket: ${overview.storage.bucket}`
+                  : "Immutable zstd + gzip snapshots"}
+            </span>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardContent className="flex min-w-0 flex-col gap-1.5 px-4 py-3.5">
+            <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+              Index Job Queue
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Badge variant="info">{overview?.jobs_running ?? 0} running</Badge>
+              <Badge variant="warning">{overview?.jobs_queued ?? 0} queued</Badge>
+              {(overview?.jobs_failed ?? 0) > 0 && (
+                <Badge variant="danger">{overview?.jobs_failed} failed</Badge>
+              )}
+            </div>
+            <Link to="/jobs" className="text-xs font-medium text-primary hover:underline">
+              Inspect job queue →
+            </Link>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardContent className="flex min-w-0 flex-col gap-1.5 px-4 py-3.5">
+            <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+              Warm Embeddings (`svc-embed`)
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <StatusBadge
+                value={
+                  !overview?.embed_service?.enabled
+                    ? "disabled"
+                    : overview.embed_service.ready
+                      ? "ready"
+                      : "warming"
+                }
+                label={
+                  !overview?.embed_service?.enabled
+                    ? "disabled"
+                    : overview.embed_service.ready
+                      ? "ready"
+                      : overview.embed_service.healthy
+                        ? "warming"
+                        : "degraded"
+                }
+              />
+              {overview?.embed_service?.embedding_dim && (
+                <Badge variant="neutral">{overview.embed_service.embedding_dim}d</Badge>
+              )}
+            </div>
+            <span
+              className="mono truncate text-xs text-ink-secondary"
+              title={overview?.embed_service?.error ?? overview?.embed_service?.model_id ?? undefined}
+            >
+              {overview?.embed_service?.error
+                ? overview.embed_service.error
+                : overview?.embed_service?.model_id ?? "Harrier ONNX worker pool"}
+            </span>
+          </CardContent>
+        </Card>
+      </section>
+
+      {/* Multi-Repo Table (100+ repos ready with search, filter, and pagination) */}
+      <Card>
+        <CardHeader>
+          <CardTitle id={reposHeadingId}>
+            <Server />
+            Registered Repositories ({formatNumber(total)})
+          </CardTitle>
+          <CardAction>
+            <Badge variant="success">
+              <Shield />
+              Env-var refs only
+            </Badge>
+          </CardAction>
+        </CardHeader>
+
+        <div className="border-b border-border px-4 py-2.5">
+          <Form
+            key={`repo-filters-${filters.q}-${filters.forge}-${filters.enabled}`}
+            method="get"
+            className="flex flex-wrap items-center gap-2"
+          >
+            <Field className="min-w-[210px] flex-1 max-w-[340px]">
+              <FieldLabel htmlFor="repo-search-q" className="sr-only">
+                Search repositories
+              </FieldLabel>
+              <Input
+                id="repo-search-q"
+                name="q"
+                type="search"
+                className="h-8 font-mono text-xs"
+                placeholder="Search slug, branch, or URL…"
+                defaultValue={filters.q}
+                spellCheck={false}
+              />
+            </Field>
+            <Field className="w-[140px]">
+              <FieldLabel htmlFor="repo-filter-forge" className="sr-only">
+                Filter by forge
+              </FieldLabel>
+              <NativeSelect
+                id="repo-filter-forge"
+                name="forge"
+                className="h-8 text-xs"
+                defaultValue={filters.forge}
+              >
+                <option value="">All Forges</option>
+                <option value="github">GitHub</option>
+                <option value="gitlab">GitLab</option>
+                <option value="bare_git">Bare Git</option>
+              </NativeSelect>
+            </Field>
+            <Field className="w-[140px]">
+              <FieldLabel htmlFor="repo-filter-enabled" className="sr-only">
+                Filter by status
+              </FieldLabel>
+              <NativeSelect
+                id="repo-filter-enabled"
+                name="enabled"
+                className="h-8 text-xs"
+                defaultValue={filters.enabled}
+              >
+                <option value="">All Statuses</option>
+                <option value="true">Enabled Only</option>
+                <option value="false">Disabled Only</option>
+              </NativeSelect>
+            </Field>
+            <Button type="submit" size="sm" variant="default">
+              <Search data-icon="inline-start" />
+              Filter
+            </Button>
+            {hasFilters && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setSearchParams({})}
+              >
+                Clear
+              </Button>
+            )}
+          </Form>
+        </div>
+
+        <TableContainer tabIndex={0} role="region" aria-labelledby={reposHeadingId}>
+          {repos.length === 0 ? (
+            <Empty>
+              <EmptyDescription>
+                {hasFilters
+                  ? "No repositories match the current search or filter criteria."
+                  : "No repositories registered yet. Add a repository or use Bulk Import (JSON/YAML) to onboard repositories."}
+              </EmptyDescription>
+            </Empty>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow className="hover:bg-transparent">
+                  <TableHead>ID</TableHead>
+                  <TableHead>Repository</TableHead>
+                  <TableHead>Indexing</TableHead>
+                  <TableHead>Env Refs</TableHead>
+                  <TableHead>Latest Snapshot</TableHead>
+                  <TableHead>Actions</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {repos.map((repo) => {
+                  const snap = repo.latest_snapshot ?? null;
+                  const activeJob = repo.active_job ?? null;
+                  const isRebuildingThis =
+                    rebuildingRepoId === String(repo.id) ||
+                    activeJob?.status === "running" ||
+                    activeJob?.status === "queued";
+
+                  const effDepth =
+                    repo.history_depth ?? effectiveSettings?.default_history_depth ?? 500;
+                  const effMaxSnaps =
+                    repo.max_snapshots ?? effectiveSettings?.default_max_snapshots ?? 5;
+                  const effPoll =
+                    repo.poll_interval_seconds ??
+                    effectiveSettings?.default_poll_interval_seconds ??
+                    300;
+
+                  return (
+                    <TableRow key={repo.id}>
+                      <TableCell className="mono text-xs text-muted-foreground">
+                        #{repo.id}
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex flex-col gap-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="mono font-semibold text-foreground">{repo.slug}</span>
+                            {!repo.enabled && <Badge variant="danger">disabled</Badge>}
+                          </div>
+                          <span className="mono text-xs text-muted-foreground">
+                            {repo.forge} · {repo.default_branch}
+                          </span>
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex flex-col gap-1">
+                          <Badge
+                            variant={repo.index_enabled ? "success" : "neutral"}
+                            className="w-fit"
+                          >
+                            {repo.index_enabled ? "enabled" : "paused"}
+                          </Badge>
+                          <span className="mono text-[11px] text-muted-foreground">
+                            depth {effDepth} · max {effMaxSnaps} · poll {effPoll}s
+                          </span>
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex flex-col gap-0.5 font-mono text-[11.5px] text-ink-secondary">
+                          <span>token: {repo.token_env ?? "—"}</span>
+                          <span>webhook: {repo.webhook_secret_env ?? "—"}</span>
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex flex-col gap-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {snap?.commit_sha ? (
+                              <code
+                                className="mono rounded-sm bg-secondary px-1.5 py-0.5 text-xs font-semibold text-foreground"
+                                title={snap.commit_sha}
+                              >
+                                {shortHash(snap.commit_sha, 8)}
+                              </code>
+                            ) : (
+                              <span className="mono text-xs text-muted-foreground">
+                                No snapshot
+                              </span>
+                            )}
+                            {typeof repo.snapshot_count === "number" && (
+                              <Badge variant="neutral">
+                                {repo.snapshot_count} snap{repo.snapshot_count === 1 ? "" : "s"}
+                              </Badge>
+                            )}
+                            {snap?.has_embeddings && (
+                              <Badge variant="info">
+                                <Cpu />
+                                embeddings
+                              </Badge>
+                            )}
+                            {activeJob && (
+                              <StatusBadge
+                                value={activeJob.status}
+                                label={
+                                  activeJob.status === "running"
+                                    ? "building"
+                                    : activeJob.status
+                                }
+                              />
+                            )}
+                          </div>
+                          {snap && (
+                            <span className="mono text-[11px] text-muted-foreground">
+                              Built {formatRelativeAge(snap.built_at, serverNowMs)} ·{" "}
+                              {formatBytes(snap.zstd_bytes)} zstd
+                              {snap.schema_version ? ` · schema ${snap.schema_version}` : ""}
+                            </span>
+                          )}
+                          {snap?.embedding_warning && (
+                            <span
+                              className="inline-flex items-center gap-1 text-[11.5px] text-warning"
+                              role="status"
+                            >
+                              <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />
+                              {snap.embedding_warning}
+                            </span>
+                          )}
+                          {activeJob?.error_message && (
+                            <span
+                              className="inline-flex items-center gap-1 text-[11.5px] font-medium text-destructive"
+                              role="alert"
+                            >
+                              <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />
+                              {activeJob.error_message}
+                            </span>
+                          )}
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Button
+                            id={`rebuild-repo-${repo.id}-btn`}
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={!repo.enabled || !repo.index_enabled || isRebuildingThis}
+                            onClick={() => {
+                              const fd = new FormData();
+                              fd.set("intent", "rebuild_repo");
+                              fd.set("repo_id", String(repo.id));
+                              rebuildFetcher.submit(fd, { method: "post", action: "/?index" });
+                            }}
+                          >
+                            {isRebuildingThis ? (
+                              <Loader2 data-icon="inline-start" className="animate-spin" />
+                            ) : (
+                              <RefreshCw data-icon="inline-start" />
+                            )}
+                            {isRebuildingThis ? "Queued…" : "Rebuild Now"}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={`Edit repository ${repo.slug}`}
+                            title={`Edit ${repo.slug}`}
+                            onClick={() => setRepoDialog(repo)}
+                          >
+                            <Pencil />
+                          </Button>
+                          <ConfirmActionButton
+                            triggerAriaLabel={`Delete repository ${repo.slug}`}
+                            triggerTitle={`Delete ${repo.slug}`}
+                            triggerIcon={<Trash2 />}
+                            variant="ghost"
+                            size="icon-sm"
+                            dialogTitle={`Delete repository '${repo.slug}'?`}
+                            dialogDescription="Removes this repository, its queued jobs, and snapshot metadata from PostgreSQL."
+                            confirmLabel="Delete Repository"
+                            onConfirm={() => {
+                              const fd = new FormData();
+                              fd.set("intent", "delete_repo");
+                              fd.set("repo_id", String(repo.id));
+                              deleteFetcher.submit(fd, { method: "post", action: "/?index" });
+                            }}
+                          />
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          )}
+        </TableContainer>
+
+        {totalPages > 1 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-2.5 text-xs text-muted-foreground">
+            <span className="mono">
+              Page {page} of {totalPages} ({formatNumber(total)} total)
+            </span>
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={page <= 1}
+                onClick={() => goToPage(page - 1)}
+              >
+                Previous
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={page >= totalPages}
+                onClick={() => goToPage(page + 1)}
+              >
+                Next
+              </Button>
+            </div>
+          </div>
+        )}
+      </Card>
+
+      {/* Developer CLI Setup & Webhook Snippets */}
+      <Card>
+        <CardHeader>
+          <CardTitle id={snippetsHeadingId}>
+            <Terminal />
+            Developer CLI Setup &amp; Push Webhooks
+          </CardTitle>
+          <CardDescription>
+            Configure <code className="mono">eidos/eidos.yaml</code> with a repo-scoped read token
+            from <Link to="/tokens">API Tokens</Link>.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="grid grid-cols-1 gap-5 min-[1025px]:grid-cols-2">
+          <div className="flex flex-col gap-3">
+            {repos.length > 0 && (
+              <Field>
+                <FieldLabel htmlFor="snippet-repo-select">Target Repository</FieldLabel>
+                <NativeSelect
+                  id="snippet-repo-select"
+                  value={selectedSnippetRepoId}
+                  onChange={(e) => setSelectedSnippetRepoId(e.target.value)}
+                >
+                  {repos.map((r) => (
+                    <option key={r.id} value={String(r.id)}>
+                      #{r.id} — {r.slug} ({r.forge})
+                    </option>
+                  ))}
+                </NativeSelect>
+              </Field>
+            )}
+
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-foreground">
+                  1. Configure <code className="mono">eidos/eidos.yaml</code>
+                </span>
+                <CopySnippetButton
+                  id="copy-eidos-yaml-btn"
+                  text={eidosYamlSnippet}
+                  ariaLabel="Copy eidos/eidos.yaml snippet"
+                />
+              </div>
+              <pre
+                id="snippet-eidos-yaml"
+                tabIndex={0}
+                className="m-0 overflow-x-auto rounded-sm border border-border bg-secondary p-3 font-mono text-xs leading-relaxed text-foreground"
+              >
+                <code>{eidosYamlSnippet}</code>
+              </pre>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-foreground">
+                  2. Export scoped read token &amp; pull snapshot
+                </span>
+                <CopySnippetButton
+                  id="copy-dev-pull-btn"
+                  text={devPullSnippet}
+                  ariaLabel="Copy developer export and pull commands"
+                />
+              </div>
+              <pre
+                id="snippet-dev-pull"
+                tabIndex={0}
+                className="m-0 overflow-x-auto rounded-sm border border-border bg-secondary p-3 font-mono text-xs leading-relaxed text-foreground"
+              >
+                <code>{devPullSnippet}</code>
+              </pre>
+              <p className="m-0 text-[11.5px] text-muted-foreground">
+                Mint a least-privilege <code className="mono">read</code> token in{" "}
+                <Link to="/tokens" className="font-medium hover:underline">
+                  API Tokens
+                </Link>{" "}
+                — never distribute admin tokens to developer workstations.
+              </p>
+            </div>
+
+            <Separator />
+
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                <Webhook className="size-3.5 text-primary" aria-hidden="true" />
+                Direct Push Webhook Endpoints
+              </div>
+              <div className="flex flex-col gap-2 rounded-sm border border-border bg-secondary p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[11px] font-semibold uppercase tracking-[0.05em] text-muted-foreground">
+                      GitHub (<code className="mono">push</code> event)
+                    </div>
+                    <code className="mono block truncate text-xs text-foreground">
+                      {githubWebhookUrl}
+                    </code>
+                  </div>
+                  <CopySnippetButton
+                    id="copy-github-webhook-btn"
+                    text={githubWebhookUrl}
+                    ariaLabel="Copy GitHub push webhook URL"
+                  />
+                </div>
+                <Separator />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[11px] font-semibold uppercase tracking-[0.05em] text-muted-foreground">
+                      GitLab (<code className="mono">Push Hook</code> event)
+                    </div>
+                    <code className="mono block truncate text-xs text-foreground">
+                      {gitlabWebhookUrl}
+                    </code>
+                  </div>
+                  <CopySnippetButton
+                    id="copy-gitlab-webhook-btn"
+                    text={gitlabWebhookUrl}
+                    ariaLabel="Copy GitLab push webhook URL"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      {repoDialog !== null && (
+        <RepoEditorSheet
+          repo={repoDialog === "new" ? null : repoDialog}
+          onSuccess={(message) => setBanner({ kind: "success", text: message })}
+          onClose={() => setRepoDialog(null)}
+        />
+      )}
+
+      {bulkOpen && (
+        <BulkImportSheet
+          onSuccess={(text, kind = "success") => setBanner({ kind, text })}
+          onClose={() => setBulkOpen(false)}
+        />
+      )}
+    </>
+  );
+}

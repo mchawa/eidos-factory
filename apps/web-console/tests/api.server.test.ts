@@ -1,0 +1,100 @@
+import { describe, expect, it, vi } from "vitest";
+
+import { ApiIndexError, createApiIndexClient } from "../app/lib/api.server";
+
+describe("ApiIndexClient direct /v1/admin/* server client", () => {
+  it("attaches Bearer token and X-Eidos-Actor across admin endpoints", async () => {
+    const calls: Array<{ url: string; method: string; headers: Record<string, string>; body: unknown }> = [];
+    const mockFetch: typeof fetch = vi.fn(async (input, init) => {
+      calls.push({
+        url: String(input),
+        method: String(init?.method ?? "GET"),
+        headers: (init?.headers ?? {}) as Record<string, string>,
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      if (String(input).endsWith("/v1/admin/tokens") && init?.method === "POST") {
+        return Response.json({
+          id: 5,
+          name: "ci",
+          token_prefix: "eidos_rk_abc",
+          role: "read",
+          scope_mode: "all_repos",
+          repo_ids: [],
+          rate_limit_rpm: null,
+          expires_at: null,
+          revoked_at: null,
+          last_used_at: null,
+          created_by: "ops",
+          created_at: "2026-12-30T00:00:00Z",
+          plaintext_token: "eidos_rk_abc_full",
+        });
+      }
+      if (init?.method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({ items: [], total: 0 });
+    });
+
+    const client = createApiIndexClient({
+      baseUrl: "http://api-index:8081/",
+      apiToken: "eidos_ak_test_token",
+      actor: "alice@ops",
+      fetchImpl: mockFetch,
+    });
+
+    await client.getOverview();
+    await client.listRepos({ q: "pay", forge: "github", enabled: true, limit: 25, offset: 50 });
+    await client.bulkUpsertRepos({
+      repos: [{ slug: "acme/pay", forge: "github" }],
+      trigger_rebuild: true,
+    });
+    const delRes = await client.deleteRepo(9);
+    expect(delRes).toEqual({ deleted: true, repo_id: 9 });
+
+    const createdTok = await client.createToken({
+      name: "ci",
+      role: "read",
+      scope_mode: "all_repos",
+    });
+    expect(createdTok.plaintext_token).toBe("eidos_rk_abc_full");
+    expect(createdTok.token.id).toBe(5);
+
+    expect(calls[0]?.url).toBe("http://api-index:8081/v1/admin/overview");
+    expect(calls[0]?.headers.Authorization).toBe("Bearer eidos_ak_test_token");
+    expect(calls[0]?.headers["X-Eidos-Actor"]).toBe("alice@ops");
+    expect(calls[1]?.url).toBe(
+      "http://api-index:8081/v1/admin/repos?q=pay&forge=github&enabled=true&limit=25&offset=50",
+    );
+    expect(calls[2]?.url).toBe("http://api-index:8081/v1/admin/repos/bulk");
+    expect(calls[2]?.method).toBe("POST");
+  });
+
+  it("fails closed on empty token and surfaces HTTP and network errors as ApiIndexError", async () => {
+    const emptyClient = createApiIndexClient({
+      baseUrl: "http://api-index:8081",
+      apiToken: "   ",
+    });
+    await expect(emptyClient.getOverview()).rejects.toMatchObject({ status: 401 });
+
+    const errClient = createApiIndexClient({
+      baseUrl: "http://api-index:8081",
+      apiToken: "tok",
+      fetchImpl: vi.fn(async () =>
+        Response.json({ error: "Admin role required" }, { status: 403 }),
+      ),
+    });
+    await expect(errClient.getOverview()).rejects.toMatchObject({
+      status: 403,
+      message: "Admin role required",
+    });
+
+    const netErrClient = createApiIndexClient({
+      baseUrl: "http://api-index:8081",
+      apiToken: "tok",
+      fetchImpl: vi.fn(async () => {
+        throw new Error("ECONNREFUSED");
+      }),
+    });
+    await expect(netErrClient.getSettings()).rejects.toBeInstanceOf(ApiIndexError);
+  });
+});

@@ -37,24 +37,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: intake
-            dockerfile: apps/intake/Dockerfile
-            description: "Eidos Factory webhook and ticket intake service (and Alembic db-upgrade runner)"
-          - name: index-service
-            dockerfile: apps/index-service/Dockerfile
-            description: "Eidos Factory read-only Eidos living-specification index service"
-          - name: console-api
-            dockerfile: apps/console-api/Dockerfile
-            description: "Eidos Factory Operator Console API service"
-          - name: worker-control
-            dockerfile: apps/worker/Dockerfile
-            description: "Eidos Factory Temporal worker control-plane daemon"
-          - name: worker
-            dockerfile: apps/worker/Dockerfile.sandbox
-            description: "Eidos Factory isolated coding-agent worker sandbox (goose + opencode + eidos)"
-          - name: console
-            dockerfile: apps/console/Dockerfile
-            description: "Eidos Factory React Router SSR Operator Console web UI"
+          - name: api-index
+            dockerfile: apps/api-index/Dockerfile
+            description: "Eidos Factory stateless multi-repo snapshot, webhook, embed-proxy, and admin HTTP API (and PostgreSQL migration runner)"
+          - name: svc-embed
+            dockerfile: apps/svc-embed/Dockerfile
+            description: "Eidos Factory DB-free warm Harrier ONNX embedding worker pool service"
+          - name: worker-indexer
+            dockerfile: apps/worker-indexer/Dockerfile
+            description: "Eidos Factory stateless background Git + Eidos incremental snapshot indexer and poller"
+          - name: web-console
+            dockerfile: apps/web-console/Dockerfile
+            description: "Eidos Factory React Router v8 SSR Operator Web Console"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

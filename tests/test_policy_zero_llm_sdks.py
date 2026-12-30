@@ -1,4 +1,4 @@
-"""Tests enforcing POL-ZERO-LLM-SDKS across pyproject.toml, uv.lock, and src/ AST imports."""
+"""Tests enforcing POL-ZERO-LLM-SDKS across workspace manifests, web-console package.json, uv.lock, and src/ AST imports."""
 
 from __future__ import annotations
 
@@ -49,6 +49,13 @@ FORBIDDEN_LLM_PACKAGES: frozenset[str] = frozenset(
         "agno",
         "transformers",
         "huggingface-hub",
+        "onnxruntime",
+        "onnxruntime-gpu",
+        "onnx",
+        "tokenizers",
+        "sentence-transformers",
+        "torch",
+        "fastembed",
         "ai",
         "@ai-sdk/openai",
         "@ai-sdk/anthropic",
@@ -81,6 +88,12 @@ FORBIDDEN_IMPORT_PREFIXES: tuple[str, ...] = (
     "agno",
     "transformers",
     "huggingface_hub",
+    "onnxruntime",
+    "onnx",
+    "tokenizers",
+    "sentence_transformers",
+    "torch",
+    "fastembed",
 )
 
 
@@ -98,7 +111,7 @@ def _is_forbidden_import(module_name: str) -> bool:
 
 @pytest.mark.invariant
 def test_pyproject_contains_zero_llm_sdk_dependencies() -> None:
-    """Verify INV-POL-ZERO-LLM-SDKS across all workspace pyproject.toml files, console package.json, uv.lock, and AST imports."""
+    """Verify INV-POL-ZERO-LLM-SDKS across workspace pyproject.toml files, web-console package.json, uv.lock, and AST imports."""
     import orjson
 
     pyprojects = [
@@ -106,7 +119,7 @@ def test_pyproject_contains_zero_llm_sdk_dependencies() -> None:
         *sorted((REPO_ROOT / "packages").glob("*/pyproject.toml")),
         *sorted((REPO_ROOT / "apps").glob("*/pyproject.toml")),
     ]
-    assert len(pyprojects) >= 6, f"Expected root + 5 Python workspace manifests, found {pyprojects}"
+    assert len(pyprojects) == 5, f"Expected root + 4 Python workspace manifests, found {pyprojects}"
 
     deps: list[str] = []
     for pyproject in pyprojects:
@@ -120,16 +133,19 @@ def test_pyproject_contains_zero_llm_sdk_dependencies() -> None:
 
     normalized = {_normalize_dep_name(dep) for dep in deps}
 
-    console_pkg = REPO_ROOT / "apps/console/package.json"
-    pkg_json = orjson.loads(console_pkg.read_bytes())
+    web_console_pkg = REPO_ROOT / "apps/web-console/package.json"
+    assert web_console_pkg.is_file(), "apps/web-console/package.json must exist"
+    pkg_json = orjson.loads(web_console_pkg.read_bytes())
     for section in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
         for pkg_name in pkg_json.get(section, {}):
             normalized.add(str(pkg_name).strip().lower().replace("_", "-"))
 
     pyproject_violations = sorted(normalized & FORBIDDEN_LLM_PACKAGES)
-    assert pyproject_violations == [], f"Forbidden LLM SDK dependencies in workspace manifests: {pyproject_violations}"
+    assert pyproject_violations == [], (
+        f"Forbidden LLM or ML/ONNX SDK dependencies in workspace manifests: {pyproject_violations}"
+    )
 
-    # Verify transitive dependency graph in uv.lock contains zero LLM SDK packages.
+    # Verify transitive dependency graph in uv.lock contains zero LLM or ML/ONNX SDK packages.
     uv_lock = REPO_ROOT / "uv.lock"
     assert uv_lock.is_file(), "uv.lock must exist to verify transitive dependency policy"
     lock_data = tomllib.loads(uv_lock.read_text(encoding="utf-8"))
@@ -138,9 +154,9 @@ def test_pyproject_contains_zero_llm_sdk_dependencies() -> None:
     }
     assert locked_names, "uv.lock must list resolved packages"
     lock_violations = sorted(locked_names & FORBIDDEN_LLM_PACKAGES)
-    assert lock_violations == [], f"Forbidden transitive LLM SDK packages in uv.lock: {lock_violations}"
+    assert lock_violations == [], f"Forbidden transitive LLM or ML/ONNX SDK packages in uv.lock: {lock_violations}"
 
-    # Verify every Python module under packages/*/src and apps/*/src has zero AST imports of LLM SDKs.
+    # Verify every Python module under packages/*/src and apps/*/src has zero AST imports of LLM/ML/ONNX SDKs.
     source_roots = [
         *sorted((REPO_ROOT / "packages").glob("*/src/*")),
         *sorted((REPO_ROOT / "apps").glob("*/src/*")),
@@ -150,7 +166,7 @@ def test_pyproject_contains_zero_llm_sdk_dependencies() -> None:
         for p in source_roots
         if p.is_dir() and not p.name.endswith(".egg-info") and p.name != "__pycache__" and not p.name.startswith(".")
     ]
-    assert len(source_roots) == 5, f"Expected 5 Python workspace source roots, got {source_roots}"
+    assert len(source_roots) == 4, f"Expected 4 Python workspace source roots, got {source_roots}"
     py_files = [py_file for src_root in source_roots for py_file in sorted(src_root.rglob("*.py"))]
     assert py_files
     ast_violations: list[str] = []
@@ -170,8 +186,58 @@ def test_pyproject_contains_zero_llm_sdk_dependencies() -> None:
                         ast_violations.append(
                             f"{py_file.relative_to(REPO_ROOT)}: from {node.module} import {alias.name}"
                         )
-    assert ast_violations == [], f"Forbidden LLM SDK imports in control plane: {ast_violations}"
-    # Guard helper behavior against PEP 508 URL refs and `from google import genai` idioms.
+    assert ast_violations == [], f"Forbidden LLM or ML/ONNX SDK imports in workspace source: {ast_violations}"
+
+    # Guard helper behavior against PEP 508 URL refs and ML/LLM module idioms.
     assert _normalize_dep_name("Google_GenAI @ https://example.com/pkg.whl") == "google-genai"
     assert _is_forbidden_import("google.genai")
     assert _is_forbidden_import("google.cloud.aiplatform")
+    assert _is_forbidden_import("onnxruntime.capi")
+    assert _is_forbidden_import("huggingface_hub")
+
+    # Verify retired wrapper CLI libs (typer/rich) are absent from workspace manifests & uv.lock,
+    # and DB dependencies stay isolated under eidos-factory-core[db] (never installed by svc-embed).
+    retired_cli_libs = {"typer", "rich"}
+    assert sorted(normalized & retired_cli_libs) == [], (
+        f"Unexpected CLI deps in manifests: {normalized & retired_cli_libs}"
+    )
+    assert sorted(locked_names & retired_cli_libs) == [], (
+        f"Unexpected CLI deps in uv.lock: {locked_names & retired_cli_libs}"
+    )
+
+    core_data = tomllib.loads((REPO_ROOT / "packages/factory-core/pyproject.toml").read_text(encoding="utf-8"))
+    core_project = core_data.get("project", {})
+    assert "scripts" not in core_project, "packages/factory-core must not define console scripts"
+    db_pkgs = {"alembic", "sqlalchemy", "sqlmodel", "psycopg"}
+    core_base_deps = {_normalize_dep_name(d) for d in core_project.get("dependencies", [])}
+    assert sorted(core_base_deps & db_pkgs) == [], (
+        f"DB deps leaked into factory-core base deps: {core_base_deps & db_pkgs}"
+    )
+    core_db_extra = {_normalize_dep_name(d) for d in core_project.get("optional-dependencies", {}).get("db", [])}
+    assert db_pkgs <= core_db_extra, f"factory-core[db] extra missing DB packages: {db_pkgs - core_db_extra}"
+
+    for db_app in ("apps/api-index/pyproject.toml", "apps/worker-indexer/pyproject.toml"):
+        raw_deps = [
+            re.sub(r"\s+", "", dep.lower())
+            for dep in tomllib.loads((REPO_ROOT / db_app).read_text(encoding="utf-8"))
+            .get("project", {})
+            .get("dependencies", [])
+        ]
+        assert any(dep.startswith("eidos-factory-core[db]") for dep in raw_deps), (
+            f"{db_app} must depend on eidos-factory-core[db]"
+        )
+
+    embed_raw_deps = [
+        re.sub(r"\s+", "", dep.lower())
+        for dep in tomllib.loads((REPO_ROOT / "apps/svc-embed/pyproject.toml").read_text(encoding="utf-8"))
+        .get("project", {})
+        .get("dependencies", [])
+    ]
+    assert any(dep == "eidos-factory-core" for dep in embed_raw_deps), (
+        "apps/svc-embed/pyproject.toml must depend on plain eidos-factory-core (without [db])"
+    )
+    assert all("[db]" not in dep for dep in embed_raw_deps), "apps/svc-embed must never depend on [db] extra"
+    embed_norm_deps = {_normalize_dep_name(d) for d in embed_raw_deps}
+    assert sorted(embed_norm_deps & db_pkgs) == [], (
+        f"apps/svc-embed must not depend on DB packages: {embed_norm_deps & db_pkgs}"
+    )

@@ -1,0 +1,44 @@
+# Stateless background indexing worker image for eidos-factory (CNT-WORKER-INDEXER, health/metrics port 8083).
+# Contains git + plain eidos-ai==1.4.0 in an isolated /opt/eidos tool venv with zero ONNX/ML weights or LLM SDKs.
+FROM python:3.14-slim-bookworm
+
+ARG UV_VERSION=0.13.13
+
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        git ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 1000 --create-home --shell /bin/bash factory \
+    && mkdir -p /opt/eidos/bin /opt/eidos/uv-tools /work
+
+WORKDIR /app
+COPY pyproject.toml uv.lock README.md ./
+COPY packages/factory-core/pyproject.toml packages/factory-core/pyproject.toml
+COPY apps/api-index/pyproject.toml apps/api-index/pyproject.toml
+COPY apps/svc-embed/pyproject.toml apps/svc-embed/pyproject.toml
+COPY apps/worker-indexer/pyproject.toml apps/worker-indexer/pyproject.toml
+COPY packages/factory-core/src packages/factory-core/src
+COPY apps/worker-indexer/src apps/worker-indexer/src
+COPY apps/worker-indexer/alembic apps/worker-indexer/alembic
+COPY apps/worker-indexer/scripts apps/worker-indexer/scripts
+
+ENV UV_NO_CACHE=1
+RUN set -eu; \
+    pip install --no-cache-dir "uv==${UV_VERSION}"; \
+    uv sync --frozen --no-dev --no-editable --no-cache --package eidos-factory-worker-indexer; \
+    chmod +x apps/worker-indexer/scripts/*.sh; \
+    chown -R 1000:1000 /app /home/factory /opt/eidos /work
+
+USER 1000:1000
+ENV HOME="/home/factory" \
+    UV_TOOL_DIR="/opt/eidos/uv-tools" \
+    UV_TOOL_BIN_DIR="/opt/eidos/bin" \
+    INDEXER_WORK_DIR="/work" \
+    HF_HUB_OFFLINE="1" \
+    EIDOS_NO_UPDATE_CHECK="1" \
+    PATH="/app/.venv/bin:/opt/eidos/bin:${PATH}"
+
+RUN uv tool install "eidos-ai==1.4.0"
+
+EXPOSE 8083
+CMD ["python", "-m", "worker_indexer", "--host", "0.0.0.0", "--port", "8083"]

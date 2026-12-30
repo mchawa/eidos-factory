@@ -1,10 +1,10 @@
 ---
 type: product/persona
 id: PER-FACTORY-OPERATOR
-title: "Factory Operator & Maintainer"
+title: "Platform Operator & Administrator"
 status: active
-role_type: human_engineer
+role_type: admin
 ---
-# Persona: Factory Operator & Maintainer
+# Persona: Platform Operator & Administrator
 
-Configures repositories, providers, concurrency caps, harnesses, HTTP-only MCP servers, agent profiles, allocation rules, and merge policy via the Operator Console backed by PostgreSQL 18, reviews Draft PR SpecDeltas (`DLT-*`), applies `spec:approved` approvals, and monitors wave convergence metrics.
+Operates the self-hosted `eidos-factory` remote index and embedding platform across 100+ repositories via the React Router v8 Web Console (`apps/web-console`) and `/v1/admin/*` API. Registers repositories individually or via bulk JSON/YAML import, triggers and troubleshoots `index_jobs` rebuilds, provisions and revokes repo-scoped SHA-256 `api_tokens`, tunes global `server_settings`, monitors RustFS/S3 and `svc-embed` health, and reviews the append-only `audit_events` trail.

@@ -1,9 +1,8 @@
 # How-to Guides
 
-Task-oriented recipes for deploying and operating `eidos-factory`.
+Task-oriented guides for deploying, operating, and integrating `eidos-factory`:
 
-- [Deploy with Docker Compose](deploy-compose.md) — bring up the local or single-VPS control-plane stack
-- [Deploy on Kubernetes](deploy-kubernetes.md) — apply cloud-agnostic Kustomize manifests, gVisor isolation, and Alembic migrations
-- [Deploy Remote Index (Standalone)](deploy-index-standalone.md) — run multi-repo Eidos index snapshots and warm Harrier ONNX embeddings with zero Temporal, workers, or LLM keys
-- [Operate the Factory Console](operator-console.md) — run the standalone React Router SSR operator console and Console Ops API
-- [Evaluate Readiness & Ramp Concurrency](ramp-concurrency.md) — inspect worker topology and gate scaling along `5 -> 25 -> 100 -> 500 -> 1,000`
+- **[Deploy with Docker Compose](deploy-compose.md)** — boot PostgreSQL 18, RustFS (`:9000`/`:9001`), automatic migrations + bucket initialization, and all four stateless services on a single host.
+- **[Deploy on Kubernetes](deploy-kubernetes.md)** — apply cloud-agnostic Kustomize manifests (`Deployments`, `HPA`, `PDB`, `NetworkPolicies`, `migrate` Job, and bundled RustFS `StatefulSet` or `overlays/external-s3/`).
+- **[Operate the Web Console](operator-console.md)** — sign in with AEAD sessions, onboard 100+ repositories via bulk JSON/YAML import, monitor indexing jobs, mint repo-scoped SHA-256 API tokens, and review audit logs.
+- **[Client Contract & `mchawa/eidos` Integration](client-integration.md)** — pull immutable snapshots, query warm embeddings, configure `eidos/eidos.yaml`, and implement the companion `mchawa/eidos` CLI features.

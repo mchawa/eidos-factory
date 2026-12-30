@@ -1,0 +1,48 @@
+---
+type: product/capability
+id: CAP-WARM-EMBEDDING-POOL
+title: "DB-Free Warm Harrier ONNX Embedding Pool"
+domain: DOM-REMOTE-INDEXING
+status: active
+version: "1.0.0"
+
+business:
+  personas:
+    - eidos/personas/developer-client.md
+    - eidos/personas/factory-operator.md
+  policies:
+    - eidos/policies/zero-llm-sdks.md
+
+technical:
+  containers:
+    - "CNT-SVC-EMBED"
+    - "CNT-API-INDEX"
+    - "CNT-FACTORY-STORAGE"
+  components:
+    - "CMP-EMBED-POOL"
+    - "CMP-SVC-EMBED-APP"
+    - "CMP-API-INDEX-APP"
+    - "CMP-SNAPSHOT-STORE"
+  contracts:
+    - "CTR-SVC-EMBED"
+    - "CTR-API-INDEX"
+  invariants:
+    - id: INV-EMBED-SVC-DB-FREE-AND-AUTH
+      rule: "svc-embed must remain 100% PostgreSQL-free, enforce constant-time EMBED_INTERNAL_TOKEN Bearer auth on POST /v1/embed (401), enforce batch (1..16), text length (<=16384), body size (<=256 KiB -> 413), and bounded pending queue backpressure (503 + Retry-After), and degrade gracefully with 503 when disabled or weights are unavailable."
+      test_binding: "apps/svc-embed/tests/test_svc_embed.py::test_svc_embed_internal_auth_bounds_and_503_degradation"
+    - id: INV-EMBED-POOL-ISOLATED-RECOVERY
+      rule: "EmbeddingWorkerPool must run K persistent /opt/eidos embed-worker subprocesses with allowlisted secret-stripped environments, 4 MiB StreamReader limits, bounded stderr draining, concurrent dispatch across slots, separate startup and request timeouts (504 + respawn), and automatic crash respawn."
+      test_binding: "apps/svc-embed/tests/test_svc_embed.py::test_embed_pool_concurrency_env_isolation_and_crash_respawn"
+    - id: INV-API-EMBED-PROXY-AUTH-RATELIMIT
+      rule: "POST /v1/embed on api-index must authenticate DB/admin Bearer tokens, enforce per-token rate limits (429 + Retry-After) and 256 KiB payload caps (413), forward requests to internal svc-embed using EMBED_INTERNAL_TOKEN without leaking client tokens, and propagate 503/504 gracefully."
+      test_binding: "apps/api-index/tests/test_embed_proxy.py::test_embed_proxy_auth_rate_limit_and_internal_token_forwarding"
+---
+# Capability: DB-Free Warm Harrier ONNX Embedding Pool
+
+## Job To Be Done (JTBD)
+Serve low-latency Harrier ONNX embeddings to both external [`PER-DEVELOPER-CLIENT`](../../../personas/developer-client.md) callers (proxied and rate-limited via `CNT-API-INDEX` `POST /v1/embed`) and internal `CNT-WORKER-INDEXER` batch indexing jobs through horizontally autoscaled, 100% DB-free `CNT-SVC-EMBED` pods running a warm pool of `K` isolated `/opt/eidos` stdio workers with optional RustFS/S3 model-cache startup sync.
+
+## Active Invariants
+- `INV-EMBED-SVC-DB-FREE-AND-AUTH`
+- `INV-EMBED-POOL-ISOLATED-RECOVERY`
+- `INV-API-EMBED-PROXY-AUTH-RATELIMIT`

@@ -23,10 +23,10 @@ docs/site/
 docs/src/services/
 
 # Node / React Router console
-apps/console/node_modules/
-apps/console/build/
-apps/console/.react-router/
-apps/console/coverage/
+apps/web-console/node_modules/
+apps/web-console/build/
+apps/web-console/.react-router/
+apps/web-console/coverage/
 
 # Env / local secrets
 .env

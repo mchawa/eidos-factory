@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "eidos-factory-svc-embed"
+version = "0.1.0"
+description = "DB-free stateless warm Harrier ONNX embedding worker pool service (port 8082)."
+requires-python = ">=3.14"
+license = { text = "MIT" }
+dependencies = [
+    "eidos-factory-core",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+]
+
+[tool.uv.sources]
+eidos-factory-core = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/svc_embed"]

@@ -1,0 +1,1029 @@
+"""Admin FastAPI router (/v1/admin/*) for overview, repos CRUD/bulk, jobs, scoped API tokens, settings, and audit."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Mapping
+from typing import Any, cast
+
+from fastapi import APIRouter, Request, Response
+from pydantic import ValidationError
+
+from api_index.api.app import (
+    ApiIndexRuntime,
+    authenticate_request,
+    error_response,
+    format_iso,
+    get_effective_settings,
+    orjson_response,
+    parse_pagination_params,
+    parse_positive_int,
+    read_bounded_json,
+    sanitize_actor_header,
+    serialize_admin_repo,
+    serialize_audit_event,
+    serialize_job,
+    serialize_settings,
+    serialize_snapshot,
+    serialize_token,
+)
+from api_index.api.schemas import (
+    CancelJobRequest,
+    RebuildRequest,
+    RepoBulkItem,
+    RepoBulkRequest,
+    RepoCreateRequest,
+    RepoUpdateRequest,
+    SettingsUpdateRequest,
+    TokenCreateRequest,
+    format_validation_error,
+)
+from api_index.services.auth import AuthenticatedPrincipal, generate_api_token
+from factory_core.db.types import (
+    VALID_FORGES,
+    VALID_JOB_STATUSES,
+    ForgeKind,
+    IndexJobRecord,
+    JobStateConflictError,
+    JobStatus,
+    RepoRecord,
+    RepoUpsertInput,
+    TokenRole,
+    TokenScopeMode,
+    validate_repo_bounds,
+    validate_server_settings_bounds,
+)
+from factory_core.security import (
+    default_clone_url_for_repo,
+    validate_clone_url,
+    validate_secret_env_ref,
+)
+from factory_core.storage import S3SnapshotStore
+
+_LIST_FETCH_LIMIT = 10_000
+
+
+def _actor_for_request(request: Request, principal: AuthenticatedPrincipal) -> str:
+    return sanitize_actor_header(request.headers.get("x-eidos-actor"), fallback=principal.actor_label)
+
+
+def _repo_model_to_upsert_input(
+    model: RepoCreateRequest,
+    *,
+    runtime: ApiIndexRuntime,
+) -> tuple[RepoUpsertInput, bool]:
+    """Convert a validated RepoCreateRequest/RepoBulkItem into RepoUpsertInput with runtime SSRF & env-ref policy."""
+    forge = cast(ForgeKind, model.forge)
+    default_branch = model.default_branch or "main"
+
+    if model.clone_url is None or not model.clone_url.strip():
+        if forge == "bare_git":
+            raise ValueError("'clone_url' is required when forge='bare_git'.")
+        clone_url = default_clone_url_for_repo(forge, model.slug)
+    else:
+        clone_url = validate_clone_url(
+            model.clone_url.strip(),
+            forge=forge,
+            allow_local_paths=False,
+            allow_private_host=runtime.allow_private_clone_hosts,
+            allow_loopback=runtime.allow_loopback_clone_hosts,
+        )
+
+    token_env = validate_secret_env_ref(
+        model.token_env,
+        label="token_env",
+        allowed_envs=runtime.allowed_secret_envs,
+    )
+    webhook_secret_env = validate_secret_env_ref(
+        model.webhook_secret_env,
+        label="webhook_secret_env",
+        allowed_envs=runtime.allowed_secret_envs,
+    )
+    validate_repo_bounds(
+        history_depth=model.history_depth,
+        max_snapshots=model.max_snapshots,
+        poll_interval_seconds=model.poll_interval_seconds,
+    )
+    return (
+        RepoUpsertInput(
+            forge=forge,
+            slug=model.slug,
+            default_branch=default_branch,
+            clone_url=clone_url,
+            token_env=token_env,
+            webhook_secret_env=webhook_secret_env,
+            enabled=model.enabled,
+            index_enabled=model.index_enabled,
+            history_depth=model.history_depth,
+            max_snapshots=model.max_snapshots,
+            poll_interval_seconds=model.poll_interval_seconds,
+        ),
+        model.trigger_rebuild,
+    )
+
+
+async def _active_jobs_by_repo(runtime: ApiIndexRuntime) -> dict[int, IndexJobRecord]:
+    """Build a mapping from repo_id to its active running (preferred) or queued job."""
+    running = await runtime.store.list_jobs(status="running", limit=1000, offset=0)
+    queued = await runtime.store.list_jobs(status="queued", limit=1000, offset=0)
+    by_repo: dict[int, IndexJobRecord] = {}
+    for job in queued:
+        by_repo.setdefault(job.repo_id, job)
+    for job in running:
+        by_repo[job.repo_id] = job
+    return by_repo
+
+
+async def _enrich_repo(
+    runtime: ApiIndexRuntime,
+    repo: RepoRecord,
+    *,
+    active_jobs: Mapping[int, IndexJobRecord] | None = None,
+) -> dict[str, Any]:
+    latest = await runtime.store.get_latest_snapshot(repo.id)
+    counts = await runtime.store.count_snapshots_for_repos([repo.id])
+    active_job: IndexJobRecord | None
+    if active_jobs is not None:
+        active_job = active_jobs.get(repo.id)
+    else:
+        repo_jobs = await runtime.store.list_jobs(repo_id=repo.id, limit=20, offset=0)
+        active_job = next((j for j in repo_jobs if j.status == "running"), None) or next(
+            (j for j in repo_jobs if j.status == "queued"), None
+        )
+    return serialize_admin_repo(
+        repo,
+        latest_snapshot=latest,
+        snapshot_count=counts.get(repo.id, 0),
+        active_job=active_job,
+    )
+
+
+def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
+    """Build FastAPI APIRouter for all /v1/admin/* endpoints guarded by admin role and append-only audit logging."""
+    router = APIRouter()
+
+    @router.get("/v1/admin/overview")
+    async def admin_overview(request: Request) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+
+        stats, settings, repos_indexed = await asyncio.gather(
+            runtime.store.get_queue_stats(),
+            get_effective_settings(runtime.store),
+            runtime.store.count_indexed_repos(),
+        )
+
+        async def _check_db() -> tuple[bool, str | None]:
+            try:
+                ok = await asyncio.wait_for(
+                    runtime.store.check_health(),
+                    timeout=max(0.05, runtime.readyz_probe_timeout_seconds),
+                )
+                return bool(ok), None
+            except Exception as exc:
+                return False, str(exc)[:300]
+
+        async def _check_storage() -> tuple[bool, str | None]:
+            timeout = max(0.05, runtime.readyz_probe_timeout_seconds)
+            try:
+                if isinstance(runtime.snapshot_store, S3SnapshotStore):
+                    coro = runtime.snapshot_store.check_health(timeout_seconds=timeout)
+                else:
+                    coro = runtime.snapshot_store.check_health()
+                ok = await asyncio.wait_for(coro, timeout=timeout)
+                return bool(ok), None
+            except Exception as exc:
+                return False, str(exc)[:300]
+
+        (db_healthy, db_error), (storage_healthy, storage_error), embed_health = await asyncio.gather(
+            _check_db(),
+            _check_storage(),
+            runtime.embed_proxy.check_health(embeddings_enabled_setting=settings.enable_embeddings),
+        )
+
+        if isinstance(runtime.snapshot_store, S3SnapshotStore):
+            storage_summary: dict[str, Any] = {
+                "backend": "s3",
+                "healthy": storage_healthy,
+                "bucket": runtime.snapshot_store.config.bucket,
+                "endpoint": runtime.snapshot_store.config.endpoint_url,
+                "error": storage_error,
+            }
+        else:
+            root_dir = getattr(runtime.snapshot_store, "root_dir", None)
+            storage_summary = {
+                "backend": "filesystem",
+                "healthy": storage_healthy,
+                "bucket": None,
+                "endpoint": str(root_dir) if root_dir is not None else None,
+                "error": storage_error,
+            }
+
+        return orjson_response(
+            {
+                "repos_total": stats.repos_total,
+                "repos_enabled": stats.repos_enabled,
+                "repos_indexed": repos_indexed,
+                "snapshots_total": stats.snapshots_total,
+                "jobs_queued": stats.jobs_queued,
+                "jobs_running": stats.jobs_running,
+                "jobs_succeeded": stats.jobs_succeeded,
+                "jobs_failed": stats.jobs_failed,
+                "jobs_cancelled": stats.jobs_cancelled,
+                "tokens_active": stats.active_tokens,
+                "storage": storage_summary,
+                "embed_service": embed_health.to_dict(),
+                "database": {"healthy": db_healthy, "error": db_error},
+                "settings": serialize_settings(settings),
+            }
+        )
+
+    @router.get("/v1/admin/repos")
+    async def admin_list_repos(request: Request) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+
+        paging = parse_pagination_params(request, default_limit=50, max_limit=500)
+        if isinstance(paging, Response):
+            return paging
+        limit, offset = paging
+
+        q = (request.query_params.get("q") or "").strip() or None
+        forge_raw = (request.query_params.get("forge") or "").strip().lower()
+        forge_filter: str | None = None
+        if forge_raw:
+            if forge_raw not in VALID_FORGES:
+                return error_response(
+                    f"Invalid 'forge' filter; expected one of {sorted(VALID_FORGES)}.",
+                    status_code=400,
+                )
+            forge_filter = forge_raw
+
+        enabled_raw = (request.query_params.get("enabled") or "").strip().lower()
+        enabled_filter: bool | None = None
+        if enabled_raw:
+            if enabled_raw == "true":
+                enabled_filter = True
+            elif enabled_raw == "false":
+                enabled_filter = False
+            else:
+                return error_response("Invalid 'enabled' filter; expected 'true' or 'false'.", status_code=400)
+
+        matched = await runtime.store.list_repos(search=q, limit=_LIST_FETCH_LIMIT, offset=0)
+        if forge_filter is not None:
+            matched = [r for r in matched if r.forge == forge_filter]
+        if enabled_filter is not None:
+            matched = [r for r in matched if r.enabled is enabled_filter]
+
+        total = len(matched)
+        page_repos = matched[offset : offset + limit]
+        if page_repos:
+            page_ids = [repo.id for repo in page_repos]
+            latest_by_repo, counts_by_repo, active_jobs = await asyncio.gather(
+                runtime.store.get_latest_snapshots_for_repos(page_ids),
+                runtime.store.count_snapshots_for_repos(page_ids),
+                _active_jobs_by_repo(runtime),
+            )
+            items = [
+                serialize_admin_repo(
+                    repo,
+                    latest_snapshot=latest_by_repo.get(repo.id),
+                    snapshot_count=counts_by_repo.get(repo.id, 0),
+                    active_job=active_jobs.get(repo.id),
+                )
+                for repo in page_repos
+            ]
+        else:
+            items = []
+
+        return orjson_response({"items": items, "total": total, "limit": limit, "offset": offset})
+
+    @router.post("/v1/admin/repos")
+    async def admin_create_repo(request: Request) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+        principal = principal_or_err
+        actor = _actor_for_request(request, principal)
+
+        payload_or_err = await read_bounded_json(request, max_bytes=runtime.max_body_bytes)
+        if isinstance(payload_or_err, Response):
+            return payload_or_err
+
+        try:
+            repo_req = RepoCreateRequest.model_validate(payload_or_err)
+            item, trigger_rebuild = _repo_model_to_upsert_input(repo_req, runtime=runtime)
+        except ValidationError as exc:
+            return error_response(format_validation_error(exc), status_code=400)
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
+
+        try:
+            repo = await runtime.store.create_repo(
+                forge=item.forge,
+                slug=item.slug,
+                default_branch=item.default_branch,
+                clone_url=item.clone_url,
+                token_env=item.token_env,
+                webhook_secret_env=item.webhook_secret_env,
+                enabled=item.enabled,
+                index_enabled=item.index_enabled,
+                history_depth=item.history_depth,
+                max_snapshots=item.max_snapshots,
+                poll_interval_seconds=item.poll_interval_seconds,
+            )
+        except ValueError as exc:
+            return error_response(str(exc), status_code=409)
+
+        active_job: IndexJobRecord | None = None
+        if trigger_rebuild and repo.enabled and repo.index_enabled:
+            active_job = await runtime.store.enqueue_job(
+                repo.id,
+                branch=repo.default_branch,
+                trigger_source="admin",
+            )
+
+        await runtime.store.append_audit_event(
+            actor=actor,
+            action="repo.create",
+            target_type="repo",
+            target_id=str(repo.id),
+            details={
+                "forge": repo.forge,
+                "slug": repo.slug,
+                "default_branch": repo.default_branch,
+                "trigger_rebuild": trigger_rebuild,
+                "job_id": active_job.id if active_job is not None else None,
+            },
+        )
+        return orjson_response(
+            serialize_admin_repo(repo, latest_snapshot=None, snapshot_count=0, active_job=active_job),
+            status_code=201,
+        )
+
+    # Register /v1/admin/repos/bulk BEFORE /v1/admin/repos/{repo_id} so static path wins cleanly.
+    @router.post("/v1/admin/repos/bulk")
+    async def admin_bulk_upsert_repos(request: Request) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+        principal = principal_or_err
+        actor = _actor_for_request(request, principal)
+
+        payload_or_err = await read_bounded_json(request, max_bytes=runtime.max_bulk_body_bytes)
+        if isinstance(payload_or_err, Response):
+            return payload_or_err
+
+        try:
+            bulk_req = RepoBulkRequest.model_validate(payload_or_err)
+        except ValidationError as exc:
+            return error_response(format_validation_error(exc), status_code=400)
+
+        if len(bulk_req.repos) > runtime.max_bulk_repos:
+            return error_response(
+                f"Bulk upsert supports at most {runtime.max_bulk_repos} repositories per request.",
+                status_code=400,
+            )
+
+        validated_items: list[RepoUpsertInput] = []
+        per_key_trigger: dict[tuple[str, str], bool] = {}
+        validation_errors: list[dict[str, Any]] = []
+        for idx, raw_item in enumerate(bulk_req.repos):
+            if not isinstance(raw_item, Mapping):
+                validation_errors.append({"index": idx, "error": "Repository entry must be a JSON object."})
+                continue
+            slug_hint = raw_item.get("slug")
+            try:
+                parsed_item = RepoBulkItem.model_validate(raw_item)
+                item, item_trigger = _repo_model_to_upsert_input(parsed_item, runtime=runtime)
+            except ValidationError as exc:
+                validation_errors.append(
+                    {
+                        "index": idx,
+                        "slug": slug_hint if isinstance(slug_hint, str) else None,
+                        "error": format_validation_error(exc),
+                    }
+                )
+                continue
+            except ValueError as exc:
+                validation_errors.append(
+                    {
+                        "index": idx,
+                        "slug": slug_hint if isinstance(slug_hint, str) else None,
+                        "error": str(exc),
+                    }
+                )
+                continue
+            validated_items.append(item)
+            key = (item.forge, item.slug)
+            per_key_trigger[key] = per_key_trigger.get(key, False) or item_trigger
+
+        if validation_errors:
+            return error_response(
+                f"Bulk import validation failed for {len(validation_errors)} item(s).",
+                status_code=400,
+                extra={"errors": validation_errors},
+            )
+
+        upserted = await runtime.store.bulk_upsert_repos(validated_items)
+        created = sum(1 for _, is_new in upserted if is_new)
+        updated = len(upserted) - created
+
+        jobs_enqueued = 0
+        serialized_items: list[dict[str, Any]] = []
+        for repo, _is_new in upserted:
+            should_trigger = bulk_req.trigger_rebuild or per_key_trigger.get((repo.forge, repo.slug), False)
+            active_job: IndexJobRecord | None = None
+            if should_trigger and repo.enabled and repo.index_enabled:
+                active_job = await runtime.store.enqueue_job(
+                    repo.id,
+                    branch=repo.default_branch,
+                    trigger_source="bulk",
+                )
+                jobs_enqueued += 1
+            serialized_items.append(serialize_admin_repo(repo, active_job=active_job))
+
+        await runtime.store.append_audit_event(
+            actor=actor,
+            action="repo.bulk_upsert",
+            target_type="repo",
+            target_id="bulk",
+            details={
+                "total": len(upserted),
+                "created": created,
+                "updated": updated,
+                "jobs_enqueued": jobs_enqueued,
+            },
+        )
+        return orjson_response(
+            {
+                "created": created,
+                "updated": updated,
+                "jobs_enqueued": jobs_enqueued,
+                "items": serialized_items,
+                "errors": [],
+            }
+        )
+
+    @router.get("/v1/admin/repos/{repo_id}")
+    async def admin_get_repo(request: Request, repo_id: str) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+
+        repo_id_or_err = parse_positive_int(repo_id, label="repo_id")
+        if isinstance(repo_id_or_err, Response):
+            return repo_id_or_err
+        parsed_repo_id = repo_id_or_err
+
+        repo = await runtime.store.get_repo(parsed_repo_id)
+        if repo is None:
+            return error_response(f"Repository {parsed_repo_id} not found.", status_code=404)
+
+        enriched = await _enrich_repo(runtime, repo)
+        snapshots = await runtime.store.list_snapshots(repo.id, limit=50)
+        enriched["snapshots"] = [serialize_snapshot(snap) for snap in snapshots]
+        return orjson_response(enriched)
+
+    @router.patch("/v1/admin/repos/{repo_id}")
+    async def admin_update_repo(request: Request, repo_id: str) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+        principal = principal_or_err
+        actor = _actor_for_request(request, principal)
+
+        repo_id_or_err = parse_positive_int(repo_id, label="repo_id")
+        if isinstance(repo_id_or_err, Response):
+            return repo_id_or_err
+        parsed_repo_id = repo_id_or_err
+
+        existing = await runtime.store.get_repo(parsed_repo_id)
+        if existing is None:
+            return error_response(f"Repository {parsed_repo_id} not found.", status_code=404)
+
+        payload_or_err = await read_bounded_json(request, max_bytes=runtime.max_body_bytes)
+        if isinstance(payload_or_err, Response):
+            return payload_or_err
+        payload = payload_or_err
+
+        try:
+            update_req = RepoUpdateRequest.model_validate(payload)
+        except ValidationError as exc:
+            return error_response(format_validation_error(exc), status_code=400)
+
+        fields_set = update_req.model_fields_set
+        try:
+            if update_req.forge is not None and update_req.forge != existing.forge:
+                raise ValueError("Repository 'forge' cannot be modified after creation.")
+
+            clone_url: str | None = None
+            clear_clone_url = False
+            if "clone_url" in fields_set:
+                if update_req.clone_url is None or not update_req.clone_url.strip():
+                    if existing.forge == "bare_git":
+                        raise ValueError("'clone_url' cannot be cleared when forge='bare_git'.")
+                    clear_clone_url = True
+                else:
+                    clone_url = validate_clone_url(
+                        update_req.clone_url.strip(),
+                        forge=existing.forge,
+                        allow_local_paths=False,
+                        allow_private_host=runtime.allow_private_clone_hosts,
+                        allow_loopback=runtime.allow_loopback_clone_hosts,
+                    )
+
+            token_env: str | None = None
+            clear_token_env = False
+            if "token_env" in fields_set:
+                if update_req.token_env is None or not update_req.token_env.strip():
+                    clear_token_env = True
+                else:
+                    token_env = validate_secret_env_ref(
+                        update_req.token_env,
+                        label="token_env",
+                        allowed_envs=runtime.allowed_secret_envs,
+                    )
+
+            webhook_secret_env: str | None = None
+            clear_webhook_secret_env = False
+            if "webhook_secret_env" in fields_set:
+                if update_req.webhook_secret_env is None or not update_req.webhook_secret_env.strip():
+                    clear_webhook_secret_env = True
+                else:
+                    webhook_secret_env = validate_secret_env_ref(
+                        update_req.webhook_secret_env,
+                        label="webhook_secret_env",
+                        allowed_envs=runtime.allowed_secret_envs,
+                    )
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
+
+        updated = await runtime.store.update_repo(
+            parsed_repo_id,
+            default_branch=update_req.default_branch,
+            clone_url=clone_url,
+            clear_clone_url=clear_clone_url,
+            token_env=token_env,
+            clear_token_env=clear_token_env,
+            webhook_secret_env=webhook_secret_env,
+            clear_webhook_secret_env=clear_webhook_secret_env,
+            enabled=update_req.enabled,
+            index_enabled=update_req.index_enabled,
+            history_depth=update_req.history_depth,
+            clear_history_depth="history_depth" in fields_set and update_req.history_depth is None,
+            max_snapshots=update_req.max_snapshots,
+            clear_max_snapshots="max_snapshots" in fields_set and update_req.max_snapshots is None,
+            poll_interval_seconds=update_req.poll_interval_seconds,
+            clear_poll_interval_seconds=(
+                "poll_interval_seconds" in fields_set and update_req.poll_interval_seconds is None
+            ),
+        )
+        await runtime.store.append_audit_event(
+            actor=actor,
+            action="repo.update",
+            target_type="repo",
+            target_id=str(parsed_repo_id),
+            details={"slug": updated.slug, "fields": sorted(payload.keys())},
+        )
+        return orjson_response(await _enrich_repo(runtime, updated))
+
+    @router.delete("/v1/admin/repos/{repo_id}")
+    async def admin_delete_repo(request: Request, repo_id: str) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+        principal = principal_or_err
+        actor = _actor_for_request(request, principal)
+
+        repo_id_or_err = parse_positive_int(repo_id, label="repo_id")
+        if isinstance(repo_id_or_err, Response):
+            return repo_id_or_err
+        parsed_repo_id = repo_id_or_err
+
+        existing = await runtime.store.get_repo(parsed_repo_id)
+        if existing is None:
+            return error_response(f"Repository {parsed_repo_id} not found.", status_code=404)
+
+        deleted = await runtime.store.delete_repo(parsed_repo_id)
+        if not deleted:
+            return error_response(f"Repository {parsed_repo_id} not found.", status_code=404)
+
+        await runtime.store.append_audit_event(
+            actor=actor,
+            action="repo.delete",
+            target_type="repo",
+            target_id=str(parsed_repo_id),
+            details={"forge": existing.forge, "slug": existing.slug},
+        )
+        return orjson_response({"deleted": True, "repo_id": parsed_repo_id})
+
+    @router.post("/v1/admin/repos/{repo_id}/rebuild")
+    async def admin_rebuild_repo(request: Request, repo_id: str) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+        principal = principal_or_err
+        actor = _actor_for_request(request, principal)
+
+        repo_id_or_err = parse_positive_int(repo_id, label="repo_id")
+        if isinstance(repo_id_or_err, Response):
+            return repo_id_or_err
+        parsed_repo_id = repo_id_or_err
+
+        repo = await runtime.store.get_repo(parsed_repo_id)
+        if repo is None:
+            return error_response(f"Repository {parsed_repo_id} not found.", status_code=404)
+
+        payload_or_err = await read_bounded_json(request, max_bytes=runtime.max_body_bytes, allow_empty=True)
+        if isinstance(payload_or_err, Response):
+            return payload_or_err
+
+        try:
+            rebuild_req = RebuildRequest.model_validate(payload_or_err)
+        except ValidationError as exc:
+            return error_response(format_validation_error(exc), status_code=400)
+
+        priority = 50 if rebuild_req.priority is None else rebuild_req.priority
+        job = await runtime.store.enqueue_job(
+            parsed_repo_id,
+            requested_sha=rebuild_req.sha,
+            branch=rebuild_req.branch,
+            trigger_source="admin",
+            priority=priority,
+        )
+        await runtime.store.append_audit_event(
+            actor=actor,
+            action="repo.rebuild",
+            target_type="repo",
+            target_id=str(parsed_repo_id),
+            details={
+                "slug": repo.slug,
+                "job_id": job.id,
+                "requested_sha": rebuild_req.sha,
+                "branch": job.branch,
+                "priority": priority,
+            },
+        )
+        return orjson_response({"job": serialize_job(job, repo_slug=repo.slug)}, status_code=202)
+
+    @router.get("/v1/admin/jobs")
+    async def admin_list_jobs(request: Request) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+
+        paging = parse_pagination_params(request, default_limit=50, max_limit=500)
+        if isinstance(paging, Response):
+            return paging
+        limit, offset = paging
+
+        raw_status = (request.query_params.get("status") or "").strip().lower()
+        status_filter: JobStatus | None = None
+        if raw_status:
+            if raw_status not in VALID_JOB_STATUSES:
+                return error_response(
+                    f"Invalid 'status' filter; expected one of {sorted(VALID_JOB_STATUSES)}.",
+                    status_code=400,
+                )
+            status_filter = cast(JobStatus, raw_status)
+
+        raw_repo_id = (request.query_params.get("repo_id") or "").strip()
+        repo_id_filter: int | None = None
+        if raw_repo_id:
+            parsed_rid = parse_positive_int(raw_repo_id, label="repo_id")
+            if isinstance(parsed_rid, Response):
+                return parsed_rid
+            repo_id_filter = parsed_rid
+
+        all_jobs = await runtime.store.list_jobs(
+            repo_id=repo_id_filter,
+            status=status_filter,
+            limit=_LIST_FETCH_LIMIT,
+            offset=0,
+        )
+        total = len(all_jobs)
+        page_jobs = all_jobs[offset : offset + limit]
+
+        slug_by_id: dict[int, str] = {}
+        if page_jobs:
+            repos = await runtime.store.list_repos(limit=_LIST_FETCH_LIMIT, offset=0)
+            slug_by_id = {r.id: r.slug for r in repos}
+
+        items = [serialize_job(job, repo_slug=slug_by_id.get(job.repo_id)) for job in page_jobs]
+        return orjson_response({"items": items, "total": total, "limit": limit, "offset": offset})
+
+    @router.get("/v1/admin/jobs/{job_id}")
+    async def admin_get_job(request: Request, job_id: str) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+
+        job_id_or_err = parse_positive_int(job_id, label="job_id")
+        if isinstance(job_id_or_err, Response):
+            return job_id_or_err
+        parsed_job_id = job_id_or_err
+
+        job = await runtime.store.get_job(parsed_job_id)
+        if job is None:
+            return error_response(f"Index job {parsed_job_id} not found.", status_code=404)
+
+        repo = await runtime.store.get_repo(job.repo_id)
+        return orjson_response(serialize_job(job, repo_slug=repo.slug if repo is not None else None))
+
+    @router.post("/v1/admin/jobs/{job_id}/retry")
+    async def admin_retry_job(request: Request, job_id: str) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+        principal = principal_or_err
+        actor = _actor_for_request(request, principal)
+
+        job_id_or_err = parse_positive_int(job_id, label="job_id")
+        if isinstance(job_id_or_err, Response):
+            return job_id_or_err
+        parsed_job_id = job_id_or_err
+
+        try:
+            retried = await runtime.store.retry_job(parsed_job_id)
+        except KeyError:
+            return error_response(f"Index job {parsed_job_id} not found.", status_code=404)
+        except JobStateConflictError as exc:
+            return error_response(str(exc), status_code=409)
+
+        repo = await runtime.store.get_repo(retried.repo_id)
+        await runtime.store.append_audit_event(
+            actor=actor,
+            action="job.retry",
+            target_type="index_job",
+            target_id=str(parsed_job_id),
+            details={"new_job_id": retried.id, "repo_id": retried.repo_id},
+        )
+        return orjson_response(
+            {"job": serialize_job(retried, repo_slug=repo.slug if repo is not None else None)},
+            status_code=202,
+        )
+
+    @router.post("/v1/admin/jobs/{job_id}/cancel")
+    async def admin_cancel_job(request: Request, job_id: str) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+        principal = principal_or_err
+        actor = _actor_for_request(request, principal)
+
+        job_id_or_err = parse_positive_int(job_id, label="job_id")
+        if isinstance(job_id_or_err, Response):
+            return job_id_or_err
+        parsed_job_id = job_id_or_err
+
+        payload_or_err = await read_bounded_json(request, max_bytes=runtime.max_body_bytes, allow_empty=True)
+        if isinstance(payload_or_err, Response):
+            return payload_or_err
+
+        try:
+            cancel_req = CancelJobRequest.model_validate(payload_or_err)
+        except ValidationError as exc:
+            return error_response(format_validation_error(exc), status_code=400)
+
+        reason = (
+            cancel_req.reason.strip()[:500]
+            if cancel_req.reason is not None and cancel_req.reason.strip()
+            else "Cancelled by admin"
+        )
+
+        try:
+            cancelled = await runtime.store.cancel_job(parsed_job_id, reason=reason)
+        except KeyError:
+            return error_response(f"Index job {parsed_job_id} not found.", status_code=404)
+        except JobStateConflictError as exc:
+            return error_response(str(exc), status_code=409)
+
+        repo = await runtime.store.get_repo(cancelled.repo_id)
+        await runtime.store.append_audit_event(
+            actor=actor,
+            action="job.cancel",
+            target_type="index_job",
+            target_id=str(parsed_job_id),
+            details={"repo_id": cancelled.repo_id, "reason": reason},
+        )
+        return orjson_response({"job": serialize_job(cancelled, repo_slug=repo.slug if repo is not None else None)})
+
+    @router.get("/v1/admin/tokens")
+    async def admin_list_tokens(request: Request) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+
+        paging = parse_pagination_params(request, default_limit=200, max_limit=500)
+        if isinstance(paging, Response):
+            return paging
+        limit, offset = paging
+
+        include_revoked_raw = (request.query_params.get("include_revoked") or "true").strip().lower()
+        if include_revoked_raw not in ("true", "false"):
+            return error_response("Invalid 'include_revoked'; expected 'true' or 'false'.", status_code=400)
+        include_revoked = include_revoked_raw == "true"
+
+        all_tokens = await runtime.store.list_api_tokens(
+            include_revoked=include_revoked,
+            limit=_LIST_FETCH_LIMIT,
+            offset=0,
+        )
+        total = len(all_tokens)
+        page_tokens = all_tokens[offset : offset + limit]
+        return orjson_response(
+            {
+                "items": [serialize_token(tok) for tok in page_tokens],
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+            }
+        )
+
+    @router.post("/v1/admin/tokens")
+    async def admin_create_token(request: Request) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+        principal = principal_or_err
+        actor = _actor_for_request(request, principal)
+
+        payload_or_err = await read_bounded_json(request, max_bytes=runtime.max_body_bytes)
+        if isinstance(payload_or_err, Response):
+            return payload_or_err
+
+        try:
+            token_req = TokenCreateRequest.model_validate(payload_or_err)
+            expires_at = token_req.parse_expires_at()
+        except ValidationError as exc:
+            return error_response(format_validation_error(exc), status_code=400)
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
+
+        role = cast(TokenRole, token_req.role)
+        scope_mode = cast(TokenScopeMode, token_req.scope_mode)
+        plaintext_token, token_prefix, token_hash = generate_api_token(role)
+        try:
+            record = await runtime.store.create_api_token(
+                name=token_req.name,
+                token_prefix=token_prefix,
+                token_hash=token_hash,
+                role=role,
+                scope_mode=scope_mode,
+                repo_ids=token_req.repo_ids or [],
+                rate_limit_rpm=token_req.rate_limit_rpm,
+                expires_at=expires_at,
+                created_by=actor,
+            )
+        except (KeyError, ValueError) as exc:
+            return error_response(str(exc), status_code=400)
+
+        await runtime.store.append_audit_event(
+            actor=actor,
+            action="token.create",
+            target_type="api_token",
+            target_id=str(record.id),
+            details={
+                "name": record.name,
+                "token_prefix": record.token_prefix,
+                "role": record.role,
+                "scope_mode": record.scope_mode,
+                "repo_ids": list(record.repo_ids),
+                "rate_limit_rpm": record.rate_limit_rpm,
+                "expires_at": format_iso(record.expires_at),
+            },
+        )
+        return orjson_response(
+            {
+                "token": serialize_token(record),
+                "plaintext_token": plaintext_token,
+            },
+            status_code=201,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @router.delete("/v1/admin/tokens/{token_id}")
+    async def admin_revoke_token(request: Request, token_id: str) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+        principal = principal_or_err
+        actor = _actor_for_request(request, principal)
+
+        token_id_or_err = parse_positive_int(token_id, label="token_id")
+        if isinstance(token_id_or_err, Response):
+            return token_id_or_err
+        parsed_token_id = token_id_or_err
+
+        revoked = await runtime.store.revoke_api_token(parsed_token_id)
+        if revoked is None:
+            return error_response(f"API token {parsed_token_id} not found.", status_code=404)
+
+        await runtime.store.append_audit_event(
+            actor=actor,
+            action="token.revoke",
+            target_type="api_token",
+            target_id=str(parsed_token_id),
+            details={"name": revoked.name, "token_prefix": revoked.token_prefix},
+        )
+        return orjson_response({"revoked": True, "token_id": parsed_token_id, "token": serialize_token(revoked)})
+
+    @router.get("/v1/admin/settings")
+    async def admin_get_settings(request: Request) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+
+        settings = await get_effective_settings(runtime.store)
+        return orjson_response(serialize_settings(settings))
+
+    @router.put("/v1/admin/settings")
+    async def admin_update_settings(request: Request) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+        principal = principal_or_err
+        actor = _actor_for_request(request, principal)
+
+        payload_or_err = await read_bounded_json(request, max_bytes=runtime.max_body_bytes)
+        if isinstance(payload_or_err, Response):
+            return payload_or_err
+        payload = payload_or_err
+
+        try:
+            settings_req = SettingsUpdateRequest.model_validate(payload)
+            validate_server_settings_bounds(
+                default_history_depth=settings_req.default_history_depth,
+                default_max_snapshots=settings_req.default_max_snapshots,
+                default_poll_interval_seconds=settings_req.default_poll_interval_seconds,
+                default_rate_limit_rpm=settings_req.default_rate_limit_rpm,
+                presigned_ttl_seconds=settings_req.presigned_ttl_seconds,
+            )
+        except ValidationError as exc:
+            return error_response(format_validation_error(exc), status_code=400)
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
+
+        clear_public_api_url = "public_api_url" in settings_req.model_fields_set and settings_req.public_api_url is None
+        updated = await runtime.store.update_server_settings(
+            enable_embeddings=settings_req.enable_embeddings,
+            default_history_depth=settings_req.default_history_depth,
+            default_max_snapshots=settings_req.default_max_snapshots,
+            default_poll_interval_seconds=settings_req.default_poll_interval_seconds,
+            public_api_url=settings_req.public_api_url,
+            clear_public_api_url=clear_public_api_url,
+            default_rate_limit_rpm=settings_req.default_rate_limit_rpm,
+            presigned_redirect_enabled=settings_req.presigned_redirect_enabled,
+            presigned_ttl_seconds=settings_req.presigned_ttl_seconds,
+        )
+        await runtime.store.append_audit_event(
+            actor=actor,
+            action="settings.update",
+            target_type="server_settings",
+            target_id="1",
+            details={"fields": sorted(payload.keys())},
+        )
+        return orjson_response(serialize_settings(updated))
+
+    @router.get("/v1/admin/audit")
+    async def admin_list_audit(request: Request) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+
+        paging = parse_pagination_params(request, default_limit=50, max_limit=500)
+        if isinstance(paging, Response):
+            return paging
+        limit, offset = paging
+
+        actor_filter = (request.query_params.get("actor") or "").strip().lower() or None
+        action_filter = (request.query_params.get("action") or "").strip() or None
+        target_type_filter = (request.query_params.get("target_type") or "").strip() or None
+
+        events = await runtime.store.list_audit_events(
+            target_type=target_type_filter,
+            action=action_filter,
+            limit=_LIST_FETCH_LIMIT,
+            offset=0,
+        )
+        if actor_filter is not None:
+            events = [ev for ev in events if actor_filter in ev.actor.lower()]
+
+        total = len(events)
+        page_events = events[offset : offset + limit]
+        return orjson_response(
+            {
+                "items": [serialize_audit_event(ev) for ev in page_events],
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+            }
+        )
+
+    return router
+
+
+__all__ = ["build_admin_router"]

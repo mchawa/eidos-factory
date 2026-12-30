@@ -1,0 +1,215 @@
+# DB-free stateless Harrier ONNX embedding pool service (port 8082).
+# NEVER mount DATABASE_URL or database secrets into this workload.
+apiVersion: v1
+kind: Service
+metadata:
+  name: svc-embed
+spec:
+  selector:
+    app: svc-embed
+  ports:
+    - name: http
+      port: 8082
+      targetPort: 8082
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: svc-embed
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: svc-embed
+  template:
+    metadata:
+      labels:
+        app: svc-embed
+        app.kubernetes.io/component: svc-embed
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: svc-embed
+          image: ghcr.io/mchawa/eidos-factory/svc-embed:0.1
+          args:
+            - python
+            - -m
+            - svc_embed
+            - --host
+            - 0.0.0.0
+            - --port
+            - "8082"
+          ports:
+            - name: http
+              containerPort: 8082
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              cpu: "4"
+              memory: 4Gi
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8082
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8082
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 5
+          env:
+            - name: EMBED_INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-embed-secrets
+                  key: EMBED_INTERNAL_TOKEN
+            - name: EMBED_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: EMBED_ENABLED
+            - name: EMBED_WORKERS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: EMBED_WORKERS
+            - name: EMBED_MAX_QUEUE_DEPTH
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: EMBED_MAX_QUEUE_DEPTH
+            - name: EMBED_STARTUP_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: EMBED_STARTUP_TIMEOUT_SECONDS
+            - name: EMBED_REQUEST_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: EMBED_REQUEST_TIMEOUT_SECONDS
+            - name: EIDOS_SEMANTIC_MODEL_DIR
+              value: /models
+            - name: EIDOS_SEMANTIC_VARIANT
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: EIDOS_SEMANTIC_VARIANT
+            - name: EMBED_MODEL_S3_PREFIX
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: EMBED_MODEL_S3_PREFIX
+            - name: STORAGE_BACKEND
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: STORAGE_BACKEND
+            - name: S3_ENDPOINT_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: S3_ENDPOINT_URL
+            - name: S3_BUCKET
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: S3_BUCKET
+            - name: S3_REGION
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: S3_REGION
+            - name: S3_FORCE_PATH_STYLE
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: S3_FORCE_PATH_STYLE
+            - name: S3_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-storage-secrets
+                  key: S3_ACCESS_KEY_ID
+                  optional: true
+            - name: S3_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-storage-secrets
+                  key: S3_SECRET_ACCESS_KEY
+                  optional: true
+            - name: LOG_LEVEL
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: LOG_LEVEL
+            - name: TMPDIR
+              value: /tmp
+          volumeMounts:
+            - name: models
+              mountPath: /models
+            - name: tmp
+              mountPath: /tmp
+            - name: home
+              mountPath: /home/factory
+      volumes:
+        - name: models
+          emptyDir:
+            sizeLimit: 4Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: home
+          emptyDir:
+            sizeLimit: 128Mi
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: svc-embed
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: svc-embed
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: svc-embed
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: svc-embed

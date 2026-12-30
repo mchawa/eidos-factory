@@ -17,11 +17,10 @@ TARGET_ROOT = REPO_ROOT / "docs" / "src" / "services"
 
 SERVICE_DOCS: dict[str, Path] = {
     "factory-core": REPO_ROOT / "packages" / "factory-core" / "docs",
-    "intake": REPO_ROOT / "apps" / "intake" / "docs",
-    "index-service": REPO_ROOT / "apps" / "index-service" / "docs",
-    "console-api": REPO_ROOT / "apps" / "console-api" / "docs",
-    "worker": REPO_ROOT / "apps" / "worker" / "docs",
-    "console": REPO_ROOT / "apps" / "console" / "docs",
+    "api-index": REPO_ROOT / "apps" / "api-index" / "docs",
+    "svc-embed": REPO_ROOT / "apps" / "svc-embed" / "docs",
+    "worker-indexer": REPO_ROOT / "apps" / "worker-indexer" / "docs",
+    "web-console": REPO_ROOT / "apps" / "web-console" / "docs",
 }
 
 

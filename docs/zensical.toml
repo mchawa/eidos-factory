@@ -1,6 +1,6 @@
 [project]
 site_name = "eidos-factory"
-site_description = "Open-source high-concurrency software factory control plane built on Eidos living specifications."
+site_description = "Horizontally scalable multi-repository Eidos remote index snapshot and warm Harrier ONNX embedding platform."
 site_url = "https://mchawa.github.io/eidos-factory/"
 copyright = "MIT License &copy; Eidos Contributors"
 
@@ -11,30 +11,28 @@ repo_name = "mchawa/eidos-factory"
 docs_dir = "src"
 site_dir = "site"
 
-# Scaled Diátaxis navigation: only quadrants with real content today.
-# Add a "Tutorials" section once an end-to-end walkthrough is authored.
+# Scaled Diátaxis navigation covering operator guides, client contracts, reference, and architecture.
 nav = [
   { "Overview" = "index.md" },
   { "How-to guides" = [
     "how-to/index.md",
     { "Deploy with Docker Compose" = "how-to/deploy-compose.md" },
     { "Deploy on Kubernetes" = "how-to/deploy-kubernetes.md" },
-    { "Deploy Remote Index (Standalone)" = "how-to/deploy-index-standalone.md" },
-    { "Operate the Factory Console" = "how-to/operator-console.md" },
-    { "Evaluate Readiness & Ramp Concurrency" = "how-to/ramp-concurrency.md" },
+    { "Operate the Web Console" = "how-to/operator-console.md" },
+    { "Client Contract & mchawa/eidos Integration" = "how-to/client-integration.md" },
   ] },
   { "Reference" = [
     "reference/index.md",
-    { "Configuration (PostgreSQL 18)" = "reference/configuration.md" },
-    { "Data Model (PostgreSQL)" = "reference/data-model.md" },
-    { "CLI & Intake API" = "reference/cli-and-api.md" },
+    { "Configuration & Environment Variables" = "reference/configuration.md" },
+    { "Data Model (PostgreSQL 18)" = "reference/data-model.md" },
+    { "Entrypoints & HTTP APIs" = "reference/cli-and-api.md" },
   ] },
   { "Explanation" = [
     "explanation/index.md",
     { "System Architecture" = "explanation/architecture.md" },
-    { "Workflows & Edge Cases" = "explanation/workflows.md" },
-    { "Security & Rate Limits" = "explanation/security.md" },
-    { "Scaling & Rollout" = "explanation/scaling.md" },
+    { "Incremental Indexing & Snapshot Pipeline" = "explanation/indexing-pipeline.md" },
+    { "Security, Auth & Isolation" = "explanation/security.md" },
+    { "Scaling to 100+ Repositories" = "explanation/scaling.md" },
     { "Design Decisions" = "explanation/decisions.md" },
   ] },
   { "Services & Packages" = [
@@ -44,35 +42,29 @@ nav = [
       { "Reference" = "services/factory-core/reference/index.md" },
       { "Explanation" = "services/factory-core/explanation/index.md" },
     ] },
-    { "intake" = [
-      "services/intake/index.md",
-      { "How-to" = "services/intake/how-to/index.md" },
-      { "Reference" = "services/intake/reference/index.md" },
-      { "Explanation" = "services/intake/explanation/index.md" },
+    { "api-index" = [
+      "services/api-index/index.md",
+      { "How-to" = "services/api-index/how-to/index.md" },
+      { "Reference" = "services/api-index/reference/index.md" },
+      { "Explanation" = "services/api-index/explanation/index.md" },
     ] },
-    { "index-service" = [
-      "services/index-service/index.md",
-      { "How-to" = "services/index-service/how-to/index.md" },
-      { "Reference" = "services/index-service/reference/index.md" },
-      { "Explanation" = "services/index-service/explanation/index.md" },
+    { "svc-embed" = [
+      "services/svc-embed/index.md",
+      { "How-to" = "services/svc-embed/how-to/index.md" },
+      { "Reference" = "services/svc-embed/reference/index.md" },
+      { "Explanation" = "services/svc-embed/explanation/index.md" },
     ] },
-    { "console-api" = [
-      "services/console-api/index.md",
-      { "How-to" = "services/console-api/how-to/index.md" },
-      { "Reference" = "services/console-api/reference/index.md" },
-      { "Explanation" = "services/console-api/explanation/index.md" },
+    { "worker-indexer" = [
+      "services/worker-indexer/index.md",
+      { "How-to" = "services/worker-indexer/how-to/index.md" },
+      { "Reference" = "services/worker-indexer/reference/index.md" },
+      { "Explanation" = "services/worker-indexer/explanation/index.md" },
     ] },
-    { "worker" = [
-      "services/worker/index.md",
-      { "How-to" = "services/worker/how-to/index.md" },
-      { "Reference" = "services/worker/reference/index.md" },
-      { "Explanation" = "services/worker/explanation/index.md" },
-    ] },
-    { "console" = [
-      "services/console/index.md",
-      { "How-to" = "services/console/how-to/index.md" },
-      { "Reference" = "services/console/reference/index.md" },
-      { "Explanation" = "services/console/explanation/index.md" },
+    { "web-console" = [
+      "services/web-console/index.md",
+      { "How-to" = "services/web-console/how-to/index.md" },
+      { "Reference" = "services/web-console/reference/index.md" },
+      { "Explanation" = "services/web-console/explanation/index.md" },
     ] },
   ] },
   { "Living Specs (eidos/)" = "https://github.com/mchawa/eidos-factory/tree/main/eidos" },

@@ -1,0 +1,135 @@
+# Client Contract & `mchawa/eidos` Integration Guide
+
+This page defines the exact wire contract between developer workstations / CI pipelines running the [Eidos CLI (`mchawa/eidos`)](https://github.com/mchawa/eidos) and `eidos-factory` (`api-index`, `svc-embed`, and `worker-indexer`), plus the companion follow-up work planned for `mchawa/eidos` after `eidos-ai==1.4.0`.
+
+## 1. Developer Configuration (`eidos/eidos.yaml`)
+
+Each repository configured with remote snapshots declares its server endpoint, repository ID, and token env-var reference in `eidos/eidos.yaml` (never commit raw tokens):
+
+```yaml
+index:
+  remote:
+    url: https://index.example.com
+    repo_id: 42
+    token_env: EIDOS_INDEX_REMOTE_TOKEN
+    encoding: zstd   # or gzip
+```
+
+Developers export their repo-scoped read token issued in the Web Console (`/tokens`):
+
+```bash
+export EIDOS_INDEX_REMOTE_TOKEN="eidos_rk_..."
+```
+
+## 2. Client HTTP Contract (`api-index`, `:8081`)
+
+All client endpoints authenticate with `Authorization: Bearer <token>` (DB-managed `read` or `admin` token, or bootstrap `ADMIN_API_TOKEN`) and enforce per-token rate limiting (`429 Too Many Requests` with `Retry-After`).
+
+### Discover Authorized Repositories — `GET /v1/repos`
+
+Returns only the repositories the Bearer token is authorized to access (`all_repos` or `selected_repos` join), including each repository's latest snapshot summary (`commit_sha`, `schema_version`, `embedding_schema_version`, `has_embeddings`, `built_at`, `uncompressed_bytes`, `zstd_bytes`, `gzip_bytes`).
+
+### Pull Immutable SQLite Snapshot — `GET /v1/repos/{repo_id}/index-snapshot`
+
+Query parameters:
+
+- `sha`: `latest` (default) or a pinned Git commit hex SHA.
+- `encoding`: `zstd` (default) or `gzip`.
+
+Conditional caching & redirect semantics:
+
+1. **Conditional `304 Not Modified`**: Clients send `If-None-Match: "<uncompressed_sha256>"`. `api-index` evaluates `If-None-Match` **before** generating any `302` presigned URL so unchanged clients skip both S3 signing and downloads.
+2. **Direct Stream (`200 OK`)**: Default mode when `presigned_redirect_enabled=false`. Streams compressed `.zst`/`.gz` bytes directly from `SnapshotStore` with `Content-Length`, `ETag`, and `Cache-Control: no-cache` (for `sha=latest`) or `Cache-Control: public, max-age=31536000, immutable` (for pinned SHAs).
+3. **Presigned S3 Redirect (`302 Found`)**: When `presigned_redirect_enabled=true` on S3/RustFS backends, `api-index` returns `302 Found` with `Location` signed against `S3_PUBLIC_ENDPOINT_URL` (or `S3_ENDPOINT_URL`), `Cache-Control: private, no-store`, `ETag`, and all `X-Eidos-*` headers below. Clients follow the `302` **without forwarding `Authorization`** to S3/RustFS.
+
+Response headers emitted on **both `200` and `302`**:
+
+| Header | Meaning |
+| :--- | :--- |
+| `ETag` | Quoted uncompressed SQLite SHA-256 digest (`"<64-hex>"`) |
+| `X-Eidos-Repo-Id` | Numeric repository ID |
+| `X-Eidos-Commit-Sha` | Indexed Git commit SHA |
+| `X-Eidos-Snapshot-Sha256` | Uncompressed `index.db` SHA-256 hex digest (verify after decompression!) |
+| `X-Eidos-Snapshot-Wire-Sha256` | Compressed `.zst`/`.gz` wire SHA-256 hex digest (verify during download!) |
+| `X-Eidos-Snapshot-Encoding` | `zstd` or `gzip` |
+| `X-Eidos-Snapshot-Uncompressed-Bytes` | Expected decompressed SQLite file size |
+| `X-Eidos-Schema-Version` | Eidos SQLite schema version |
+| `X-Eidos-Embedding-Schema-Version` | Embedding schema version (empty if no embeddings) |
+| `X-Eidos-Has-Embeddings` | `true` or `false` |
+
+!!! note "Read-Only Snapshot Distribution"
+    Developer tokens are strictly read-only. Snapshot upload (`PUT`/`POST`/`PATCH`/`DELETE`) is rejected; only `worker-indexer` builds and publishes snapshots from verified Git commits. All `eidos context`, `eidos index`, and blast-radius queries execute locally against the pulled `eidos/.cache/index.db`.
+
+### Warm Query Embeddings — `POST /v1/embed`
+
+Allows developer workstations without local ONNX weights to embed semantic search queries through `api-index` -> `svc-embed`:
+
+- Body limit: `256 KiB` (`413 Payload Too Large`).
+- Request JSON:
+  ```json
+  {
+    "texts": ["how are snapshots cached and verified?"],
+    "is_query": true
+  }
+  ```
+  (`1..16` texts, each `<= 16384` characters).
+- Response JSON (`200 OK`):
+  ```json
+  {
+    "model_id": "microsoft/harrier-oss-v1-0.6b",
+    "embedding_dim": 1024,
+    "embeddings_b64": ["<base64-float32-little-endian>"]
+  }
+  ```
+- Graceful degradation: returns `503 Service Unavailable` (with `Retry-After`) when embeddings are disabled or `svc-embed` is overloaded/warming up; clients fall back cleanly to BM25 + AST graph search.
+
+---
+
+## 3. Companion Follow-Up Guide for `mchawa/eidos`
+
+Dockerfiles and CI currently pin **`eidos-ai==1.4.0`**. Both `svc-embed` and `worker-indexer` already implement clean contract boundaries and fail-open behavior so `eidos-factory` operates cleanly today and unlocks full warm remote embeddings immediately once the companion `mchawa/eidos` release lands.
+
+### Follow-Up A: Persistent Stdio Embed Worker (`svc-embed`)
+
+`apps/svc-embed` manages `K` persistent worker subprocesses invoking:
+
+```bash
+eidos index embed-worker --model-dir <EIDOS_SEMANTIC_MODEL_DIR> [--variant <EIDOS_SEMANTIC_VARIANT>]
+```
+
+Expected stdio JSON-lines protocol (one compact JSON object per line, `<= 4 MiB` per line, diagnostics on `stderr`):
+
+1. **Startup Ready Line** (written once to `stdout` after Harrier ONNX loads):
+   ```json
+   {"ready": true, "model_id": "microsoft/harrier-oss-v1-0.6b", "embedding_dim": 1024}
+   ```
+2. **Per-Request Line** (written by `svc-embed` to `stdin`):
+   ```json
+   {"id": "req-1", "texts": ["..."], "is_query": true}
+   ```
+3. **Per-Response Line** (written by worker to `stdout`):
+   ```json
+   {"id": "req-1", "model_id": "microsoft/harrier-oss-v1-0.6b", "embedding_dim": 1024, "embeddings_b64": ["..."]}
+   ```
+   Or on error: `{"id": "req-1", "error": "reason"}`.
+
+### Follow-Up B: Remote HTTP Embedding in `eidos index semantic sync` (`worker-indexer`)
+
+`apps/worker-indexer` runs plain `eidos-ai==1.4.0` with **zero local ONNX weights** and `HF_HUB_OFFLINE=1` + `EIDOS_NO_UPDATE_CHECK=1`. When `server_settings.enable_embeddings=true` and `EMBED_SERVICE_URL` is configured, it invokes `eidos index semantic sync --json` with:
+
+| Env Var | Value Passed by `worker-indexer` |
+| :--- | :--- |
+| `EIDOS_SEMANTIC_REMOTE_EMBED_URL` | `{EMBED_SERVICE_URL}/v1/embed` |
+| `EIDOS_SEMANTIC_REMOTE_EMBED_DOCS` | `true` |
+| `EIDOS_INDEX_REMOTE_TOKEN` | `{EMBED_INTERNAL_TOKEN}` |
+| `HF_HUB_OFFLINE` | `1` |
+| `EIDOS_NO_UPDATE_CHECK` | `1` |
+
+When `mchawa/eidos` honors these env vars, `eidos index semantic sync --json` batches changed chunks (`is_query: false`, up to 16 per request) against `POST {EIDOS_SEMANTIC_REMOTE_EMBED_URL}` with `Authorization: Bearer ${EIDOS_INDEX_REMOTE_TOKEN}` and writes vectors directly into `eidos/.cache/index.db`. Until that release is pinned, `worker-indexer` records a non-fatal `embedding_warning` and still publishes the complete AST/BM25 snapshot.
+
+### Follow-Up C: Developer CLI Snapshot Pull & Remote Query Embeddings
+
+Planned `mchawa/eidos` client commands consuming `CTR-API-INDEX`:
+
+- `eidos index pull` — reads `index.remote` from `eidos/eidos.yaml`, sends `GET /v1/repos/{repo_id}/index-snapshot?sha=latest&encoding=zstd` with `If-None-Match`, follows `302` redirects without forwarding `Authorization`, verifies `X-Eidos-Snapshot-Wire-Sha256` and `X-Eidos-Snapshot-Sha256`, atomically replaces `eidos/.cache/index.db`, and runs fast incremental `eidos index sync` for uncommitted local edits.
+- `eidos index search --semantic` — when `index.remote` is configured and no local ONNX runtime is installed, embeds the query via `POST {url}/v1/embed` (`is_query: true`) and scores against vectors inside the pulled local `index.db`.

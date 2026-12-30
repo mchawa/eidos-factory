@@ -1,7 +1,7 @@
 [project]
 name = "eidos-factory"
 version = "0.1.0"
-description = "Open-source high-concurrency software factory control plane monorepo built on Eidos living specifications."
+description = "Scalable multi-repository Eidos remote index snapshot and warm Harrier ONNX embedding platform."
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.14"
 license = { text = "MIT" }
@@ -16,10 +16,9 @@ classifiers = [
 ]
 dependencies = [
     "eidos-factory-core",
-    "eidos-factory-intake",
-    "eidos-factory-index-service",
-    "eidos-factory-console-api",
-    "eidos-factory-worker",
+    "eidos-factory-api-index",
+    "eidos-factory-svc-embed",
+    "eidos-factory-worker-indexer",
 ]
 
 [dependency-groups]
@@ -39,27 +38,25 @@ package = false
 [tool.uv.workspace]
 members = [
     "packages/factory-core",
-    "apps/intake",
-    "apps/index-service",
-    "apps/console-api",
-    "apps/worker",
+    "apps/api-index",
+    "apps/svc-embed",
+    "apps/worker-indexer",
 ]
 
 [tool.uv.sources]
 eidos-factory-core = { workspace = true }
-eidos-factory-intake = { workspace = true }
-eidos-factory-index-service = { workspace = true }
-eidos-factory-console-api = { workspace = true }
-eidos-factory-worker = { workspace = true }
+eidos-factory-api-index = { workspace = true }
+eidos-factory-svc-embed = { workspace = true }
+eidos-factory-worker-indexer = { workspace = true }
 
 [tool.pytest.ini_options]
+addopts = ["--import-mode=importlib"]
 testpaths = [
     "tests",
     "packages/factory-core/tests",
-    "apps/intake/tests",
-    "apps/index-service/tests",
-    "apps/console-api/tests",
-    "apps/worker/tests",
+    "apps/api-index/tests",
+    "apps/svc-embed/tests",
+    "apps/worker-indexer/tests",
 ]
 markers = [
     "invariant: Architectural invariant verification marker",
@@ -69,10 +66,9 @@ markers = [
 [tool.coverage.run]
 source = [
     "packages/factory-core/src/factory_core",
-    "apps/intake/src/intake",
-    "apps/index-service/src/index_service",
-    "apps/console-api/src/console_api",
-    "apps/worker/src/worker",
+    "apps/api-index/src/api_index",
+    "apps/svc-embed/src/svc_embed",
+    "apps/worker-indexer/src/worker_indexer",
 ]
 
 [tool.coverage.report]
@@ -85,13 +81,12 @@ line-length = 120
 target-version = "py313"
 src = [
     "packages/factory-core/src",
-    "apps/intake/src",
-    "apps/index-service/src",
-    "apps/console-api/src",
-    "apps/worker/src",
+    "apps/api-index/src",
+    "apps/svc-embed/src",
+    "apps/worker-indexer/src",
 ]
 include = ["*.py", "*.pyi"]
-extend-exclude = ["apps/console"]
+extend-exclude = ["apps/web-console"]
 
 [tool.ruff.lint]
 select = [
@@ -113,7 +108,7 @@ ignore = [
     "S106",
     "S107",
     "S603", # subprocess calls always pass argv lists with shell=False
-    "S607", # invoking git/docker/goose from PATH
+    "S607", # invoking git/eidos from PATH
 ]
 
 [tool.ruff.lint.per-file-ignores]
@@ -126,7 +121,7 @@ python-version = "3.14"
 
 [tool.ty.src]
 include = ["packages", "apps", "tests"]
-exclude = ["apps/console"]
+exclude = ["apps/web-console"]
 
 [tool.ty.terminal]
 error-on-warning = true
@@ -135,9 +130,8 @@ error-on-warning = true
 extend-exclude = [
     "eidos/deltas/archive/**",
     "uv.lock",
-    "apps/console/pnpm-lock.yaml",
+    "apps/web-console/pnpm-lock.yaml",
 ]
 
 [tool.typos.default.extend-words]
-noteable = "noteable" # GitLab webhook JSON field `noteable_type`
 AKS = "AKS" # Azure Kubernetes Service

@@ -1,0 +1,244 @@
+export const MIN_SESSION_SECRET_LENGTH = 32;
+
+export interface ParseIntOptions {
+  min?: number;
+  max?: number;
+  defaultValue?: number;
+}
+
+const REPO_SLUG_SEGMENT_RE = /^[a-z0-9][a-z0-9._-]*$/;
+const ENV_VAR_NAME_RE = /^[A-Z][A-Z0-9_]{1,127}$/;
+
+/**
+ * Built-in secret environment variable denylist mirroring Blueprint v2 (factory_core.security.guards).
+ * Prevents exfiltration of control-plane credentials via repo token_env / webhook_secret_env.
+ */
+const DENIED_SECRET_ENV_EXACT = new Set([
+  "DATABASE_URL",
+  "ADMIN_API_TOKEN",
+  "EMBED_INTERNAL_TOKEN",
+  "CONSOLE_SESSION_SECRET",
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "LANG",
+  "TERM",
+  "USER",
+  "SHELL",
+  "PWD",
+]);
+
+const DENIED_SECRET_ENV_PREFIXES = [
+  "LD_",
+  "PYTHON",
+  "UV_",
+  "S3_",
+  "RUSTFS_",
+  "POSTGRES_",
+  "EIDOS_",
+  "INDEXER_",
+  "KUBERNETES_",
+] as const;
+
+/**
+ * Strictly parse an integer from form/query/JSON input.
+ * - Returns `defaultValue` only when the input is missing (`null`/`undefined`) or blank string.
+ * - Returns `null` when non-blank input is not a finite integer or violates `[min, max]`.
+ */
+export function parseIntStrict(
+  raw: unknown,
+  { min, max, defaultValue }: ParseIntOptions = {},
+): number | null {
+  if (raw === null || raw === undefined) {
+    return defaultValue ?? null;
+  }
+  let parsed: number;
+  if (typeof raw === "number") {
+    parsed = raw;
+  } else {
+    const trimmed = String(raw).trim();
+    if (!trimmed) {
+      return defaultValue ?? null;
+    }
+    if (!/^-?\d+$/.test(trimmed)) {
+      return null;
+    }
+    parsed = Number(trimmed);
+  }
+  if (!Number.isInteger(parsed)) {
+    return null;
+  }
+  if (min !== undefined && parsed < min) {
+    return null;
+  }
+  if (max !== undefined && parsed > max) {
+    return null;
+  }
+  return parsed;
+}
+
+/**
+ * Open-redirect guard for post-login navigation.
+ * Re-checks `//` AFTER `new URL(...)` normalization so payloads like `/.//evil.example`
+ * or `/%2e//evil.example` cannot normalize to protocol-relative URLs.
+ */
+export function safeNextPath(raw: string | null | undefined): string {
+  if (!raw || !raw.startsWith("/") || raw.startsWith("//")) {
+    return "/";
+  }
+  if (raw.includes("\\") || /[\x00-\x1f\x7f]/.test(raw)) {
+    return "/";
+  }
+  try {
+    const parsed = new URL(raw, "http://console.invalid");
+    if (parsed.origin !== "http://console.invalid") {
+      return "/";
+    }
+    if (!parsed.pathname.startsWith("/") || parsed.pathname.startsWith("//")) {
+      return "/";
+    }
+    const lowerPath = parsed.pathname.toLowerCase();
+    if (lowerPath.startsWith("/login") || lowerPath.startsWith("/logout")) {
+      return "/";
+    }
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return "/";
+  }
+}
+
+export function validateRepoSlug(raw: string): { ok: true; value: string } | { ok: false; error: string } {
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized || normalized.length > 200) {
+    return { ok: false, error: "Repository slug is required (max 200 characters)." };
+  }
+  if (normalized.includes("://") || normalized.includes("\\") || normalized.includes("..")) {
+    return { ok: false, error: "Repository slug must use 'owner/name' format without schemes or '..'." };
+  }
+  const parts = normalized.split("/");
+  if (parts.length < 2) {
+    return { ok: false, error: "Repository slug must use 'owner/name' format." };
+  }
+  for (const part of parts) {
+    if (!REPO_SLUG_SEGMENT_RE.test(part)) {
+      return {
+        ok: false,
+        error: `Invalid slug segment '${part}'. Use lowercase letters, numbers, '.', '_', or '-'.`,
+      };
+    }
+  }
+  return { ok: true, value: normalized };
+}
+
+export function validateBranchName(raw: string): { ok: true; value: string } | { ok: false; error: string } {
+  const trimmed = raw.trim() || "main";
+  if (trimmed.length > 255) {
+    return { ok: false, error: "Branch name must be 255 characters or fewer." };
+  }
+  if (
+    trimmed.startsWith("-") ||
+    trimmed.startsWith("/") ||
+    trimmed.endsWith("/") ||
+    trimmed.endsWith(".lock") ||
+    trimmed.includes("..") ||
+    trimmed.includes("//") ||
+    /[\s~^:?*[\]\\\x00-\x1f\x7f]/.test(trimmed)
+  ) {
+    return { ok: false, error: "Branch name contains disallowed Git ref characters." };
+  }
+  return { ok: true, value: trimmed };
+}
+
+/**
+ * Validates that a repository clone URL is a clean HTTPS URL with zero embedded credentials.
+ * Rejects file://, http://, ssh://, git://, and local filesystem paths.
+ */
+export function validateHttpsCloneUrl(
+  raw: string | null | undefined,
+  opts: { required?: boolean } = {},
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) {
+    if (opts.required) {
+      return { ok: false, error: "Clone URL (HTTPS) is required for bare_git repositories." };
+    }
+    return { ok: true, value: null };
+  }
+  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) {
+    return { ok: false, error: "Clone URL must not contain whitespace or control characters." };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "Clone URL must be a valid https:// URL." };
+  }
+  if (parsed.protocol !== "https:") {
+    return { ok: false, error: "Clone URL must use https:// (http://, ssh://, and file:// are rejected)." };
+  }
+  if (parsed.username || parsed.password) {
+    return {
+      ok: false,
+      error: "Clone URL must not embed credentials. Reference a Git token via token_env instead.",
+    };
+  }
+  if (!parsed.hostname) {
+    return { ok: false, error: "Clone URL must include a valid hostname." };
+  }
+  return { ok: true, value: trimmed };
+}
+
+export function validatePublicApiUrl(
+  raw: string | null | undefined,
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) {
+    return { ok: true, value: null };
+  }
+  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) {
+    return { ok: false, error: "Public API URL must not contain whitespace or control characters." };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "Public API URL must be a valid http:// or https:// URL." };
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return { ok: false, error: "Public API URL must use https:// or http://." };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: "Public API URL must not embed username or password credentials." };
+  }
+  return { ok: true, value: trimmed.replace(/\/+$/, "") };
+}
+
+/**
+ * Validates that a credential reference is an uppercase environment variable name (never a raw secret)
+ * and is not on the control-plane secret denylist.
+ */
+export function validateEnvVarRef(
+  raw: string | null | undefined,
+  label: string,
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) {
+    return { ok: true, value: null };
+  }
+  if (!ENV_VAR_NAME_RE.test(trimmed)) {
+    return {
+      ok: false,
+      error: `${label} must be an uppercase environment variable name (e.g. GITHUB_TOKEN), never a raw secret value.`,
+    };
+  }
+  if (
+    DENIED_SECRET_ENV_EXACT.has(trimmed) ||
+    DENIED_SECRET_ENV_PREFIXES.some((prefix) => trimmed.startsWith(prefix))
+  ) {
+    return {
+      ok: false,
+      error: `${label} '${trimmed}' is reserved by the control plane and cannot be referenced by repositories.`,
+    };
+  }
+  return { ok: true, value: trimmed };
+}

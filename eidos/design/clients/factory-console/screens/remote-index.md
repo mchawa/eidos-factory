@@ -1,23 +1,23 @@
 ---
 type: design/screen
 id: SCR-REMOTE-INDEX
-title: "Remote Index & Snapshot Management"
+title: "Overview, Repositories & Snapshots"
 status: active
-version: "0.1.0"
-route: "/index"
+version: "1.0.0"
+route: "/"
 states:
   - name: active
-    description: "Multi-repository remote index dashboard displaying live index-service connectivity, embedding worker readiness, global snapshot/polling settings, registered repositories with latest commit SHA and snapshot health, one-click Sync Now and Rebuild Now controls, per-repo CRUD, and copyable developer CLI configuration snippets."
+    description: "Displays overview KPI cards (repos, snapshots, active jobs, tokens, storage and embed health), searchable/paginated 100+ repository table, Add/Edit/Delete repository sheets, Bulk JSON/YAML Import modal, Rebuild Now triggers, and copyable developer eidos/eidos.yaml snippets."
   - name: empty
-    description: "Prompt guiding operators to add their first repository when no repositories are registered for remote indexing."
+    description: "Guides operators to register a first repository or bulk import a repository manifest."
   - name: degraded
-    description: "Displays PostgreSQL repository configuration with a warning banner when index-service is unreachable or embeddings are disabled/unavailable."
+    description: "Shows live storage or svc-embed degradation banners while retaining repository management controls."
 ---
-# Screen: Remote Index & Snapshot Management
+# Screen: Overview, Repositories & Snapshots
 
-Primary operator dashboard for **Remote Index Only** deployments (and accessible alongside full factory navigation in **Full Software Factory** mode). Backed by `GET /v1/remote-index`, `PUT /v1/remote-index/settings`, `POST /v1/remote-index/sync`, `POST /v1/remote-index/repos/{repo_id}/rebuild`, and `/v1/repos*`, and live-refreshed over `/api/events` on `remote_index_updated` SSE events.
+Root operator dashboard (`/`) backed directly by `GET /v1/admin/overview`, `GET/POST /v1/admin/repos`, `POST /v1/admin/repos/bulk`, `PATCH/DELETE /v1/admin/repos/{repo_id}`, and `POST /v1/admin/repos/{repo_id}/rebuild`.
 
 ## Core Capabilities
-- **Global Index Settings & Manual Sync**: Configure `enable_embeddings`, default `history_depth`, `max_snapshots`, `poll_interval_seconds`, and `public_index_url`, plus a one-click **Sync Now** action pushing sanitized env-var-referenced configuration to DB-free `index-service` (`PUT /v1/admin/config`).
-- **Multi-Repo Snapshot Table & Actions**: Add, edit, toggle (`index_enabled`), or remove repositories with per-repo `index_history_depth` and `index_max_snapshots` overrides, inspect latest snapshot commit SHA, byte sizes, embedding status, and build timestamps, and trigger **Rebuild Now** per repository.
-- **Developer CLI Snippets**: Renders copyable `eidos/eidos.yaml` (`context.index.remote_url`, `context.index.repo_id`, and `context.semantic.remote_embed_docs: false`) configuration and `eidos index pull` commands authenticating via `EIDOS_INDEX_REMOTE_TOKEN` set to the read-only `INDEX_READ_TOKEN` (never exposing `FACTORY_API_TOKEN` or raw secret values).
+- **Platform Overview & Health**: Displays repository counts, total snapshots, queued/running/failed job counts, active tokens, and live PostgreSQL, RustFS/S3, and `svc-embed` status.
+- **100+ Repository Management & Bulk Import**: Supports search (`q`), forge/enabled filtering, pagination, single Add/Edit/Delete repository drawers (HTTPS-only `clone_url`, env-var secret refs only with control-plane denylist), and a **Bulk JSON/YAML Import** modal submitting up to 500 repos to `POST /v1/admin/repos/bulk` with optional `trigger_rebuild`.
+- **Rebuild Now & Developer Snippets**: Triggers coalesced index rebuilds per repository and renders copyable `eidos/eidos.yaml` (`context.index.remote_url`, `context.index.repo_id`, `context.semantic.remote_embed_url`, `context.semantic.remote_embed_docs: false`), `EIDOS_INDEX_REMOTE_TOKEN` placeholder commands, and GitHub/GitLab webhook setup snippets without exposing any real secrets.

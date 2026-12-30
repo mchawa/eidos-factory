@@ -1,53 +1,47 @@
-# Operate the Factory Console
+# Operate the Web Console
 
-The **Eidos Factory Operator Console** (`apps/console/`, `CNT-FACTORY-CONSOLE-WEB`) is a separate full-stack React Router SSR web application backed by the dedicated Python Console Ops API (`eidos-factory serve-console-api`, `CNT-FACTORY-CONSOLE-API`).
+The React Router v8 SSR Web Console (`apps/web-console`, port `3000`) talks directly to `api-index` `/v1/admin/*` and manages 100+ repositories, indexing jobs, repo-scoped API tokens, global settings, and audit logs.
 
-## Architecture & Security Separation
+## 1. Sign In (`/login`)
 
-- **Separate from `intake`**: External GitHub/GitLab webhook traffic stays isolated on `intake` (`:8080`). Operator telemetry, SSE streams, and lifecycle mutations run on `console-api` (`:8082`), reachable only by `console` (`:3000`) under the base Kubernetes `NetworkPolicy`.
-- **Zero browser token exposure (`INV-CONSOLE-WEB-NO-TOKEN-EXPOSURE`, `INV-CONSOLE-WEB-TRUSTED-PROXY-SECRET`)**: Operators sign in at `/login` with `FACTORY_API_TOKEN` and an operator handle (or behind a reverse proxy setting `CONSOLE_TRUSTED_USER_HEADER`, e.g. `X-Forwarded-User`). When using reverse-proxy forward-auth, set `CONSOLE_TRUSTED_PROXY_SECRET` (checked in constant time against `CONSOLE_TRUSTED_PROXY_HEADER`, default `X-Console-Proxy-Secret`) so direct/spoofed requests missing the proxy secret fail closed. The React Router server verifies the token in constant time and issues a signed `HttpOnly; SameSite=Strict` cookie containing only the operator handle.
-- **Full audit trail (`INV-CONSOLE-MUTATION-AUDIT-LOG`)**: Every mutating action (including `POST /v1/waves/run`) records an append-only row in PostgreSQL `audit_events` attributed to the signed-in operator.
-- **Multi-replica `console-api` breaker & SSE (`INV-CIRCUIT-BREAKER-SHARED-PERSISTENCE`, `INV-CONSOLE-SSE-PG-NOTIFY`)**: The base Kubernetes `console-api` Deployment runs with `replicas: 2` (`RollingUpdate` strategy). Circuit-breaker state persists in PostgreSQL `circuit_breaker_state` (enforced across `console-api`, `intake`, and `WaveMergeWorkflow`) and operational events fan out across all replicas via PostgreSQL `LISTEN/NOTIFY` (`eidos_factory_events`).
+Navigate to `/login` and authenticate with either:
 
-## Screens & Mutating Controls
+- The bootstrap `ADMIN_API_TOKEN` environment variable configured on `api-index`, or
+- Any DB-managed `api_tokens` credential with `role = "admin"`.
 
-| Screen | Route | Capabilities & Mutating Controls |
-| :--- | :--- | :--- |
-| **Setup Wizard** | `/setup` | First-boot onboarding selecting **Remote Index Only** (`index_only`, skipping LLM provider/model and redirecting to `/index`) or **Full Software Factory** (`full`), plus first repository registration. |
-| **Remote Index** | `/index` | Multi-repo remote index management (`SCR-REMOTE-INDEX`): global/per-repo `enable_embeddings`, `history_depth`, `max_snapshots`, `poll_interval_seconds`, live snapshot table, one-click **Rebuild Now** & **Sync Now**, and copyable developer `eidos/eidos.yaml` + `eidos index pull` snippets. |
-| **Mission Control** | `/` | 14-state pipeline funnel, Phase 4 concurrency ramp ladder (`5 -> 25 -> 100 -> 500 -> 1,000`), 4 core readiness metrics, per-provider semaphore gauges, **Trip / Reset Wave Circuit Breaker**, and **Trigger `DeltaArchiveWorkflow`**. |
-| **Spec Approval Inbox** | `/approvals` | Triage queue of `awaiting_spec_approval` Draft PRs sorted by wait age, SHA-256 contract hash verification, active lock collision warnings, Forge PR deep links, **Approve Spec (`/approve-spec`)**, and **Cancel Ticket**. |
-| **Tickets Queue** | `/tickets` | Virtualized 1,000+ row ticket queue with search/state/track filters, inline **Retry** / **Cancel**, and slide-over **Dispatch Ticket** drawer with live **Blast-Radius & Lock Collision Preview**. |
-| **Ticket Inspector** | `/tickets/:id` | Lifecycle stepper, contract metadata, parent/child lineage, `worker_runs` receipts, `delta_locks`, scoped `audit_events`, plus **Approve Spec**, **Cancel**, **Retry**, **Force Release Locks**, and **Save Metric Flags (`missed_conflict` / `reverted`)**. |
-| **Conflict Graph** | `/locks` | Interactive SVG contention topology (`holding -> scope_key -> waiting`), hot-entity contention leaderboard, and **Force Release Locks** overrides. |
-| **Wave Merge Queue** | `/waves` | Paginated active and historical `wave_batches` with **Trigger Wave Merge** (`WaveMergeWorkflow` via `POST /v1/waves/run`) and interactive binary-bisection tree visualization isolating failing culprits from clean PRs. |
-| **Audit & Config** | `/audit` | Filterable `audit_events` stream, sanitized PostgreSQL-backed config inspector (env-var names only, zero secret values), and archive maintenance trigger. |
+`web-console` verifies the token server-side against `GET /v1/admin/overview` and seals an AEAD-encrypted (`HKDF-SHA256` + `AES-256-GCM`) `HttpOnly; SameSite=Strict` cookie. The raw admin token is never exposed to client-side JavaScript. Clicking **Sign out** sends a CSRF-safe `POST /logout` clearing the cookie immediately.
 
-## Running Locally (Development)
+## 2. Onboard Repositories (`/`)
 
-```bash
-# 1. Start the dedicated Python Console Ops API (port 8082; add `--mode index-only` to run without Temporal)
-export DATABASE_URL="postgresql://eidos:<password>@127.0.0.1:5432/eidos_factory"
-export FACTORY_API_TOKEN="replace-with-random-bearer-token"
-uv run eidos-factory serve-console-api \
-  --index-service-url http://127.0.0.1:8081 \
-  --port 8082
+The root route `/` combines overview KPIs with the paginated, searchable repository catalog:
 
-# 2. Start the React Router SSR Console (port 3000 / Vite dev server)
-cd apps/console
-pnpm install --frozen-lockfile
-CONSOLE_API_URL="http://127.0.0.1:8082" \
-FACTORY_API_TOKEN="replace-with-random-bearer-token" \
-CONSOLE_SESSION_SECRET="replace-with-32-char-random-session-secret" \
-CONSOLE_COOKIE_SECURE="false" \
-pnpm run dev
-```
+- **Single Repo Registration**: Click **Add Repository**, select the forge (`github`, `gitlab`, or `bare_git`), enter `owner/repo` slug (lowercase), default branch, optional custom HTTPS `clone_url`, and optional env-var references (`token_env`, `webhook_secret_env` — raw credentials are never stored in PostgreSQL).
+- **Bulk JSON/YAML Import (100+ Repos)**: Click **Bulk Import** and paste a JSON or YAML list of up to 500 repositories (with optional `trigger_rebuild: true`). The Console posts to `POST /v1/admin/repos/bulk` and reports created/updated counts and enqueued jobs.
+- **Trigger Rebuilds**: Click **Rebuild Now** on any repository row to enqueue a coalesced `index_jobs` build (`POST /v1/admin/repos/{repo_id}/rebuild`).
+- **Developer Snippets**: Expand any repository to copy ready-to-paste `eidos/eidos.yaml` client configuration and GitHub/GitLab webhook URLs.
 
-## Verification Commands
+## 3. Monitor Indexing Jobs (`/jobs`)
 
-```bash
-cd apps/console
-pnpm run typecheck
-pnpm run test
-pnpm run build
-```
+Inspect the durable PostgreSQL `index_jobs` queue across all 5 states (`queued`, `running`, `succeeded`, `failed`, `cancelled`):
+
+- Filter by job status or repository ID.
+- Inspect active worker ID, attempt counter, lease expiration, build duration, and redacted error messages.
+- **Retry** failed or cancelled jobs (`POST /v1/admin/jobs/{job_id}/retry`, safely coalescing with any existing queued job for the same repo).
+- **Cancel** queued or running jobs (`POST /v1/admin/jobs/{job_id}/cancel`; fenced workers detect cancellation on their next lease heartbeat and abort cleanly).
+
+## 4. Provision Scoped API Tokens (`/tokens`)
+
+Issue least-privilege credentials instead of sharing `ADMIN_API_TOKEN`:
+
+1. Click **Create Token** and choose:
+   - **Role**: `read` (client snapshot pull + `/v1/embed`) or `admin` (full `/v1/admin/*` management, strictly `all_repos`).
+   - **Scope**: `all_repos` or `selected_repos` (search and pick specific repositories for `read` tokens).
+   - **Expiration & Rate Limit**: optional `expires_at` timestamp and per-token `rate_limit_rpm` override.
+2. Copy the **reveal-once** `plaintext_token` (`eidos_rk_...` or `eidos_ak_...`) from the confirmation banner. PostgreSQL stores only its SHA-256 hex digest and short prefix.
+3. Click **Revoke** to immediately invalidate leaked or expired credentials without restarting any service.
+
+## 5. Tune Settings & Review Audit Trail (`/settings`)
+
+- Update singleton `server_settings`: `enable_embeddings`, `default_history_depth`, `default_max_snapshots`, `default_poll_interval_seconds`, `public_api_url`, `default_rate_limit_rpm`, `presigned_redirect_enabled`, and `presigned_ttl_seconds`.
+- Check live health cards for **PostgreSQL 18**, **RustFS / S3 Object Storage**, and **`svc-embed`** (ready workers, loaded model ID, and embedding dimension).
+- Filter the append-only `audit_events` log by actor, action, or target type.

@@ -1,24 +1,36 @@
-# Direct Model API Keys, Rate Limits & Security
+# Security, Auth & Isolation
 
-Because `eidos-factory` intentionally omits an AI gateway (`DEC-SYS-NO-AI-GATEWAY`), each provider and MCP server stores a secret **environment variable name** only—never literal keys in [PostgreSQL configuration](../reference/configuration.md).
+Every boundary in `eidos-factory` follows fail-closed least-privilege defaults verified by automated `INV-*` tests.
 
-## Orchestrator-Side Safeguards (Replacing Gateway Controls)
+## 1. Zero LLM or ML/ONNX SDKs in Workspace (`POL-ZERO-LLM-SDKS`)
 
-1. **Per-provider concurrency semaphores** — map workers to per-provider Temporal task queues with configurable `maxConcurrentRuns` so 1,000 queued tickets do not fire 1,000 simultaneous requests into one provider quota.
-2. **Jittered exponential backoff** — retry transient HTTP `429` and `5xx` responses at the activity level with bounded retries (`backoffMaxRetries`) and jitter.
-3. **Hard per-attempt budgets** — enforce `maxTurnsPerStage` and wall-clock `defaultTimeoutSeconds` inside the runner so a stuck loop terminates cleanly.
-4. **Wave circuit breaker** — pause dispatching new tickets if rolling failure rate (e.g., `429` / `401` / provider outage / repeated build failures) crosses a configured threshold.
-5. **Provider-side spend caps** — configure hard monthly/daily spend limits directly on each model provider account as the outer financial backstop.
+`tests/test_policy_zero_llm_sdks.py` enforces across every Python `pyproject.toml`, `apps/web-console/package.json`, `uv.lock`, and `src/` AST that zero LLM SDKs and zero ML/ONNX packages (`huggingface-hub`, `onnxruntime`, `transformers`, `tokenizers`, `torch`, etc.) enter the application workspace. Harrier ONNX runs strictly inside the isolated `/opt/eidos` tool venv in `apps/svc-embed/Dockerfile`.
 
-## Security Model (Prompt-Injection & Secret Isolation)
+## 2. Repo-Scoped SHA-256 API Tokens
 
-Learning from public August 2026 CI-agent exploits (where unprivileged issues steered write-capable coding agents toward CI secrets):
+- Plaintext tokens (`eidos_rk_...` for read, `eidos_ak_...` for admin) are generated with cryptographic randomness and shown **exactly once** on creation.
+- PostgreSQL stores only the 64-hex SHA-256 digest (`api_tokens.token_hash`), short prefix, role (`read` | `admin`), scope mode (`all_repos` | `selected_repos`), optional `expires_at`, `revoked_at`, and per-token `rate_limit_rpm`.
+- Database CHECK constraint `role != 'admin' OR scope_mode = 'all_repos'` prevents misconfigured scoped admin tokens.
+- Bootstrap `ADMIN_API_TOKEN` allows zero-lockout initial deployment and disaster recovery without storing plaintext secrets in the database.
 
-- **Authenticated control-plane intake & split read-only index token:** `POST /v1/tickets`, `console-api`, and `index-service` admin/rebuild routes require `FACTORY_API_TOKEN` (failing closed when unset or whitespace-only), while `/webhooks/github` verifies `X-Hub-Signature-256` and `/webhooks/gitlab` verifies `X-Gitlab-Token` (`DEC-SYS-HOSTING-COMPOSE-KUSTOMIZE`). Developer workstations and worker sandboxes receive only the dedicated read-only `INDEX_READ_TOKEN` (`eidos-factory-index-read-secrets`, never `FACTORY_API_TOKEN`), which is rejected with HTTP `403` on `/rebuild` and `/v1/admin/config` (`DEC-INDEX-SPLIT-READ-TOKEN`). `index-service` never receives `DATABASE_URL` and cannot reach PostgreSQL TCP `5432` (`DEC-INDEX-DB-FREE-ADMIN-PUSH`).
-- **Untrusted text isolation:** external issues never trigger a write-capable build job without maintainer approval / triage gating.
-- **Zero forge credentials in sandboxes:** coding agents never receive `GITHUB_TOKEN`, `GITLAB_TOKEN`, or SSH push keys. They operate on a clean repo checkout with zero forge credentials injected into sandbox env and emit `patch.diff` as an artifact (with `eidos/.cache` excluded from patch extraction).
-- **Control-plane secret isolation:** `serve-worker` refuses to start if any provider `apiKeyEnv` or MCP `auth_token_env` collides with a control-plane secret environment variable, and rejects `FACTORY_API_TOKEN` as `--index-read-token-env` or any `control`-named Secret as `--k8s-index-read-secret`. In Kubernetes (`--runner k8s`), the `worker` Deployment mounts zero LLM API keys and its `Role` has zero `secrets` read permissions; kubelet binds only the active provider key (plus `GOOGLE_API_KEY` alias for `GEMINI_API_KEY` on Goose), any explicitly declared MCP `auth_token_env` keys, and optional `EIDOS_FACTORY_INDEX_TOKEN` from `eidos-factory-index-read-secrets` via `secretKeyRef` (never `envFrom`) inside each ephemeral sandbox Pod, while `eidos_acp_runner.py` receives only `secret_env_keys` names for output redaction.
-- **Kernel boundary + egress ACLs:** every Kubernetes worker sandbox runs in its own gVisor (`runsc`) pod with `runAsNonRoot: true`, `readOnlyRootFilesystem: true`, `seccompProfile: RuntimeDefault`, `capabilities.drop: ["ALL"]`, `automountServiceAccountToken: false`, and default-deny outbound network policy allowing only CoreDNS (`53`/`5353`), external HTTPS (`443`, blocking private and cloud metadata CIDRs), and scoped TCP `8081` to `index-service` (keeping PostgreSQL `5432`, Temporal `7233`, `intake` `8080`, and `console-api` `8082` strictly blocked; `INV-INDEX-SANDBOX-EGRESS-SCOPED`).
-- **Accepted trade-off (no gateway):** the worker's assigned model API key *is* present inside that gVisor pod's environment. Mitigate blast radius with **dedicated, least-privilege, capped API keys per worker role** (separate keys for triage, planner, builder, and reviewer) and never mounting keys for unrelated providers or production services.
-- **Independent reviewer separation:** the reviewer worker runs in a fresh pod with read-only repository state and (recommended) a different model/provider family than the builder.
-- **No LLM SDKs in control plane:** enforced continuously across `pyproject.toml`, `uv.lock`, and `src/` AST imports by [`POL-ZERO-LLM-SDKS`](https://github.com/mchawa/eidos-factory/blob/main/eidos/policies/zero-llm-sdks.md) (`INV-POL-ZERO-LLM-SDKS`). Harrier ONNX embeddings run solely inside an isolated `/opt/eidos` tool venv subprocess on `index-service` (`DEC-INDEX-ISOLATED-EMBED-SUBPROCESS`).
+## 3. Web Console AEAD Session Security
+
+- `web-console` fails closed on startup and on every request if `CONSOLE_SESSION_SECRET` is unset or shorter than 32 characters.
+- Sessions are sealed with `HKDF-SHA256` + `AES-256-GCM` (fresh 16-byte salt + 12-byte IV + authenticated `exp` and AAD) in an `HttpOnly; SameSite=Strict` cookie (`Secure` enabled in Kubernetes).
+- Logout requires `POST /logout` (`GET /logout` returns `405`) and clears the cookie with `Expires=Thu, 01 Jan 1970 00:00:00 GMT`. Upstream `401`/`403` responses automatically clear the cookie and redirect to `/login`.
+- Post-login `next` redirect paths re-check `//` after `new URL(...)` normalization to prevent open redirects.
+
+## 4. SSRF & Secret-Env Reference Hardening
+
+- HTTP admin APIs reject `file://` URLs and local filesystem paths (`allow_local_paths=False`), enforce `https://`, and block cloud metadata hosts, AWS IMDSv2 IPv6 (`fd00:ec2::/64`), `0.0.0.0/8`, CGNAT (`100.64.0.0/10`), deprecated site-local IPv6 (`fec0::/10`), mixed Teredo IPv6 addresses, link-local, loopback, and private/cluster-internal hosts.
+- Repositories never store raw Forge tokens or webhook secrets in PostgreSQL — only env-var names (`token_env`, `webhook_secret_env`).
+- `validate_secret_env_ref` enforces a hard built-in denylist (`DATABASE_URL`, `ADMIN_API_TOKEN`, `EMBED_INTERNAL_TOKEN`, `CONSOLE_SESSION_SECRET`, `S3_*`, `RUSTFS_*`, `POSTGRES_*`, `EIDOS_*`, `INDEXER_*`, `KUBERNETES_*`, `LD_*`, `PYTHON*`, `UV_*`, `PATH`, etc.) plus an optional strict operator allowlist (`ALLOWED_SECRET_ENVS`).
+
+## 5. Container & Kubernetes Network Isolation
+
+- **Secrets partitioning**: `eidos-factory-db-secrets` is never mounted into `svc-embed` or `web-console`; `eidos-factory-indexer-secrets` (Forge clone PATs) is mounted strictly into `worker-indexer`.
+- **NetworkPolicies**:
+  - `postgres` (`5432`) accepts connections **only** from `api-index`, `worker-indexer`, and `migration`.
+  - `svc-embed` (`8082`) accepts connections **only** from `api-index` and `worker-indexer`, and its egress policy blocks TCP `5432` and all private/CGNAT/metadata CIDRs.
+  - `web-console` (`3000`) egress is locked strictly to CoreDNS and `api-index:8081`.
+- **Hardened runtimes**: Every container runs non-root (`UID 70` Postgres, `10001` RustFS, `1000` apps), `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`, `automountServiceAccountToken: false`, and bounded `emptyDir.sizeLimit`.

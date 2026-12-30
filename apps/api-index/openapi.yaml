@@ -1,0 +1,857 @@
+openapi: 3.1.0
+info:
+  title: Eidos Factory API Index Service
+  version: "1.0.0"
+  description: >
+    Stateless multi-repository HTTP API for read-only Eidos SQLite index snapshot distribution
+    (streaming and optional presigned S3/RustFS 302 redirects), warm Harrier ONNX embedding
+    proxy, GitHub/GitLab push webhook ingestion, and operator /v1/admin/* management
+    (CTR-API-INDEX, port 8081).
+servers:
+  - url: http://localhost:8081
+components:
+  securitySchemes:
+    readOrAdminBearer:
+      type: http
+      scheme: bearer
+      description: >
+        DB-managed SHA-256 API token (read or admin role) or bootstrap ADMIN_API_TOKEN.
+    adminBearer:
+      type: http
+      scheme: bearer
+      description: >
+        DB-managed admin API token or bootstrap ADMIN_API_TOKEN; read-only tokens receive HTTP 403.
+    githubSignature:
+      type: apiKey
+      in: header
+      name: X-Hub-Signature-256
+      description: GitHub HMAC-SHA256 webhook signature verified against repository or global webhook secret.
+    gitlabToken:
+      type: apiKey
+      in: header
+      name: X-Gitlab-Token
+      description: GitLab webhook token verified in constant time against repository or global webhook token.
+  headers:
+    X-Eidos-Repo-Id:
+      schema: { type: string }
+    X-Eidos-Commit-Sha:
+      schema: { type: string }
+    X-Eidos-Snapshot-Sha256:
+      schema: { type: string }
+    X-Eidos-Snapshot-Wire-Sha256:
+      schema: { type: string }
+    X-Eidos-Snapshot-Encoding:
+      schema:
+        type: string
+        enum: [zstd, gzip]
+    X-Eidos-Snapshot-Uncompressed-Bytes:
+      schema: { type: string }
+    X-Eidos-Schema-Version:
+      schema: { type: string }
+    X-Eidos-Embedding-Schema-Version:
+      schema: { type: string }
+    X-Eidos-Has-Embeddings:
+      schema:
+        type: string
+        enum: ["true", "false"]
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+    SnapshotSummary:
+      type: object
+      required:
+        - id
+        - repo_id
+        - commit_sha
+        - branch
+        - schema_version
+        - embedding_schema_version
+        - uncompressed_sha256
+        - uncompressed_bytes
+        - zstd_object_key
+        - zstd_sha256
+        - zstd_bytes
+        - gzip_object_key
+        - gzip_sha256
+        - gzip_bytes
+        - has_embeddings
+        - is_latest
+        - built_at
+        - build_duration_ms
+      properties:
+        id: { type: integer }
+        repo_id: { type: integer }
+        commit_sha: { type: string }
+        branch: { type: string }
+        schema_version: { type: string }
+        embedding_schema_version: { type: string }
+        uncompressed_sha256: { type: string }
+        uncompressed_bytes: { type: integer }
+        zstd_object_key: { type: string }
+        zstd_sha256: { type: string }
+        zstd_bytes: { type: integer }
+        gzip_object_key: { type: string }
+        gzip_sha256: { type: string }
+        gzip_bytes: { type: integer }
+        has_embeddings: { type: boolean }
+        embedding_warning: { type: [string, "null"] }
+        is_latest: { type: boolean }
+        built_at: { type: string, format: date-time }
+        build_duration_ms: { type: integer }
+    ClientRepoSummary:
+      type: object
+      required: [id, repo_id, forge, slug, default_branch, enabled, index_enabled, latest_snapshot]
+      properties:
+        id: { type: integer }
+        repo_id: { type: integer }
+        forge: { type: string, enum: [github, gitlab, bare_git] }
+        slug: { type: string }
+        default_branch: { type: string }
+        enabled: { type: boolean }
+        index_enabled: { type: boolean }
+        latest_snapshot:
+          anyOf:
+            - $ref: "#/components/schemas/SnapshotSummary"
+            - type: "null"
+    IndexJob:
+      type: object
+      required:
+        - id
+        - repo_id
+        - branch
+        - trigger_source
+        - status
+        - priority
+        - attempts
+        - max_attempts
+        - run_after
+        - created_at
+        - updated_at
+      properties:
+        id: { type: integer }
+        repo_id: { type: integer }
+        repo_slug: { type: [string, "null"] }
+        requested_sha: { type: [string, "null"] }
+        branch: { type: string }
+        trigger_source: { type: string, enum: [webhook, poll, admin, bulk] }
+        status: { type: string, enum: [queued, running, succeeded, failed, cancelled] }
+        priority: { type: integer }
+        attempts: { type: integer }
+        max_attempts: { type: integer }
+        run_after: { type: string, format: date-time }
+        worker_id: { type: [string, "null"] }
+        lease_expires_at: { type: [string, "null"], format: date-time }
+        started_at: { type: [string, "null"], format: date-time }
+        finished_at: { type: [string, "null"], format: date-time }
+        snapshot_id: { type: [integer, "null"] }
+        error_message: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    AdminRepo:
+      type: object
+      required: [id, forge, slug, default_branch, enabled, index_enabled, poll_failure_count, created_at, updated_at]
+      properties:
+        id: { type: integer }
+        forge: { type: string, enum: [github, gitlab, bare_git] }
+        slug: { type: string }
+        default_branch: { type: string }
+        clone_url: { type: [string, "null"] }
+        token_env: { type: [string, "null"] }
+        webhook_secret_env: { type: [string, "null"] }
+        enabled: { type: boolean }
+        index_enabled: { type: boolean }
+        history_depth: { type: [integer, "null"] }
+        max_snapshots: { type: [integer, "null"] }
+        poll_interval_seconds: { type: [integer, "null"] }
+        last_polled_at: { type: [string, "null"], format: date-time }
+        last_remote_sha: { type: [string, "null"] }
+        poll_failure_count: { type: integer }
+        next_poll_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        latest_snapshot:
+          anyOf:
+            - $ref: "#/components/schemas/SnapshotSummary"
+            - type: "null"
+        snapshot_count: { type: integer }
+        active_job:
+          anyOf:
+            - $ref: "#/components/schemas/IndexJob"
+            - type: "null"
+    RepoCreateRequest:
+      type: object
+      required: [forge, slug]
+      properties:
+        forge: { type: string, enum: [github, gitlab, bare_git] }
+        slug: { type: string }
+        default_branch: { type: string, default: main }
+        clone_url: { type: [string, "null"] }
+        token_env: { type: [string, "null"] }
+        webhook_secret_env: { type: [string, "null"] }
+        enabled: { type: boolean, default: true }
+        index_enabled: { type: boolean, default: true }
+        history_depth: { type: [integer, "null"], minimum: 1, maximum: 100000 }
+        max_snapshots: { type: [integer, "null"], minimum: 1, maximum: 100 }
+        poll_interval_seconds: { type: [integer, "null"], minimum: 0, maximum: 86400 }
+        trigger_rebuild: { type: boolean, default: false }
+    ApiToken:
+      type: object
+      required: [id, name, token_prefix, role, scope_mode, repo_ids, created_by, created_at]
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        token_prefix: { type: string }
+        role: { type: string, enum: [read, admin] }
+        scope_mode: { type: string, enum: [all_repos, selected_repos] }
+        repo_ids:
+          type: array
+          items: { type: integer }
+        rate_limit_rpm: { type: [integer, "null"] }
+        expires_at: { type: [string, "null"], format: date-time }
+        revoked_at: { type: [string, "null"], format: date-time }
+        last_used_at: { type: [string, "null"], format: date-time }
+        created_by: { type: string }
+        created_at: { type: string, format: date-time }
+    ServerSettings:
+      type: object
+      required:
+        - enable_embeddings
+        - default_history_depth
+        - default_max_snapshots
+        - default_poll_interval_seconds
+        - default_rate_limit_rpm
+        - presigned_redirect_enabled
+        - presigned_ttl_seconds
+        - updated_at
+      properties:
+        enable_embeddings: { type: boolean }
+        default_history_depth: { type: integer, minimum: 1, maximum: 100000 }
+        default_max_snapshots: { type: integer, minimum: 1, maximum: 100 }
+        default_poll_interval_seconds: { type: integer, minimum: 0, maximum: 86400 }
+        public_api_url: { type: [string, "null"] }
+        default_rate_limit_rpm: { type: integer, minimum: 1, maximum: 100000 }
+        presigned_redirect_enabled: { type: boolean }
+        presigned_ttl_seconds: { type: integer, minimum: 30, maximum: 3600 }
+        updated_at: { type: string, format: date-time }
+    AuditEvent:
+      type: object
+      required: [id, actor, action, target_type, target_id, details, created_at]
+      properties:
+        id: { type: integer }
+        actor: { type: string }
+        action: { type: string }
+        target_type: { type: string }
+        target_id: { type: string }
+        details: { type: object }
+        created_at: { type: string, format: date-time }
+    EmbedRequest:
+      type: object
+      required: [texts]
+      properties:
+        texts:
+          type: array
+          minItems: 1
+          maxItems: 16
+          items:
+            type: string
+            maxLength: 16384
+        is_query:
+          type: boolean
+          default: false
+    EmbedResponse:
+      type: object
+      required: [model_id, embedding_dim, embeddings_b64]
+      properties:
+        model_id: { type: string }
+        embedding_dim: { type: integer, minimum: 1 }
+        embeddings_b64:
+          type: array
+          items: { type: string }
+paths:
+  /healthz:
+    get:
+      summary: Unauthenticated liveness probe (zero database or storage dependency)
+      responses:
+        "200":
+          description: Process alive
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, service, version]
+                properties:
+                  status: { type: string, enum: [ok] }
+                  service: { type: string }
+                  version: { type: string }
+  /readyz:
+    get:
+      summary: Readiness probe verifying PostgreSQL and object storage health
+      responses:
+        "200":
+          description: Database and SnapshotStore healthy (embed service is optional)
+        "503":
+          description: Database or SnapshotStore unhealthy
+  /metrics:
+    get:
+      summary: Prometheus text exposition metrics
+      responses:
+        "200":
+          description: Prometheus metrics text payload
+          content:
+            text/plain:
+              schema: { type: string }
+  /v1/repos:
+    get:
+      summary: List enabled repositories authorized for the caller token with latest snapshot summary
+      security:
+        - readOrAdminBearer: []
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 500 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        "200":
+          description: Scoped repository summaries
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/ClientRepoSummary" }
+                  total: { type: integer }
+                  limit: { type: integer }
+                  offset: { type: integer }
+        "401":
+          description: Missing, invalid, expired, or revoked Bearer token
+  /v1/repos/{repo_id}/index-snapshot:
+    get:
+      summary: Download immutable compressed Eidos SQLite index snapshot or receive 304 / 302 presigned redirect
+      security:
+        - readOrAdminBearer: []
+      parameters:
+        - name: repo_id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+        - name: sha
+          in: query
+          required: false
+          schema: { type: string, default: latest }
+        - name: encoding
+          in: query
+          required: false
+          schema: { type: string, enum: [zstd, gzip], default: zstd }
+        - name: If-None-Match
+          in: header
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: Streamed compressed SQLite index snapshot bytes
+          headers:
+            ETag: { schema: { type: string } }
+            Cache-Control: { schema: { type: string } }
+            Content-Length: { schema: { type: string } }
+            X-Eidos-Repo-Id: { $ref: "#/components/headers/X-Eidos-Repo-Id" }
+            X-Eidos-Commit-Sha: { $ref: "#/components/headers/X-Eidos-Commit-Sha" }
+            X-Eidos-Snapshot-Sha256: { $ref: "#/components/headers/X-Eidos-Snapshot-Sha256" }
+            X-Eidos-Snapshot-Wire-Sha256: { $ref: "#/components/headers/X-Eidos-Snapshot-Wire-Sha256" }
+            X-Eidos-Snapshot-Encoding: { $ref: "#/components/headers/X-Eidos-Snapshot-Encoding" }
+            X-Eidos-Snapshot-Uncompressed-Bytes: { $ref: "#/components/headers/X-Eidos-Snapshot-Uncompressed-Bytes" }
+            X-Eidos-Schema-Version: { $ref: "#/components/headers/X-Eidos-Schema-Version" }
+            X-Eidos-Embedding-Schema-Version: { $ref: "#/components/headers/X-Eidos-Embedding-Schema-Version" }
+            X-Eidos-Has-Embeddings: { $ref: "#/components/headers/X-Eidos-Has-Embeddings" }
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "302":
+          description: Presigned S3/RustFS GET redirect (Cache-Control private, no-store)
+          headers:
+            Location: { schema: { type: string, format: uri } }
+            ETag: { schema: { type: string } }
+            Cache-Control: { schema: { type: string } }
+            X-Eidos-Repo-Id: { $ref: "#/components/headers/X-Eidos-Repo-Id" }
+            X-Eidos-Commit-Sha: { $ref: "#/components/headers/X-Eidos-Commit-Sha" }
+            X-Eidos-Snapshot-Sha256: { $ref: "#/components/headers/X-Eidos-Snapshot-Sha256" }
+            X-Eidos-Snapshot-Wire-Sha256: { $ref: "#/components/headers/X-Eidos-Snapshot-Wire-Sha256" }
+            X-Eidos-Snapshot-Encoding: { $ref: "#/components/headers/X-Eidos-Snapshot-Encoding" }
+            X-Eidos-Snapshot-Uncompressed-Bytes: { $ref: "#/components/headers/X-Eidos-Snapshot-Uncompressed-Bytes" }
+            X-Eidos-Schema-Version: { $ref: "#/components/headers/X-Eidos-Schema-Version" }
+            X-Eidos-Embedding-Schema-Version: { $ref: "#/components/headers/X-Eidos-Embedding-Schema-Version" }
+            X-Eidos-Has-Embeddings: { $ref: "#/components/headers/X-Eidos-Has-Embeddings" }
+        "304":
+          description: Snapshot unchanged (evaluated prior to 302 redirect generation)
+        "400":
+          description: Invalid repo_id, sha, or encoding
+        "401":
+          description: Unauthorized
+        "403":
+          description: Token not scoped to requested repository
+        "404":
+          description: Repository or snapshot not found
+  /v1/embed:
+    post:
+      summary: Compute warm Harrier ONNX embeddings via internal svc-embed proxy (256 KiB cap, per-token rate limited)
+      security:
+        - readOrAdminBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EmbedRequest" }
+      responses:
+        "200":
+          description: Base64-encoded float32 embeddings
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EmbedResponse" }
+        "400":
+          description: Invalid texts batch or is_query flag
+        "401":
+          description: Unauthorized
+        "413":
+          description: Payload exceeds 256 KiB limit
+        "429":
+          description: Per-token rate limit exceeded
+          headers:
+            Retry-After: { schema: { type: string } }
+        "503":
+          description: Embedding service disabled or unavailable
+        "504":
+          description: Embedding service timed out
+  /webhooks/github:
+    post:
+      summary: GitHub push webhook receiver verifying HMAC-SHA256 and coalescing default-branch rebuild jobs
+      security:
+        - githubSignature: []
+      responses:
+        "200":
+          description: Valid webhook ignored (non-push, tag, deletion, non-default branch, or unregistered/disabled repo)
+        "202":
+          description: Default-branch push coalesced into PostgreSQL index_jobs
+        "400":
+          description: Malformed webhook payload
+        "401":
+          description: Missing or invalid X-Hub-Signature-256 signature
+        "403":
+          description: Webhook secret env var disallowed by server policy
+        "413":
+          description: Payload exceeds 1 MiB limit
+        "503":
+          description: Webhook secret environment variable not configured
+  /webhooks/gitlab:
+    post:
+      summary: GitLab push webhook receiver verifying X-Gitlab-Token and coalescing default-branch rebuild jobs
+      security:
+        - gitlabToken: []
+      responses:
+        "200":
+          description: Valid webhook ignored (non-push, tag, deletion, non-default branch, or unregistered/disabled repo)
+        "202":
+          description: Default-branch push coalesced into PostgreSQL index_jobs
+        "400":
+          description: Malformed webhook payload
+        "401":
+          description: Missing or invalid X-Gitlab-Token
+        "403":
+          description: Webhook secret env var disallowed by server policy
+        "413":
+          description: Payload exceeds 1 MiB limit
+        "503":
+          description: Webhook secret environment variable not configured
+  /v1/admin/overview:
+    get:
+      summary: Operator platform overview including DB, storage, svc-embed health, counts, and settings
+      security:
+        - adminBearer: []
+      responses:
+        "200":
+          description: Aggregated overview payload
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+  /v1/admin/repos:
+    get:
+      summary: List registered repositories with search, forge/enabled filters, pagination, and latest snapshot/job info
+      security:
+        - adminBearer: []
+      parameters:
+        - name: q
+          in: query
+          schema: { type: string }
+        - name: forge
+          in: query
+          schema: { type: string, enum: [github, gitlab, bare_git] }
+        - name: enabled
+          in: query
+          schema: { type: boolean }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 50 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        "200":
+          description: Paginated admin repository list
+        "400":
+          description: Invalid query parameter
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+    post:
+      summary: Register a single repository (HTTPS-only clone_url, env-var secret references only)
+      security:
+        - adminBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RepoCreateRequest" }
+      responses:
+        "201":
+          description: Repository registered
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminRepo" }
+        "400":
+          description: Validation error (SSRF, disallowed secret env ref, invalid slug/branch/bounds)
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+        "409":
+          description: Repository with (forge, slug) already exists
+  /v1/admin/repos/bulk:
+    post:
+      summary: Atomically upsert up to 500 repositories with optional rebuild enqueueing
+      security:
+        - adminBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [repos]
+              properties:
+                repos:
+                  type: array
+                  minItems: 1
+                  maxItems: 500
+                  items: { $ref: "#/components/schemas/RepoCreateRequest" }
+                trigger_rebuild: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Bulk upsert summary
+        "400":
+          description: Validation error across one or more entries
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+        "413":
+          description: Payload exceeds 2 MiB limit
+  /v1/admin/repos/{repo_id}:
+    get:
+      summary: Retrieve single repository metadata, active job, and recent snapshots
+      security:
+        - adminBearer: []
+      parameters:
+        - name: repo_id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Repository detail
+        "400":
+          description: Invalid repo_id
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+        "404":
+          description: Repository not found
+    patch:
+      summary: Update repository configuration (HTTPS-only clone_url, env-var refs only)
+      security:
+        - adminBearer: []
+      parameters:
+        - name: repo_id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Updated repository detail
+        "400":
+          description: Validation error
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+        "404":
+          description: Repository not found
+    delete:
+      summary: Delete a repository and cascade its snapshots, jobs, and token bindings
+      security:
+        - adminBearer: []
+      parameters:
+        - name: repo_id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Repository deleted
+        "400":
+          description: Invalid repo_id
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+        "404":
+          description: Repository not found
+  /v1/admin/repos/{repo_id}/rebuild:
+    post:
+      summary: Enqueue or coalesce an administrative index rebuild job
+      security:
+        - adminBearer: []
+      parameters:
+        - name: repo_id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        "202":
+          description: Rebuild job queued or coalesced
+        "400":
+          description: Invalid repo_id, sha, branch, or priority
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+        "404":
+          description: Repository not found
+  /v1/admin/jobs:
+    get:
+      summary: List indexing jobs filtered by status or repo_id
+      security:
+        - adminBearer: []
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [queued, running, succeeded, failed, cancelled] }
+        - name: repo_id
+          in: query
+          schema: { type: integer, minimum: 1 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 50 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        "200":
+          description: Paginated index jobs
+        "400":
+          description: Invalid filter parameter
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+  /v1/admin/jobs/{job_id}:
+    get:
+      summary: Get details for a single index job
+      security:
+        - adminBearer: []
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Job detail
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IndexJob" }
+        "400":
+          description: Invalid job_id
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+        "404":
+          description: Job not found
+  /v1/admin/jobs/{job_id}/retry:
+    post:
+      summary: Retry a failed or cancelled job via coalescing enqueue
+      security:
+        - adminBearer: []
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        "202":
+          description: Retried job queued
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+        "404":
+          description: Job not found
+        "409":
+          description: Job is not in failed or cancelled state
+  /v1/admin/jobs/{job_id}/cancel:
+    post:
+      summary: Cancel a queued or running index job
+      security:
+        - adminBearer: []
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Job cancelled
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+        "404":
+          description: Job not found
+        "409":
+          description: Job is already in a terminal state
+  /v1/admin/tokens:
+    get:
+      summary: List DB-managed API tokens (hashes and plaintext values are never returned)
+      security:
+        - adminBearer: []
+      parameters:
+        - name: include_revoked
+          in: query
+          schema: { type: boolean, default: true }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 200 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        "200":
+          description: Token list
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+    post:
+      summary: Create a scoped SHA-256 hashed API token returning reveal-once plaintext_token
+      security:
+        - adminBearer: []
+      responses:
+        "201":
+          description: Token created with reveal-once plaintext_token
+        "400":
+          description: Validation error (including admin + selected_repos rejection)
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+  /v1/admin/tokens/{token_id}:
+    delete:
+      summary: Idempotently revoke an API token
+      security:
+        - adminBearer: []
+      parameters:
+        - name: token_id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Token revoked
+        "400":
+          description: Invalid token_id
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+        "404":
+          description: Token not found
+  /v1/admin/settings:
+    get:
+      summary: Fetch global server_settings singleton
+      security:
+        - adminBearer: []
+      responses:
+        "200":
+          description: Current server settings
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ServerSettings" }
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+    put:
+      summary: Update global server_settings singleton
+      security:
+        - adminBearer: []
+      responses:
+        "200":
+          description: Updated server settings
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ServerSettings" }
+        "400":
+          description: Invalid settings bounds or public_api_url
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+  /v1/admin/audit:
+    get:
+      summary: Query append-only operational audit events
+      security:
+        - adminBearer: []
+      parameters:
+        - name: actor
+          in: query
+          schema: { type: string }
+        - name: action
+          in: query
+          schema: { type: string }
+        - name: target_type
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 50 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        "200":
+          description: Paginated audit events
+        "400":
+          description: Invalid pagination parameters
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required

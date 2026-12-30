@@ -1,41 +1,38 @@
 # eidos-factory Documentation
 
-`eidos-factory` is an open-source (MIT), self-hosted high-concurrency software factory control plane built around [Eidos](https://github.com/mchawa/eidos) living specifications, declarative SpecDeltas (`DLT-*`), and deterministic drift gates.
+`eidos-factory` is an open-source (MIT), horizontally scalable multi-repository [Eidos](https://github.com/mchawa/eidos) remote index snapshot and warm Harrier ONNX embedding platform engineered for **100+ repositories**.
 
-> **Status:** Phase 4 complete on Python 3.14 (`fastyaml-rs`, `orjson`, `SQLModel`, `Alembic`, `SQLAlchemy[asyncio]`, and `Psycopg v3`).
+It splits the remote index workload into four focused stateless services (`api-index`, `svc-embed`, `worker-indexer`, and `web-console`) built on **Python 3.14** (`FastAPI`, `Pydantic v2`, `SQLModel`, `Psycopg v3`, `Alembic`, `orjson`, `fastyaml-rs`, `httpx`) and **React Router v8 SSR**, backed by **PostgreSQL 18** and **S3-compatible object storage (Apache-2.0 RustFS, AWS S3, GCS, or Cloudflare R2)**.
 
 ## Documentation Map (Scaled Diátaxis)
 
-These docs follow [Diátaxis](https://diataxis.fr/), scaled to the sections that carry real content today rather than empty placeholder folders:
+These docs follow [Diátaxis](https://diataxis.fr/):
 
 | Section | Purpose | Start here |
 | :--- | :--- | :--- |
-| **How-to guides** | Task-oriented recipes for operators | [How-to overview](how-to/index.md) — Compose, Kubernetes, and concurrency ramp |
-| **Reference** | Lookup material for configuration, schema, and interfaces | [Reference overview](reference/index.md) — PostgreSQL configuration, schema, CLI & Intake API |
-| **Explanation** | Architecture, workflows, security model, scaling, and rationale | [Overview & Goals](explanation/index.md) — migrated from the original `design.md` blueprint |
-
-*A **Tutorials** quadrant will be added once an end-to-end local ticket walkthrough is authored.*
+| **How-to guides** | Task-oriented operator and client integration recipes | [How-to overview](how-to/index.md) — Compose, Kubernetes, Web Console, and `mchawa/eidos` client contract |
+| **Reference** | Lookup tables for environment variables, PostgreSQL schema, CLI, and HTTP APIs | [Reference overview](reference/index.md) — env vars, 7-table schema, CLI & OpenAPI contracts |
+| **Explanation** | Architecture, incremental build pipeline, trust boundaries, scaling, and rationale | [Overview & Goals](explanation/index.md) — 4-service topology and architectural trade-offs |
 
 ## Services & Packages (Local Diátaxis Docs)
 
-Each workspace member maintains its own Diátaxis docs under `<member>/docs/`, mirrored into this site at build time via `python3 docs/sync_service_docs.py`:
+Each workspace member maintains its own Diátaxis docs under `<member>/docs/`, mirrored into this site at build time via `uv run python docs/sync_service_docs.py`:
 
 - [`factory-core`](services/factory-core/index.md) (`packages/factory-core/docs/`)
-- [`intake`](services/intake/index.md) (`apps/intake/docs/`)
-- [`index-service`](services/index-service/index.md) (`apps/index-service/docs/`)
-- [`console-api`](services/console-api/index.md) (`apps/console-api/docs/`)
-- [`worker`](services/worker/index.md) (`apps/worker/docs/`)
-- [`console`](services/console/index.md) (`apps/console/docs/`)
+- [`api-index`](services/api-index/index.md) (`apps/api-index/docs/`)
+- [`svc-embed`](services/svc-embed/index.md) (`apps/svc-embed/docs/`)
+- [`worker-indexer`](services/worker-indexer/index.md) (`apps/worker-indexer/docs/`)
+- [`web-console`](services/web-console/index.md) (`apps/web-console/docs/`)
 
 ## Relationship to Eidos Living Specs (`eidos/`)
 
-This site is for **human-facing documentation**. Architectural truth, C4 topology, interface contracts, policies, invariants, and SpecDeltas remain strictly inside [`eidos/`](https://github.com/mchawa/eidos-factory/tree/main/eidos) to avoid duplicate sources of truth:
+This site hosts **human-facing documentation**. Canonical architectural truth, C4 topology, interface contracts, policies, invariants, and SpecDeltas live inside [`eidos/`](https://github.com/mchawa/eidos-factory/tree/main/eidos):
 
 - System definition: [`SYS-EIDOS-FACTORY`](https://github.com/mchawa/eidos-factory/blob/main/eidos/system.md)
 - Architecture blueprint: [`ARCH-EIDOS-FACTORY`](https://github.com/mchawa/eidos-factory/blob/main/eidos/architecture/system-architecture.md)
-- Policies: [`POL-ZERO-LLM-SDKS`](https://github.com/mchawa/eidos-factory/blob/main/eidos/policies/zero-llm-sdks.md)
-- Domains: [`DOM-ORCHESTRATION`](https://github.com/mchawa/eidos-factory/blob/main/eidos/domains/orchestration/domain.md), [`DOM-GOVERNANCE`](https://github.com/mchawa/eidos-factory/blob/main/eidos/domains/governance/domain.md)
-- Contracts: [`CTR-FACTORY-CLI`](https://github.com/mchawa/eidos-factory/blob/main/eidos/architecture/contracts/factory-cli.md), [`CTR-FACTORY-INTAKE-API`](https://github.com/mchawa/eidos-factory/blob/main/eidos/architecture/contracts/factory-intake-api.md)
+- Policy: [`POL-ZERO-LLM-SDKS`](https://github.com/mchawa/eidos-factory/blob/main/eidos/policies/zero-llm-sdks.md)
+- Core domain: [`DOM-REMOTE-INDEXING`](https://github.com/mchawa/eidos-factory/blob/main/eidos/domains/remote-indexing/domain.md)
+- Contracts: [`CTR-API-INDEX`](https://github.com/mchawa/eidos-factory/blob/main/eidos/architecture/contracts/api-index.md), [`CTR-SVC-EMBED`](https://github.com/mchawa/eidos-factory/blob/main/eidos/architecture/contracts/svc-embed.md)
 
 To browse the interactive Eidos Living Web Portal locally:
 

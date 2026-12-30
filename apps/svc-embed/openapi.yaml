@@ -1,0 +1,186 @@
+openapi: 3.1.0
+info:
+  title: Eidos Factory Warm Embedding Service API
+  version: "1.0.0"
+  description: >
+    DB-free, stateless warm Harrier ONNX embedding worker pool service (CNT-SVC-EMBED, CTR-SVC-EMBED).
+    Reachable only from api-index and worker-indexer over internal service-to-service Bearer authentication
+    (EMBED_INTERNAL_TOKEN) with bounded concurrency, backpressure queuing, and isolated /opt/eidos workers.
+servers:
+  - url: http://localhost:8082
+components:
+  securitySchemes:
+    internalBearer:
+      type: http
+      scheme: bearer
+      description: Constant-time Bearer authentication against EMBED_INTERNAL_TOKEN (fail-closed when unset).
+  schemas:
+    HealthResponse:
+      type: object
+      required: [status, service, version]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+        service:
+          type: string
+          example: eidos-factory-svc-embed
+        version:
+          type: string
+    ReadyResponse:
+      type: object
+      required: [status, service, enabled, ready, workers_ready, workers_total, queue_depth]
+      properties:
+        status:
+          type: string
+          enum: [ready, not_ready]
+        service:
+          type: string
+          example: eidos-factory-svc-embed
+        enabled:
+          type: boolean
+        ready:
+          type: boolean
+        workers_ready:
+          type: integer
+          minimum: 0
+        workers_total:
+          type: integer
+          minimum: 1
+        queue_depth:
+          type: integer
+          minimum: 0
+        model_id:
+          type: [string, "null"]
+        embedding_dim:
+          type: [integer, "null"]
+    EmbedRequest:
+      type: object
+      required: [texts]
+      properties:
+        texts:
+          type: array
+          minItems: 1
+          maxItems: 16
+          items:
+            type: string
+            maxLength: 16384
+        is_query:
+          type: boolean
+          default: false
+    EmbedResponse:
+      type: object
+      required: [model_id, embedding_dim, embeddings_b64]
+      properties:
+        model_id:
+          type: string
+          example: microsoft/harrier-oss-v1-270m
+        embedding_dim:
+          type: integer
+          minimum: 1
+          example: 1024
+        embeddings_b64:
+          type: array
+          items:
+            type: string
+            description: Base64-encoded little-endian float32 embedding vector.
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+paths:
+  /healthz:
+    get:
+      summary: Unauthenticated liveness probe
+      responses:
+        "200":
+          description: Service process is alive
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+  /readyz:
+    get:
+      summary: Unauthenticated readiness probe reporting warm embedding worker pool status
+      responses:
+        "200":
+          description: Ready (embeddings disabled or at least one warm worker ready)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadyResponse"
+        "503":
+          description: Not ready (embeddings enabled with zero warm workers ready)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadyResponse"
+  /metrics:
+    get:
+      summary: Prometheus text exposition metrics for requests, latency, queue depth, ready workers, and restarts
+      responses:
+        "200":
+          description: Prometheus metrics text exposition
+          content:
+            text/plain:
+              schema:
+                type: string
+  /v1/embed:
+    post:
+      summary: Encode 1..16 text inputs into Harrier ONNX float32 base64 embedding vectors
+      security:
+        - internalBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EmbedRequest"
+      responses:
+        "200":
+          description: Computed embedding vectors
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EmbedResponse"
+        "400":
+          description: Invalid JSON or input validation failure (texts count/length or is_query type)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or unconfigured EMBED_INTERNAL_TOKEN Bearer authentication
+          headers:
+            WWW-Authenticate:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request body exceeds 256 KiB cap
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Embeddings disabled, weights/runtime unavailable, worker error, or bounded pending queue overloaded
+          headers:
+            Retry-After:
+              description: Present when rejected due to bounded pending queue overflow (value 1)
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "504":
+          description: Embedding request or queue wait timed out (worker killed and respawned)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"

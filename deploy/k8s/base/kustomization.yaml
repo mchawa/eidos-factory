@@ -5,12 +5,10 @@ resources:
   - namespace.yaml
   - configmap.yaml
   - postgres.yaml
+  - rustfs.yaml
   - migrate-job.yaml
-  - temporal.yaml
-  - intake.yaml
-  - worker.yaml
-  - console-api.yaml
-  - console.yaml
-  - index-service.yaml
-  - worker-sandbox-template.yaml
+  - api-index.yaml
+  - svc-embed.yaml
+  - worker-indexer.yaml
+  - web-console.yaml
   - networkpolicy.yaml

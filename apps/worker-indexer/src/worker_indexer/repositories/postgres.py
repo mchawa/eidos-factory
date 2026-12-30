@@ -1,0 +1,771 @@
+"""PostgreSQL 18 WorkerIndexerRepository built on worker_indexer.db.models + factory_core.db.engine."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncGenerator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from typing import Any, cast
+
+from sqlalchemy import Interval, delete, desc, exists, func, literal, or_, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.orm import aliased
+from sqlmodel import col
+
+from factory_core.db.engine import (
+    check_db_health,
+    create_session_factory,
+    enqueue_index_job_in_session,
+    job_to_record,
+    poll_state_to_record,
+    repo_to_record,
+    settings_to_record,
+    snapshot_to_record,
+)
+from factory_core.db.types import (
+    POLLER_LEADER_LOCK_KEY,
+    IndexJobRecord,
+    QueueStats,
+    RepoRecord,
+    ServerSettingsRecord,
+    SnapshotCreate,
+    SnapshotRecord,
+    TriggerSource,
+    ensure_utc,
+    truncate_error_message,
+)
+from worker_indexer.db.models import (
+    API_TOKENS_TABLE,
+    REPOS_TABLE,
+    SERVER_SETTINGS_TABLE,
+    IndexJob,
+    RepoPollState,
+    Snapshot,
+)
+
+_MAX_CLAIM_SCAN_ITERATIONS = 32
+
+_REPO_WITH_POLL_COLS = (
+    REPOS_TABLE.c.id,
+    REPOS_TABLE.c.forge,
+    REPOS_TABLE.c.slug,
+    REPOS_TABLE.c.default_branch,
+    REPOS_TABLE.c.clone_url,
+    REPOS_TABLE.c.token_env,
+    REPOS_TABLE.c.webhook_secret_env,
+    REPOS_TABLE.c.enabled,
+    REPOS_TABLE.c.index_enabled,
+    REPOS_TABLE.c.history_depth,
+    REPOS_TABLE.c.max_snapshots,
+    REPOS_TABLE.c.poll_interval_seconds,
+    REPOS_TABLE.c.created_at,
+    REPOS_TABLE.c.updated_at,
+    col(RepoPollState.last_polled_at).label("last_polled_at"),
+    col(RepoPollState.last_remote_sha).label("last_remote_sha"),
+    func.coalesce(col(RepoPollState.poll_failure_count), 0).label("poll_failure_count"),
+    col(RepoPollState.next_poll_at).label("next_poll_at"),
+)
+
+
+class _SkipCandidateError(Exception):
+    """Internal control-flow signal to roll back a savepoint when a candidate repo lock is contended."""
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class PostgresWorkerIndexerRepository:
+    """Async Psycopg v3 / SQLModel repository owning worker-indexer job queue, snapshot, and poll-state queries."""
+
+    def __init__(
+        self,
+        engine: AsyncEngine | None = None,
+        *,
+        session_factory: Callable[[], AbstractAsyncContextManager[Any]] | None = None,
+    ) -> None:
+        if engine is None and session_factory is None:
+            raise ValueError("Provide either engine or session_factory.")
+        self._engine = engine
+        self._session_factory = (
+            session_factory if session_factory is not None else create_session_factory(cast(AsyncEngine, engine))
+        )
+
+    def _open_session(self) -> AbstractAsyncContextManager[Any]:
+        return self._session_factory()
+
+    async def check_health(self) -> bool:
+        if self._engine is not None:
+            return await check_db_health(self._engine)
+        try:
+            async with self._open_session() as session:
+                res = await session.execute(text("SELECT 1"))
+                return res.scalar() == 1
+        except (SQLAlchemyError, OSError):
+            return False
+
+    # --- Settings & Repositories (read-only on api-index tables; writes strictly to repo_poll_state) ---
+
+    async def get_server_settings(self) -> ServerSettingsRecord | None:
+        stmt = select(SERVER_SETTINGS_TABLE).where(SERVER_SETTINGS_TABLE.c.id == 1)
+        async with self._open_session() as session:
+            row = (await session.execute(stmt)).mappings().one_or_none()
+            return settings_to_record(row) if row is not None else None
+
+    async def get_repo(self, repo_id: int) -> RepoRecord | None:
+        stmt = (
+            select(*_REPO_WITH_POLL_COLS)
+            .select_from(REPOS_TABLE.outerjoin(RepoPollState, col(RepoPollState.repo_id) == REPOS_TABLE.c.id))
+            .where(REPOS_TABLE.c.id == repo_id)
+        )
+        async with self._open_session() as session:
+            row = (await session.execute(stmt)).mappings().one_or_none()
+            return repo_to_record(row) if row is not None else None
+
+    async def list_repos_due_for_poll(self, *, now: datetime | None = None, limit: int = 100) -> list[RepoRecord]:
+        cutoff = ensure_utc(now) or _utc_now()
+        stmt = (
+            select(*_REPO_WITH_POLL_COLS)
+            .select_from(REPOS_TABLE.outerjoin(RepoPollState, col(RepoPollState.repo_id) == REPOS_TABLE.c.id))
+            .where(
+                REPOS_TABLE.c.enabled.is_(True),
+                REPOS_TABLE.c.index_enabled.is_(True),
+                or_(col(RepoPollState.next_poll_at).is_(None), col(RepoPollState.next_poll_at) <= cutoff),
+            )
+            .order_by(col(RepoPollState.next_poll_at).asc().nulls_first(), REPOS_TABLE.c.id.asc())
+            .limit(limit)
+        )
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).mappings().all()
+            return [repo_to_record(r) for r in rows]
+
+    async def record_repo_poll_result(
+        self,
+        repo_id: int,
+        *,
+        next_poll_at: datetime,
+        last_remote_sha: str | None = None,
+        failed: bool = False,
+        polled_at: datetime | None = None,
+    ) -> RepoRecord:
+        """Atomically upsert worker-owned repo_poll_state without ever writing to api-index's repos table."""
+        when = ensure_utc(polled_at) or _utc_now()
+        next_at = ensure_utc(next_poll_at) or when
+        async with self._open_session() as session, session.begin():
+            await session.execute(text("SELECT pg_advisory_xact_lock(:repo_id)"), {"repo_id": repo_id})
+            repo_row = (
+                (await session.execute(select(REPOS_TABLE).where(REPOS_TABLE.c.id == repo_id))).mappings().one_or_none()
+            )
+            if repo_row is None:
+                raise KeyError(f"Repository {repo_id} not found.")
+
+            stmt = pg_insert(RepoPollState).values(
+                repo_id=repo_id,
+                last_polled_at=when,
+                last_remote_sha=last_remote_sha,
+                poll_failure_count=1 if failed else 0,
+                next_poll_at=next_at,
+                updated_at=when,
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[col(RepoPollState.repo_id)],
+                set_={
+                    "last_polled_at": stmt.excluded.last_polled_at,
+                    "last_remote_sha": (
+                        stmt.excluded.last_remote_sha
+                        if last_remote_sha is not None
+                        else col(RepoPollState.last_remote_sha)
+                    ),
+                    "poll_failure_count": (col(RepoPollState.poll_failure_count) + 1) if failed else 0,
+                    "next_poll_at": stmt.excluded.next_poll_at,
+                    "updated_at": stmt.excluded.updated_at,
+                },
+            ).returning(RepoPollState)
+            poll_row = (await session.execute(stmt)).scalar_one()
+            return repo_to_record(repo_row, poll_state=poll_state_to_record(poll_row))
+
+    # --- Snapshots ---
+
+    async def _upsert_snapshot_in_tx(
+        self,
+        session: Any,
+        snapshot: SnapshotCreate,
+        *,
+        update_latest: bool,
+    ) -> SnapshotRecord:
+        if (
+            snapshot.uncompressed_bytes < 0
+            or snapshot.zstd_bytes < 0
+            or snapshot.gzip_bytes < 0
+            or snapshot.build_duration_ms < 0
+        ):
+            raise ValueError("Snapshot byte counts and build_duration_ms must be non-negative.")
+
+        built_at = ensure_utc(snapshot.built_at) or _utc_now()
+        if update_latest:
+            await session.execute(
+                update(Snapshot)
+                .where(col(Snapshot.repo_id) == snapshot.repo_id, col(Snapshot.is_latest).is_(True))
+                .values(is_latest=False)
+            )
+
+        stmt = pg_insert(Snapshot).values(
+            repo_id=snapshot.repo_id,
+            commit_sha=snapshot.commit_sha,
+            branch=snapshot.branch,
+            schema_version=snapshot.schema_version,
+            embedding_schema_version=snapshot.embedding_schema_version,
+            uncompressed_sha256=snapshot.uncompressed_sha256,
+            uncompressed_bytes=snapshot.uncompressed_bytes,
+            zstd_object_key=snapshot.zstd_object_key,
+            zstd_sha256=snapshot.zstd_sha256,
+            zstd_bytes=snapshot.zstd_bytes,
+            gzip_object_key=snapshot.gzip_object_key,
+            gzip_sha256=snapshot.gzip_sha256,
+            gzip_bytes=snapshot.gzip_bytes,
+            has_embeddings=snapshot.has_embeddings,
+            embedding_warning=snapshot.embedding_warning,
+            is_latest=update_latest,
+            built_at=built_at,
+            build_duration_ms=snapshot.build_duration_ms,
+        )
+        set_cols: dict[str, Any] = {
+            "branch": stmt.excluded.branch,
+            "uncompressed_sha256": stmt.excluded.uncompressed_sha256,
+            "uncompressed_bytes": stmt.excluded.uncompressed_bytes,
+            "zstd_object_key": stmt.excluded.zstd_object_key,
+            "zstd_sha256": stmt.excluded.zstd_sha256,
+            "zstd_bytes": stmt.excluded.zstd_bytes,
+            "gzip_object_key": stmt.excluded.gzip_object_key,
+            "gzip_sha256": stmt.excluded.gzip_sha256,
+            "gzip_bytes": stmt.excluded.gzip_bytes,
+            "has_embeddings": stmt.excluded.has_embeddings,
+            "embedding_warning": stmt.excluded.embedding_warning,
+            "built_at": stmt.excluded.built_at,
+            "build_duration_ms": stmt.excluded.build_duration_ms,
+        }
+        if update_latest:
+            set_cols["is_latest"] = True
+        stmt = stmt.on_conflict_do_update(
+            constraint="snapshots_repo_commit_schema_key",
+            set_=set_cols,
+        ).returning(Snapshot)
+        row = (await session.execute(stmt)).scalar_one()
+        return snapshot_to_record(row)
+
+    async def get_latest_snapshot(self, repo_id: int) -> SnapshotRecord | None:
+        async with self._open_session() as session:
+            row = (
+                await session.execute(
+                    select(Snapshot).where(col(Snapshot.repo_id) == repo_id, col(Snapshot.is_latest).is_(True))
+                )
+            ).scalar_one_or_none()
+            return snapshot_to_record(row) if row is not None else None
+
+    async def commit_snapshot(
+        self,
+        snapshot: SnapshotCreate,
+        *,
+        update_latest: bool = True,
+    ) -> SnapshotRecord:
+        async with self._open_session() as session, session.begin():
+            await session.execute(text("SELECT pg_advisory_xact_lock(:repo_id)"), {"repo_id": snapshot.repo_id})
+            repo_exists = (
+                await session.execute(select(REPOS_TABLE.c.id).where(REPOS_TABLE.c.id == snapshot.repo_id))
+            ).scalar_one_or_none()
+            if repo_exists is None:
+                raise KeyError(f"Repository {snapshot.repo_id} not found.")
+            return await self._upsert_snapshot_in_tx(session, snapshot, update_latest=update_latest)
+
+    async def list_all_snapshot_object_keys(self) -> set[str]:
+        async with self._open_session() as session:
+            rows = (await session.execute(select(col(Snapshot.zstd_object_key), col(Snapshot.gzip_object_key)))).all()
+            keys: set[str] = set()
+            for zstd_key, gzip_key in rows:
+                if zstd_key:
+                    keys.add(zstd_key)
+                if gzip_key:
+                    keys.add(gzip_key)
+            return keys
+
+    async def prune_old_snapshots(self, repo_id: int, *, max_snapshots: int) -> list[str]:
+        if max_snapshots < 1:
+            raise ValueError("max_snapshots must be >= 1.")
+        async with self._open_session() as session, session.begin():
+            await session.execute(text("SELECT pg_advisory_xact_lock(:repo_id)"), {"repo_id": repo_id})
+            rows = (
+                (
+                    await session.execute(
+                        select(Snapshot)
+                        .where(col(Snapshot.repo_id) == repo_id)
+                        .order_by(desc(col(Snapshot.is_latest)), desc(col(Snapshot.built_at)), desc(col(Snapshot.id)))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            keep = rows[:max_snapshots]
+            prune = rows[max_snapshots:]
+            if not prune:
+                return []
+            keep_keys = {k for s in keep for k in (s.zstd_object_key, s.gzip_object_key)}
+            prune_ids = [s.id for s in prune if s.id is not None]
+            await session.execute(delete(Snapshot).where(col(Snapshot.id).in_(prune_ids)))
+            pruned_keys: set[str] = set()
+            for snap in prune:
+                for key in (snap.zstd_object_key, snap.gzip_object_key):
+                    if key not in keep_keys:
+                        pruned_keys.add(key)
+            return sorted(pruned_keys)
+
+    # --- Index Job Queue ---
+
+    async def enqueue_job(
+        self,
+        repo_id: int,
+        *,
+        requested_sha: str | None = None,
+        branch: str | None = None,
+        trigger_source: TriggerSource = "poll",
+        priority: int = 100,
+        max_attempts: int = 3,
+        run_after: datetime | None = None,
+    ) -> IndexJobRecord:
+        async with self._open_session() as session, session.begin():
+            return await enqueue_index_job_in_session(
+                session,
+                repo_id=repo_id,
+                requested_sha=requested_sha,
+                branch=branch,
+                trigger_source=trigger_source,
+                priority=priority,
+                max_attempts=max_attempts,
+                run_after=run_after,
+            )
+
+    async def claim_next_job(self, worker_id: str, *, lease_seconds: int = 300) -> IndexJobRecord | None:
+        """Claim the highest-priority ready queued job without scanning advisory locks across unsorted rows.
+
+        Selects a single ``LIMIT 1`` candidate with ``NOT EXISTS (... status = 'running') FOR UPDATE SKIP LOCKED``,
+        then acquires ``pg_try_advisory_xact_lock(repo_id)`` on ONLY that candidate's ``repo_id`` inside a savepoint
+        retry loop and transitions it atomically to ``running``.
+        """
+        clean_worker = worker_id.strip()
+        if not clean_worker:
+            raise ValueError("worker_id must not be empty.")
+        if lease_seconds < 1:
+            raise ValueError("lease_seconds must be >= 1.")
+
+        running_alias = aliased(IndexJob, name="running_jobs")
+        skipped_ids: list[int] = []
+
+        async with self._open_session() as session, session.begin():
+            for _ in range(_MAX_CLAIM_SCAN_ITERATIONS):
+                try:
+                    async with session.begin_nested():
+                        no_running_subq = ~exists(
+                            select(1).where(
+                                col(running_alias.repo_id) == col(IndexJob.repo_id),
+                                col(running_alias.status) == "running",
+                            )
+                        )
+                        cand_stmt = (
+                            select(col(IndexJob.id), col(IndexJob.repo_id))
+                            .where(
+                                col(IndexJob.status) == "queued",
+                                col(IndexJob.run_after) <= func.now(),
+                                no_running_subq,
+                            )
+                            .order_by(col(IndexJob.priority).asc(), col(IndexJob.id).asc())
+                            .with_for_update(skip_locked=True)
+                            .limit(1)
+                        )
+                        if skipped_ids:
+                            cand_stmt = cand_stmt.where(col(IndexJob.id).notin_(skipped_ids))
+
+                        cand = (await session.execute(cand_stmt)).one_or_none()
+                        if cand is None:
+                            return None
+                        job_id, repo_id = int(cand[0]), int(cand[1])
+
+                        locked = bool(
+                            (
+                                await session.execute(
+                                    text("SELECT pg_try_advisory_xact_lock(:repo_id)"),
+                                    {"repo_id": repo_id},
+                                )
+                            ).scalar()
+                        )
+                        if not locked:
+                            skipped_ids.append(job_id)
+                            raise _SkipCandidateError
+
+                        lease_interval = literal(timedelta(seconds=lease_seconds), type_=Interval())
+                        upd_stmt = (
+                            update(IndexJob)
+                            .where(
+                                col(IndexJob.id) == job_id,
+                                col(IndexJob.status) == "queued",
+                                ~exists(
+                                    select(1).where(
+                                        col(running_alias.repo_id) == repo_id,
+                                        col(running_alias.status) == "running",
+                                    )
+                                ),
+                            )
+                            .values(
+                                status="running",
+                                attempts=col(IndexJob.attempts) + 1,
+                                worker_id=clean_worker,
+                                lease_expires_at=func.now() + lease_interval,
+                                started_at=func.now(),
+                                updated_at=func.now(),
+                            )
+                            .returning(IndexJob)
+                        )
+                        claimed = (await session.execute(upd_stmt)).scalar_one_or_none()
+                        if claimed is None:
+                            skipped_ids.append(job_id)
+                            raise _SkipCandidateError
+                        return job_to_record(claimed)
+                except _SkipCandidateError:
+                    continue
+        return None
+
+    async def heartbeat_job(
+        self,
+        job_id: int,
+        worker_id: str,
+        attempts: int,
+        *,
+        lease_seconds: int = 300,
+    ) -> bool:
+        if lease_seconds < 1:
+            raise ValueError("lease_seconds must be >= 1.")
+        lease_interval = literal(timedelta(seconds=lease_seconds), type_=Interval())
+        async with self._open_session() as session, session.begin():
+            res = cast(
+                CursorResult[Any],
+                await session.execute(
+                    update(IndexJob)
+                    .where(
+                        col(IndexJob.id) == job_id,
+                        col(IndexJob.status) == "running",
+                        col(IndexJob.worker_id) == worker_id,
+                        col(IndexJob.attempts) == attempts,
+                    )
+                    .values(lease_expires_at=func.now() + lease_interval, updated_at=func.now())
+                ),
+            )
+            return (res.rowcount or 0) == 1
+
+    async def commit_snapshot_and_complete_job(
+        self,
+        job_id: int,
+        worker_id: str,
+        attempts: int,
+        snapshot: SnapshotCreate,
+        *,
+        update_latest: bool = True,
+    ) -> SnapshotRecord | None:
+        async with self._open_session() as session, session.begin():
+            job_repo_id = (
+                await session.execute(select(col(IndexJob.repo_id)).where(col(IndexJob.id) == job_id))
+            ).scalar_one_or_none()
+            if job_repo_id is None:
+                return None
+            if snapshot.repo_id != int(job_repo_id):
+                raise ValueError(f"Snapshot repo_id {snapshot.repo_id} does not match job repo_id {job_repo_id}.")
+            await session.execute(text("SELECT pg_advisory_xact_lock(:repo_id)"), {"repo_id": int(job_repo_id)})
+
+            fenced_job = (
+                await session.execute(
+                    select(IndexJob)
+                    .where(
+                        col(IndexJob.id) == job_id,
+                        col(IndexJob.status) == "running",
+                        col(IndexJob.worker_id) == worker_id,
+                        col(IndexJob.attempts) == attempts,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if fenced_job is None:
+                return None
+
+            repo_exists = (
+                await session.execute(select(REPOS_TABLE.c.id).where(REPOS_TABLE.c.id == int(job_repo_id)))
+            ).scalar_one_or_none()
+            now = _utc_now()
+            if repo_exists is None:
+                fenced_job.status = "cancelled"
+                fenced_job.error_message = "Repository deleted before snapshot commit"
+                fenced_job.finished_at = now
+                fenced_job.lease_expires_at = None
+                fenced_job.updated_at = now
+                await session.flush()
+                return None
+
+            snap = await self._upsert_snapshot_in_tx(session, snapshot, update_latest=update_latest)
+            fenced_job.status = "succeeded"
+            fenced_job.snapshot_id = snap.id
+            fenced_job.finished_at = now
+            fenced_job.lease_expires_at = None
+            fenced_job.error_message = None
+            fenced_job.updated_at = now
+            await session.flush()
+            return snap
+
+    async def fail_job(
+        self,
+        job_id: int,
+        worker_id: str,
+        attempts: int,
+        error_message: str,
+        *,
+        retry_delay_seconds: int = 30,
+    ) -> bool:
+        err = truncate_error_message(error_message)
+        delay = max(0, retry_delay_seconds)
+        async with self._open_session() as session, session.begin():
+            job_repo_id = (
+                await session.execute(select(col(IndexJob.repo_id)).where(col(IndexJob.id) == job_id))
+            ).scalar_one_or_none()
+            if job_repo_id is None:
+                return False
+            repo_id = int(job_repo_id)
+            await session.execute(text("SELECT pg_advisory_xact_lock(:repo_id)"), {"repo_id": repo_id})
+
+            job = (
+                await session.execute(
+                    select(IndexJob)
+                    .where(
+                        col(IndexJob.id) == job_id,
+                        col(IndexJob.status) == "running",
+                        col(IndexJob.worker_id) == worker_id,
+                        col(IndexJob.attempts) == attempts,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if job is None:
+                return False
+
+            now = _utc_now()
+            if job.attempts >= job.max_attempts:
+                job.status = "failed"
+                job.error_message = err
+                job.finished_at = now
+                job.lease_expires_at = None
+                job.updated_at = now
+                await session.flush()
+                return True
+
+            has_queued = (
+                await session.execute(
+                    select(col(IndexJob.id))
+                    .where(col(IndexJob.repo_id) == repo_id, col(IndexJob.status) == "queued")
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if has_queued is not None:
+                job.status = "cancelled"
+                job.error_message = truncate_error_message(f"Superseded by newer queued job: {err}")
+                job.finished_at = now
+                job.lease_expires_at = None
+                job.updated_at = now
+                await session.flush()
+                return True
+
+            delay_interval = literal(timedelta(seconds=delay), type_=Interval())
+            await session.execute(
+                update(IndexJob)
+                .where(col(IndexJob.id) == job_id)
+                .values(
+                    status="queued",
+                    error_message=err,
+                    worker_id=None,
+                    lease_expires_at=None,
+                    run_after=func.now() + delay_interval,
+                    updated_at=func.now(),
+                )
+            )
+            return True
+
+    async def reclaim_expired_jobs(
+        self,
+        *,
+        base_backoff_seconds: int = 30,
+        max_backoff_seconds: int = 3600,
+    ) -> int:
+        async with self._open_session() as session:
+            expired_rows = (
+                await session.execute(
+                    select(col(IndexJob.id), col(IndexJob.repo_id))
+                    .where(
+                        col(IndexJob.status) == "running",
+                        col(IndexJob.lease_expires_at).is_not(None),
+                        col(IndexJob.lease_expires_at) <= func.now(),
+                    )
+                    .order_by(col(IndexJob.id).asc())
+                )
+            ).all()
+
+        reclaimed = 0
+        for row_job_id, row_repo_id in expired_rows:
+            job_id = int(row_job_id)
+            repo_id = int(row_repo_id)
+            async with self._open_session() as session, session.begin():
+                locked = bool(
+                    (
+                        await session.execute(
+                            text("SELECT pg_try_advisory_xact_lock(:repo_id)"),
+                            {"repo_id": repo_id},
+                        )
+                    ).scalar()
+                )
+                if not locked:
+                    continue
+                check_now = _utc_now()
+                job = (
+                    await session.execute(
+                        select(IndexJob)
+                        .where(
+                            col(IndexJob.id) == job_id,
+                            col(IndexJob.status) == "running",
+                            col(IndexJob.lease_expires_at).is_not(None),
+                            col(IndexJob.lease_expires_at) <= func.now(),
+                        )
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if job is None:
+                    continue
+                if job.attempts >= job.max_attempts:
+                    job.status = "failed"
+                    job.error_message = f"Worker lease expired after {job.attempts}/{job.max_attempts} attempts"
+                    job.finished_at = check_now
+                    job.lease_expires_at = None
+                    job.updated_at = check_now
+                    await session.flush()
+                else:
+                    has_queued = (
+                        await session.execute(
+                            select(col(IndexJob.id))
+                            .where(col(IndexJob.repo_id) == repo_id, col(IndexJob.status) == "queued")
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    if has_queued is not None:
+                        job.status = "cancelled"
+                        job.error_message = "Worker lease expired; superseded by newer queued job"
+                        job.finished_at = check_now
+                        job.lease_expires_at = None
+                        job.updated_at = check_now
+                        await session.flush()
+                    else:
+                        delay = min(
+                            max_backoff_seconds,
+                            max(0, base_backoff_seconds) * (2 ** max(0, job.attempts - 1)),
+                        )
+                        delay_interval = literal(timedelta(seconds=delay), type_=Interval())
+                        await session.execute(
+                            update(IndexJob)
+                            .where(col(IndexJob.id) == job_id)
+                            .values(
+                                status="queued",
+                                worker_id=None,
+                                lease_expires_at=None,
+                                run_after=func.now() + delay_interval,
+                                error_message=(
+                                    f"Worker lease expired (attempt {job.attempts}); requeued with {delay}s backoff"
+                                ),
+                                updated_at=func.now(),
+                            )
+                        )
+                reclaimed += 1
+        return reclaimed
+
+    async def get_queue_stats(self) -> QueueStats:
+        now = _utc_now()
+        async with self._open_session() as session:
+            repos_total = int((await session.execute(select(func.count(REPOS_TABLE.c.id)))).scalar_one() or 0)
+            repos_enabled = int(
+                (
+                    await session.execute(select(func.count(REPOS_TABLE.c.id)).where(REPOS_TABLE.c.enabled.is_(True)))
+                ).scalar_one()
+                or 0
+            )
+            snapshots_total = int((await session.execute(select(func.count(col(Snapshot.id))))).scalar_one() or 0)
+            active_tokens = int(
+                (
+                    await session.execute(
+                        select(func.count(API_TOKENS_TABLE.c.id)).where(
+                            API_TOKENS_TABLE.c.revoked_at.is_(None),
+                            or_(API_TOKENS_TABLE.c.expires_at.is_(None), API_TOKENS_TABLE.c.expires_at > now),
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+            job_rows = (
+                await session.execute(
+                    select(col(IndexJob.status), func.count(col(IndexJob.id))).group_by(col(IndexJob.status))
+                )
+            ).all()
+            counts = {"queued": 0, "running": 0, "succeeded": 0, "failed": 0, "cancelled": 0}
+            for st, cnt in job_rows:
+                counts[str(st)] = int(cnt)
+        return QueueStats(
+            repos_total=repos_total,
+            repos_enabled=repos_enabled,
+            snapshots_total=snapshots_total,
+            active_tokens=active_tokens,
+            jobs_queued=counts["queued"],
+            jobs_running=counts["running"],
+            jobs_succeeded=counts["succeeded"],
+            jobs_failed=counts["failed"],
+            jobs_cancelled=counts["cancelled"],
+        )
+
+    # --- Leader Lock ---
+
+    def leader_lock(self, lock_key: int = POLLER_LEADER_LOCK_KEY) -> AbstractAsyncContextManager[bool]:
+        @asynccontextmanager
+        async def _ctx() -> AsyncGenerator[bool]:
+            if self._engine is None:
+                async with self._open_session() as session:
+                    acquired = bool(
+                        (await session.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": lock_key})).scalar()
+                    )
+                    try:
+                        yield acquired
+                    finally:
+                        if acquired:
+                            await session.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": lock_key})
+                return
+
+            async with self._engine.connect() as conn:
+                acquired = False
+                try:
+                    acquired = bool(
+                        (await conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": lock_key})).scalar()
+                    )
+                    await conn.commit()
+                    yield acquired
+                finally:
+                    if acquired:
+                        try:
+                            await conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": lock_key})
+                            await conn.commit()
+                        except BaseException:
+                            await conn.invalidate()
+                            raise
+
+        return _ctx()
+
+
+__all__ = ["PostgresWorkerIndexerRepository"]

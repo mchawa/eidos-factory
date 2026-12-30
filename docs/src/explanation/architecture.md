@@ -1,86 +1,47 @@
 # System Architecture
 
-`eidos-factory` separates governance, operational state, workflow durability, deterministic verification, and Git credential ownership across distinct layers. For the canonical C4 diagrams and import boundary rules, see [`ARCH-EIDOS-FACTORY`](https://github.com/mchawa/eidos-factory/blob/main/eidos/architecture/system-architecture.md).
+`eidos-factory` isolates HTTP API traffic, CPU/memory-heavy Harrier ONNX inference, Git/Eidos background indexing, and operator UI rendering into **four stateless services** sharing a lean Python kernel (`packages/factory-core`).
+
+## Topology Diagram
 
 ```mermaid
-flowchart TD
-    Issues["GitHub / GitLab Issues (Optional Intake)"] --> Intake["Intake Server (Starlette / Bearer + HMAC)"]
-    API["CLI / Webhook / Batch Intake"] --> Intake
-    Intake --> Queue[("PostgreSQL: tickets, spec_allocations, delta_locks, worker_runs")]
+flowchart LR
+  Dev["Developer / CI (Eidos CLI)"] -->|"HTTPS + Scoped Read Token"| API["api-index (:8081)"]
+  Forge["GitHub / GitLab Webhooks"] -->|"HMAC / Token"| API
+  Op["Platform Operator"] -->|"HTTPS + AEAD Cookie"| Web["web-console (:3000)"]
+  Web -->|"/v1/admin/*"| API
 
-    subgraph ControlPlane["Control Plane (MIT / Apache-2.0)"]
-        Orch["Durable Orchestrator (Temporal)"]
-        IdxSvc["Read-Only Eidos Index Service (per repo @ main_sha)"]
-        Gate["Deterministic Gatekeeper (Outside Sandbox)"]
-        Broker["Forge Broker (GitHub / GitLab Write Queue)"]
-    end
+  API -->|"PG 18"| PG[("PostgreSQL 18")]
+  API -->|"SigV4 GET / 302 Presign"| S3[("RustFS / S3")]
+  API -->|"EMBED_INTERNAL_TOKEN"| Embed["svc-embed (:8082)"]
 
-    Queue <--> Orch
-    Orch <--> IdxSvc
-    Orch -->|"Dispatch w/ per-provider semaphore"| Sandboxes
-
-    subgraph Sandboxes["Isolated Worker Fleet (Docker / K8s agent-sandbox + gVisor)"]
-        Planner["Planner Worker (Goose / OpenCode ACP)"]
-        Builder["Builder Worker (Goose / OpenCode ACP)"]
-        Researcher["Researcher Worker (EXP-* Spike)"]
-        Reviewer["Independent Reviewer (Read-Only, Alt Model)"]
-    end
-
-    Sandboxes -->|"Direct API keys (env)"| Providers["Model Provider APIs"]
-    Planner -->|"Draft DLT-* patch"| Gate
-    Builder -->|"Code + Spec + Test patch.diff"| Gate
-    Researcher -->|"Isolated EXP-* branch patch"| Gate
-    Gate -->|"Verified patch & status"| Reviewer
-    Reviewer -->|"Exact-head review & status"| Broker
-    Gate -->|"Verified branch ops"| Broker
-
-    Broker -->|"Single PR / Wave Batch Merge"| GitHost["GitHub / GitLab (Bare Git deferred)"]
-    GitHost -.->|"Post-wave trigger"| Archive["eidos delta archive Job"]
+  Worker["worker-indexer (:8083)"] -->|"SKIP LOCKED + Advisory Locks"| PG
+  Worker -->|"SigV4 Seed / Upload / GC"| S3
+  Worker -->|"EMBED_INTERNAL_TOKEN"| Embed
+  Worker -->|"git ls-remote / fetch"| Forge
+  Embed -.->|"Optional Model Cache Sync"| S3
 ```
 
-## Separation of Responsibilities
+## Service Boundaries
 
-- **Eidos (`eidos-ai`)** owns specification schemas, AST graph indexing, context slicing, conflict verification, drift/contract/invariant checking, and team memory (`MEM-*`). Every developer workstation and sandbox operates on its own local `eidos/.cache/index.db`, optionally seeded fail-open from read-only compressed snapshots served by `index-service` (`GET /v1/repos/{repo_id}/index-snapshot`) alongside warm `POST /v1/embed` Harrier ONNX embeddings, avoiding SQLite multi-writer contention.
-- **PostgreSQL** owns high-churn operational state: ticket routing, leases, retries, unique `DLT-*` / `EXP-*` ID allocation, open-PR blast-radius locks, approval contract hashes, readiness metric fields, audit logs, and runtime configuration (`deployment_mode`, `remote_index_config`, per-repo index settings). `index-service` stays 100% PostgreSQL-free and receives sanitized config via `PUT /v1/admin/config`.
-- **Temporal** owns workflow lifecycle, retries, human-approval signals, per-provider concurrency semaphores, and wave scheduling (omitted entirely in standalone **Remote Index Only** mode).
-- **Gatekeeper** owns deterministic verification *outside* the agent's writable sandbox so a compromised or hallucinating worker cannot weaken checks or bypass contract approvals.
-- **Forge Broker** is the *only* component holding Git push, PR/MR, label, and status write credentials.
+| Service | Tier | Runtime Stack | Database Access | External Binaries | Scales On |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `api-index` (`:8081`) | `service` | FastAPI + Pydantic v2 + `orjson` + `httpx` | PostgreSQL 18 (`SQLModel` + `Psycopg v3`) | None (zero `git`, zero `eidos`, zero ONNX) | HTTP read/admin QPS |
+| `svc-embed` (`:8082`) | `service` | FastAPI + Pydantic v2 + `orjson` | **None (100% DB-free)** | `/opt/eidos` (`eidos-ai[semantic]==1.4.0`) | Embedding CPU & queue depth |
+| `worker-indexer` (`:8083`) | `service` | Python 3.14 + FastAPI ops + Pydantic v2 + `orjson` | PostgreSQL 18 (`SQLModel` + `Psycopg v3`) | `git` + `/opt/eidos` (plain `eidos-ai==1.4.0`, zero ONNX) | Repo count & push rate |
+| `web-console` (`:3000`) | `presentation` | Node 22 + React Router v8 SSR | **None** | None | Operator UI traffic |
 
-## Open-Source Technology Stack
+## Shared Substrate (`packages/factory-core`) & Service Ownership
 
-| Layer | Choice | License | Role & Notes |
-| :--- | :--- | :--- | :--- |
-| **Orchestrator** | `temporalio/temporal` | MIT | Massive concurrent workflows, parent/child wave orchestration, human-approval signals, sharded task queues, and replay auditability (`DEC-SYS-ORCHESTRATOR-TEMPORAL`). Optional when deploying **Remote Index Only** mode. |
-| **State & Lock Store** | PostgreSQL | Open source | Operational queue, atomic `DLT-*`/`EXP-*` sequences, cross-PR `delta_locks`, contract hash ledger, run receipts, and Phase 4 readiness metrics. |
-| **Sandbox Orchestration** | Local Docker & Kubernetes ephemeral `batch/v1` Jobs (`KubernetesSandboxRunner`, `agent-sandbox` compatible) | Apache-2.0 | `LocalDockerRunner` for single-ticket/local development; `KubernetesSandboxRunner` (`--runner k8s`) for hardened gVisor sandbox Jobs executing `/opt/eidos/bin/eidos_acp_runner.py` with optional read-only snapshot seeding (`eidos/.cache` excluded from patches), per-run nonce patch extraction, and declared provider + MCP + `INDEX_READ_TOKEN` `secretKeyRef` mounts (zero `envFrom`). |
-| **Kernel Isolation** | gVisor (`runsc`) *(upgrade path: Kata Containers / Firecracker)* | Open source | Userspace kernel boundary per worker pod so arbitrary builds, installs, or prompt-injected shell commands cannot exploit a shared host kernel. |
-| **Factory Config Backend** | PostgreSQL 18 (`factory_settings`, `agent_profiles`, `mcp_servers`, `allocation_rules`, `runtime_leases`) | PostgreSQL / MIT | Zero-restart live configuration in PostgreSQL 18 with revision history, rollback, and env-var-only secrets. |
-| **Agent Harness** | ACP-only dual harnesses: `aaif-goose/goose` (`v1.64.0`, Apache-2.0) and `anomalyco/opencode` (`v2.6.7`, MIT) behind `HarnessAdapter` | Apache-2.0 / MIT | Shared self-contained ACP JSON-RPC 2.0 stdio driver (`/opt/eidos/bin/eidos_acp_runner.py` in K8s) with HTTP `mcpServers` injection and deny-by-default `request_permission` enforcement; zero LLM SDK dependencies (`DEC-SYS-ACP-DUAL-HARNESS`). |
-| **Governance Substrate** | `eidos-ai==1.4.0` (`"eidos-ai[semantic]==1.4.0"` isolated inside `/opt/eidos` on `index-service`) | MIT | Context slicing, SpecDeltas, AST blast radius, contract parity, invariant bindings, drift detection, team memory, read-only index snapshots, and Harrier ONNX embeddings. |
-| **Control-Plane Implementation** | Python 3.14+, `uv`, Typer, Pydantic, SQLModel, `psycopg` v3, Alembic, `orjson`, `fastyaml-rs`, Starlette, Uvicorn, httpx | MIT / Apache-2.0 (`orjson`: MPL-2.0 AND (Apache-2.0 OR MIT); `psycopg`: LGPL-3.0-only) | Aligns with `mchawa/eidos` tooling, SQLAlchemy async + Psycopg v3 default driver, Rust-backed JSON/YAML parsing, and versioned Alembic migrations. |
-| **Forge Broker** | `GitHubForgeBroker` & `GitLabForgeBroker` (this repo) | MIT | Centralizes GitHub REST v3 + GraphQL ready toggle (`X-Hub-Signature-256`) and GitLab REST v4 (`X-Gitlab-Token`) writes, push webhook verification, push serialization, rate-limit backoff, and status aggregation. Internal bare Git remote is deferred. |
-| **Operator Console** | React Router SSR (`apps/console/`) + dedicated Starlette `apps/console-api/` | MIT | Separate full-stack operator control tower (`:3000`) and internal Ops API (`:8082`) supporting both **Full Software Factory** and Temporal-free **Remote Index Only** (`/index`) modes with `HttpOnly` cookie sessions, SSE live updates, and audited mutating controls. |
+All three Python services share strictly scoped substrate modules with **zero cross-service imports** (`INV-ARCH-NO-CROSS-SERVICE-IMPORTS`). `packages/factory-core/` never imports any app package, and database dependencies live behind the optional `eidos-factory-core[db]` extra so DB-free `apps/svc-embed` does not even install PostgreSQL, SQLAlchemy, SQLModel, or Alembic:
 
-## Repository Layout
+- `factory_core.db` (`eidos-factory-core[db]` extra; `api-index` & `worker-indexer` ONLY) — table-free PostgreSQL 18 async engine/session factory (`engine.py`), shared pure-SQL commit-coalescing job enqueue (`enqueue_index_job_in_session`), generic Alembic helpers (`alembic_helpers.py`), and shared immutable record types (`types.py`) — **zero ORM tables and zero migrations**.
+- `factory_core.storage` — `SnapshotStore` protocol, async `httpx` AWS SigV4 `S3SnapshotStore`, and `FilesystemSnapshotStore` (zero `boto3`).
+- `factory_core.security` — SSRF-hardened `validate_clone_url`, secret-env denylist/allowlist validation, Git branch/slug validation, and secret redaction.
+- `factory_core.observability` — Prometheus text exposition (`MetricsRegistry`) and structured `orjson` logging.
 
-```text
-eidos-factory/
-├── .devcontainer/              # VS Code / Codespaces Dev Container (Ubuntu 26.04, Python 3.14, uv, Node 22/pnpm, prek, DinD)
-├── pyproject.toml              # Root uv workspace coordinating packages/* and apps/* (standalone package roots)
-├── docs/                       # Zensical docs (docs/zensical.toml + docs/src/)
-├── eidos/                      # Living specifications, SpecDeltas, design tokens, policies, team memory & eidos.yaml
-├── packages/
-│   └── factory-core/           # Shared Python core package (eidos-factory-core): cli, config, adapters,
-│                               # local/K8s runners, gatekeeper, db (0001-0006, alembic.ini), metrics, scheduler & forge_broker
-├── apps/
-│   ├── intake/                 # Starlette ticket API + GitHub/GitLab webhook ASGI server (:8080) + Dockerfile
-│   ├── index-service/          # DB-free multi-repo snapshot, warm Harrier /v1/embed, webhook & context service (:8081) + Dockerfile
-│   ├── console-api/            # Dedicated Console Ops API: full & index-only modes, reads, SSE & controls (:8082) + Dockerfile
-│   ├── worker/                 # Temporal workflows, stage executor & worker daemon + Dockerfile & Dockerfile.sandbox
-│   └── console/                # Standalone full-stack React Router SSR Operator Console (:3000) + Dockerfile
-├── deploy/
-│   ├── compose/                # Full (`docker-compose.yml`) and standalone Remote Index (`docker-compose.index.yml`) Compose stacks
-│   └── k8s/                    # Cloud-agnostic Kustomize base + `overlays/gvisor` & `overlays/index-only`
-├── prek.toml                   # Pre-commit hook configuration
-└── tests/                      # Cross-service boundary, policy, manifest, and shared-breaker tests (unit tests live per member)
-```
+Single-service business logic, OpenAPI contracts, database schemas, and Alembic histories live directly inside their owning service:
+
+- `apps/api-index` owns `openapi.yaml`, `alembic/{alembic.ini,migrations/}` (`alembic_version_api_index`, autogenerated Python revisions from 5 SQLModel tables: `server_settings`, `repos`, `api_tokens`, `api_token_repos`, `audit_events`), `scripts/{migrate.sh,makemigrations.sh}`, `api_index.db.{models,seed,migrate}`, `api_index.repositories` (`ApiIndexRepository` / `PostgresApiIndexRepository`), `api_index.services.auth` (SHA-256 `TokenAuthenticator` + `TokenRateLimiter`), `api_index.services.webhooks` (GitHub/GitLab push verification), and `api_index.services.embed_proxy`.
+- `apps/worker-indexer` owns `alembic/{alembic.ini,migrations/}` (`alembic_version_worker_indexer`, autogenerated Python revisions from 3 SQLModel tables with zero cross-service FKs: `snapshots`, `index_jobs`, `repo_poll_state`), `scripts/{migrate.sh,makemigrations.sh}`, `worker_indexer.db.{models,migrate}`, `worker_indexer.repositories` (`WorkerIndexerRepository` / `PostgresWorkerIndexerRepository` with `FOR UPDATE SKIP LOCKED`, advisory locks, fenced heartbeats/publish, and leader locks), and `worker_indexer.services.{builder,mirror_cache,poller,worker}`.
+- `apps/svc-embed` owns `openapi.yaml` and `scripts/`, depends on plain `eidos-factory-core` (no `[db]` extra, no `alembic/`), and is statically verified never to import `factory_core.db`, `sqlmodel`, `sqlalchemy`, `psycopg`, or `alembic`.

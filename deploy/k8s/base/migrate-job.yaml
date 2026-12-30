@@ -1,7 +1,9 @@
+# Independent per-service PostgreSQL 18 migration Jobs (zero cross-service FKs; safe to run in any order).
+# Both Jobs carry `app.kubernetes.io/component: migration` for least-privilege NetworkPolicy matching.
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: eidos-factory-migrate
+  name: eidos-factory-migrate-api-index
   labels:
     app: migrate
     app.kubernetes.io/component: migration
@@ -24,16 +26,108 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       containers:
-        - name: migrate
-          image: ghcr.io/mchawa/eidos-factory/intake:0.1
+        - name: migrate-api-index
+          image: ghcr.io/mchawa/eidos-factory/api-index:0.1
           command:
-            - eidos-factory
-            - db-upgrade
+            - /app/apps/api-index/scripts/migrate.sh
           env:
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: eidos-factory-control-secrets
+                  name: eidos-factory-db-secrets
+                  key: DATABASE_URL
+            - name: STORAGE_BACKEND
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: STORAGE_BACKEND
+            - name: S3_ENDPOINT_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: S3_ENDPOINT_URL
+            - name: S3_BUCKET
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: S3_BUCKET
+            - name: S3_REGION
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: S3_REGION
+            - name: S3_FORCE_PATH_STYLE
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: S3_FORCE_PATH_STYLE
+            - name: S3_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-storage-secrets
+                  key: S3_ACCESS_KEY_ID
+            - name: S3_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-storage-secrets
+                  key: S3_SECRET_ACCESS_KEY
+            - name: TMPDIR
+              value: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: eidos-factory-migrate-worker-indexer
+  labels:
+    app: migrate
+    app.kubernetes.io/component: migration
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: migrate
+        app.kubernetes.io/component: migration
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate-worker-indexer
+          image: ghcr.io/mchawa/eidos-factory/worker-indexer:0.1
+          command:
+            - /app/apps/worker-indexer/scripts/migrate.sh
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-db-secrets
                   key: DATABASE_URL
             - name: TMPDIR
               value: /tmp
@@ -54,4 +148,5 @@ spec:
               mountPath: /tmp
       volumes:
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 64Mi

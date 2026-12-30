@@ -1,0 +1,360 @@
+import { resolveApiIndexUrl } from "~/config/env.server";
+import { redirectToLoginClearingSession, sanitizeActor } from "./session.server";
+import type {
+  AdminOverviewPayload,
+  AdminRepoItem,
+  ApiTokenRecord,
+  AuditEventRecord,
+  BulkReposInput,
+  BulkReposResult,
+  CreateTokenInput,
+  CreateTokenResult,
+  IndexJobRecord,
+  PaginatedResponse,
+  RebuildRepoInput,
+  RebuildRepoResult,
+  RepoCreateInput,
+  RepoUpdateInput,
+  ServerSettingsRecord,
+  UpdateSettingsInput,
+} from "./types";
+
+const DEFAULT_TIMEOUT_MS = 15_000;
+
+export class ApiIndexError extends Error {
+  readonly status: number;
+  readonly details?: unknown;
+
+  constructor(message: string, status: number, details?: unknown) {
+    super(message);
+    this.name = "ApiIndexError";
+    this.status = status;
+    this.details = details;
+  }
+}
+
+export interface ApiIndexClientOptions {
+  baseUrl?: string;
+  apiToken: string;
+  actor?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}
+
+/**
+ * Direct server-side HTTP client for `apps/api-index` `/v1/admin/*` endpoints.
+ * Always runs strictly server-side using the decrypted session bearer token.
+ */
+export class ApiIndexClient {
+  private readonly baseUrl: string;
+  private readonly apiToken: string;
+  private readonly actor: string;
+  private readonly fetchImpl: typeof fetch;
+  private readonly timeoutMs: number;
+
+  constructor(options: ApiIndexClientOptions) {
+    this.baseUrl = resolveApiIndexUrl(options.baseUrl);
+    this.apiToken = (options.apiToken ?? "").trim();
+    this.actor = sanitizeActor(options.actor);
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  }
+
+  private buildHeaders(extra: Record<string, string> = {}): Record<string, string> {
+    if (!this.apiToken) {
+      throw new ApiIndexError("Admin API token is missing.", 401);
+    }
+    return {
+      Authorization: `Bearer ${this.apiToken}`,
+      "X-Eidos-Actor": this.actor,
+      ...extra,
+    };
+  }
+
+  private async requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const headers = this.buildHeaders({
+      ...(init.body ? { "Content-Type": "application/json" } : {}),
+      ...(init.headers as Record<string, string> | undefined),
+    });
+    const signal =
+      init.signal ??
+      (this.timeoutMs > 0 && typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+        ? AbortSignal.timeout(this.timeoutMs)
+        : undefined);
+    let response: Response;
+    try {
+      response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        ...init,
+        signal,
+        headers,
+      });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : "upstream unreachable";
+      throw new ApiIndexError(`API Index server unreachable: ${detail}`, 503);
+    }
+
+    if (response.status === 204) {
+      return {} as T;
+    }
+
+    const text = await response.text();
+    let parsed: Record<string, unknown> = {};
+    if (text) {
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        parsed = { error: text.slice(0, 240) };
+      }
+    }
+
+    if (!response.ok) {
+      const errMsg =
+        typeof parsed.error === "string"
+          ? parsed.error
+          : typeof parsed.detail === "string"
+            ? parsed.detail
+            : `API Index error (${response.status})`;
+      throw new ApiIndexError(errMsg, response.status, parsed);
+    }
+    return parsed as T;
+  }
+
+  getOverview(): Promise<AdminOverviewPayload> {
+    return this.requestJson<AdminOverviewPayload>("/v1/admin/overview");
+  }
+
+  async listRepos(
+    params: {
+      q?: string;
+      forge?: string;
+      enabled?: boolean;
+      limit?: number;
+      offset?: number;
+    } = {},
+  ): Promise<PaginatedResponse<AdminRepoItem>> {
+    const qs = new URLSearchParams();
+    if (params.q) qs.set("q", params.q);
+    if (params.forge) qs.set("forge", params.forge);
+    if (params.enabled !== undefined) qs.set("enabled", String(params.enabled));
+    if (params.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params.offset !== undefined) qs.set("offset", String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const data = await this.requestJson<{
+      items?: AdminRepoItem[];
+      total?: number;
+      limit?: number;
+      offset?: number;
+    }>(`/v1/admin/repos${suffix}`);
+    const items = Array.isArray(data.items) ? data.items : [];
+    return {
+      items,
+      total: typeof data.total === "number" ? data.total : items.length,
+      limit: typeof data.limit === "number" ? data.limit : (params.limit ?? items.length),
+      offset: typeof data.offset === "number" ? data.offset : (params.offset ?? 0),
+    };
+  }
+
+  getRepo(repoId: number): Promise<AdminRepoItem> {
+    return this.requestJson<AdminRepoItem>(`/v1/admin/repos/${repoId}`);
+  }
+
+  async createRepo(input: RepoCreateInput): Promise<AdminRepoItem> {
+    const res = await this.requestJson<AdminRepoItem | { repo: AdminRepoItem }>("/v1/admin/repos", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+    return "repo" in res && res.repo ? res.repo : (res as AdminRepoItem);
+  }
+
+  bulkUpsertRepos(input: BulkReposInput): Promise<BulkReposResult> {
+    return this.requestJson<BulkReposResult>("/v1/admin/repos/bulk", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  async updateRepo(repoId: number, input: RepoUpdateInput): Promise<AdminRepoItem> {
+    const res = await this.requestJson<AdminRepoItem | { repo: AdminRepoItem }>(
+      `/v1/admin/repos/${repoId}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(input),
+      },
+    );
+    return "repo" in res && res.repo ? res.repo : (res as AdminRepoItem);
+  }
+
+  async deleteRepo(repoId: number): Promise<{ deleted: boolean; repo_id: number }> {
+    const res = await this.requestJson<{ deleted?: boolean; repo_id?: number }>(
+      `/v1/admin/repos/${repoId}`,
+      { method: "DELETE" },
+    );
+    return {
+      deleted: res.deleted ?? true,
+      repo_id: res.repo_id ?? repoId,
+    };
+  }
+
+  async rebuildRepo(repoId: number, input: RebuildRepoInput = {}): Promise<RebuildRepoResult> {
+    const res = await this.requestJson<RebuildRepoResult | IndexJobRecord>(
+      `/v1/admin/repos/${repoId}/rebuild`,
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      },
+    );
+    if ("job" in res && res.job) {
+      return res;
+    }
+    return { job: res as IndexJobRecord };
+  }
+
+  async listJobs(
+    params: {
+      status?: string;
+      repoId?: number;
+      limit?: number;
+      offset?: number;
+    } = {},
+  ): Promise<PaginatedResponse<IndexJobRecord>> {
+    const qs = new URLSearchParams();
+    if (params.status) qs.set("status", params.status);
+    if (params.repoId !== undefined) qs.set("repo_id", String(params.repoId));
+    if (params.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params.offset !== undefined) qs.set("offset", String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const data = await this.requestJson<{
+      items?: IndexJobRecord[];
+      total?: number;
+      limit?: number;
+      offset?: number;
+    }>(`/v1/admin/jobs${suffix}`);
+    const items = Array.isArray(data.items) ? data.items : [];
+    return {
+      items,
+      total: typeof data.total === "number" ? data.total : items.length,
+      limit: typeof data.limit === "number" ? data.limit : (params.limit ?? items.length),
+      offset: typeof data.offset === "number" ? data.offset : (params.offset ?? 0),
+    };
+  }
+
+  getJob(jobId: number): Promise<IndexJobRecord> {
+    return this.requestJson<IndexJobRecord>(`/v1/admin/jobs/${jobId}`);
+  }
+
+  async retryJob(jobId: number): Promise<IndexJobRecord> {
+    const res = await this.requestJson<IndexJobRecord | { job: IndexJobRecord }>(
+      `/v1/admin/jobs/${jobId}/retry`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
+    return "job" in res && res.job ? res.job : (res as IndexJobRecord);
+  }
+
+  async cancelJob(jobId: number): Promise<IndexJobRecord> {
+    const res = await this.requestJson<IndexJobRecord | { job: IndexJobRecord }>(
+      `/v1/admin/jobs/${jobId}/cancel`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
+    return "job" in res && res.job ? res.job : (res as IndexJobRecord);
+  }
+
+  async listTokens(): Promise<{ items: ApiTokenRecord[]; total: number }> {
+    const data = await this.requestJson<{ items?: ApiTokenRecord[]; total?: number }>(
+      "/v1/admin/tokens",
+    );
+    const items = Array.isArray(data.items) ? data.items : [];
+    return {
+      items,
+      total: typeof data.total === "number" ? data.total : items.length,
+    };
+  }
+
+  async createToken(input: CreateTokenInput): Promise<CreateTokenResult> {
+    const res = await this.requestJson<
+      CreateTokenResult | (ApiTokenRecord & { plaintext_token: string })
+    >("/v1/admin/tokens", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+    if ("token" in res && res.token && typeof res.plaintext_token === "string") {
+      return res;
+    }
+    const flat = res as ApiTokenRecord & { plaintext_token: string };
+    const { plaintext_token, ...tokenRecord } = flat;
+    return { token: tokenRecord, plaintext_token };
+  }
+
+  async revokeToken(tokenId: number): Promise<{ revoked: boolean; token_id: number }> {
+    const res = await this.requestJson<{ revoked?: boolean; token_id?: number }>(
+      `/v1/admin/tokens/${tokenId}`,
+      { method: "DELETE" },
+    );
+    return {
+      revoked: res.revoked ?? true,
+      token_id: res.token_id ?? tokenId,
+    };
+  }
+
+  getSettings(): Promise<ServerSettingsRecord> {
+    return this.requestJson<ServerSettingsRecord>("/v1/admin/settings");
+  }
+
+  updateSettings(input: UpdateSettingsInput): Promise<ServerSettingsRecord> {
+    return this.requestJson<ServerSettingsRecord>("/v1/admin/settings", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    });
+  }
+
+  async listAuditEvents(
+    params: {
+      actor?: string;
+      action?: string;
+      targetType?: string;
+      limit?: number;
+      offset?: number;
+    } = {},
+  ): Promise<PaginatedResponse<AuditEventRecord>> {
+    const qs = new URLSearchParams();
+    if (params.actor) qs.set("actor", params.actor);
+    if (params.action) qs.set("action", params.action);
+    if (params.targetType) qs.set("target_type", params.targetType);
+    if (params.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params.offset !== undefined) qs.set("offset", String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const data = await this.requestJson<{
+      items?: AuditEventRecord[];
+      total?: number;
+      limit?: number;
+      offset?: number;
+    }>(`/v1/admin/audit${suffix}`);
+    const items = Array.isArray(data.items) ? data.items : [];
+    return {
+      items,
+      total: typeof data.total === "number" ? data.total : items.length,
+      limit: typeof data.limit === "number" ? data.limit : (params.limit ?? items.length),
+      offset: typeof data.offset === "number" ? data.offset : (params.offset ?? 0),
+    };
+  }
+}
+
+export function createApiIndexClient(options: ApiIndexClientOptions): ApiIndexClient {
+  return new ApiIndexClient(options);
+}
+
+/**
+ * Whenever upstream `/v1/admin/*` returns HTTP 401 or 403 (e.g. token revoked, expired, or rotated),
+ * clear the operator session cookie with Expires=epoch and redirect to `/login`.
+ */
+export function rethrowIfAuthError(
+  err: unknown,
+  request: Request,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  if (err instanceof Response) {
+    throw err;
+  }
+  if (err instanceof ApiIndexError && (err.status === 401 || err.status === 403)) {
+    throw redirectToLoginClearingSession(request, env);
+  }
+}

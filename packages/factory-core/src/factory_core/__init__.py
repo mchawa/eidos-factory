@@ -1,4 +1,4 @@
-"""Eidos Factory shared core package (adapters, config, contracts, db, forge_broker, gatekeeper, metrics, runner, scheduler, cli)."""
+"""Eidos Factory shared core library (security, storage, observability, and optional db substrate)."""
 
 from factory_core.version import __version__
 

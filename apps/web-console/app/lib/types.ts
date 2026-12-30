@@ -1,0 +1,237 @@
+export type RepoForge = "github" | "gitlab" | "bare_git";
+
+export type IndexJobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+
+export type IndexJobTriggerSource = "webhook" | "poll" | "admin" | "bulk";
+
+export type ApiTokenRole = "read" | "admin";
+
+export type ApiTokenScopeMode = "all_repos" | "selected_repos";
+
+export interface ServerSettingsRecord {
+  enable_embeddings: boolean;
+  default_history_depth: number;
+  default_max_snapshots: number;
+  default_poll_interval_seconds: number;
+  public_api_url: string | null;
+  default_rate_limit_rpm: number;
+  presigned_redirect_enabled: boolean;
+  presigned_ttl_seconds: number;
+  updated_at: string;
+}
+
+export interface SnapshotRecord {
+  id: number;
+  repo_id: number;
+  commit_sha: string;
+  branch: string;
+  schema_version: string;
+  embedding_schema_version: string;
+  uncompressed_sha256: string;
+  uncompressed_bytes: number;
+  zstd_object_key: string;
+  zstd_sha256: string;
+  zstd_bytes: number;
+  gzip_object_key: string;
+  gzip_sha256: string;
+  gzip_bytes: number;
+  has_embeddings: boolean;
+  embedding_warning: string | null;
+  is_latest: boolean;
+  built_at: string;
+  build_duration_ms: number;
+}
+
+export interface IndexJobRecord {
+  id: number;
+  repo_id: number;
+  repo_slug?: string | null;
+  requested_sha: string | null;
+  branch: string | null;
+  trigger_source: IndexJobTriggerSource;
+  status: IndexJobStatus;
+  priority: number;
+  attempts: number;
+  max_attempts: number;
+  run_after: string;
+  worker_id: string | null;
+  lease_expires_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  snapshot_id: number | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminRepoItem {
+  id: number;
+  forge: RepoForge;
+  slug: string;
+  default_branch: string;
+  clone_url: string | null;
+  token_env: string | null;
+  webhook_secret_env: string | null;
+  enabled: boolean;
+  index_enabled: boolean;
+  history_depth: number | null;
+  max_snapshots: number | null;
+  poll_interval_seconds: number | null;
+  last_polled_at: string | null;
+  last_remote_sha: string | null;
+  poll_failure_count: number;
+  next_poll_at: string | null;
+  created_at: string;
+  updated_at: string;
+  latest_snapshot?: SnapshotRecord | null;
+  snapshot_count?: number;
+  active_job?: IndexJobRecord | null;
+}
+
+export interface ApiTokenRecord {
+  id: number;
+  name: string;
+  token_prefix: string;
+  role: ApiTokenRole;
+  scope_mode: ApiTokenScopeMode;
+  repo_ids: number[];
+  rate_limit_rpm: number | null;
+  expires_at: string | null;
+  revoked_at: string | null;
+  last_used_at: string | null;
+  created_by: string;
+  created_at: string;
+}
+
+export interface AuditEventRecord {
+  id: number;
+  actor: string;
+  action: string;
+  target_type: string;
+  target_id: string | null;
+  details: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface StorageHealthSummary {
+  backend: "s3" | "filesystem";
+  healthy: boolean;
+  bucket?: string | null;
+  endpoint?: string | null;
+  error?: string | null;
+}
+
+export interface EmbedServiceHealthSummary {
+  enabled: boolean;
+  configured: boolean;
+  healthy: boolean;
+  ready: boolean;
+  workers_ready?: number;
+  workers_total?: number;
+  model_id?: string | null;
+  embedding_dim?: number | null;
+  error?: string | null;
+}
+
+export interface DatabaseHealthSummary {
+  healthy: boolean;
+  error?: string | null;
+}
+
+export interface AdminOverviewPayload {
+  repos_total: number;
+  repos_enabled: number;
+  repos_indexed: number;
+  snapshots_total: number;
+  jobs_queued: number;
+  jobs_running: number;
+  jobs_failed: number;
+  tokens_active: number;
+  storage: StorageHealthSummary;
+  embed_service: EmbedServiceHealthSummary;
+  database?: DatabaseHealthSummary;
+  settings?: ServerSettingsRecord;
+}
+
+export interface PaginatedResponse<T> {
+  items: T[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface RepoCreateInput {
+  forge: RepoForge;
+  slug: string;
+  default_branch?: string;
+  clone_url?: string | null;
+  token_env?: string | null;
+  webhook_secret_env?: string | null;
+  enabled?: boolean;
+  index_enabled?: boolean;
+  history_depth?: number | null;
+  max_snapshots?: number | null;
+  poll_interval_seconds?: number | null;
+  trigger_rebuild?: boolean;
+}
+
+export interface RepoUpdateInput {
+  forge?: RepoForge;
+  default_branch?: string;
+  clone_url?: string | null;
+  token_env?: string | null;
+  webhook_secret_env?: string | null;
+  enabled?: boolean;
+  index_enabled?: boolean;
+  history_depth?: number | null;
+  max_snapshots?: number | null;
+  poll_interval_seconds?: number | null;
+}
+
+export interface BulkReposInput {
+  repos: RepoCreateInput[];
+  trigger_rebuild?: boolean;
+}
+
+export interface BulkReposResult {
+  created: number;
+  updated: number;
+  jobs_enqueued?: number;
+  items?: AdminRepoItem[];
+  errors?: Array<{ index?: number; slug?: string; error: string }>;
+}
+
+export interface RebuildRepoInput {
+  sha?: string | null;
+  branch?: string | null;
+  priority?: number;
+}
+
+export interface RebuildRepoResult {
+  job: IndexJobRecord;
+}
+
+export interface CreateTokenInput {
+  name: string;
+  role: ApiTokenRole;
+  scope_mode: ApiTokenScopeMode;
+  repo_ids?: number[];
+  rate_limit_rpm?: number | null;
+  expires_at?: string | null;
+}
+
+export interface CreateTokenResult {
+  token: ApiTokenRecord;
+  plaintext_token: string;
+}
+
+export interface UpdateSettingsInput {
+  enable_embeddings?: boolean;
+  default_history_depth?: number;
+  default_max_snapshots?: number;
+  default_poll_interval_seconds?: number;
+  public_api_url?: string | null;
+  default_rate_limit_rpm?: number;
+  presigned_redirect_enabled?: boolean;
+  presigned_ttl_seconds?: number;
+}

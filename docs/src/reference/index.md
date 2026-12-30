@@ -1,7 +1,7 @@
 # Reference
 
-Lookup documentation for `eidos-factory` configuration, operational PostgreSQL schema, and control-plane interfaces.
+Authoritative lookup documentation for `eidos-factory`:
 
-- [Configuration (PostgreSQL 18)](configuration.md) — bootstrap env vars, Setup Wizard, secret allowlist, and concurrency ceiling
-- [Data Model (PostgreSQL)](data-model.md) — separation of work-queue state from Eidos YAML, Alembic migrations (`001` + `002`), and SQLModel tables
-- [CLI & Intake API](cli-and-api.md) — quick summary linking to the canonical Eidos contract specs (`CTR-FACTORY-CLI` and `CTR-FACTORY-INTAKE-API`)
+- **[Configuration & Environment Variables](configuration.md)** — canonical environment variables per service (`api-index`, `svc-embed`, `worker-indexer`, `web-console`, PostgreSQL 18, RustFS/S3) and singleton `server_settings`.
+- **[Data Model (PostgreSQL 18)](data-model.md)** — per-service Alembic ownership (`apps/api-index/alembic/` 5 tables + `apps/worker-indexer/alembic/` 3 tables, isolated version tables, zero cross-service FKs) and fenced job queue transitions.
+- **[Entrypoints & HTTP APIs](cli-and-api.md)** — Python module entrypoints (`python -m <service>`, `python -m api_index.db.migrate`, `python -m worker_indexer.db.migrate`), `api-index` endpoints (`CTR-API-INDEX`), `svc-embed` internal API (`CTR-SVC-EMBED`), and `worker-indexer` ops server.

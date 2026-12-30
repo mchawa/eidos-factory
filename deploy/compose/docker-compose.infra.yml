@@ -1,0 +1,69 @@
+# Eidos Factory Infrastructure Stack (PostgreSQL 18 + Apache-2.0 RustFS)
+#
+# Start infrastructure first, then start application services from docker-compose.apps.yml:
+#   docker compose --env-file deploy/compose/.env.infra -f deploy/compose/docker-compose.infra.yml up -d
+#   docker compose --env-file deploy/compose/.env.apps  -f deploy/compose/docker-compose.apps.yml  up --build -d
+#
+# Or launch both stacks together as a single combined command (with a combined env file):
+#   docker compose --env-file deploy/compose/.env \
+#     -f deploy/compose/docker-compose.infra.yml \
+#     -f deploy/compose/docker-compose.apps.yml up --build -d
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-eidos}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.infra}
+      POSTGRES_DB: ${POSTGRES_DB:-eidos_factory}
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    networks:
+      - eidos-factory
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-eidos} -d ${POSTGRES_DB:-eidos_factory}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  rustfs:
+    image: rustfs/rustfs:latest
+    restart: unless-stopped
+    user: "10001:10001"
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    environment:
+      RUSTFS_ADDRESS: 0.0.0.0:9000
+      RUSTFS_CONSOLE_ADDRESS: 0.0.0.0:9001
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:?Set RUSTFS_ACCESS_KEY in .env.infra}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:?Set RUSTFS_SECRET_KEY in .env.infra}
+      RUSTFS_VOLUMES: /data
+      RUSTFS_OBS_LOG_DIRECTORY: /logs
+    volumes:
+      - rustfs_data:/data
+    networks:
+      - eidos-factory
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /logs
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/health/ready || curl -fsS http://127.0.0.1:9000/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+
+volumes:
+  postgres_data:
+  rustfs_data:
+
+networks:
+  eidos-factory:
+    name: eidos-factory

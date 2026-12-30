@@ -1,50 +1,97 @@
 # Deploy with Docker Compose
 
-Use Docker Compose for local development or single-VPS self-hosting (`deploy/compose/`).
+Run `eidos-factory` locally or on a single VPS using two cleanly separated Compose stacks connected by the shared `eidos-factory` Docker network:
 
-## Prerequisites
+- **Infrastructure (`deploy/compose/docker-compose.infra.yml` + `.env.infra.example`)** — stateful backing stores (`postgres` and `rustfs`).
+- **Applications (`deploy/compose/docker-compose.apps.yml` + `.env.apps.example`)** — stateless application services (`migrate-api-index`, `migrate-worker-indexer`, `api-index`, `svc-embed`, `worker-indexer`, and `web-console`).
 
-- Docker Engine with Compose v2
-- Target repository checkout on disk (mounted into `index-service`)
-- GitHub App or GitLab token and webhook secret (never committed to Git)
+For running a single service directly on your host during development, each service also maintains its own environment template at `apps/<service>/config/.env.example`.
 
-## Steps
+## Services Included
 
-1. Copy the example environment file and populate secrets:
+### Infrastructure Stack (`docker-compose.infra.yml`)
 
-    ```bash
-    cp deploy/compose/.env.example deploy/compose/.env
-    ```
+| Service | Port (loopback) | Role |
+| :--- | :--- | :--- |
+| `postgres` | internal `:5432` | PostgreSQL 18 (`postgres:18-alpine`, `/var/lib/postgresql`) |
+| `rustfs` | `127.0.0.1:9000`, `127.0.0.1:9001` | Apache-2.0 S3-compatible object storage (UID `10001:10001`) |
 
-    Set `POSTGRES_PASSWORD`, `DATABASE_URL`, `FACTORY_API_TOKEN`, `INDEX_READ_TOKEN`, `CONSOLE_SESSION_SECRET`, and your GitHub/GitLab credentials in `deploy/compose/.env`.
+### Application Stack (`docker-compose.apps.yml`)
 
-2. Start the stack:
+| Service | Port (loopback) | Role |
+| :--- | :--- | :--- |
+| `migrate-api-index` | one-shot | Runs `/app/apps/api-index/scripts/migrate.sh` (retries PostgreSQL, runs `python -m api_index.db.migrate`, seeds `server_settings`, and ensures `S3_BUCKET` exists) |
+| `migrate-worker-indexer` | one-shot | Runs `/app/apps/worker-indexer/scripts/migrate.sh` (retries PostgreSQL and runs `python -m worker_indexer.db.migrate`) |
+| `api-index` | `127.0.0.1:8081` | Stateless client, webhook, embed-proxy, and `/v1/admin/*` HTTP API |
+| `svc-embed` | `127.0.0.1:8082` | DB-free warm Harrier ONNX embedding pool (`/models` volume) |
+| `worker-indexer` | `127.0.0.1:8083` | Stateless Git + Eidos incremental snapshot builder, poller, and GC |
+| `web-console` | `127.0.0.1:3000` | React Router v8 SSR Operator Web Console |
 
-    ```bash
-    docker compose -f deploy/compose/docker-compose.yml up --build -d
-    ```
+## 1. Start Infrastructure (`infra.yml`)
 
-    The standalone React Router Operator Console listens on `http://127.0.0.1:3000` (talking internally to `console-api` on `:8082`), and the Temporal Web UI listens on `http://127.0.0.1:8233`.
+```bash
+cp deploy/compose/.env.infra.example deploy/compose/.env.infra
+# Replace POSTGRES_PASSWORD, RUSTFS_ACCESS_KEY, and RUSTFS_SECRET_KEY in .env.infra
+docker compose --env-file deploy/compose/.env.infra \
+  -f deploy/compose/docker-compose.infra.yml up -d
+```
 
-    !!! tip "Want Remote Index snapshots & embeddings without Temporal or LLM keys?"
-        Use the standalone `deploy/compose/docker-compose.index.yml` stack documented in [Deploy Remote Index (Standalone)](deploy-index-standalone.md).
+## 2. Configure & Start Applications (`apps.yml`)
 
-3. *(Optional)* Override `DATABASE_URL`, `TEMPORAL_ADDRESS`, and `TEMPORAL_NAMESPACE` in `.env` to point at existing external PostgreSQL or Temporal instances instead of the bundled containers.
+```bash
+cp deploy/compose/.env.apps.example deploy/compose/.env.apps
+```
 
-## Notes
+Replace every placeholder secret in `deploy/compose/.env.apps`:
 
-!!! warning "Upgrading PostgreSQL 16 volumes to PostgreSQL 18"
-    `postgres:18-alpine` changes the default `PGDATA` layout from `/var/lib/postgresql/data` to `/var/lib/postgresql/18/docker` and mounts the volume at `/var/lib/postgresql`. Existing PostgreSQL 16 volumes cannot be booted in-place by PostgreSQL 18:
+- `DATABASE_URL` (matching `POSTGRES_PASSWORD` in `.env.infra` or your external PostgreSQL 18)
+- `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` (matching `RUSTFS_ACCESS_KEY` / `RUSTFS_SECRET_KEY` or your external S3)
+- `ADMIN_API_TOKEN` (bootstrap admin token for `/v1/admin/*` and initial Web Console login)
+- `EMBED_INTERNAL_TOKEN` (shared secret between `api-index`, `worker-indexer`, and `svc-embed`)
+- `CONSOLE_SESSION_SECRET` (minimum 32 random characters; `web-console` fails closed if shorter)
+- Optional `GITHUB_TOKEN` / `GITLAB_TOKEN` (read-only clone PATs mounted **only** into `worker-indexer`)
+- Optional `GITHUB_WEBHOOK_SECRET` / `GITLAB_WEBHOOK_TOKEN` (mounted **only** into `api-index`)
 
-    1. Dump from the running PostgreSQL 16 stack: `docker compose -f deploy/compose/docker-compose.yml exec postgres pg_dumpall -U "${POSTGRES_USER:-eidos}" > pg16-backup.sql`
-    2. Stop the stack and move or recreate the `postgres_data` volume (keep the backup until verified).
-    3. Start PostgreSQL 18 (`up -d postgres`), wait until healthy, then restore: `docker compose -f deploy/compose/docker-compose.yml exec -T postgres psql -U "${POSTGRES_USER:-eidos}" -d postgres < pg16-backup.sql`
-    4. Bring up the rest of the stack and confirm `eidos-factory db-upgrade` reports `head` cleanly.
+Launch the application services:
 
-- The `migrate` service runs `eidos-factory db-upgrade` (applying Alembic migrations and idempotently seeding defaults), and `intake` waits until both `migrate` completes and `temporal` passes its healthcheck.
-- For local Docker sandboxes (`--runner local-docker`), run `uv run eidos-factory serve-worker --repo . --reviewer-provider openai --reviewer-model gpt-5 --index-service-url http://127.0.0.1:8081` directly on the Docker host against this Compose stack (passing `INDEX_READ_TOKEN` in the host environment so sandboxes seed read-only snapshots without receiving `FACTORY_API_TOKEN`). Use `--profile worker` when connecting a Compose worker container to a Kubernetes cluster via `--runner k8s`.
-- `index-service` stays PostgreSQL-free (never receives `DATABASE_URL`), persists multi-repo snapshots, bare Git mirrors, `admin_config.json`, and Harrier ONNX model weights in named volumes `index-snapshots` (`/snapshots`) and `index-models` (`/models`), and mounts `TARGET_REPO_HOST_PATH` writable at `/repo` for local development and `compose-smoke`.
-- `intake` receives `INDEX_SERVICE_URL` so verified default-branch GitHub `push` and GitLab `Push Hook` webhooks dispatch idempotent non-blocking snapshot rebuilds (`POST /v1/repos/{repo_id}/index-snapshot/rebuild`) fail-open.
-- `POST /v1/tickets`, `console-api`, and `index-service` endpoints fail closed if `FACTORY_API_TOKEN` is unset or whitespace-only; `INDEX_READ_TOKEN` grants read-only snapshot, repo listing, context, blast-radius, and `/v1/embed` access while receiving HTTP `403` on `/rebuild` and `/v1/admin/config`.
-- Every push and pull request on `main` runs the `compose-smoke` GitHub Actions job (`.github/workflows/ci.yml`), which builds all six per-app Dockerfiles, verifies hardened non-root execution of `worker-control` and `worker-sandbox`, boots this Compose stack against PostgreSQL 18 and Temporal, and validates `/healthz`, fail-closed auth, Alembic seeding, `index-service` queries, and Console SSR end-to-end.
-- See [Deploy Remote Index (Standalone)](deploy-index-standalone.md), [Operate the Factory Console](operator-console.md), and [Configuration (PostgreSQL 18)](../reference/configuration.md) for console authentication and provider API key references.
+```bash
+docker compose --env-file deploy/compose/.env.apps \
+  -f deploy/compose/docker-compose.apps.yml up --build -d
+```
+
+## Alternative: Combined Single-Command Launch
+
+To boot both stacks together in one command (for example in CI or ephemeral environments):
+
+```bash
+cat deploy/compose/.env.infra deploy/compose/.env.apps > deploy/compose/.env
+docker compose --env-file deploy/compose/.env \
+  -f deploy/compose/docker-compose.infra.yml \
+  -f deploy/compose/docker-compose.apps.yml up --build -d
+```
+
+`migrate-api-index` (`/app/apps/api-index/scripts/migrate.sh`) and `migrate-worker-indexer` (`/app/apps/worker-indexer/scripts/migrate.sh`) retry briefly until PostgreSQL 18 and RustFS accept connections, run independently in any order against their isolated Alembic version tables, and exit `0` before `api-index` and `worker-indexer` start. All services enforce `read_only: true`, `cap_drop: ["ALL"]`, and `no-new-privileges:true`.
+
+## 3. Verify Health & Endpoints
+
+```bash
+curl -fsS http://127.0.0.1:8081/readyz
+curl -fsS http://127.0.0.1:8082/readyz
+curl -fsS http://127.0.0.1:8083/readyz
+curl -fsS http://127.0.0.1:3000/healthz
+```
+
+- Open the Web Console at `http://127.0.0.1:3000/login` and sign in with `ADMIN_API_TOKEN`.
+- Inspect buckets and snapshots in the RustFS Console at `http://127.0.0.1:9001`.
+- Scrape Prometheus metrics from `:8081/metrics`, `:8082/metrics`, and `:8083/metrics`.
+
+## Using External PostgreSQL or External S3
+
+Because `docker-compose.apps.yml` declares **zero** `depends_on` links to `postgres` or `rustfs`, you can skip `docker-compose.infra.yml` completely:
+
+1. Point `DATABASE_URL` and `S3_*` in `deploy/compose/.env.apps` to your managed PostgreSQL 18 and AWS S3 / GCS / Cloudflare R2 / standalone RustFS endpoints.
+2. Run `docker compose --env-file deploy/compose/.env.apps -f deploy/compose/docker-compose.apps.yml up --build -d`.
+
+## Presigned Redirects in Local Compose
+
+When enabling **Presigned Redirects** (`presigned_redirect_enabled=true`) in `/settings`, ensure `S3_PUBLIC_ENDPOINT_URL` points to the host/URL reachable by developer clients (for local testing: `http://127.0.0.1:9000`, pre-configured in `.env.apps.example`).

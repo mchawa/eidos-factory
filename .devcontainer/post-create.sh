@@ -15,14 +15,14 @@ uv python install --default 3.14
 echo "==> Syncing eidos-factory Python workspace with Python 3.14..."
 uv sync --locked --all-groups
 
-# 3. Install pinned Eidos CLI tool (matches CI drift gate and sandbox image)
+# 3. Install pinned Eidos CLI tool (matches CI drift gate and service images)
 echo "==> Installing pinned eidos-ai==1.4.0 CLI via uv tool..."
 uv tool install --force --python 3.14 eidos-ai==1.4.0
 
-# 4. Install Operator Console frontend dependencies via pnpm
-if [ -d "apps/console" ] && command -v pnpm >/dev/null 2>&1; then
-  echo "==> Installing Operator Console frontend dependencies via pnpm..."
-  (cd apps/console && pnpm install --frozen-lockfile)
+# 4. Install Web Console frontend dependencies via pnpm
+if [ -d "apps/web-console" ] && command -v pnpm >/dev/null 2>&1; then
+  echo "==> Installing Web Console frontend dependencies via pnpm..."
+  (cd apps/web-console && pnpm install --frozen-lockfile)
 fi
 
 # 5. Install git hooks via prek

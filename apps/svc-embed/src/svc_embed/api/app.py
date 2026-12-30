@@ -1,0 +1,319 @@
+"""DB-free FastAPI HTTP application for svc-embed (CTR-SVC-EMBED, port 8082)."""
+
+from __future__ import annotations
+
+import contextlib
+import hmac
+import os
+import time
+from collections.abc import AsyncGenerator, Mapping
+from typing import Any
+
+import orjson
+import uvicorn
+from fastapi import FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import PlainTextResponse
+from pydantic import ValidationError
+
+from factory_core.observability import CONTENT_TYPE_PROMETHEUS, MetricsRegistry, configure_json_logging
+from factory_core.storage import SnapshotStore
+from factory_core.version import __version__
+from svc_embed.api.schemas import EmbedRequest, EmbedResponse, HealthResponse, ReadyResponse
+from svc_embed.config.settings import (
+    DEFAULT_MAX_EMBED_BODY_BYTES,
+    INTERNAL_TOKEN_ENV,
+    SERVICE_NAME,
+    load_svc_embed_settings,
+)
+from svc_embed.services.model_sync import ModelSyncResult, sync_model_cache_from_store
+from svc_embed.services.pool import (
+    EmbeddingPoolError,
+    EmbeddingWorkerPool,
+    create_pool_from_env,
+)
+
+
+class _OrjsonResponse(Response):
+    """FastAPI Response subclass serializing JSON payloads directly with orjson."""
+
+    media_type = "application/json"
+
+    def render(self, content: Any) -> bytes:
+        return orjson.dumps(content)
+
+
+def _verify_internal_bearer(authorization_header: str | None, expected_token: str) -> str | None:
+    """Validate Authorization: Bearer <token> against EMBED_INTERNAL_TOKEN in constant time (fail-closed)."""
+    if not expected_token:
+        return "Embedding service internal authentication token is not configured."
+    if not authorization_header:
+        return "Missing Authorization header."
+    parts = authorization_header.strip().split(" ")
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return "Authorization header must use 'Bearer <token>' format."
+    provided = parts[1].strip()
+    if not provided or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in provided):
+        return "Malformed Bearer token."
+    if not hmac.compare_digest(provided.encode("utf-8"), expected_token.encode("utf-8")):
+        return "Invalid internal authentication token."
+    return None
+
+
+async def _read_bounded_bytes(request: Request, *, max_bytes: int) -> bytes | _OrjsonResponse:
+    """Read an HTTP request body enforcing a strict byte limit (HTTP 413 on overflow)."""
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared = int(content_length.strip())
+        except ValueError:
+            return _OrjsonResponse({"error": "Invalid Content-Length header."}, status_code=400)
+        if declared < 0:
+            return _OrjsonResponse({"error": "Invalid Content-Length header."}, status_code=400)
+        if declared > max_bytes:
+            return _OrjsonResponse(
+                {"error": f"Request body exceeds maximum size of {max_bytes} bytes."},
+                status_code=413,
+            )
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            return _OrjsonResponse(
+                {"error": f"Request body exceeds maximum size of {max_bytes} bytes."},
+                status_code=413,
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _format_validation_error(exc: ValidationError | RequestValidationError) -> str:
+    """Render a concise single-line 400 validation message from a Pydantic/FastAPI validation error."""
+    errors = exc.errors()
+    if not errors:
+        return "Request validation failed."
+    first = errors[0]
+    loc_parts = [str(part) for part in first.get("loc", ()) if part != "body"]
+    loc = ".".join(loc_parts)
+    msg = str(first.get("msg") or "Invalid input.")
+    return f"{loc}: {msg}" if loc else msg
+
+
+def build_svc_embed_app(
+    *,
+    pool: EmbeddingWorkerPool | None = None,
+    internal_token: str | None = None,
+    host_env: Mapping[str, str] | None = None,
+    metrics: MetricsRegistry | None = None,
+    max_body_bytes: int = DEFAULT_MAX_EMBED_BODY_BYTES,
+    model_store: SnapshotStore | None = None,
+    model_s3_prefix: str | None = None,
+    warm_on_startup: bool = True,
+) -> FastAPI:
+    """Construct the DB-free FastAPI ASGI application implementing CTR-SVC-EMBED."""
+    if max_body_bytes < 1:
+        raise ValueError("max_body_bytes must be >= 1.")
+
+    env_source = os.environ if host_env is None else host_env
+    registry = metrics if metrics is not None else MetricsRegistry()
+
+    requests_total = registry.counter(
+        "svc_embed_requests_total",
+        "Total POST /v1/embed HTTP requests by status code.",
+        labels=("status",),
+    )
+    request_duration = registry.histogram(
+        "svc_embed_request_duration_seconds",
+        "Latency of POST /v1/embed requests in seconds.",
+        labels=("status",),
+    )
+    texts_total = registry.counter(
+        "svc_embed_texts_total",
+        "Total text inputs encoded by embedding mode.",
+        labels=("mode",),
+    )
+    queue_depth_gauge = registry.gauge(
+        "svc_embed_queue_depth",
+        "Current number of pending embedding requests waiting for an idle worker.",
+    )
+    queue_rejected_total = registry.counter(
+        "svc_embed_queue_rejected_total",
+        "Total embedding requests rejected due to bounded pending queue overflow.",
+    )
+    workers_ready_gauge = registry.gauge(
+        "svc_embed_workers_ready",
+        "Current number of alive and ready Harrier ONNX embed-worker subprocesses.",
+    )
+    workers_total_gauge = registry.gauge(
+        "svc_embed_workers_total",
+        "Configured total number of worker slots in the embedding worker pool.",
+    )
+    worker_restarts_total = registry.counter(
+        "svc_embed_worker_restarts_total",
+        "Total number of embed-worker subprocess respawns after crash or timeout.",
+    )
+
+    if pool is None:
+        resolved_pool = create_pool_from_env(
+            env_source,
+            on_restart=worker_restarts_total.inc,
+            on_queue_depth_change=queue_depth_gauge.set,
+            on_queue_rejected=queue_rejected_total.inc,
+            on_ready_workers_change=workers_ready_gauge.set,
+        )
+    else:
+        resolved_pool = pool
+        resolved_pool.attach_callbacks(
+            on_restart=worker_restarts_total.inc,
+            on_queue_depth_change=queue_depth_gauge.set,
+            on_queue_rejected=queue_rejected_total.inc,
+            on_ready_workers_change=workers_ready_gauge.set,
+        )
+
+    workers_total_gauge.set(resolved_pool.num_workers)
+    workers_ready_gauge.set(resolved_pool.workers_ready)
+    queue_depth_gauge.set(resolved_pool.queue_depth)
+
+    def _resolve_expected_token() -> str:
+        if internal_token is not None:
+            return internal_token.strip()
+        return env_source.get(INTERNAL_TOKEN_ENV, "").strip()
+
+    @contextlib.asynccontextmanager
+    async def _lifespan(fastapi_app: FastAPI) -> AsyncGenerator[None]:
+        sync_result: ModelSyncResult = await sync_model_cache_from_store(
+            model_dir=resolved_pool.model_dir,
+            s3_prefix=model_s3_prefix,
+            store=model_store,
+            env=env_source,
+        )
+        fastapi_app.state.model_sync_result = sync_result
+        if warm_on_startup:
+            await resolved_pool.start()
+        workers_ready_gauge.set(resolved_pool.workers_ready)
+        try:
+            yield
+        finally:
+            await resolved_pool.aclose()
+
+    app = FastAPI(
+        title="Eidos Factory Warm Embedding Service API",
+        version=__version__,
+        default_response_class=_OrjsonResponse,
+        openapi_url=None,
+        docs_url=None,
+        redoc_url=None,
+        lifespan=_lifespan,
+    )
+    app.state.pool = resolved_pool
+    app.state.metrics = registry
+    app.state.model_sync_result = None
+
+    @app.exception_handler(RequestValidationError)
+    async def _handle_request_validation_error(_request: Request, exc: RequestValidationError) -> _OrjsonResponse:
+        return _OrjsonResponse({"error": _format_validation_error(exc)}, status_code=400)
+
+    @app.get("/healthz", response_model=HealthResponse)
+    async def healthz() -> HealthResponse:
+        return HealthResponse(status="ok", service=SERVICE_NAME, version=__version__)
+
+    @app.get("/readyz", response_model=ReadyResponse)
+    async def readyz(response: Response) -> ReadyResponse:
+        resolved_pool.trigger_recovery()
+        status_info = resolved_pool.status
+        workers_ready_gauge.set(status_info["workers_ready"])
+        queue_depth_gauge.set(status_info["queue_depth"])
+        is_ready = bool(status_info["ready"])
+        response.status_code = 200 if is_ready else 503
+        return ReadyResponse(
+            status="ready" if is_ready else "not_ready",
+            service=SERVICE_NAME,
+            enabled=bool(status_info["enabled"]),
+            ready=is_ready,
+            workers_ready=int(status_info["workers_ready"]),
+            workers_total=int(status_info["workers_total"]),
+            queue_depth=int(status_info["queue_depth"]),
+            model_id=status_info["model_id"],
+            embedding_dim=status_info["embedding_dim"],
+        )
+
+    @app.get("/metrics", response_class=PlainTextResponse)
+    async def metrics_endpoint() -> PlainTextResponse:
+        workers_ready_gauge.set(resolved_pool.workers_ready)
+        workers_total_gauge.set(resolved_pool.num_workers)
+        queue_depth_gauge.set(resolved_pool.queue_depth)
+        return PlainTextResponse(registry.render_prometheus(), media_type=CONTENT_TYPE_PROMETHEUS)
+
+    @app.post("/v1/embed", response_model=EmbedResponse)
+    async def embed_endpoint(request: Request) -> Response:
+        started = time.monotonic()
+
+        def _finish(
+            payload: dict[str, Any],
+            *,
+            status_code: int,
+            headers: dict[str, str] | None = None,
+        ) -> _OrjsonResponse:
+            elapsed = max(0.0, time.monotonic() - started)
+            code_str = str(status_code)
+            requests_total.inc(status=code_str)
+            request_duration.observe(elapsed, status=code_str)
+            return _OrjsonResponse(payload, status_code=status_code, headers=headers)
+
+        auth_error = _verify_internal_bearer(request.headers.get("authorization"), _resolve_expected_token())
+        if auth_error is not None:
+            return _finish({"error": auth_error}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
+
+        raw_body = await _read_bounded_bytes(request, max_bytes=max_body_bytes)
+        if isinstance(raw_body, _OrjsonResponse):
+            elapsed = max(0.0, time.monotonic() - started)
+            code_str = str(raw_body.status_code)
+            requests_total.inc(status=code_str)
+            request_duration.observe(elapsed, status=code_str)
+            return raw_body
+
+        try:
+            body = orjson.loads(raw_body)
+        except (UnicodeDecodeError, orjson.JSONDecodeError):
+            return _finish({"error": "Request body must be valid JSON."}, status_code=400)
+
+        if not isinstance(body, dict):
+            return _finish({"error": "Request body must be a JSON object."}, status_code=400)
+
+        try:
+            embed_req = EmbedRequest.model_validate(body)
+        except ValidationError as exc:
+            return _finish({"error": _format_validation_error(exc)}, status_code=400)
+
+        try:
+            result = await resolved_pool.embed(embed_req.texts, is_query=embed_req.is_query)
+        except EmbeddingPoolError as exc:
+            headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after is not None else None
+            return _finish({"error": exc.public_message}, status_code=exc.status_code, headers=headers)
+
+        response_model = EmbedResponse.model_validate(result)
+        texts_total.inc(
+            amount=float(len(response_model.embeddings_b64)), mode="query" if embed_req.is_query else "document"
+        )
+        return _finish(response_model.model_dump(), status_code=200)
+
+    return app
+
+
+def serve_svc_embed(*, host: str = "127.0.0.1", port: int = 8082) -> None:
+    """Start the DB-free warm Harrier ONNX embedding pool HTTP server."""
+    settings = load_svc_embed_settings()
+    configure_json_logging(SERVICE_NAME, level=settings.log_level)
+    app = build_svc_embed_app()
+    uvicorn.run(app, host=host, port=port, access_log=False)
+
+
+__all__ = [
+    "DEFAULT_MAX_EMBED_BODY_BYTES",
+    "INTERNAL_TOKEN_ENV",
+    "SERVICE_NAME",
+    "build_svc_embed_app",
+    "serve_svc_embed",
+]

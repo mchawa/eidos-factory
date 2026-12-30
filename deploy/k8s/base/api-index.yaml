@@ -1,0 +1,207 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-index
+spec:
+  selector:
+    app: api-index
+  ports:
+    - name: http
+      port: 8081
+      targetPort: 8081
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-index
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: api-index
+  template:
+    metadata:
+      labels:
+        app: api-index
+        app.kubernetes.io/component: api-index
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api-index
+          image: ghcr.io/mchawa/eidos-factory/api-index:0.1
+          args:
+            - python
+            - -m
+            - api_index
+            - --host
+            - 0.0.0.0
+            - --port
+            - "8081"
+          ports:
+            - name: http
+              containerPort: 8081
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-db-secrets
+                  key: DATABASE_URL
+            - name: STORAGE_BACKEND
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: STORAGE_BACKEND
+            - name: S3_ENDPOINT_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: S3_ENDPOINT_URL
+            - name: S3_PUBLIC_ENDPOINT_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: S3_PUBLIC_ENDPOINT_URL
+            - name: S3_BUCKET
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: S3_BUCKET
+            - name: S3_REGION
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: S3_REGION
+            - name: S3_FORCE_PATH_STYLE
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: S3_FORCE_PATH_STYLE
+            - name: S3_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-storage-secrets
+                  key: S3_ACCESS_KEY_ID
+            - name: S3_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-storage-secrets
+                  key: S3_SECRET_ACCESS_KEY
+            - name: ADMIN_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-api-secrets
+                  key: ADMIN_API_TOKEN
+            - name: EMBED_SERVICE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: EMBED_SERVICE_URL
+            - name: EMBED_INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-api-secrets
+                  key: EMBED_INTERNAL_TOKEN
+            # Proxy timeout strictly exceeds svc-embed EMBED_REQUEST_TIMEOUT_SECONDS (30s) so 504 propagates cleanly.
+            - name: EMBED_PROXY_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: EMBED_PROXY_TIMEOUT_SECONDS
+            - name: ALLOWED_SECRET_ENVS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: ALLOWED_SECRET_ENVS
+            - name: GITHUB_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-api-secrets
+                  key: GITHUB_WEBHOOK_SECRET
+                  optional: true
+            - name: GITLAB_WEBHOOK_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-api-secrets
+                  key: GITLAB_WEBHOOK_TOKEN
+                  optional: true
+            - name: LOG_LEVEL
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: LOG_LEVEL
+            - name: TMPDIR
+              value: /tmp
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: api-index
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: api-index
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: api-index
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: api-index

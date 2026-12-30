@@ -7,13 +7,13 @@ status: active
 summary: "In Python 3.14, compression.zstd.ZstdError subclasses Exception directly (not OSError or ValueError), so fail-open zstd readers must explicitly catch zstd.ZstdError."
 targets:
   entities:
-    - CMP-INDEX-EMBEDDING-SERVER
-    - CMP-RUNNER-LOCAL-DOCKER
+    - CMP-EMBED-POOL
+    - CMP-INDEXER-PIPELINE
   paths:
-    - apps/index-service/src/index_service/services/embeddings.py
-    - packages/factory-core/src/factory_core/runner/docker_runner.py
-verified_at: "2026-12-26"
-verified_commit: 67c4ddcd02efe21ca573afedb29069dfaad76d21
+    - apps/svc-embed/src/svc_embed/services/pool.py
+    - apps/worker-indexer/src/worker_indexer/services/builder.py
+verified_at: "2026-12-30"
+verified_commit: 64ab986b7f3002846aed119d847e6a53d7301ccb
 ---
 # Memory: Catch ZstdError explicitly and raise asyncio StreamReader limit for stdio workers
 

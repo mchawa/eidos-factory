@@ -1,120 +1,94 @@
-# Default-deny egress from worker sandboxes except DNS, outbound HTTPS (443) to model provider APIs,
-# and scoped TCP 8081 to read-only index-service (never PostgreSQL 5432, Temporal 7233, intake 8080, or console-api 8082).
-# Pair with Cilium/Calico FQDN policies or cluster egress proxy to restrict 443 to configured provider hosts.
+# Least-privilege Kubernetes NetworkPolicies enforcing strict service trust boundaries:
+# - postgres (TCP 5432): reachable ONLY from api-index, worker-indexer, and migration (svc-embed & web-console BLOCKED).
+# - rustfs (TCP 9000): reachable from api-index, worker-indexer, svc-embed (model sync), and migration (bucket init).
+# - svc-embed (TCP 8082): reachable ONLY from api-index and worker-indexer; egress strictly blocks Postgres 5432.
+# - web-console (TCP 3000): egress strictly limited to DNS and api-index:8081.
+# - worker-indexer (TCP 8083): egress allows DNS, Postgres 5432, RustFS 9000, svc-embed 8082, and public HTTPS 443.
+
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: worker-sandbox-egress
+  name: postgres-ingress
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/component: worker-sandbox
+      app.kubernetes.io/component: persistence
   policyTypes:
     - Ingress
     - Egress
-  ingress: []
-  egress:
-    - to:
-        - namespaceSelector: {}
-          podSelector:
-            matchLabels:
-              k8s-app: kube-dns
-        - namespaceSelector: {}
-          podSelector:
-            matchLabels:
-              app.kubernetes.io/name: coredns
-      ports:
-        - protocol: UDP
-          port: 53
-        - protocol: TCP
-          port: 53
-        - protocol: UDP
-          port: 5353
-        - protocol: TCP
-          port: 5353
-    - to:
-        - ipBlock:
-            cidr: 0.0.0.0/0
-            except:
-              - 10.0.0.0/8
-              - 100.64.0.0/10
-              - 127.0.0.0/8
-              - 172.16.0.0/12
-              - 192.168.0.0/16
-              - 169.254.0.0/16
-      ports:
-        - protocol: TCP
-          port: 443
-    - to:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/component: index-service
-      ports:
-        - protocol: TCP
-          port: 8081
----
-# Restrict PostgreSQL (5432) and Temporal (7233) access to intake, console-api, orchestrator, worker, and migration pods only.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: control-data-ingress
-spec:
-  podSelector:
-    matchExpressions:
-      - key: app.kubernetes.io/component
-        operator: In
-        values: ["persistence", "orchestrator"]
-  policyTypes:
-    - Ingress
   ingress:
     - from:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/component: intake
+              app.kubernetes.io/component: api-index
         - podSelector:
             matchLabels:
-              app.kubernetes.io/component: console-api
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/component: orchestrator
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/component: worker
+              app.kubernetes.io/component: worker-indexer
         - podSelector:
             matchLabels:
               app.kubernetes.io/component: migration
       ports:
         - protocol: TCP
           port: 5432
-        - protocol: TCP
-          port: 7233
+  egress: []
 ---
-# Base intake ingress allows port 8080; in production, restrict `from:` to your ingress controller namespace/pod selector.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: intake-ingress
+  name: rustfs-ingress
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/component: intake
+      app.kubernetes.io/component: object-storage
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: api-index
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: worker-indexer
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: svc-embed
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: migration
+      ports:
+        - protocol: TCP
+          port: 9000
+  egress: []
+---
+# Base api-index ingress allows TCP 8081; in production, restrict `from:` to your Ingress Controller,
+# web-console pods, and Prometheus scraper namespace/pod selectors.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-index-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: api-index
   policyTypes:
     - Ingress
   ingress:
     - ports:
         - protocol: TCP
-          port: 8080
+          port: 8081
 ---
-# Restrict intake egress to DNS, bundled PostgreSQL (5432), Temporal (7233), and index-service (8081).
-# When overriding DATABASE_URL or TEMPORAL_ADDRESS to external hosts, extend these egress rules accordingly.
+# Restrict api-index egress to DNS, PostgreSQL (5432), bundled RustFS (9000), and svc-embed (8082).
+# When using external AWS S3 / GCS / R2, apply deploy/k8s/overlays/external-s3 to allow outbound HTTPS 443.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: intake-egress
+  name: api-index-egress
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/component: intake
+      app.kubernetes.io/component: api-index
   policyTypes:
     - Egress
   egress:
@@ -146,59 +120,51 @@ spec:
     - to:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/component: orchestrator
+              app.kubernetes.io/component: object-storage
       ports:
         - protocol: TCP
-          port: 7233
+          port: 9000
     - to:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/component: index-service
+              app.kubernetes.io/component: svc-embed
       ports:
         - protocol: TCP
-          port: 8081
+          port: 8082
 ---
+# Restrict svc-embed ingress exclusively to api-index and worker-indexer on TCP 8082.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: index-service-ingress
+  name: svc-embed-ingress
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/component: index-service
+      app.kubernetes.io/component: svc-embed
   policyTypes:
     - Ingress
   ingress:
     - from:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/component: intake
+              app.kubernetes.io/component: api-index
         - podSelector:
             matchLabels:
-              app.kubernetes.io/component: console-api
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/component: orchestrator
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/component: worker
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/component: worker-sandbox
+              app.kubernetes.io/component: worker-indexer
       ports:
         - protocol: TCP
-          port: 8081
+          port: 8082
 ---
-# Allow index-service DNS and outbound HTTPS (443) for multi-repo Git mirror cloning and optional Harrier ONNX weights only
-# (blocking internal/metadata CIDRs and PostgreSQL TCP 5432 so index-service remains strictly DB-free).
+# Allow svc-embed egress ONLY to DNS, bundled RustFS (9000) for model cache sync, and public HTTPS (443)
+# for initial model downloads (blocking private/CGNAT/link-local/metadata CIDRs and PostgreSQL 5432).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: index-service-egress
+  name: svc-embed-egress
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/component: index-service
+      app.kubernetes.io/component: svc-embed
   policyTypes:
     - Egress
   egress:
@@ -220,6 +186,13 @@ spec:
           port: 5353
         - protocol: TCP
           port: 5353
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: object-storage
+      ports:
+        - protocol: TCP
+          port: 9000
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -234,20 +207,34 @@ spec:
         - protocol: TCP
           port: 443
 ---
-# Restrict control-plane Temporal worker egress to DNS, PostgreSQL, Temporal, index-service,
-# Kubernetes API server (443/6443; tighten CIDR in production overlay), and external Forge HTTPS APIs.
+# Allow ops/metrics scraping on worker-indexer port 8083; in production, restrict `from:` to Prometheus.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: worker-egress
+  name: worker-indexer-ingress
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/component: worker
+      app.kubernetes.io/component: worker-indexer
   policyTypes:
     - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8083
+---
+# Allow worker-indexer egress to DNS, PostgreSQL (5432), bundled RustFS (9000), svc-embed (8082),
+# and public HTTPS (443) for Git clone/fetch (blocking private/CGNAT/link-local/metadata CIDRs).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: worker-indexer-egress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: worker-indexer
+  policyTypes:
     - Egress
-  ingress: []
   egress:
     - to:
         - namespaceSelector: {}
@@ -277,29 +264,86 @@ spec:
     - to:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/component: orchestrator
+              app.kubernetes.io/component: object-storage
       ports:
         - protocol: TCP
-          port: 7233
+          port: 9000
     - to:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/component: index-service
+              app.kubernetes.io/component: svc-embed
       ports:
         - protocol: TCP
-          port: 8081
+          port: 8082
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
               - 169.254.0.0/16
       ports:
         - protocol: TCP
           port: 443
-        - protocol: TCP
-          port: 6443
 ---
-# Restrict migration Job egress strictly to DNS and bundled PostgreSQL (5432).
+# Base web-console ingress allows TCP 3000; in production, restrict `from:` to your Ingress Controller.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: web-console-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: web-console
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 3000
+---
+# Restrict web-console egress strictly to DNS and internal api-index (TCP 8081).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: web-console-egress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: web-console
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: coredns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+        - protocol: UDP
+          port: 5353
+        - protocol: TCP
+          port: 5353
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: api-index
+      ports:
+        - protocol: TCP
+          port: 8081
+---
+# Restrict migration Job egress strictly to DNS, PostgreSQL (5432), and bundled RustFS (9000) for bucket init.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -338,142 +382,10 @@ spec:
       ports:
         - protocol: TCP
           port: 5432
----
-# Restrict console-api ingress exclusively to the console web BFF pods on port 8082.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: console-api-ingress
-spec:
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/component: console-api
-  policyTypes:
-    - Ingress
-  ingress:
-    - from:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/component: console
-      ports:
-        - protocol: TCP
-          port: 8082
----
-# Allow console-api egress to DNS, PostgreSQL (5432), Temporal (7233), index-service (8081), and external HTTPS (443) for Forge status checks.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: console-api-egress
-spec:
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/component: console-api
-  policyTypes:
-    - Egress
-  egress:
-    - to:
-        - namespaceSelector: {}
-          podSelector:
-            matchLabels:
-              k8s-app: kube-dns
-        - namespaceSelector: {}
-          podSelector:
-            matchLabels:
-              app.kubernetes.io/name: coredns
-      ports:
-        - protocol: UDP
-          port: 53
-        - protocol: TCP
-          port: 53
-        - protocol: UDP
-          port: 5353
-        - protocol: TCP
-          port: 5353
     - to:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/component: persistence
+              app.kubernetes.io/component: object-storage
       ports:
         - protocol: TCP
-          port: 5432
-    - to:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/component: orchestrator
-      ports:
-        - protocol: TCP
-          port: 7233
-    - to:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/component: index-service
-      ports:
-        - protocol: TCP
-          port: 8081
-    - to:
-        - ipBlock:
-            cidr: 0.0.0.0/0
-            except:
-              - 10.0.0.0/8
-              - 100.64.0.0/10
-              - 127.0.0.0/8
-              - 172.16.0.0/12
-              - 192.168.0.0/16
-              - 169.254.0.0/16
-      ports:
-        - protocol: TCP
-          port: 443
----
-# Base console web ingress allows port 3000; in production, restrict `from:` to your ingress controller / OAuth2 Proxy.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: console-ingress
-spec:
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/component: console
-  policyTypes:
-    - Ingress
-  ingress:
-    - ports:
-        - protocol: TCP
-          port: 3000
----
-# Restrict console web BFF egress strictly to DNS and internal console-api (8082).
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: console-egress
-spec:
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/component: console
-  policyTypes:
-    - Egress
-  egress:
-    - to:
-        - namespaceSelector: {}
-          podSelector:
-            matchLabels:
-              k8s-app: kube-dns
-        - namespaceSelector: {}
-          podSelector:
-            matchLabels:
-              app.kubernetes.io/name: coredns
-      ports:
-        - protocol: UDP
-          port: 53
-        - protocol: TCP
-          port: 53
-        - protocol: UDP
-          port: 5353
-        - protocol: TCP
-          port: 5353
-    - to:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/component: console-api
-      ports:
-        - protocol: TCP
-          port: 8082
+          port: 9000

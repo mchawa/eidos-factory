@@ -28,6 +28,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  UV_VERSION: "0.13.13"
+
 jobs:
   build:
     name: Build Zensical Site
@@ -43,7 +46,7 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
-          version: "0.13.13"
+          version: ${{ env.UV_VERSION }}
 
       - name: Set up Python
         run: uv python install 3.14

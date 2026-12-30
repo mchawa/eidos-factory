@@ -1,0 +1,922 @@
+"""PostgreSQL 18 ApiIndexRepository using service-owned api_index.db.models and Core refs for worker-indexer tables."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
+from datetime import datetime
+from typing import Any, cast
+
+from sqlalchemy import delete, desc, func, or_, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import IntegrityError, ProgrammingError, SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlmodel import col
+
+from api_index.db.models import (
+    ApiToken,
+    ApiTokenRepo,
+    AuditEvent,
+    Repo,
+    ServerSettings,
+    index_jobs_table,
+    repo_poll_state_table,
+    snapshots_table,
+)
+from factory_core.db.engine import (
+    audit_to_record,
+    check_db_health,
+    create_session_factory,
+    enqueue_index_job_in_session,
+    job_to_record,
+    poll_state_to_record,
+    repo_to_record,
+    settings_to_record,
+    snapshot_to_record,
+    token_to_record,
+)
+from factory_core.db.types import (
+    ApiTokenRecord,
+    AuditEventRecord,
+    ForgeKind,
+    IndexJobRecord,
+    JobStateConflictError,
+    JobStatus,
+    QueueStats,
+    RepoPollStateRecord,
+    RepoRecord,
+    RepoUpsertInput,
+    ServerSettingsRecord,
+    SnapshotRecord,
+    TokenRole,
+    TokenScopeMode,
+    TriggerSource,
+    _escape_ilike,
+    _utc_now,
+    ensure_utc,
+    normalize_repo_slug,
+    truncate_error_message,
+    validate_forge,
+    validate_job_status,
+    validate_repo_bounds,
+    validate_server_settings_bounds,
+    validate_token_policy,
+)
+
+
+def _is_undefined_table_error(exc: ProgrammingError) -> bool:
+    """Return True only when PostgreSQL reports undefined_table (SQLSTATE 42P01)."""
+    orig = getattr(exc, "orig", None)
+    sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    if sqlstate is not None:
+        return sqlstate == "42P01"
+    msg = str(orig or exc).lower()
+    return "undefined_table" in msg or ("relation " in msg and "does not exist" in msg)
+
+
+def _row_to_repo_record_with_poll(row: Any) -> RepoRecord:
+    """Build RepoRecord from a Repo ORM object or a (Repo, last_polled_at, ...) joined tuple."""
+    if isinstance(row, Repo):
+        return repo_to_record(row)
+    repo_model = row[0]
+    poll_repo_id = row[1]
+    poll_state: RepoPollStateRecord | None = None
+    if poll_repo_id is not None:
+        poll_state = poll_state_to_record(
+            {
+                "repo_id": poll_repo_id,
+                "last_polled_at": row[2],
+                "last_remote_sha": row[3],
+                "poll_failure_count": row[4],
+                "next_poll_at": row[5],
+                "updated_at": row[6],
+            }
+        )
+    return repo_to_record(repo_model, poll_state=poll_state)
+
+
+class PostgresApiIndexRepository:
+    """PostgreSQL 18 repository owning strictly api-index persistence queries."""
+
+    def __init__(
+        self,
+        engine: AsyncEngine | None = None,
+        *,
+        session_factory: Callable[[], AbstractAsyncContextManager[Any]] | None = None,
+    ) -> None:
+        if engine is None and session_factory is None:
+            raise ValueError("Provide either engine or session_factory.")
+        self._engine = engine
+        self._session_factory = session_factory or (create_session_factory(engine) if engine is not None else None)
+
+    def _open_session(self) -> AbstractAsyncContextManager[Any]:
+        assert self._session_factory is not None
+        return self._session_factory()
+
+    async def check_health(self) -> bool:
+        if self._engine is not None:
+            return await check_db_health(self._engine)
+        try:
+            async with self._open_session() as session:
+                res = await session.execute(text("SELECT 1"))
+                return res.scalar() == 1
+        except (SQLAlchemyError, OSError):
+            return False
+
+    # --- Server Settings ---
+
+    async def get_server_settings(self) -> ServerSettingsRecord | None:
+        async with self._open_session() as session:
+            row = (
+                await session.execute(select(ServerSettings).where(col(ServerSettings.id) == 1))
+            ).scalar_one_or_none()
+            return settings_to_record(row) if row is not None else None
+
+    async def update_server_settings(
+        self,
+        *,
+        enable_embeddings: bool | None = None,
+        default_history_depth: int | None = None,
+        default_max_snapshots: int | None = None,
+        default_poll_interval_seconds: int | None = None,
+        public_api_url: str | None = None,
+        clear_public_api_url: bool = False,
+        default_rate_limit_rpm: int | None = None,
+        presigned_redirect_enabled: bool | None = None,
+        presigned_ttl_seconds: int | None = None,
+    ) -> ServerSettingsRecord:
+        validate_server_settings_bounds(
+            default_history_depth=default_history_depth,
+            default_max_snapshots=default_max_snapshots,
+            default_poll_interval_seconds=default_poll_interval_seconds,
+            default_rate_limit_rpm=default_rate_limit_rpm,
+            presigned_ttl_seconds=presigned_ttl_seconds,
+        )
+        now = _utc_now()
+        set_cols: dict[str, Any] = {"updated_at": now}
+        if enable_embeddings is not None:
+            set_cols["enable_embeddings"] = enable_embeddings
+        if default_history_depth is not None:
+            set_cols["default_history_depth"] = default_history_depth
+        if default_max_snapshots is not None:
+            set_cols["default_max_snapshots"] = default_max_snapshots
+        if default_poll_interval_seconds is not None:
+            set_cols["default_poll_interval_seconds"] = default_poll_interval_seconds
+        if clear_public_api_url:
+            set_cols["public_api_url"] = None
+        elif public_api_url is not None:
+            set_cols["public_api_url"] = public_api_url
+        if default_rate_limit_rpm is not None:
+            set_cols["default_rate_limit_rpm"] = default_rate_limit_rpm
+        if presigned_redirect_enabled is not None:
+            set_cols["presigned_redirect_enabled"] = presigned_redirect_enabled
+        if presigned_ttl_seconds is not None:
+            set_cols["presigned_ttl_seconds"] = presigned_ttl_seconds
+
+        stmt = (
+            pg_insert(ServerSettings)
+            .values(
+                id=1,
+                enable_embeddings=True if enable_embeddings is None else enable_embeddings,
+                default_history_depth=500 if default_history_depth is None else default_history_depth,
+                default_max_snapshots=5 if default_max_snapshots is None else default_max_snapshots,
+                default_poll_interval_seconds=(
+                    300 if default_poll_interval_seconds is None else default_poll_interval_seconds
+                ),
+                public_api_url=None if clear_public_api_url else public_api_url,
+                default_rate_limit_rpm=120 if default_rate_limit_rpm is None else default_rate_limit_rpm,
+                presigned_redirect_enabled=(
+                    False if presigned_redirect_enabled is None else presigned_redirect_enabled
+                ),
+                presigned_ttl_seconds=300 if presigned_ttl_seconds is None else presigned_ttl_seconds,
+                updated_at=now,
+            )
+            .on_conflict_do_update(
+                index_elements=[col(ServerSettings.id)],
+                set_=set_cols,
+            )
+            .returning(ServerSettings)
+        )
+        async with self._open_session() as session, session.begin():
+            row = (await session.execute(stmt)).scalar_one()
+            return settings_to_record(row)
+
+    # --- Repositories ---
+
+    @staticmethod
+    def _repo_poll_select() -> Any:
+        return select(
+            Repo,
+            repo_poll_state_table.c.repo_id,
+            repo_poll_state_table.c.last_polled_at,
+            repo_poll_state_table.c.last_remote_sha,
+            repo_poll_state_table.c.poll_failure_count,
+            repo_poll_state_table.c.next_poll_at,
+            repo_poll_state_table.c.updated_at,
+        ).outerjoin(repo_poll_state_table, repo_poll_state_table.c.repo_id == col(Repo.id))
+
+    async def create_repo(
+        self,
+        *,
+        forge: ForgeKind,
+        slug: str,
+        default_branch: str = "main",
+        clone_url: str | None = None,
+        token_env: str | None = None,
+        webhook_secret_env: str | None = None,
+        enabled: bool = True,
+        index_enabled: bool = True,
+        history_depth: int | None = None,
+        max_snapshots: int | None = None,
+        poll_interval_seconds: int | None = None,
+    ) -> RepoRecord:
+        valid_forge = validate_forge(forge)
+        norm_slug = normalize_repo_slug(slug)
+        validate_repo_bounds(
+            history_depth=history_depth,
+            max_snapshots=max_snapshots,
+            poll_interval_seconds=poll_interval_seconds,
+        )
+        now = _utc_now()
+        try:
+            async with self._open_session() as session, session.begin():
+                row = Repo(
+                    forge=valid_forge,
+                    slug=norm_slug,
+                    default_branch=default_branch.strip() or "main",
+                    clone_url=clone_url,
+                    token_env=token_env,
+                    webhook_secret_env=webhook_secret_env,
+                    enabled=enabled,
+                    index_enabled=index_enabled,
+                    history_depth=history_depth,
+                    max_snapshots=max_snapshots,
+                    poll_interval_seconds=poll_interval_seconds,
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(row)
+                await session.flush()
+                return repo_to_record(row)
+        except IntegrityError as exc:
+            raise ValueError(f"Repository '{valid_forge}:{norm_slug}' already exists.") from exc
+
+    async def upsert_repo(self, item: RepoUpsertInput) -> tuple[RepoRecord, bool]:
+        results = await self.bulk_upsert_repos([item])
+        return results[0]
+
+    async def bulk_upsert_repos(self, items: Sequence[RepoUpsertInput]) -> list[tuple[RepoRecord, bool]]:
+        deduped: dict[tuple[str, str], dict[str, Any]] = {}
+        now = _utc_now()
+        for item in items:
+            valid_forge = validate_forge(item.forge)
+            norm_slug = normalize_repo_slug(item.slug)
+            validate_repo_bounds(
+                history_depth=item.history_depth,
+                max_snapshots=item.max_snapshots,
+                poll_interval_seconds=item.poll_interval_seconds,
+            )
+            deduped[(valid_forge, norm_slug)] = {
+                "forge": valid_forge,
+                "slug": norm_slug,
+                "default_branch": item.default_branch.strip() or "main",
+                "clone_url": item.clone_url,
+                "token_env": item.token_env,
+                "webhook_secret_env": item.webhook_secret_env,
+                "enabled": item.enabled,
+                "index_enabled": item.index_enabled,
+                "history_depth": item.history_depth,
+                "max_snapshots": item.max_snapshots,
+                "poll_interval_seconds": item.poll_interval_seconds,
+                "created_at": now,
+                "updated_at": now,
+            }
+        if not deduped:
+            return []
+
+        results: list[tuple[RepoRecord, bool]] = []
+        async with self._open_session() as session, session.begin():
+            for payload in deduped.values():
+                stmt = pg_insert(Repo).values(**payload)
+                stmt = stmt.on_conflict_do_update(
+                    constraint="repos_forge_slug_key",
+                    set_={
+                        "default_branch": stmt.excluded.default_branch,
+                        "clone_url": stmt.excluded.clone_url,
+                        "token_env": stmt.excluded.token_env,
+                        "webhook_secret_env": stmt.excluded.webhook_secret_env,
+                        "enabled": stmt.excluded.enabled,
+                        "index_enabled": stmt.excluded.index_enabled,
+                        "history_depth": stmt.excluded.history_depth,
+                        "max_snapshots": stmt.excluded.max_snapshots,
+                        "poll_interval_seconds": stmt.excluded.poll_interval_seconds,
+                        "updated_at": stmt.excluded.updated_at,
+                    },
+                ).returning(Repo, text("(xmax = 0) AS created"))
+                row_tuple = (await session.execute(stmt)).one()
+                model, created = row_tuple[0], bool(row_tuple[1])
+                results.append((repo_to_record(model), created))
+        return results
+
+    async def get_repo(self, repo_id: int) -> RepoRecord | None:
+        async with self._open_session() as session:
+            try:
+                row = (await session.execute(self._repo_poll_select().where(col(Repo.id) == repo_id))).one_or_none()
+                return _row_to_repo_record_with_poll(row) if row is not None else None
+            except ProgrammingError as exc:
+                if not _is_undefined_table_error(exc):
+                    raise
+                await session.rollback()
+                fallback = (await session.execute(select(Repo).where(col(Repo.id) == repo_id))).scalar_one_or_none()
+                return repo_to_record(fallback) if fallback is not None else None
+
+    async def get_repo_by_forge_slug(self, forge: ForgeKind, slug: str) -> RepoRecord | None:
+        valid_forge = validate_forge(forge)
+        norm_slug = normalize_repo_slug(slug)
+        async with self._open_session() as session:
+            try:
+                row = (
+                    await session.execute(
+                        self._repo_poll_select().where(col(Repo.forge) == valid_forge, col(Repo.slug) == norm_slug)
+                    )
+                ).one_or_none()
+                return _row_to_repo_record_with_poll(row) if row is not None else None
+            except ProgrammingError as exc:
+                if not _is_undefined_table_error(exc):
+                    raise
+                await session.rollback()
+                fallback = (
+                    await session.execute(
+                        select(Repo).where(col(Repo.forge) == valid_forge, col(Repo.slug) == norm_slug)
+                    )
+                ).scalar_one_or_none()
+                return repo_to_record(fallback) if fallback is not None else None
+
+    async def list_repos(
+        self,
+        *,
+        enabled_only: bool = False,
+        repo_ids: Sequence[int] | None = None,
+        search: str | None = None,
+        limit: int = 500,
+        offset: int = 0,
+    ) -> list[RepoRecord]:
+        if repo_ids is not None and len(repo_ids) == 0:
+            return []
+
+        def _apply_filters(stmt: Any) -> Any:
+            if enabled_only:
+                stmt = stmt.where(col(Repo.enabled).is_(True))
+            if repo_ids is not None:
+                stmt = stmt.where(col(Repo.id).in_(list(repo_ids)))
+            if search and search.strip():
+                escaped = _escape_ilike(search.strip())
+                stmt = stmt.where(col(Repo.slug).ilike(f"%{escaped}%", escape="\\"))
+            return stmt.order_by(col(Repo.id).asc()).offset(offset).limit(limit)
+
+        async with self._open_session() as session:
+            try:
+                rows = (await session.execute(_apply_filters(self._repo_poll_select()))).all()
+                return [_row_to_repo_record_with_poll(r) for r in rows]
+            except ProgrammingError as exc:
+                if not _is_undefined_table_error(exc):
+                    raise
+                await session.rollback()
+                fallback_rows = (await session.execute(_apply_filters(select(Repo)))).scalars().all()
+                return [repo_to_record(r) for r in fallback_rows]
+
+    async def count_repos(
+        self,
+        *,
+        enabled_only: bool = False,
+        repo_ids: Sequence[int] | None = None,
+        search: str | None = None,
+    ) -> int:
+        if repo_ids is not None and len(repo_ids) == 0:
+            return 0
+        stmt = select(func.count(col(Repo.id)))
+        if enabled_only:
+            stmt = stmt.where(col(Repo.enabled).is_(True))
+        if repo_ids is not None:
+            stmt = stmt.where(col(Repo.id).in_(list(repo_ids)))
+        if search and search.strip():
+            escaped = _escape_ilike(search.strip())
+            stmt = stmt.where(col(Repo.slug).ilike(f"%{escaped}%", escape="\\"))
+        async with self._open_session() as session:
+            return int((await session.execute(stmt)).scalar_one() or 0)
+
+    async def update_repo(
+        self,
+        repo_id: int,
+        *,
+        default_branch: str | None = None,
+        clone_url: str | None = None,
+        clear_clone_url: bool = False,
+        token_env: str | None = None,
+        clear_token_env: bool = False,
+        webhook_secret_env: str | None = None,
+        clear_webhook_secret_env: bool = False,
+        enabled: bool | None = None,
+        index_enabled: bool | None = None,
+        history_depth: int | None = None,
+        clear_history_depth: bool = False,
+        max_snapshots: int | None = None,
+        clear_max_snapshots: bool = False,
+        poll_interval_seconds: int | None = None,
+        clear_poll_interval_seconds: bool = False,
+    ) -> RepoRecord:
+        validate_repo_bounds(
+            history_depth=None if clear_history_depth else history_depth,
+            max_snapshots=None if clear_max_snapshots else max_snapshots,
+            poll_interval_seconds=None if clear_poll_interval_seconds else poll_interval_seconds,
+        )
+        async with self._open_session() as session, session.begin():
+            row = (
+                await session.execute(select(Repo).where(col(Repo.id) == repo_id).with_for_update())
+            ).scalar_one_or_none()
+            if row is None:
+                raise KeyError(f"Repository {repo_id} not found.")
+            if default_branch is not None:
+                row.default_branch = default_branch.strip() or "main"
+            if clear_clone_url:
+                row.clone_url = None
+            elif clone_url is not None:
+                row.clone_url = clone_url
+            if clear_token_env:
+                row.token_env = None
+            elif token_env is not None:
+                row.token_env = token_env
+            if clear_webhook_secret_env:
+                row.webhook_secret_env = None
+            elif webhook_secret_env is not None:
+                row.webhook_secret_env = webhook_secret_env
+            if enabled is not None:
+                row.enabled = enabled
+            if index_enabled is not None:
+                row.index_enabled = index_enabled
+            if clear_history_depth:
+                row.history_depth = None
+            elif history_depth is not None:
+                row.history_depth = history_depth
+            if clear_max_snapshots:
+                row.max_snapshots = None
+            elif max_snapshots is not None:
+                row.max_snapshots = max_snapshots
+            if clear_poll_interval_seconds:
+                row.poll_interval_seconds = None
+            elif poll_interval_seconds is not None:
+                row.poll_interval_seconds = poll_interval_seconds
+            row.updated_at = _utc_now()
+            await session.flush()
+            return repo_to_record(row)
+
+    async def delete_repo(self, repo_id: int) -> bool:
+        """Delete a repo and clean worker-indexer rows (index_jobs, snapshots, repo_poll_state) in the same tx."""
+        async with self._open_session() as session, session.begin():
+            # Serialize repo deletion against every repo-scoped writer (enqueue_job, commit_snapshot, poll_state).
+            await session.execute(text("SELECT pg_advisory_xact_lock(:repo_id)"), {"repo_id": repo_id})
+            res = cast(CursorResult[Any], await session.execute(delete(Repo).where(col(Repo.id) == repo_id)))
+            deleted = (res.rowcount or 0) > 0
+            if not deleted:
+                return False
+            # Clean logical-FK worker-indexer rows inside savepoints so isolated api-index-only DBs never abort.
+            for worker_table in (index_jobs_table, snapshots_table, repo_poll_state_table):
+                try:
+                    async with session.begin_nested():
+                        await session.execute(delete(worker_table).where(worker_table.c.repo_id == repo_id))
+                except ProgrammingError as exc:
+                    if not _is_undefined_table_error(exc):
+                        raise
+                    continue
+            return True
+
+    # --- Snapshots (Read-Only Core Queries) ---
+
+    async def get_snapshot(self, snapshot_id: int) -> SnapshotRecord | None:
+        stmt = select(snapshots_table).where(snapshots_table.c.id == snapshot_id)
+        async with self._open_session() as session:
+            row = (await session.execute(stmt)).mappings().one_or_none()
+            return snapshot_to_record(row) if row is not None else None
+
+    async def get_latest_snapshot(self, repo_id: int) -> SnapshotRecord | None:
+        stmt = select(snapshots_table).where(
+            snapshots_table.c.repo_id == repo_id,
+            snapshots_table.c.is_latest.is_(True),
+        )
+        async with self._open_session() as session:
+            row = (await session.execute(stmt)).mappings().one_or_none()
+            return snapshot_to_record(row) if row is not None else None
+
+    async def get_snapshot_by_sha(
+        self,
+        repo_id: int,
+        commit_sha: str,
+        *,
+        schema_version: str | None = None,
+        embedding_schema_version: str | None = None,
+    ) -> SnapshotRecord | None:
+        clean_sha = commit_sha.strip().lower()
+        stmt = select(snapshots_table).where(
+            snapshots_table.c.repo_id == repo_id,
+            func.lower(snapshots_table.c.commit_sha) == clean_sha,
+        )
+        if schema_version is not None:
+            stmt = stmt.where(snapshots_table.c.schema_version == schema_version)
+        if embedding_schema_version is not None:
+            stmt = stmt.where(snapshots_table.c.embedding_schema_version == embedding_schema_version)
+        stmt = stmt.order_by(desc(snapshots_table.c.built_at), desc(snapshots_table.c.id)).limit(1)
+        async with self._open_session() as session:
+            row = (await session.execute(stmt)).mappings().one_or_none()
+            return snapshot_to_record(row) if row is not None else None
+
+    async def list_snapshots(self, repo_id: int, *, limit: int = 50) -> list[SnapshotRecord]:
+        stmt = (
+            select(snapshots_table)
+            .where(snapshots_table.c.repo_id == repo_id)
+            .order_by(desc(snapshots_table.c.built_at), desc(snapshots_table.c.id))
+            .limit(limit)
+        )
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).mappings().all()
+            return [snapshot_to_record(s) for s in rows]
+
+    async def count_indexed_repos(self) -> int:
+        stmt = select(func.count(snapshots_table.c.id)).where(snapshots_table.c.is_latest.is_(True))
+        async with self._open_session() as session:
+            return int((await session.execute(stmt)).scalar_one() or 0)
+
+    async def get_latest_snapshots_for_repos(self, repo_ids: Sequence[int]) -> dict[int, SnapshotRecord]:
+        unique_ids = sorted(set(int(rid) for rid in repo_ids))
+        if not unique_ids:
+            return {}
+        stmt = select(snapshots_table).where(
+            snapshots_table.c.is_latest.is_(True),
+            snapshots_table.c.repo_id.in_(unique_ids),
+        )
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).mappings().all()
+            return {int(row["repo_id"]): snapshot_to_record(row) for row in rows}
+
+    async def count_snapshots_for_repos(self, repo_ids: Sequence[int]) -> dict[int, int]:
+        unique_ids = sorted(set(int(rid) for rid in repo_ids))
+        if not unique_ids:
+            return {}
+        stmt = (
+            select(snapshots_table.c.repo_id, func.count(snapshots_table.c.id))
+            .where(snapshots_table.c.repo_id.in_(unique_ids))
+            .group_by(snapshots_table.c.repo_id)
+        )
+        counts = {rid: 0 for rid in unique_ids}
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).all()
+            for rid, cnt in rows:
+                counts[int(rid)] = int(cnt)
+        return counts
+
+    # --- Index Jobs (Core Queries + Shared Pure-SQL Coalescing Enqueue) ---
+
+    async def enqueue_job(
+        self,
+        repo_id: int,
+        *,
+        requested_sha: str | None = None,
+        branch: str | None = None,
+        trigger_source: TriggerSource = "admin",
+        priority: int = 100,
+        max_attempts: int = 3,
+        run_after: datetime | None = None,
+    ) -> IndexJobRecord:
+        async with self._open_session() as session, session.begin():
+            return await enqueue_index_job_in_session(
+                session,
+                repo_id=repo_id,
+                requested_sha=requested_sha,
+                branch=branch,
+                trigger_source=trigger_source,
+                priority=priority,
+                max_attempts=max_attempts,
+                run_after=run_after,
+            )
+
+    async def get_job(self, job_id: int) -> IndexJobRecord | None:
+        stmt = select(index_jobs_table).where(index_jobs_table.c.id == job_id)
+        async with self._open_session() as session:
+            row = (await session.execute(stmt)).mappings().one_or_none()
+            return job_to_record(row) if row is not None else None
+
+    async def list_jobs(
+        self,
+        *,
+        repo_id: int | None = None,
+        status: JobStatus | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[IndexJobRecord]:
+        if status is not None:
+            validate_job_status(status)
+        stmt = select(index_jobs_table)
+        if repo_id is not None:
+            stmt = stmt.where(index_jobs_table.c.repo_id == repo_id)
+        if status is not None:
+            stmt = stmt.where(index_jobs_table.c.status == status)
+        stmt = (
+            stmt.order_by(desc(index_jobs_table.c.created_at), desc(index_jobs_table.c.id)).offset(offset).limit(limit)
+        )
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).mappings().all()
+            return [job_to_record(j) for j in rows]
+
+    async def retry_job(self, job_id: int) -> IndexJobRecord:
+        job = await self.get_job(job_id)
+        if job is None:
+            raise KeyError(f"Index job {job_id} not found.")
+        if job.status not in ("failed", "cancelled"):
+            raise JobStateConflictError(
+                f"Job {job_id} in state '{job.status}' cannot be retried; only failed or cancelled jobs may be retried."
+            )
+        return await self.enqueue_job(
+            job.repo_id,
+            requested_sha=job.requested_sha,
+            branch=job.branch,
+            trigger_source="admin",
+            priority=job.priority,
+            max_attempts=job.max_attempts,
+        )
+
+    async def cancel_job(self, job_id: int, *, reason: str = "Cancelled by admin") -> IndexJobRecord:
+        async with self._open_session() as session, session.begin():
+            job_repo_id = (
+                await session.execute(select(index_jobs_table.c.repo_id).where(index_jobs_table.c.id == job_id))
+            ).scalar_one_or_none()
+            if job_repo_id is None:
+                raise KeyError(f"Index job {job_id} not found.")
+            await session.execute(text("SELECT pg_advisory_xact_lock(:repo_id)"), {"repo_id": int(job_repo_id)})
+
+            locked_row = (
+                (
+                    await session.execute(
+                        select(index_jobs_table).where(index_jobs_table.c.id == job_id).with_for_update()
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if locked_row is None:
+                raise KeyError(f"Index job {job_id} not found.")
+            status = str(locked_row["status"])
+            if status not in ("queued", "running"):
+                raise JobStateConflictError(f"Job {job_id} in state '{status}' cannot be cancelled.")
+            now = _utc_now()
+            updated_row = (
+                (
+                    await session.execute(
+                        update(index_jobs_table)
+                        .where(index_jobs_table.c.id == job_id)
+                        .values(
+                            status="cancelled",
+                            finished_at=now,
+                            lease_expires_at=None,
+                            error_message=truncate_error_message(reason),
+                            updated_at=now,
+                        )
+                        .returning(index_jobs_table)
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            return job_to_record(updated_row)
+
+    async def get_queue_stats(self) -> QueueStats:
+        now = _utc_now()
+        async with self._open_session() as session:
+            repos_total = int((await session.execute(select(func.count(col(Repo.id))))).scalar_one() or 0)
+            repos_enabled = int(
+                (
+                    await session.execute(select(func.count(col(Repo.id))).where(col(Repo.enabled).is_(True)))
+                ).scalar_one()
+                or 0
+            )
+            snapshots_total = int((await session.execute(select(func.count(snapshots_table.c.id)))).scalar_one() or 0)
+            active_tokens = int(
+                (
+                    await session.execute(
+                        select(func.count(col(ApiToken.id))).where(
+                            col(ApiToken.revoked_at).is_(None),
+                            or_(col(ApiToken.expires_at).is_(None), col(ApiToken.expires_at) > now),
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+            job_rows = (
+                await session.execute(
+                    select(index_jobs_table.c.status, func.count(index_jobs_table.c.id)).group_by(
+                        index_jobs_table.c.status
+                    )
+                )
+            ).all()
+            counts = {"queued": 0, "running": 0, "succeeded": 0, "failed": 0, "cancelled": 0}
+            for st, cnt in job_rows:
+                counts[str(st)] = int(cnt)
+        return QueueStats(
+            repos_total=repos_total,
+            repos_enabled=repos_enabled,
+            snapshots_total=snapshots_total,
+            active_tokens=active_tokens,
+            jobs_queued=counts["queued"],
+            jobs_running=counts["running"],
+            jobs_succeeded=counts["succeeded"],
+            jobs_failed=counts["failed"],
+            jobs_cancelled=counts["cancelled"],
+        )
+
+    # --- API Tokens ---
+
+    async def _load_token_repo_ids(self, session: Any, token_ids: Sequence[int]) -> dict[int, tuple[int, ...]]:
+        if not token_ids:
+            return {}
+        rows = (
+            await session.execute(
+                select(col(ApiTokenRepo.token_id), col(ApiTokenRepo.repo_id)).where(
+                    col(ApiTokenRepo.token_id).in_(list(token_ids))
+                )
+            )
+        ).all()
+        grouped: dict[int, list[int]] = {}
+        for tok_id, rep_id in rows:
+            grouped.setdefault(int(tok_id), []).append(int(rep_id))
+        return {k: tuple(sorted(set(v))) for k, v in grouped.items()}
+
+    async def create_api_token(
+        self,
+        *,
+        name: str,
+        token_prefix: str,
+        token_hash: str,
+        role: TokenRole,
+        scope_mode: TokenScopeMode = "all_repos",
+        repo_ids: Sequence[int] = (),
+        rate_limit_rpm: int | None = None,
+        expires_at: datetime | None = None,
+        created_by: str = "admin",
+    ) -> ApiTokenRecord:
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("Token name must not be empty.")
+        valid_role, valid_scope, clean_hash = validate_token_policy(
+            role=role,
+            scope_mode=scope_mode,
+            token_hash=token_hash,
+            rate_limit_rpm=rate_limit_rpm,
+        )
+        unique_repo_ids = tuple(sorted(set(repo_ids))) if valid_scope == "selected_repos" else ()
+        now = _utc_now()
+        try:
+            async with self._open_session() as session, session.begin():
+                if unique_repo_ids:
+                    found_ids = set(
+                        (await session.execute(select(col(Repo.id)).where(col(Repo.id).in_(list(unique_repo_ids)))))
+                        .scalars()
+                        .all()
+                    )
+                    missing = [rid for rid in unique_repo_ids if rid not in found_ids]
+                    if missing:
+                        raise KeyError(f"Repository {missing[0]} not found.")
+                row = ApiToken(
+                    name=clean_name,
+                    token_prefix=token_prefix,
+                    token_hash=clean_hash,
+                    role=valid_role,
+                    scope_mode=valid_scope,
+                    rate_limit_rpm=rate_limit_rpm,
+                    expires_at=ensure_utc(expires_at),
+                    revoked_at=None,
+                    last_used_at=None,
+                    created_by=created_by.strip() or "admin",
+                    created_at=now,
+                )
+                session.add(row)
+                await session.flush()
+                assert row.id is not None
+                for rid in unique_repo_ids:
+                    session.add(ApiTokenRepo(token_id=row.id, repo_id=rid))
+                await session.flush()
+                return token_to_record(row, unique_repo_ids)
+        except IntegrityError as exc:
+            raise ValueError("An API token with this hash already exists.") from exc
+
+    async def get_api_token(self, token_id: int) -> ApiTokenRecord | None:
+        async with self._open_session() as session:
+            row = (await session.execute(select(ApiToken).where(col(ApiToken.id) == token_id))).scalar_one_or_none()
+            if row is None:
+                return None
+            assert row.id is not None
+            repo_map = await self._load_token_repo_ids(session, [row.id])
+            return token_to_record(row, repo_map.get(row.id, ()))
+
+    async def get_api_token_by_hash(self, token_hash: str) -> ApiTokenRecord | None:
+        clean_hash = token_hash.strip().lower()
+        async with self._open_session() as session:
+            row = (
+                await session.execute(select(ApiToken).where(col(ApiToken.token_hash) == clean_hash))
+            ).scalar_one_or_none()
+            if row is None:
+                return None
+            assert row.id is not None
+            repo_map = await self._load_token_repo_ids(session, [row.id])
+            return token_to_record(row, repo_map.get(row.id, ()))
+
+    async def list_api_tokens(
+        self,
+        *,
+        include_revoked: bool = True,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[ApiTokenRecord]:
+        stmt = select(ApiToken)
+        if not include_revoked:
+            stmt = stmt.where(col(ApiToken.revoked_at).is_(None))
+        stmt = stmt.order_by(desc(col(ApiToken.created_at)), desc(col(ApiToken.id))).offset(offset).limit(limit)
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+            ids = [r.id for r in rows if r.id is not None]
+            repo_map = await self._load_token_repo_ids(session, ids)
+            return [token_to_record(r, repo_map.get(r.id or 0, ())) for r in rows]
+
+    async def revoke_api_token(
+        self,
+        token_id: int,
+        *,
+        revoked_at: datetime | None = None,
+    ) -> ApiTokenRecord | None:
+        when = ensure_utc(revoked_at) or _utc_now()
+        async with self._open_session() as session, session.begin():
+            row = (
+                await session.execute(select(ApiToken).where(col(ApiToken.id) == token_id).with_for_update())
+            ).scalar_one_or_none()
+            if row is None:
+                return None
+            if row.revoked_at is None:
+                row.revoked_at = when
+                await session.flush()
+            assert row.id is not None
+            repo_map = await self._load_token_repo_ids(session, [row.id])
+            return token_to_record(row, repo_map.get(row.id, ()))
+
+    async def touch_token_last_used(
+        self,
+        token_id: int,
+        *,
+        used_at: datetime | None = None,
+    ) -> None:
+        when = ensure_utc(used_at) or _utc_now()
+        async with self._open_session() as session, session.begin():
+            await session.execute(update(ApiToken).where(col(ApiToken.id) == token_id).values(last_used_at=when))
+
+    # --- Audit Events ---
+
+    async def append_audit_event(
+        self,
+        *,
+        actor: str,
+        action: str,
+        target_type: str,
+        target_id: str,
+        details: Mapping[str, Any] | None = None,
+    ) -> AuditEventRecord:
+        now = _utc_now()
+        async with self._open_session() as session, session.begin():
+            row = AuditEvent(
+                actor=actor.strip() or "system",
+                action=action.strip(),
+                target_type=target_type.strip(),
+                target_id=str(target_id),
+                details=dict(details) if details else {},
+                created_at=now,
+            )
+            session.add(row)
+            await session.flush()
+            return audit_to_record(row)
+
+    async def list_audit_events(
+        self,
+        *,
+        target_type: str | None = None,
+        action: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[AuditEventRecord]:
+        stmt = select(AuditEvent)
+        if target_type is not None:
+            stmt = stmt.where(col(AuditEvent.target_type) == target_type)
+        if action is not None:
+            stmt = stmt.where(col(AuditEvent.action) == action)
+        stmt = stmt.order_by(desc(col(AuditEvent.created_at)), desc(col(AuditEvent.id))).offset(offset).limit(limit)
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+            return [audit_to_record(ev) for ev in rows]
+
+
+__all__ = ["PostgresApiIndexRepository"]

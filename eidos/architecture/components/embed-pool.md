@@ -1,0 +1,32 @@
+---
+type: tech/component
+id: CMP-EMBED-POOL
+title: "Warm Harrier ONNX Subprocess Pool & Model Cache Sync"
+container: CNT-SVC-EMBED
+status: active
+source_path:
+  - "apps/svc-embed/src/svc_embed/config/settings.py"
+  - "apps/svc-embed/src/svc_embed/services/pool.py"
+  - "apps/svc-embed/src/svc_embed/services/model_sync.py"
+domain: DOM-REMOTE-INDEXING
+---
+# Component: Warm Harrier ONNX Subprocess Pool & Model Cache Sync
+
+## Responsibility
+Manages a pool (`EmbeddingWorkerPool`) of `K` persistent `eidos index embed-worker --model-dir /models` stdio JSON-lines subprocesses launched from `/opt/eidos` (`shell=False`, allowlisted secret-stripped env, `limit=4 MiB` StreamReader, bounded 4 KiB stderr ring drain) with FIFO bounded pending queue backpressure (`EMBED_MAX_QUEUE_DEPTH` -> `EmbeddingPoolOverloadedError` HTTP `503` + `Retry-After: 1`), separate cold-startup (`EMBED_STARTUP_TIMEOUT_SECONDS`) vs request (`EMBED_REQUEST_TIMEOUT_SECONDS` -> `504` + kill/respawn) timeouts, single-retry automatic crash recovery, and fail-open startup model-cache sync from RustFS/S3 (`sync_model_cache_from_store`).
+
+## Public Surface
+- `SvcEmbedSettings`
+- `load_svc_embed_settings`
+- `EmbeddingWorkerPool`
+- `EmbeddingPoolError`
+- `EmbeddingPoolOverloadedError`
+- `create_pool_from_env`
+- `ModelSyncResult`
+- `sync_model_cache_from_store`
+- `DEFAULT_EMBED_WORKERS`
+- `DEFAULT_MAX_EMBED_BATCH_SIZE`
+- `DEFAULT_MAX_EMBED_TEXT_CHARS`
+- `DEFAULT_MAX_QUEUE_DEPTH`
+- `DEFAULT_STARTUP_TIMEOUT_SECONDS`
+- `DEFAULT_REQUEST_TIMEOUT_SECONDS`

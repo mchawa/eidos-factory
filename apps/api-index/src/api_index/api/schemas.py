@@ -1,0 +1,346 @@
+"""Pydantic v2 request and response schemas for the api-index HTTP API (CTR-API-INDEX)."""
+
+from __future__ import annotations
+
+import re
+from datetime import UTC, datetime
+from typing import Any
+from urllib.parse import urlsplit
+
+from fastapi.exceptions import RequestValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    StrictStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+from factory_core.db.types import VALID_TOKEN_ROLES, VALID_TOKEN_SCOPE_MODES, validate_forge
+from factory_core.security import validate_branch_name, validate_repo_slug
+
+MAX_EMBED_TEXTS = 16
+MAX_EMBED_TEXT_CHARS = 16_384
+
+_COMMIT_SHA_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
+
+
+def format_validation_error(exc: ValidationError | RequestValidationError) -> str:
+    """Render the first Pydantic/FastAPI validation error into a concise client-facing error message."""
+    errors = exc.errors()
+    if not errors:
+        return "Request validation failed."
+    first = errors[0]
+    msg = str(first.get("msg", "Invalid request payload."))
+    if msg.startswith("Value error, "):
+        msg = msg[len("Value error, ") :]
+    loc = [str(part) for part in first.get("loc", ()) if part not in ("body",)]
+    if loc and not any(part in msg for part in loc):
+        return f"'{'.'.join(loc)}': {msg}"
+    return msg
+
+
+def _validate_public_api_url_value(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip().rstrip("/")
+    if not cleaned:
+        return None
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError("'public_api_url' must not contain whitespace or control characters.")
+    if "?" in cleaned or "#" in cleaned:
+        raise ValueError("'public_api_url' must not contain query parameters or fragments.")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError("'public_api_url' must be a valid http:// or https:// URL.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("'public_api_url' must not contain embedded credentials.")
+    return cleaned
+
+
+class EmbedRequest(BaseModel):
+    """Client request schema for POST /v1/embed."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    texts: list[StrictStr] = Field(min_length=1, max_length=MAX_EMBED_TEXTS)
+    is_query: StrictBool = False
+
+    @field_validator("texts")
+    @classmethod
+    def _validate_text_lengths(cls, value: list[str]) -> list[str]:
+        for idx, item in enumerate(value):
+            if len(item) > MAX_EMBED_TEXT_CHARS:
+                raise ValueError(f"'texts[{idx}]' exceeds maximum length of {MAX_EMBED_TEXT_CHARS} characters.")
+        return value
+
+
+class EmbedResponse(BaseModel):
+    """Response schema for POST /v1/embed."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    model_id: StrictStr = Field(min_length=1)
+    embedding_dim: StrictInt = Field(ge=1)
+    embeddings_b64: list[StrictStr]
+
+    @field_validator("model_id")
+    @classmethod
+    def _validate_model_id(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("model_id must not be blank.")
+        return value
+
+
+class RepoCreateRequest(BaseModel):
+    """Request schema for POST /v1/admin/repos and bulk import items."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    forge: StrictStr
+    slug: StrictStr
+    default_branch: StrictStr | None = "main"
+    clone_url: StrictStr | None = None
+    token_env: StrictStr | None = None
+    webhook_secret_env: StrictStr | None = None
+    enabled: StrictBool = True
+    index_enabled: StrictBool = True
+    history_depth: StrictInt | None = Field(default=None, ge=1, le=100_000)
+    max_snapshots: StrictInt | None = Field(default=None, ge=1, le=100)
+    poll_interval_seconds: StrictInt | None = Field(default=None, ge=0, le=86_400)
+    trigger_rebuild: StrictBool = False
+
+    @field_validator("forge")
+    @classmethod
+    def _validate_forge_field(cls, value: str) -> str:
+        return validate_forge(value.strip().lower())
+
+    @field_validator("slug")
+    @classmethod
+    def _validate_slug_field(cls, value: str) -> str:
+        return validate_repo_slug(value)
+
+    @field_validator("default_branch")
+    @classmethod
+    def _validate_branch_field(cls, value: str | None) -> str:
+        if value is None or not value.strip():
+            return "main"
+        return validate_branch_name(value)
+
+
+class RepoBulkItem(RepoCreateRequest):
+    """Item schema for POST /v1/admin/repos/bulk."""
+
+
+class RepoBulkRequest(BaseModel):
+    """Top-level envelope schema for POST /v1/admin/repos/bulk."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    repos: list[Any] = Field(min_length=1)
+    trigger_rebuild: StrictBool = False
+
+
+class RepoUpdateRequest(BaseModel):
+    """Partial update request schema for PATCH /v1/admin/repos/{repo_id}."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    forge: StrictStr | None = None
+    default_branch: StrictStr | None = None
+    clone_url: StrictStr | None = None
+    token_env: StrictStr | None = None
+    webhook_secret_env: StrictStr | None = None
+    enabled: StrictBool | None = None
+    index_enabled: StrictBool | None = None
+    history_depth: StrictInt | None = Field(default=None, ge=1, le=100_000)
+    max_snapshots: StrictInt | None = Field(default=None, ge=1, le=100)
+    poll_interval_seconds: StrictInt | None = Field(default=None, ge=0, le=86_400)
+
+    @field_validator("forge")
+    @classmethod
+    def _validate_forge_field(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_forge(value.strip().lower())
+
+    @field_validator("default_branch")
+    @classmethod
+    def _validate_branch_field(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_branch_name(value)
+
+
+class RebuildRequest(BaseModel):
+    """Request schema for POST /v1/admin/repos/{repo_id}/rebuild."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    sha: StrictStr | None = None
+    branch: StrictStr | None = None
+    priority: StrictInt | None = Field(default=None, ge=0, le=1000)
+
+    @field_validator("sha")
+    @classmethod
+    def _validate_sha(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if not cleaned:
+            return None
+        if not _COMMIT_SHA_RE.fullmatch(cleaned):
+            raise ValueError("'sha' must be a 7..64 character hexadecimal commit SHA.")
+        return cleaned
+
+    @field_validator("branch")
+    @classmethod
+    def _validate_branch(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        return validate_branch_name(value)
+
+
+class CancelJobRequest(BaseModel):
+    """Request schema for POST /v1/admin/jobs/{job_id}/cancel."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    reason: StrictStr | None = None
+
+
+class TokenCreateRequest(BaseModel):
+    """Request schema for POST /v1/admin/tokens enforcing admin/all_repos scoping rules."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    name: StrictStr
+    role: StrictStr = "read"
+    scope_mode: StrictStr = "all_repos"
+    repo_ids: list[StrictInt] | None = Field(default_factory=list)
+    rate_limit_rpm: StrictInt | None = Field(default=None, ge=1, le=100_000)
+    expires_at: StrictStr | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not (1 <= len(cleaned) <= 120):
+            raise ValueError("'name' must be a non-empty string (1..120 characters).")
+        return cleaned
+
+    @field_validator("role")
+    @classmethod
+    def _validate_role(cls, value: str) -> str:
+        cleaned = value.strip()
+        if cleaned not in VALID_TOKEN_ROLES:
+            raise ValueError("'role' must be 'read' or 'admin'.")
+        return cleaned
+
+    @field_validator("scope_mode")
+    @classmethod
+    def _validate_scope_mode(cls, value: str) -> str:
+        cleaned = value.strip()
+        if cleaned not in VALID_TOKEN_SCOPE_MODES:
+            raise ValueError("'scope_mode' must be 'all_repos' or 'selected_repos'.")
+        return cleaned
+
+    @field_validator("repo_ids")
+    @classmethod
+    def _validate_repo_ids(cls, value: list[int] | None) -> list[int]:
+        if value is None:
+            return []
+        deduped: list[int] = []
+        for rid in value:
+            if rid < 1:
+                raise ValueError("'repo_ids' entries must be positive integers.")
+            if rid not in deduped:
+                deduped.append(rid)
+        return deduped
+
+    @model_validator(mode="after")
+    def _validate_role_scope_consistency(self) -> TokenCreateRequest:
+        if self.role == "admin" and self.scope_mode == "selected_repos":
+            raise ValueError("Admin tokens must use scope_mode='all_repos'.")
+        ids = self.repo_ids or []
+        if self.scope_mode == "selected_repos" and not ids:
+            raise ValueError("At least one repository ID is required when scope_mode='selected_repos'.")
+        if self.scope_mode == "all_repos" and ids:
+            raise ValueError("'repo_ids' must be empty when scope_mode='all_repos'.")
+        return self
+
+    def parse_expires_at(self) -> datetime | None:
+        """Parse optional ISO-8601 expires_at timestamp and enforce that it lies in the future."""
+        if self.expires_at is None or not self.expires_at.strip():
+            return None
+        try:
+            dt = datetime.fromisoformat(self.expires_at.strip().replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("'expires_at' must be a valid ISO-8601 timestamp.") from exc
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        utc = dt.astimezone(UTC)
+        if utc <= datetime.now(UTC):
+            raise ValueError("'expires_at' must be a future timestamp.")
+        return utc
+
+
+class SettingsUpdateRequest(BaseModel):
+    """Request schema for PUT /v1/admin/settings."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    enable_embeddings: StrictBool | None = None
+    default_history_depth: StrictInt | None = Field(default=None, ge=1, le=100_000)
+    default_max_snapshots: StrictInt | None = Field(default=None, ge=1, le=100)
+    default_poll_interval_seconds: StrictInt | None = Field(default=None, ge=0, le=86_400)
+    public_api_url: StrictStr | None = None
+    default_rate_limit_rpm: StrictInt | None = Field(default=None, ge=1, le=100_000)
+    presigned_redirect_enabled: StrictBool | None = None
+    presigned_ttl_seconds: StrictInt | None = Field(default=None, ge=30, le=3600)
+
+    @field_validator("public_api_url")
+    @classmethod
+    def _validate_public_url(cls, value: str | None) -> str | None:
+        return _validate_public_api_url_value(value)
+
+
+class HealthResponse(BaseModel):
+    """Response schema for GET /healthz."""
+
+    status: str
+    service: str
+    version: str
+
+
+class ReadyResponse(BaseModel):
+    """Response schema for GET /readyz."""
+
+    status: str
+    service: str
+    db_ok: bool
+    storage_ok: bool
+    embed_ok: bool
+
+
+__all__ = [
+    "MAX_EMBED_TEXTS",
+    "MAX_EMBED_TEXT_CHARS",
+    "CancelJobRequest",
+    "EmbedRequest",
+    "EmbedResponse",
+    "HealthResponse",
+    "ReadyResponse",
+    "RebuildRequest",
+    "RepoBulkItem",
+    "RepoBulkRequest",
+    "RepoCreateRequest",
+    "RepoUpdateRequest",
+    "SettingsUpdateRequest",
+    "TokenCreateRequest",
+    "format_validation_error",
+]

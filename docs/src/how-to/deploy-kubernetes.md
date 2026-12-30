@@ -1,61 +1,69 @@
 # Deploy on Kubernetes
 
-Use the cloud-agnostic Kustomize manifests under [`deploy/k8s/`](https://github.com/mchawa/eidos-factory/tree/main/deploy/k8s) to run `eidos-factory` on k3s, kubeadm, GKE, EKS, or AKS.
+`deploy/k8s/` provides cloud-agnostic Kustomize manifests hardened for production multi-replica deployments across any CNCF-conformant Kubernetes cluster (EKS, GKE, AKS, k3s, or bare-metal).
 
-## 1. Configure Namespace and Secrets
+## Manifest Overview
+
+- **`deploy/k8s/base/`**:
+  - `namespace.yaml` — `eidos-factory` namespace.
+  - `configmap.yaml` — non-secret configuration (`S3_*`, `API_INDEX_URL`, `EMBED_*`, `INDEXER_*`).
+  - `secret.example.yaml` — **6 least-privilege Secrets** partitioned by trust boundary (`db`, `storage`, `api`, `embed`, `indexer`, `console`). Intentionally omitted from `kustomization.yaml`.
+  - `postgres.yaml` — PostgreSQL 18 `StatefulSet` (UID/GID/fsGroup `70`, `PGDATA=/var/lib/postgresql/18/docker`, 20Gi PVC).
+  - `rustfs.yaml` — Apache-2.0 RustFS `StatefulSet` (UID/GID/fsGroup `10001`, ports `9000`/`9001`, 50Gi PVC).
+  - `migrate-job.yaml` — two independent per-service `Job`s: `eidos-factory-migrate-api-index` (`/app/apps/api-index/scripts/migrate.sh`: `python -m api_index.db.migrate` + idempotent S3 bucket initialization) and `eidos-factory-migrate-worker-indexer` (`/app/apps/worker-indexer/scripts/migrate.sh`: `python -m worker_indexer.db.migrate`).
+  - `api-index.yaml` — `Service` (`:8081`), `Deployment` (`replicas: 2`), `HPA` (`2..10`), `PDB` (`minAvailable: 1`).
+  - `svc-embed.yaml` — `Service` (`:8082`), `Deployment` (`replicas: 2`, **zero `DATABASE_URL`**), `HPA` (`2..8`), `PDB` (`minAvailable: 1`).
+  - `worker-indexer.yaml` — `Service` (`:8083`), `Deployment` (`replicas: 2`), `HPA` (`2..10`), `PDB` (`minAvailable: 1`).
+  - `web-console.yaml` — `Service` (`:3000`), `Deployment` (`replicas: 2`, **zero `DATABASE_URL`**), `PDB` (`minAvailable: 1`).
+  - `networkpolicy.yaml` — strict least-privilege Ingress + Egress policies for all 7 components.
+- **`deploy/k8s/overlays/external-s3/`**:
+  - Deletes the bundled `rustfs` `StatefulSet`, `Service`, and `NetworkPolicy`.
+  - Patches `eidos-factory-config` for external AWS S3 / GCS / Cloudflare R2 / standalone RustFS.
+  - Extends `api-index-egress` and `migration-egress` with outbound public HTTPS (`TCP 443`, excluding private/CGNAT/metadata CIDRs).
+
+## 1. Provision Secrets
+
+Never commit real credentials. Copy `deploy/k8s/base/secret.example.yaml` into your secret manager (External Secrets Operator, Sealed Secrets, or Vault), populate every placeholder, and apply to the `eidos-factory` namespace:
 
 ```bash
-kubectl create namespace eidos-factory
+kubectl apply -f deploy/k8s/base/namespace.yaml
+# Apply your populated Secrets from your secret manager before applying workloads
 ```
 
-- Populate and apply `deploy/k8s/base/secret.example.yaml` (never commit real secrets; prefer External Secrets or `sealed-secrets` in production). This defines three isolated Secrets: `eidos-factory-control-secrets` (control plane only), `eidos-factory-worker-secrets` (LLM API keys for worker sandboxes), and `eidos-factory-index-read-secrets` (dedicated non-control `INDEX_READ_TOKEN` for read-only snapshot pulls and `/v1/embed`).
-- Review `deploy/k8s/base/configmap.yaml` (`INDEX_SERVICE_URL` defaults to `http://index-service.eidos-factory.svc.cluster.local:8081`). Repositories are managed dynamically from PostgreSQL via the Operator Console (`console-api` pushes sanitized config to `index-service` via `PUT /v1/admin/config`, and `worker` clones repositories dynamically per job).
-
-## 2. Apply Manifests
+## 2. Apply Base Manifests (Bundled RustFS)
 
 ```bash
-# Base full-factory stack (includes migrate-job.yaml, least-privilege worker.yaml RBAC, and NetworkPolicies)
 kubectl apply -k deploy/k8s/base
-
-# gVisor (runsc) RuntimeClass overlay for worker sandboxes
-kubectl apply -k deploy/k8s/overlays/gvisor
-
-# Standalone Remote Index Only overlay (zero Temporal, intake, or worker workloads)
-kubectl apply -k deploy/k8s/overlays/index-only
+kubectl -n eidos-factory wait --for=condition=complete job/eidos-factory-migrate-api-index job/eidos-factory-migrate-worker-indexer --timeout=180s
+kubectl -n eidos-factory get pods,hpa,pdb
 ```
 
-The bundled `eidos-factory-migrate` Job automatically runs `eidos-factory db-upgrade` (including idempotent first-boot seeding), and the `worker` Deployment runs `serve-worker --runner k8s --artifact-backend postgres --k8s-index-read-secret eidos-factory-index-read-secrets` with zero `secrets` RBAC access and zero LLM API keys in its Pod environment (kubelet binds only the active provider's `secretKeyRef` and optional read-only `INDEX_READ_TOKEN` inside ephemeral worker sandbox Pods).
+## 3. Or Apply External S3 Overlay (AWS S3 / GCS / R2)
 
-## 3. Run Alembic PostgreSQL Migrations Manually (Optional)
-
-You can also apply schema migrations and seed first-boot defaults directly from a workstation:
+Customize `deploy/k8s/overlays/external-s3/patch-configmap-external-s3.yaml` (`S3_ENDPOINT_URL`, `S3_BUCKET`, `S3_REGION`, `S3_FORCE_PATH_STYLE`), populate `eidos-factory-storage-secrets` with your S3/R2/GCS HMAC credentials, and apply:
 
 ```bash
-DATABASE_URL="postgresql://eidos:<password>@<host>:5432/eidos_factory" \
-  uv run eidos-factory db-upgrade
+kubectl apply -k deploy/k8s/overlays/external-s3
 ```
 
-Equivalent via Alembic CLI (reads `DATABASE_URL` from the environment):
+## 4. Expose Ingress with TLS
 
-```bash
-uv run alembic -c packages/factory-core/alembic.ini upgrade head
-```
+Expose only:
 
-!!! warning "Upgrading a pre-Alembic or PostgreSQL 16 database"
-    If the database was previously initialized with raw `initdb.d`/`psql` SQL files, stamp the current revision once before running `upgrade head`:
+- `api-index:8081` (developer clients + GitHub/GitLab webhooks)
+- `web-console:3000` (operators — keep `CONSOLE_COOKIE_SECURE="true"` behind HTTPS termination)
 
-    ```bash
-    DATABASE_URL="postgresql://eidos:<password>@<host>:5432/eidos_factory" \
-      uv run alembic -c packages/factory-core/alembic.ini stamp 0002  # or 0001 if only 001_initial_schema.sql ran
-    ```
+Never expose `svc-embed:8082`, `worker-indexer:8083`, `postgres:5432`, or `rustfs:9001` publicly. Tighten `api-index-ingress` and `web-console-ingress` `from:` rules in your production overlay to match your Ingress Controller namespace.
 
-    When upgrading an existing PostgreSQL 16 PVC to `postgres:18-alpine` (which moves `PGDATA` to `/var/lib/postgresql/18/docker` and mounts the PVC at `/var/lib/postgresql`), dump with `pg_dumpall` from PostgreSQL 16, provision a fresh PVC (or clean volume) for PostgreSQL 18, and restore the dump before running `eidos-factory db-upgrade`.
+## Pod Security Hardening
 
-## Notes
+Every pod and container across `deploy/k8s/base/` enforces:
 
-- `index-service` runs with `replicas: 1`, `strategy.type: Recreate`, `limits.memory: 2Gi`, and a single `ReadWriteOnce` PersistentVolumeClaim (`index-service-data`, `10Gi`) mounted at `/snapshots` (`subPath: snapshots`) and `/models` (`subPath: models`), with `sizeLimit` bounds on scratch `emptyDir` mounts (`/tmp`, `/home/factory`). It never receives `DATABASE_URL` and is blocked from PostgreSQL TCP `5432` by `index-service-egress`.
-- `worker-sandbox-egress` allows ephemeral sandboxes to reach `index-service` on TCP `8081` only (for read-only snapshot seeding and `/v1/embed` with `eidos-factory-index-read-secrets`), while keeping PostgreSQL (`5432`), Temporal (`7233`), `intake` (`8080`), and `console-api` (`8082`) strictly blocked. `KubernetesSandboxRunner` excludes `eidos/.cache` and `eidos/.cache/**` from patch extraction.
-- The worker sandbox image (`apps/worker/Dockerfile.sandbox`) installs `uv`, `eidos-ai==1.4.0`, `orjson==3.13.0`, checksum-verified `goose` (`v1.64.0`) and `opencode` (`v2.6.7`), the standalone ACP runner shim at `/opt/eidos/bin/eidos_acp_runner.py`, and vendored `.agents/skills` under `/opt/eidos/` so writable `/home/worker` `emptyDir` mounts never shadow installed binaries or skills. `apps/index-service/Dockerfile` installs `"eidos-ai[semantic]==1.4.0"` solely inside `/opt/eidos` to run the isolated stdio Harrier ONNX embedding worker without adding ML SDKs to `uv.lock`; the other control-plane images (`intake`, `console-api`, `worker-control`) install `eidos-ai==1.4.0` with zero coding-agent harness binaries.
-- The base Kustomize stack includes separate multi-replica `console-api` (`:8082`, `replicas: 2` with `RollingUpdate`, PostgreSQL circuit-breaker persistence, and `LISTEN/NOTIFY` SSE fan-out) and `console` React Router SSR (`:3000`) deployments with least-privilege `NetworkPolicy` isolation (`console-api` accepts ingress only from `console`; `console` never mounts `DATABASE_URL` or forge tokens). Expose `console` behind your ingress controller or OAuth2 Proxy (`CONSOLE_TRUSTED_USER_HEADER` + `CONSOLE_TRUSTED_PROXY_SECRET`).
-- Pushing a semver Git tag (`v*.*.*`) triggers `.github/workflows/release.yml`, which builds and publishes multi-arch (`linux/amd64`, `linux/arm64`) images for all six services (`intake`, `index-service`, `console-api`, `worker-control`, `worker`, `console`) to `ghcr.io/mchawa/eidos-factory/*` with SPDX SBOMs and SLSA build-provenance attestations; manual `workflow_dispatch` runs default to dry-run builds (`push_images: false`). GitHub Actions also verifies PostgreSQL 18 migrations/queries and builds + smoke-tests all six Dockerfiles and the Docker Compose stack live on every `main` push and pull request (`kubectl apply -k` itself requires a target Kubernetes cluster).
-- See [Deploy Remote Index (Standalone)](deploy-index-standalone.md), [Operate the Factory Console](operator-console.md), and [Data Model (PostgreSQL)](../reference/data-model.md) for standalone Remote Index mode, console controls, and table details.
+- `automountServiceAccountToken: false`
+- `runAsNonRoot: true` (UID `70` Postgres, `10001` RustFS, `1000` all app containers)
+- `seccompProfile.type: RuntimeDefault`
+- `allowPrivilegeEscalation: false`
+- `readOnlyRootFilesystem: true`
+- `capabilities.drop: ["ALL"]`
+- Explicit `sizeLimit` on every `emptyDir` volume and explicit CPU/memory `requests` + `limits`
+- Zero `envFrom` directives (every secret key is bound explicitly via `secretKeyRef`)

@@ -1,0 +1,63 @@
+---
+type: product/capability
+id: CAP-OPERATOR-WEB-CONSOLE
+title: "Operator Web Console, Admin API & Deployment Isolation"
+domain: DOM-REMOTE-INDEXING
+status: active
+version: "1.0.0"
+
+business:
+  personas:
+    - eidos/personas/factory-operator.md
+  policies:
+    - eidos/policies/zero-llm-sdks.md
+
+experience:
+  clients:
+    - CLT-FACTORY-CONSOLE
+  design_systems:
+    - DS-FACTORY-CONSOLE
+  screens:
+    - SCR-LOGIN
+    - SCR-REMOTE-INDEX
+    - SCR-JOBS-QUEUE
+    - SCR-API-TOKENS
+    - SCR-SERVER-SETTINGS
+  flows:
+    - FLOW-REPO-ONBOARDING-INDEX
+    - FLOW-TOKEN-PROVISIONING
+
+technical:
+  containers:
+    - "CNT-WEB-CONSOLE"
+    - "CNT-API-INDEX"
+    - "CNT-FACTORY-OBSERVABILITY"
+  components:
+    - "CMP-API-INDEX-APP"
+    - "CMP-OBSERVABILITY-METRICS"
+  contracts:
+    - "CTR-API-INDEX"
+  invariants:
+    - id: INV-API-ADMIN-BULK-AUDIT-NO-SECRETS
+      rule: "All /v1/admin/* endpoints on api-index must require admin role (read tokens rejected 403), support atomic bulk repo upsert (up to 500 repos with HTTPS-only clone_url and secret-env denylist), record append-only audit_events on every mutation, expose only env-var names, reject admin+selected_repos (400), and reveal plaintext API tokens strictly once on creation."
+      test_binding: "apps/api-index/tests/test_admin_api.py::test_admin_role_guard_bulk_upsert_audit_and_token_reveal_once"
+    - id: INV-WEB-CONSOLE-SESSION-NO-TOKEN-LEAK
+      rule: "apps/web-console must fail closed when CONSOLE_SESSION_SECRET is unset or <32 chars, seal admin sessions in HKDF+AES-256-GCM HttpOnly SameSite=Strict cookies with fresh IV and exp, enforce POST-only /logout (Expires=epoch) and auto-clear on upstream 401/403, block // redirect bypasses after URL normalization, and never expose tokens to browser JS or eidos.yaml snippets."
+      test_binding: "apps/web-console/tests/session.server.test.ts::test_session_cookie_security_redirect_guard_and_no_token_leak"
+    - id: INV-WEB-CONSOLE-ROUTES-AND-WORKFLOWS
+      rule: "apps/web-console routes (/, /jobs, /tokens, /settings, /healthz) must talk directly to api-index /v1/admin/* supporting bulk JSON/YAML repo import, Rebuild Now, job retry/cancel, scoped token create/reveal-once/revoke, and settings/health/audit inspection."
+      test_binding: "apps/web-console/tests/routes.test.tsx::test_console_repos_bulk_import_jobs_tokens_and_settings"
+    - id: INV-DEPLOY-COMPOSE-KUSTOMIZE-ISOLATION
+      rule: "Dockerfiles, split Docker Compose stacks (docker-compose.infra.yml with PostgreSQL 18 and RustFS UID 10001 :9000/:9001 plus docker-compose.apps.yml with migrate-api-index, migrate-worker-indexer, and 4 stateless services on shared eidos-factory network and zero cross-file depends_on), app-root openapi.yaml contracts, per-service apps/{api-index,worker-indexer}/alembic/{alembic.ini,migrations/} (zero raw .sql files), executable apps/{api-index,worker-indexer}/scripts/{migrate.sh,makemigrations.sh} plus apps/{svc-embed,web-console}/scripts/.gitkeep, per-service config/.env.example templates, and Kustomize manifests (Deployments, HPA, PDB, NetworkPolicies, split migrate Jobs, RustFS StatefulSet, and external-s3 overlay) must invoke /app/apps/{api-index,worker-indexer}/scripts/migrate.sh for migrations and python -m {api_index,svc_embed,worker_indexer} for runtimes, enforce non-root UIDs, read-only root filesystems, pinned eidos-ai==1.4.0 / eidos-ai[semantic]==1.4.0 in /opt/eidos, zero DATABASE_URL or [db] extra on svc-embed and web-console, and strict NetworkPolicy isolation."
+      test_binding: "tests/test_deploy_manifests.py::test_compose_and_kustomize_manifests_valid_and_isolated"
+---
+# Capability: Operator Web Console, Admin API & Deployment Isolation
+
+## Job To Be Done (JTBD)
+Equip [`PER-FACTORY-OPERATOR`](../../../personas/factory-operator.md) with a fast, hardened React Router v8 SSR Web Console (`CNT-WEB-CONSOLE`, `CLT-FACTORY-CONSOLE`) wired directly to `CNT-API-INDEX` `/v1/admin/*`, Prometheus `/metrics` telemetry (`CNT-FACTORY-OBSERVABILITY`), and production-hardened Docker Compose and Kustomize deployment manifests using direct `python -m` service entrypoints.
+
+## Active Invariants
+- `INV-API-ADMIN-BULK-AUDIT-NO-SECRETS`
+- `INV-WEB-CONSOLE-SESSION-NO-TOKEN-LEAK`
+- `INV-WEB-CONSOLE-ROUTES-AND-WORKFLOWS`
+- `INV-DEPLOY-COMPOSE-KUSTOMIZE-ISOLATION`

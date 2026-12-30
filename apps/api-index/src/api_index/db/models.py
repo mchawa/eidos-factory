@@ -1,0 +1,278 @@
+"""Service-owned SQLModel tables for api-index plus metadata-free SQLAlchemy Core refs for worker-indexer tables."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+import sqlalchemy as sa
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    MetaData,
+    PrimaryKeyConstraint,
+    Text,
+    UniqueConstraint,
+    desc,
+    func,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import registry
+from sqlmodel import Field, SQLModel
+
+API_INDEX_METADATA = MetaData()
+_API_INDEX_REGISTRY = registry(metadata=API_INDEX_METADATA)
+
+
+class ApiIndexSQLModel(SQLModel, registry=_API_INDEX_REGISTRY):
+    """Base SQLModel bound exclusively to API_INDEX_METADATA (isolated from worker-indexer)."""
+
+
+class ServerSettings(ApiIndexSQLModel, table=True):
+    """Singleton server-wide indexing, rate-limit, and presigned redirect defaults."""
+
+    __tablename__ = "server_settings"  # type: ignore[assignment]
+    __table_args__ = (
+        CheckConstraint("id = 1", name="server_settings_id_check"),
+        CheckConstraint(
+            "default_history_depth >= 1 AND default_history_depth <= 100000",
+            name="server_settings_default_history_depth_check",
+        ),
+        CheckConstraint(
+            "default_max_snapshots >= 1 AND default_max_snapshots <= 100",
+            name="server_settings_default_max_snapshots_check",
+        ),
+        CheckConstraint(
+            "default_poll_interval_seconds >= 0 AND default_poll_interval_seconds <= 86400",
+            name="server_settings_default_poll_interval_seconds_check",
+        ),
+        CheckConstraint(
+            "default_rate_limit_rpm >= 1 AND default_rate_limit_rpm <= 100000",
+            name="server_settings_default_rate_limit_rpm_check",
+        ),
+        CheckConstraint(
+            "presigned_ttl_seconds >= 30 AND presigned_ttl_seconds <= 3600",
+            name="server_settings_presigned_ttl_seconds_check",
+        ),
+    )
+
+    id: int = Field(
+        default=1,
+        sa_column=Column(Integer(), primary_key=True, autoincrement=False, server_default=text("1")),
+    )
+    enable_embeddings: bool = Field(
+        default=True, sa_column=Column(Boolean(), nullable=False, server_default=text("true"))
+    )
+    default_history_depth: int = Field(
+        default=500, sa_column=Column(Integer(), nullable=False, server_default=text("500"))
+    )
+    default_max_snapshots: int = Field(default=5, sa_column=Column(Integer(), nullable=False, server_default=text("5")))
+    default_poll_interval_seconds: int = Field(
+        default=300, sa_column=Column(Integer(), nullable=False, server_default=text("300"))
+    )
+    public_api_url: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    default_rate_limit_rpm: int = Field(
+        default=120, sa_column=Column(Integer(), nullable=False, server_default=text("120"))
+    )
+    presigned_redirect_enabled: bool = Field(
+        default=False, sa_column=Column(Boolean(), nullable=False, server_default=text("false"))
+    )
+    presigned_ttl_seconds: int = Field(
+        default=300, sa_column=Column(Integer(), nullable=False, server_default=text("300"))
+    )
+    updated_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
+
+
+class Repo(ApiIndexSQLModel, table=True):
+    """Registered Git repository configuration owned by api-index (poll telemetry lives in worker-indexer)."""
+
+    __tablename__ = "repos"  # type: ignore[assignment]
+    __table_args__ = (
+        UniqueConstraint("forge", "slug", name="repos_forge_slug_key"),
+        CheckConstraint("forge IN ('github', 'gitlab', 'bare_git')", name="repos_forge_check"),
+        CheckConstraint(
+            "history_depth IS NULL OR (history_depth >= 1 AND history_depth <= 100000)",
+            name="repos_history_depth_check",
+        ),
+        CheckConstraint(
+            "max_snapshots IS NULL OR (max_snapshots >= 1 AND max_snapshots <= 100)",
+            name="repos_max_snapshots_check",
+        ),
+        CheckConstraint(
+            "poll_interval_seconds IS NULL OR (poll_interval_seconds >= 0 AND poll_interval_seconds <= 86400)",
+            name="repos_poll_interval_seconds_check",
+        ),
+        Index("idx_repos_enabled", "enabled", "index_enabled"),
+    )
+
+    id: int | None = Field(default=None, sa_column=Column(BigInteger(), primary_key=True, autoincrement=True))
+    forge: str = Field(sa_column=Column(Text(), nullable=False))
+    slug: str = Field(sa_column=Column(Text(), nullable=False))
+    default_branch: str = Field(default="main", sa_column=Column(Text(), nullable=False, server_default=text("'main'")))
+    clone_url: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    token_env: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    webhook_secret_env: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    enabled: bool = Field(default=True, sa_column=Column(Boolean(), nullable=False, server_default=text("true")))
+    index_enabled: bool = Field(default=True, sa_column=Column(Boolean(), nullable=False, server_default=text("true")))
+    history_depth: int | None = Field(default=None, sa_column=Column(Integer(), nullable=True))
+    max_snapshots: int | None = Field(default=None, sa_column=Column(Integer(), nullable=True))
+    poll_interval_seconds: int | None = Field(default=None, sa_column=Column(Integer(), nullable=True))
+    created_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
+    updated_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
+
+
+class ApiToken(ApiIndexSQLModel, table=True):
+    """SHA-256 hashed API token with role and repository scope metadata."""
+
+    __tablename__ = "api_tokens"  # type: ignore[assignment]
+    __table_args__ = (
+        UniqueConstraint("token_hash", name="api_tokens_token_hash_key"),
+        CheckConstraint("role IN ('read', 'admin')", name="api_tokens_role_check"),
+        CheckConstraint("scope_mode IN ('all_repos', 'selected_repos')", name="api_tokens_scope_mode_check"),
+        CheckConstraint("role != 'admin' OR scope_mode = 'all_repos'", name="api_tokens_admin_scope_check"),
+        CheckConstraint(
+            "rate_limit_rpm IS NULL OR (rate_limit_rpm >= 1 AND rate_limit_rpm <= 100000)",
+            name="api_tokens_rate_limit_rpm_check",
+        ),
+    )
+
+    id: int | None = Field(default=None, sa_column=Column(BigInteger(), primary_key=True, autoincrement=True))
+    name: str = Field(sa_column=Column(Text(), nullable=False))
+    token_prefix: str = Field(sa_column=Column(Text(), nullable=False))
+    token_hash: str = Field(sa_column=Column(Text(), nullable=False))
+    role: str = Field(sa_column=Column(Text(), nullable=False))
+    scope_mode: str = Field(
+        default="all_repos", sa_column=Column(Text(), nullable=False, server_default=text("'all_repos'"))
+    )
+    rate_limit_rpm: int | None = Field(default=None, sa_column=Column(Integer(), nullable=True))
+    expires_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+    revoked_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+    last_used_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+    created_by: str = Field(default="admin", sa_column=Column(Text(), nullable=False, server_default=text("'admin'")))
+    created_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
+
+
+class ApiTokenRepo(ApiIndexSQLModel, table=True):
+    """Join table granting a selected_repos API token access to specific repositories."""
+
+    __tablename__ = "api_token_repos"  # type: ignore[assignment]
+    __table_args__ = (
+        PrimaryKeyConstraint("token_id", "repo_id", name="api_token_repos_pkey"),
+        Index("idx_api_token_repos_repo_id", "repo_id"),
+    )
+
+    token_id: int = Field(
+        sa_column=Column(BigInteger(), ForeignKey("api_tokens.id", ondelete="CASCADE"), nullable=False)
+    )
+    repo_id: int = Field(sa_column=Column(BigInteger(), ForeignKey("repos.id", ondelete="CASCADE"), nullable=False))
+
+
+class AuditEvent(ApiIndexSQLModel, table=True):
+    """Append-only operational audit trail for administrative mutations."""
+
+    __tablename__ = "audit_events"  # type: ignore[assignment]
+    __table_args__ = (Index("idx_audit_events_created_at", desc("created_at")),)
+
+    id: int | None = Field(default=None, sa_column=Column(BigInteger(), primary_key=True, autoincrement=True))
+    actor: str = Field(sa_column=Column(Text(), nullable=False))
+    action: str = Field(sa_column=Column(Text(), nullable=False))
+    target_type: str = Field(sa_column=Column(Text(), nullable=False))
+    target_id: str = Field(sa_column=Column(Text(), nullable=False))
+    details: dict[str, Any] = Field(
+        default_factory=dict,
+        sa_column=Column(JSONB(astext_type=Text()), nullable=False, server_default=text("'{}'::jsonb")),
+    )
+    created_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
+
+
+# Lightweight Core TableClause references to worker-indexer tables (NOT bound to API_INDEX_METADATA!).
+snapshots_table = sa.table(
+    "snapshots",
+    sa.column("id", BigInteger()),
+    sa.column("repo_id", BigInteger()),
+    sa.column("commit_sha", Text()),
+    sa.column("branch", Text()),
+    sa.column("schema_version", Text()),
+    sa.column("embedding_schema_version", Text()),
+    sa.column("uncompressed_sha256", Text()),
+    sa.column("uncompressed_bytes", BigInteger()),
+    sa.column("zstd_object_key", Text()),
+    sa.column("zstd_sha256", Text()),
+    sa.column("zstd_bytes", BigInteger()),
+    sa.column("gzip_object_key", Text()),
+    sa.column("gzip_sha256", Text()),
+    sa.column("gzip_bytes", BigInteger()),
+    sa.column("has_embeddings", Boolean()),
+    sa.column("embedding_warning", Text()),
+    sa.column("is_latest", Boolean()),
+    sa.column("built_at", DateTime(timezone=True)),
+    sa.column("build_duration_ms", Integer()),
+)
+
+index_jobs_table = sa.table(
+    "index_jobs",
+    sa.column("id", BigInteger()),
+    sa.column("repo_id", BigInteger()),
+    sa.column("requested_sha", Text()),
+    sa.column("branch", Text()),
+    sa.column("trigger_source", Text()),
+    sa.column("status", Text()),
+    sa.column("priority", Integer()),
+    sa.column("attempts", Integer()),
+    sa.column("max_attempts", Integer()),
+    sa.column("run_after", DateTime(timezone=True)),
+    sa.column("worker_id", Text()),
+    sa.column("lease_expires_at", DateTime(timezone=True)),
+    sa.column("started_at", DateTime(timezone=True)),
+    sa.column("finished_at", DateTime(timezone=True)),
+    sa.column("snapshot_id", BigInteger()),
+    sa.column("error_message", Text()),
+    sa.column("created_at", DateTime(timezone=True)),
+    sa.column("updated_at", DateTime(timezone=True)),
+)
+
+repo_poll_state_table = sa.table(
+    "repo_poll_state",
+    sa.column("repo_id", BigInteger()),
+    sa.column("last_polled_at", DateTime(timezone=True)),
+    sa.column("last_remote_sha", Text()),
+    sa.column("poll_failure_count", Integer()),
+    sa.column("next_poll_at", DateTime(timezone=True)),
+    sa.column("updated_at", DateTime(timezone=True)),
+)
+
+
+__all__ = [
+    "API_INDEX_METADATA",
+    "ApiIndexSQLModel",
+    "ApiToken",
+    "ApiTokenRepo",
+    "AuditEvent",
+    "Repo",
+    "ServerSettings",
+    "index_jobs_table",
+    "repo_poll_state_table",
+    "snapshots_table",
+]

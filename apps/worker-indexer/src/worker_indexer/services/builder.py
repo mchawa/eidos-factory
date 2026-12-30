@@ -1,0 +1,718 @@
+"""Incremental Eidos SQLite snapshot builder, S3/RustFS uploader, and leader-locked orphan GC."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import gzip
+import hashlib
+import logging
+import re
+import shutil
+import sqlite3
+import tempfile
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Literal
+
+import orjson
+from compression import zstd
+
+from factory_core.db.types import (
+    POLLER_LEADER_LOCK_KEY,
+    RepoRecord,
+    ServerSettingsRecord,
+    SnapshotCreate,
+    SnapshotRecord,
+)
+from factory_core.security import redact_secret
+from factory_core.storage import (
+    ObjectNotFoundError,
+    SnapshotStore,
+    StorageError,
+    snapshot_object_key,
+)
+from worker_indexer.config.settings import (
+    DEFAULT_BUILD_TIMEOUT_SECONDS,
+    MIN_ORPHAN_GC_AGE_SECONDS,
+)
+from worker_indexer.repositories import WorkerIndexerRepository
+from worker_indexer.services.mirror_cache import (
+    CheckedOutWorktree,
+    IndexerError,
+    MirrorCache,
+    minimal_subprocess_env,
+)
+
+_logger = logging.getLogger(__name__)
+
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+_CHUNK_SIZE = 256 * 1024
+_SAFE_VER_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
+
+DEFAULT_SEMANTIC_TIMEOUT_SECONDS = 300
+
+SeedOutcome = Literal["hit", "miss", "corrupt"]
+
+
+class SnapshotBuildError(IndexerError):
+    """Raised when Eidos index generation, SQLite backup, compression, or upload fails."""
+
+
+class LeaseLostError(IndexerError):
+    """Raised when a worker detects that its job lease expired or was cancelled before upload/commit."""
+
+
+@dataclass(frozen=True, slots=True)
+class BuildArtifacts:
+    """Compressed snapshot artifacts and metadata ready for fenced upload and DB commit."""
+
+    snapshot: SnapshotCreate
+    zstd_path: Path
+    gzip_path: Path
+    is_default_head: bool
+    seeded_from_snapshot_id: int | None
+    seed_outcome: SeedOutcome
+    embedding_warning: str | None
+    evicted_mirror_repo_ids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedSnapshotResult:
+    """Outcome of building, uploading, and committing a snapshot."""
+
+    snapshot: SnapshotRecord
+    is_default_head: bool
+    seeded_from_snapshot_id: int | None
+    seed_outcome: SeedOutcome
+    embedding_warning: str | None
+    evicted_mirror_repo_ids: tuple[int, ...] = ()
+    duration_seconds: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class OrphanGCResult:
+    """Summary of one leader-elected orphan snapshot garbage-collection sweep."""
+
+    acquired_lock: bool
+    scanned: int = 0
+    deleted: int = 0
+    skipped_referenced: int = 0
+    skipped_recent: int = 0
+    errors: int = 0
+
+
+def _sanitize_version(value: str, *, fallback: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        return fallback
+    if _SAFE_VER_RE.fullmatch(cleaned) and cleaned not in (".", ".."):
+        return cleaned
+    sanitized = re.sub(r"[^A-Za-z0-9._-]+", "_", cleaned).strip(".")[:64]
+    return sanitized or fallback
+
+
+def _decompress_zstd_to_sqlite(src_zst: Path, dst_db: Path) -> None:
+    """Stream-decompress a zstd snapshot and validate its SQLite 3 file header.
+
+    Explicitly raises ``compression.zstd.ZstdError`` on corrupt zstd frames and
+    ``ValueError`` if the decompressed payload does not start with the SQLite magic header.
+    """
+    header_checked = False
+    bytes_written = 0
+    with zstd.open(src_zst, "rb") as src_fh, dst_db.open("wb") as dst_fh:
+        while True:
+            chunk = src_fh.read(_CHUNK_SIZE)
+            if not chunk:
+                break
+            if not header_checked:
+                if len(chunk) < len(_SQLITE_MAGIC) or not chunk.startswith(_SQLITE_MAGIC):
+                    raise ValueError("Decompressed seed snapshot is not a valid SQLite 3 database.")
+                header_checked = True
+            dst_fh.write(chunk)
+            bytes_written += len(chunk)
+    if not header_checked or bytes_written < len(_SQLITE_MAGIC):
+        raise ValueError("Decompressed seed snapshot is empty or truncated.")
+
+
+def export_clean_sqlite_backup(src_db: Path, dst_db: Path) -> tuple[str, str, bool]:
+    """Export a clean self-contained SQLite copy via online backup() and read schema metadata."""
+    if not src_db.is_file():
+        raise SnapshotBuildError(f"Expected Eidos index database at '{src_db}' was not created.")
+    try:
+        with (
+            contextlib.closing(sqlite3.connect(str(src_db), timeout=30.0)) as src_conn,
+            contextlib.closing(sqlite3.connect(str(dst_db), timeout=30.0)) as dst_conn,
+        ):
+            src_conn.backup(dst_conn)
+            dst_conn.execute("PRAGMA journal_mode = DELETE;")
+            dst_conn.commit()
+
+            meta_table = dst_conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata';"
+            ).fetchone()
+            rows: dict[str, str] = {}
+            if meta_table is not None:
+                rows = {str(k): str(v) for k, v in dst_conn.execute("SELECT key, value FROM metadata;").fetchall()}
+
+            raw_schema = str(rows.get("schema_version") or "unknown").strip()
+            schema_version = _sanitize_version(raw_schema, fallback="v0")
+            raw_emb = str(rows.get("embedding_schema_ver") or rows.get("embedding_schema_version") or "").strip()
+            embedding_schema_version = _sanitize_version(raw_emb, fallback="") if raw_emb else ""
+
+            has_embeddings = False
+            emb_table = dst_conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='spec_embeddings';"
+            ).fetchone()
+            if emb_table is not None:
+                count_row = dst_conn.execute("SELECT COUNT(*) FROM spec_embeddings;").fetchone()
+                has_embeddings = bool(count_row and int(count_row[0]) > 0)
+            return schema_version, embedding_schema_version, has_embeddings
+    except sqlite3.Error as exc:
+        raise SnapshotBuildError(f"SQLite backup/metadata inspection failed: {exc}") from exc
+
+
+def _compress_and_hash_sqlite(
+    uncompressed_db: Path,
+    *,
+    zstd_path: Path,
+    gzip_path: Path,
+) -> tuple[str, int, str, int, str, int]:
+    """Stream-hash uncompressed SQLite DB and emit deterministic .zst and .gz artifacts with wire SHA-256."""
+    raw_hasher = hashlib.sha256()
+    raw_bytes = 0
+
+    with (
+        uncompressed_db.open("rb") as src_fh,
+        zstd.open(zstd_path, "wb") as zst_fh,
+        gzip_path.open("wb") as gz_raw_fh,
+        gzip.GzipFile(filename="", mode="wb", compresslevel=6, fileobj=gz_raw_fh, mtime=0) as gz_fh,
+    ):
+        while True:
+            chunk = src_fh.read(_CHUNK_SIZE)
+            if not chunk:
+                break
+            raw_hasher.update(chunk)
+            raw_bytes += len(chunk)
+            zst_fh.write(chunk)
+            gz_fh.write(chunk)
+
+    zstd_sha, zstd_size = _hash_file(zstd_path)
+    gzip_sha, gzip_size = _hash_file(gzip_path)
+    return raw_hasher.hexdigest(), raw_bytes, zstd_sha, zstd_size, gzip_sha, gzip_size
+
+
+def _hash_file(path: Path) -> tuple[str, int]:
+    hasher = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(_CHUNK_SIZE)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            size += len(chunk)
+    return hasher.hexdigest(), size
+
+
+class IncrementalSnapshotBuilder:
+    """Builds incremental Eidos snapshots from bare mirrors, seeds from SnapshotStore, and uploads to RustFS/S3."""
+
+    def __init__(
+        self,
+        *,
+        state_store: WorkerIndexerRepository,
+        snapshot_store: SnapshotStore,
+        mirror_cache: MirrorCache,
+        eidos_binary: str = "eidos",
+        embed_service_url: str | None = None,
+        embed_internal_token: str | None = None,
+        build_timeout_seconds: int = DEFAULT_BUILD_TIMEOUT_SECONDS,
+        semantic_timeout_seconds: int = DEFAULT_SEMANTIC_TIMEOUT_SECONDS,
+        host_env: Mapping[str, str] | None = None,
+    ) -> None:
+        if build_timeout_seconds < 1:
+            raise ValueError("build_timeout_seconds must be >= 1.")
+        if semantic_timeout_seconds < 1:
+            raise ValueError("semantic_timeout_seconds must be >= 1.")
+
+        self.state_store = state_store
+        self.snapshot_store = snapshot_store
+        self.mirror_cache = mirror_cache
+        self.eidos_binary = eidos_binary
+        self.embed_service_url = embed_service_url.strip().rstrip("/") if embed_service_url else None
+        self.embed_internal_token = embed_internal_token.strip() if embed_internal_token else None
+        self.build_timeout_seconds = int(build_timeout_seconds)
+        self.semantic_timeout_seconds = int(semantic_timeout_seconds)
+        self._host_env = host_env
+        self._background_cleanup_tasks: set[asyncio.Task[None]] = set()
+
+    async def drain_background_cleanups(self) -> None:
+        """Await any deferred off-loop worktree cleanup tasks scheduled after cancellation."""
+        while self._background_cleanup_tasks:
+            pending = tuple(self._background_cleanup_tasks)
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    def _remote_embed_endpoint(self) -> str | None:
+        if not self.embed_service_url:
+            return None
+        if self.embed_service_url.endswith("/v1/embed"):
+            return self.embed_service_url
+        return f"{self.embed_service_url}/v1/embed"
+
+    async def _run_eidos_cli(
+        self,
+        args: Sequence[str],
+        *,
+        cwd: Path,
+        extra_env: Mapping[str, str] | None = None,
+        timeout: int,
+    ) -> tuple[int, str, str]:
+        """Run eidos CLI with minimal allowlisted env, offline flags, and cancellation-safe cleanup."""
+        env_extra: dict[str, str] = {
+            "HF_HUB_OFFLINE": "1",
+            "EIDOS_NO_UPDATE_CHECK": "1",
+        }
+        if extra_env:
+            env_extra.update(extra_env)
+        env = minimal_subprocess_env(host_env=self._host_env, extra=env_extra)
+
+        proc = await asyncio.create_subprocess_exec(
+            self.eidos_binary,
+            *args,
+            cwd=str(cwd),
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=float(timeout))
+        except BaseException:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                await proc.wait()
+            raise
+
+        stdout_text = stdout_b.decode("utf-8", errors="replace").strip()
+        stderr_text = stderr_b.decode("utf-8", errors="replace").strip()
+        return int(proc.returncode or 0), stdout_text, stderr_text
+
+    async def _seed_from_latest_snapshot(
+        self,
+        repo: RepoRecord,
+        worktree_dir: Path,
+        tmp_dir: Path,
+    ) -> tuple[int | None, SeedOutcome]:
+        """Download and decompress the repo's latest snapshot into worktree eidos/.cache/index.db.
+
+        Explicitly catches ``compression.zstd.ZstdError`` (Python 3.14 subclasses Exception directly)
+        and fails open to a clean cold build when missing or corrupt.
+        """
+        latest = await self.state_store.get_latest_snapshot(repo.id)
+        if latest is None:
+            return None, "miss"
+
+        seed_zst = tmp_dir / "seed.index.db.zst"
+        partial_db = tmp_dir / "seed.index.db"
+        target_db = worktree_dir / "eidos" / ".cache" / "index.db"
+        try:
+            await self.snapshot_store.get_object_to_file(latest.zstd_object_key, seed_zst)
+            await asyncio.to_thread(_decompress_zstd_to_sqlite, seed_zst, partial_db)
+            target_db.parent.mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(shutil.copyfile, partial_db, target_db)
+            return latest.id, "hit"
+        except ObjectNotFoundError as exc:
+            _logger.warning(
+                "Latest snapshot object '%s' missing for repo %s; falling back to cold build: %s",
+                latest.zstd_object_key,
+                repo.slug,
+                exc,
+            )
+            target_db.unlink(missing_ok=True)
+            return None, "miss"
+        except (zstd.ZstdError, StorageError, OSError, sqlite3.Error, ValueError) as exc:
+            _logger.warning(
+                "Failed to decompress/validate seed snapshot '%s' for repo %s; falling back to cold build: %s",
+                latest.zstd_object_key,
+                repo.slug,
+                exc,
+            )
+            target_db.unlink(missing_ok=True)
+            return None, "corrupt"
+        finally:
+            seed_zst.unlink(missing_ok=True)
+            partial_db.unlink(missing_ok=True)
+
+    async def _run_optional_remote_semantic_sync(
+        self,
+        repo: RepoRecord,
+        worktree_dir: Path,
+        *,
+        commit_sha: str,
+        enable_embeddings: bool,
+    ) -> str | None:
+        """Run remote semantic sync against svc-embed when enabled, always failing open to a warning."""
+        remote_url = self._remote_embed_endpoint()
+        if not enable_embeddings or not remote_url:
+            return None
+
+        extra_env: dict[str, str] = {
+            "EIDOS_SEMANTIC_REMOTE_EMBED_URL": remote_url,
+            "EIDOS_SEMANTIC_REMOTE_EMBED_DOCS": "true",
+        }
+        if self.embed_internal_token:
+            extra_env["EIDOS_INDEX_REMOTE_TOKEN"] = self.embed_internal_token
+
+        try:
+            rc, stdout_text, stderr_text = await self._run_eidos_cli(
+                ["index", "semantic", "sync", "--json"],
+                cwd=worktree_dir,
+                extra_env=extra_env,
+                timeout=self.semantic_timeout_seconds,
+            )
+        except (TimeoutError, OSError) as exc:
+            detail = redact_secret(str(exc), self.embed_internal_token or "")[:300]
+            warning = f"remote semantic sync error: {detail}" if detail else "remote semantic sync timed out"
+            _logger.warning("Semantic sync skipped for %s@%s: %s", repo.slug, commit_sha[:12], warning)
+            return warning
+
+        if rc != 0:
+            raw_detail = stderr_text or stdout_text or f"exit code {rc}"
+            warning = redact_secret(raw_detail, self.embed_internal_token or "")[:300]
+            _logger.warning("Semantic sync failed open for %s@%s: %s", repo.slug, commit_sha[:12], warning)
+            return warning
+
+        if stdout_text:
+            with contextlib.suppress(orjson.JSONDecodeError, ValueError):
+                parsed = orjson.loads(stdout_text)
+                if isinstance(parsed, dict):
+                    raw_warn = parsed.get("warning") or parsed.get("error")
+                    if isinstance(raw_warn, str) and raw_warn.strip():
+                        return redact_secret(raw_warn.strip(), self.embed_internal_token or "")[:300]
+        return None
+
+    async def build_artifacts(
+        self,
+        repo: RepoRecord,
+        *,
+        export_dir: Path,
+        requested_sha: str | None = None,
+        branch: str | None = None,
+        settings: ServerSettingsRecord | None = None,
+    ) -> BuildArtifacts:
+        """Sync mirror, check out ephemeral worktree, seed, sync index, backup SQLite, and compress."""
+        started = time.monotonic()
+        history_depth = repo.history_depth or (settings.default_history_depth if settings is not None else 500)
+        enable_embeddings = settings.enable_embeddings if settings is not None else True
+
+        def _acquire_and_hold() -> contextlib.AbstractContextManager[object]:
+            return self.mirror_cache.acquire_worktree(
+                repo,
+                requested_sha=requested_sha,
+                branch=branch,
+                history_depth=history_depth,
+            )
+
+        ctx = _acquire_and_hold()
+        enter_task = asyncio.create_task(asyncio.to_thread(ctx.__enter__))
+        try:
+            checked_out = await asyncio.shield(enter_task)
+        except asyncio.CancelledError:
+
+            def _exit_ctx() -> None:
+                with contextlib.suppress(BaseException):
+                    ctx.__exit__(None, None, None)
+
+            def _cleanup_on_cancel(done_task: asyncio.Task[object]) -> None:
+                if done_task.cancelled() or done_task.exception() is not None:
+                    return
+                try:
+                    bg_task = asyncio.create_task(asyncio.to_thread(_exit_ctx))
+                except RuntimeError:
+                    _exit_ctx()
+                    return
+                self._background_cleanup_tasks.add(bg_task)
+                bg_task.add_done_callback(self._background_cleanup_tasks.discard)
+
+            enter_task.add_done_callback(_cleanup_on_cancel)
+            raise
+        try:
+            assert isinstance(checked_out, CheckedOutWorktree)
+            wt_dir = checked_out.worktree_path
+
+            seed_id, seed_outcome = await self._seed_from_latest_snapshot(repo, wt_dir, export_dir)
+
+            try:
+                rc, stdout_text, stderr_text = await self._run_eidos_cli(
+                    ["index", "sync", "--no-semantic", "--json"],
+                    cwd=wt_dir,
+                    timeout=self.build_timeout_seconds,
+                )
+            except TimeoutError as exc:
+                raise SnapshotBuildError(f"eidos index sync timed out after {self.build_timeout_seconds}s.") from exc
+            except OSError as exc:
+                raise SnapshotBuildError(f"Failed to launch eidos CLI '{self.eidos_binary}': {exc}") from exc
+
+            if rc != 0:
+                detail = (stderr_text or stdout_text or f"exit code {rc}")[:400]
+                raise SnapshotBuildError(f"eidos index sync failed (exit {rc}): {detail}")
+
+            embedding_warning = await self._run_optional_remote_semantic_sync(
+                repo,
+                wt_dir,
+                commit_sha=checked_out.commit_sha,
+                enable_embeddings=enable_embeddings,
+            )
+
+            src_db = wt_dir / "eidos" / ".cache" / "index.db"
+            exported_db = export_dir / "index.db"
+            zstd_path = export_dir / "index.db.zst"
+            gzip_path = export_dir / "index.db.gz"
+
+            schema_version, embedding_schema_version, has_embeddings = await asyncio.to_thread(
+                export_clean_sqlite_backup,
+                src_db,
+                exported_db,
+            )
+            (
+                uncompressed_sha256,
+                uncompressed_bytes,
+                zstd_sha256,
+                zstd_bytes,
+                gzip_sha256,
+                gzip_bytes,
+            ) = await asyncio.to_thread(
+                _compress_and_hash_sqlite,
+                exported_db,
+                zstd_path=zstd_path,
+                gzip_path=gzip_path,
+            )
+            exported_db.unlink(missing_ok=True)
+        finally:
+            cleanup_task = asyncio.create_task(asyncio.to_thread(ctx.__exit__, None, None, None))
+            try:
+                await asyncio.shield(cleanup_task)
+            except asyncio.CancelledError:
+                with contextlib.suppress(BaseException):
+                    await cleanup_task
+                raise
+
+        zstd_key = snapshot_object_key(
+            repo_id=repo.id,
+            commit_sha=checked_out.commit_sha,
+            schema_version=schema_version,
+            embedding_schema_version=embedding_schema_version,
+            uncompressed_sha256=uncompressed_sha256,
+            encoding="zstd",
+        )
+        gzip_key = snapshot_object_key(
+            repo_id=repo.id,
+            commit_sha=checked_out.commit_sha,
+            schema_version=schema_version,
+            embedding_schema_version=embedding_schema_version,
+            uncompressed_sha256=uncompressed_sha256,
+            encoding="gzip",
+        )
+
+        duration_ms = max(0, int((time.monotonic() - started) * 1000))
+        snapshot_create = SnapshotCreate(
+            repo_id=repo.id,
+            commit_sha=checked_out.commit_sha,
+            branch=checked_out.branch,
+            schema_version=schema_version,
+            embedding_schema_version=embedding_schema_version,
+            uncompressed_sha256=uncompressed_sha256,
+            uncompressed_bytes=uncompressed_bytes,
+            zstd_object_key=zstd_key,
+            zstd_sha256=zstd_sha256,
+            zstd_bytes=zstd_bytes,
+            gzip_object_key=gzip_key,
+            gzip_sha256=gzip_sha256,
+            gzip_bytes=gzip_bytes,
+            has_embeddings=has_embeddings,
+            embedding_warning=embedding_warning,
+            build_duration_ms=duration_ms,
+            built_at=datetime.now(UTC),
+        )
+        return BuildArtifacts(
+            snapshot=snapshot_create,
+            zstd_path=zstd_path,
+            gzip_path=gzip_path,
+            is_default_head=checked_out.is_default_head,
+            seeded_from_snapshot_id=seed_id,
+            seed_outcome=seed_outcome,
+            embedding_warning=embedding_warning,
+            evicted_mirror_repo_ids=checked_out.evicted_repo_ids,
+        )
+
+    async def upload_artifacts(self, artifacts: BuildArtifacts) -> None:
+        """Upload immutable content-addressed .zst and .gz artifacts to SnapshotStore."""
+        await self.snapshot_store.put_object_file(
+            artifacts.snapshot.zstd_object_key,
+            artifacts.zstd_path,
+            content_type="application/zstd",
+            content_sha256=artifacts.snapshot.zstd_sha256,
+        )
+        await self.snapshot_store.put_object_file(
+            artifacts.snapshot.gzip_object_key,
+            artifacts.gzip_path,
+            content_type="application/gzip",
+            content_sha256=artifacts.snapshot.gzip_sha256,
+        )
+
+    async def build_and_publish(
+        self,
+        repo: RepoRecord,
+        *,
+        requested_sha: str | None = None,
+        branch: str | None = None,
+        settings: ServerSettingsRecord | None = None,
+        pre_upload_fence: Callable[[], Awaitable[bool]] | None = None,
+        commit_fn: Callable[[SnapshotCreate, bool], Awaitable[SnapshotRecord | None]] | None = None,
+    ) -> PublishedSnapshotResult:
+        """Build snapshot artifacts, verify optional lease fence before upload, upload, and commit atomically."""
+        started = time.monotonic()
+        self.mirror_cache.tmp_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="eidos-snap-export-", dir=self.mirror_cache.tmp_dir) as raw_tmp:
+            export_dir = Path(raw_tmp)
+            artifacts = await self.build_artifacts(
+                repo,
+                export_dir=export_dir,
+                requested_sha=requested_sha,
+                branch=branch,
+                settings=settings,
+            )
+
+            if pre_upload_fence is not None:
+                still_valid = await pre_upload_fence()
+                if not still_valid:
+                    raise LeaseLostError(
+                        f"Lease lost before artifact upload for repo {repo.id} ({repo.slug})@{artifacts.snapshot.commit_sha[:12]}."
+                    )
+
+            await self.upload_artifacts(artifacts)
+
+            if commit_fn is not None:
+                committed = await commit_fn(artifacts.snapshot, artifacts.is_default_head)
+                if committed is None:
+                    raise LeaseLostError(
+                        f"Lease fenced during atomic snapshot commit for repo {repo.id} ({repo.slug})."
+                    )
+            else:
+                committed = await self.state_store.commit_snapshot(
+                    artifacts.snapshot,
+                    update_latest=artifacts.is_default_head,
+                )
+
+            return PublishedSnapshotResult(
+                snapshot=committed,
+                is_default_head=artifacts.is_default_head,
+                seeded_from_snapshot_id=artifacts.seeded_from_snapshot_id,
+                seed_outcome=artifacts.seed_outcome,
+                embedding_warning=artifacts.embedding_warning,
+                evicted_mirror_repo_ids=artifacts.evicted_mirror_repo_ids,
+                duration_seconds=max(0.0, time.monotonic() - started),
+            )
+
+
+class OrphanGarbageCollector:
+    """Leader-elected periodic garbage collector for unreferenced grace-aged snapshot objects."""
+
+    def __init__(
+        self,
+        *,
+        state_store: WorkerIndexerRepository,
+        snapshot_store: SnapshotStore,
+        lease_seconds: int = 300,
+        orphan_min_age_seconds: int = MIN_ORPHAN_GC_AGE_SECONDS,
+        leader_lock_key: int = POLLER_LEADER_LOCK_KEY,
+        prefix: str = "snapshots/",
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        if lease_seconds < 1:
+            raise ValueError("lease_seconds must be >= 1.")
+        self.state_store = state_store
+        self.snapshot_store = snapshot_store
+        self.lease_seconds = int(lease_seconds)
+        # Hard safety floor: never delete objects younger than max(3600s, 2 * lease_seconds).
+        self.effective_min_age_seconds = max(
+            int(orphan_min_age_seconds),
+            MIN_ORPHAN_GC_AGE_SECONDS,
+            2 * self.lease_seconds,
+        )
+        self.leader_lock_key = int(leader_lock_key)
+        self.prefix = prefix
+        self._clock = clock or (lambda: datetime.now(UTC))
+
+    async def run_once(self) -> OrphanGCResult:
+        """Acquire leader lock, find unreferenced snapshots/ objects older than min age, and delete them."""
+        async with self.state_store.leader_lock(self.leader_lock_key) as acquired:
+            if not acquired:
+                return OrphanGCResult(acquired_lock=False)
+
+            now = self._clock()
+            if now.tzinfo is None:
+                now = now.replace(tzinfo=UTC)
+            cutoff = now - timedelta(seconds=self.effective_min_age_seconds)
+
+            # List storage objects BEFORE querying DB referenced keys so newly committed objects are never misclassified.
+            objects = await self.snapshot_store.list_objects(self.prefix)
+            referenced_keys = await self.state_store.list_all_snapshot_object_keys()
+
+            deleted = 0
+            skipped_referenced = 0
+            skipped_recent = 0
+            errors = 0
+
+            for obj in objects:
+                if obj.key in referenced_keys:
+                    skipped_referenced += 1
+                    continue
+                if obj.last_modified is None:
+                    skipped_recent += 1
+                    continue
+                obj_mtime = (
+                    obj.last_modified.replace(tzinfo=UTC)
+                    if obj.last_modified.tzinfo is None
+                    else obj.last_modified.astimezone(UTC)
+                )
+                # Strictly older than effective_min_age_seconds (mtime < cutoff).
+                if obj_mtime >= cutoff:
+                    skipped_recent += 1
+                    continue
+                try:
+                    removed = await self.snapshot_store.delete_object(obj.key)
+                    if removed:
+                        deleted += 1
+                except (StorageError, OSError) as exc:
+                    errors += 1
+                    _logger.warning("Orphan GC failed to delete '%s': %s", obj.key, exc)
+
+            return OrphanGCResult(
+                acquired_lock=True,
+                scanned=len(objects),
+                deleted=deleted,
+                skipped_referenced=skipped_referenced,
+                skipped_recent=skipped_recent,
+                errors=errors,
+            )
+
+
+__all__ = [
+    "DEFAULT_BUILD_TIMEOUT_SECONDS",
+    "DEFAULT_SEMANTIC_TIMEOUT_SECONDS",
+    "MIN_ORPHAN_GC_AGE_SECONDS",
+    "BuildArtifacts",
+    "IncrementalSnapshotBuilder",
+    "LeaseLostError",
+    "OrphanGCResult",
+    "OrphanGarbageCollector",
+    "PublishedSnapshotResult",
+    "SeedOutcome",
+    "SnapshotBuildError",
+    "export_clean_sqlite_backup",
+]
