@@ -33,7 +33,7 @@ ENV HOME="/home/factory" \
     UV_TOOL_BIN_DIR="/opt/eidos/bin" \
     PATH="/app/.venv/bin:/opt/eidos/bin:${PATH}"
 
-RUN uv tool install eidos-ai==1.2.0
+RUN uv tool install eidos-ai==1.4.0
 
 EXPOSE 8082
 CMD ["eidos-factory", "serve-console-api", "--host", "0.0.0.0", "--port", "8082"]

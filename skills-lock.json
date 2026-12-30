@@ -21,31 +21,36 @@
       "sourceType": "github"
     },
     "eidos": {
-      "computedHash": "a851070598443f715a1a5d422c8cfd27838e4ed2b8afa136f094c7bd3eb268ef",
+      "commit": "29e7e76337588ecf7d6675170d2cb0373b9d8bc8",
+      "computedHash": "8234cd8074c7f7f727eaa87de308e24133432f133b86c287ebbe08450fac2ffd",
       "skillPath": "skills/eidos/SKILL.md",
       "source": "mchawa/eidos",
       "sourceType": "github"
     },
     "eidos-memory": {
-      "computedHash": "76e495daf0402d843d87cc0b614a761d36d5c2e0ac6ddf31914312ad5339d15e",
+      "commit": "29e7e76337588ecf7d6675170d2cb0373b9d8bc8",
+      "computedHash": "7577ed9a6e90a51faa80bd9d2c1ff18f7e2b4d3b5857acb6ec9e6175a0217dac",
       "skillPath": "skills/eidos-memory/SKILL.md",
       "source": "mchawa/eidos",
       "sourceType": "github"
     },
     "eidos-ops": {
-      "computedHash": "e1479f95a667eb3be2c908f78477a64dda9e10c27be9ae5c5aa61e34d6ae497c",
+      "commit": "29e7e76337588ecf7d6675170d2cb0373b9d8bc8",
+      "computedHash": "6dd37af3d8f07b46dd9d1c49b70dec79bca18861a69bcd91c39cd7eb695f1b31",
       "skillPath": "skills/eidos-ops/SKILL.md",
       "source": "mchawa/eidos",
       "sourceType": "github"
     },
     "eidos-plan": {
-      "computedHash": "ffc52245e381f4987cfdd8c3bd48affb35b0c11a77d6f0711f2f1cc329335e7c",
+      "commit": "29e7e76337588ecf7d6675170d2cb0373b9d8bc8",
+      "computedHash": "ff5f8523c79ff275459aa3f8ddce82875031641956cae877ae664cbf80f36b5e",
       "skillPath": "skills/eidos-plan/SKILL.md",
       "source": "mchawa/eidos",
       "sourceType": "github"
     },
     "eidos-spec": {
-      "computedHash": "18bdd78599e8698875c1d64ba44dfd25bd7e25029af98ef2cea57039cebaf9a1",
+      "commit": "29e7e76337588ecf7d6675170d2cb0373b9d8bc8",
+      "computedHash": "6c86bd993255281d88707703fbfb751861d83950217ee23e1266e91afe726acf",
       "skillPath": "skills/eidos-spec/SKILL.md",
       "source": "mchawa/eidos",
       "sourceType": "github"

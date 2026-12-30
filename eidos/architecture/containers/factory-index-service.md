@@ -44,7 +44,7 @@ decisions:
         reason_rejected: "Fails open against lateral pod access and cannot protect private repository metadata or compute-bounded embedding endpoints."
   - id: DEC-INDEX-ISOLATED-EMBED-SUBPROCESS
     title: "Isolate Harrier ONNX Semantic Dependencies Inside /opt/eidos Stdio Worker Subprocess"
-    decision: "Install eidos-ai[semantic]==1.2.0 exclusively inside /opt/eidos in apps/index-service/Dockerfile and drive a single shared persistent stdio JSON-lines worker subprocess (eidos index embed-worker --model-dir <PATH>, shell=False, allowlisted minimal env) across all repositories."
+    decision: "Install eidos-ai[semantic]==1.4.0 exclusively inside /opt/eidos in apps/index-service/Dockerfile and drive a single shared persistent stdio JSON-lines worker subprocess (eidos index embed-worker --model-dir <PATH>, shell=False, allowlisted minimal env) across all repositories."
     rationale: "Keeps apps/index-service/pyproject.toml and root uv.lock completely free of huggingface-hub, tokenizers, and onnxruntime (preserving INV-POL-ZERO-LLM-SDKS) while keeping Harrier ONNX weights warm in memory across multi-repo requests."
     rejected_alternatives:
       - option: "Add onnxruntime, tokenizers, and huggingface-hub directly to apps/index-service/pyproject.toml"
@@ -64,7 +64,7 @@ decisions:
 # Container: DB-Free Multi-Repo Index Snapshot, Warm Embedding & Context Service
 
 ## Architectural Boundary
-DB-free service-tier HTTP container (`eidos-factory serve-index`, default port `8081`, packaged via `apps/index-service/Dockerfile` with `"eidos-ai[semantic]==1.2.0"` isolated in `/opt/eidos`) providing `CTR-FACTORY-INDEX-API`. Combines three responsibilities behind split Bearer auth (`INDEX_READ_TOKEN` read/query/embed vs `FACTORY_API_TOKEN` admin/rebuild):
+DB-free service-tier HTTP container (`eidos-factory serve-index`, default port `8081`, packaged via `apps/index-service/Dockerfile` with `"eidos-ai[semantic]==1.4.0"` isolated in `/opt/eidos`) providing `CTR-FACTORY-INDEX-API`. Combines three responsibilities behind split Bearer auth (`INDEX_READ_TOKEN` read/query/embed vs `FACTORY_API_TOKEN` admin/rebuild):
 
 1. **Multi-Repo Snapshot Builder & Store (`CMP-INDEX-SNAPSHOT-BUILDER`)**: Manages configurable-depth Git mirrors, bounded LRU per-SHA `git worktree` checkouts, `eidos index sync --no-semantic` (+ `eidos index semantic sync --model-dir` when enabled), SQLite online backup export, `zstd`/`gzip` compression, uncompressed + wire SHA-256 manifests (`SnapshotStore` / `FilesystemSnapshotStore`), retention eviction, atomic `<snapshot_dir>/admin_config.json` persistence for `/v1/admin/config` pushes, direct `POST /webhooks/github` and `POST /webhooks/gitlab` push triggers, and optional `git ls-remote` polling.
 2. **Warm Harrier ONNX Embedding Server (`CMP-INDEX-EMBEDDING-SERVER`)**: Runs one shared persistent `/opt/eidos` stdio JSON-lines worker (`EmbeddingServer`) for `POST /v1/embed` with strict batch/character/body limits and graceful `503` degradation when disabled or weights are unavailable.

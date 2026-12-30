@@ -37,7 +37,7 @@ jobs:
         run: uv python install 3.14
 
       - name: Validate living specifications
-        run: uvx --python 3.14 --from eidos-ai==1.2.0 eidos validate eidos --json
+        run: uvx --python 3.14 --from eidos-ai==1.4.0 eidos validate eidos --json
 
       - name: Check spec-to-code drift
         env:
@@ -56,4 +56,4 @@ jobs:
             echo "Initial commit with no base parent; skipping base diff."
             exit 0
           fi
-          uvx --python 3.14 --from eidos-ai==1.2.0 eidos drift --base "$BASE_REF" --strict --fail-on-warnings --json
+          uvx --python 3.14 --from eidos-ai==1.4.0 eidos drift --base "$BASE_REF" --strict --fail-on-warnings --json

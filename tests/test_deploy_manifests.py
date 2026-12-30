@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 @pytest.mark.invariant
 def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     """Verify INV-DEPLOY-ISOLATION across Dockerfiles, Compose, K8s manifests/RBAC/NetworkPolicies, and environment.json."""
-    # All Python Dockerfiles pin uv==0.13.13, use Python 3.14, numeric UID 1000:1000, and install eidos-ai==1.2.0
+    # All Python Dockerfiles pin uv==0.13.13, use Python 3.14, numeric UID 1000:1000, and install eidos-ai==1.4.0
     # (with [semantic] extra strictly on apps/index-service/Dockerfile) as non-root.
     worker_df = (REPO_ROOT / "apps/worker/Dockerfile.sandbox").read_text(encoding="utf-8")
     service_dockerfiles = {
@@ -37,9 +37,9 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         assert "ARG UV_VERSION=0.13.13" in df_text, df_name
         assert "USER 1000:1000" in df_text, df_name
         expected_install = (
-            'uv tool install "eidos-ai[semantic]==1.2.0"'
+            'uv tool install "eidos-ai[semantic]==1.4.0"'
             if df_name == "apps/index-service/Dockerfile"
-            else "uv tool install eidos-ai==1.2.0"
+            else "uv tool install eidos-ai==1.4.0"
         )
         assert expected_install in df_text, df_name
         assert df_text.index("USER 1000:1000") < df_text.index(expected_install), df_name
@@ -358,13 +358,13 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         svc = compose["services"][svc_name]
         assert svc["read_only"] is True and svc["cap_drop"] == ["ALL"]
 
-    # .agents/environment.json is POSIX /bin/sh-safe (no pipefail), pins uv 0.13.13 and eidos-ai==1.2.0.
+    # .agents/environment.json is POSIX /bin/sh-safe (no pipefail), pins uv 0.13.13 and eidos-ai==1.4.0.
     env_json = orjson.loads((REPO_ROOT / ".agents/environment.json").read_bytes())
     install_cmd = env_json["install"]
     assert "set -eu;" in install_cmd
     assert "pipefail" not in install_cmd
     assert "uv/0.13.13/install.sh" in install_cmd
-    assert "eidos-ai==1.2.0" in install_cmd
+    assert "eidos-ai==1.4.0" in install_cmd
     sh_check = subprocess.run(["/bin/sh", "-n", "-c", install_cmd], capture_output=True, text=True, check=False)
     assert sh_check.returncode == 0, sh_check.stderr
 
@@ -436,7 +436,7 @@ def test_devcontainer_config_and_post_create_valid() -> None:
     assert post_text.startswith("#!/usr/bin/env bash\nset -euo pipefail\n")
     assert "uv python install --default 3.14" in post_text
     assert "uv sync --locked --all-groups" in post_text
-    assert "eidos-ai==1.2.0" in post_text
+    assert "eidos-ai==1.4.0" in post_text
     assert "(cd apps/console && pnpm install --frozen-lockfile)" in post_text
     assert 'COMPANION_EIDOS_DIR=".companion_repos/eidos"' in post_text
     assert 'COMPANION_EIDOS_URL="https://github.com/mchawa/eidos.git"' in post_text

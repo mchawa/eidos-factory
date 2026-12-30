@@ -37,7 +37,7 @@ ENV HOME="/home/worker" \
 
 RUN set -eu; \
     pip install --no-cache-dir --user "uv==${UV_VERSION}" "orjson==${ORJSON_VERSION}"; \
-    uv tool install eidos-ai==1.2.0; \
+    uv tool install eidos-ai==1.4.0; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     case "${arch}" in \
         amd64) \

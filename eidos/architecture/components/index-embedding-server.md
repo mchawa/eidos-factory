@@ -25,5 +25,5 @@ Manages a single shared persistent stdio JSON-lines worker subprocess (`eidos in
 - `EmbeddingServerError`
 
 ## Design Constraints & Operational Notes
-- **Isolated Subprocess Boundary**: All ONNX Runtime and Harrier tokenization dependencies remain isolated inside `/opt/eidos` (`"eidos-ai[semantic]==1.2.0"`), never entering the `eidos-factory` workspace dependency graph.
+- **Isolated Subprocess Boundary**: All ONNX Runtime and Harrier tokenization dependencies remain isolated inside `/opt/eidos` (`"eidos-ai[semantic]==1.4.0"`), never entering the `eidos-factory` workspace dependency graph.
 - **Bounded Resources**: Rejects empty/non-string batches, batches larger than `max_batch_size`, and strings exceeding `max_text_chars` with HTTP `400` (`EmbeddingServerError`) before writing to the worker pipe.

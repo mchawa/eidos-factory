@@ -34,7 +34,7 @@ ENV HOME="/home/factory" \
     EIDOS_SEMANTIC_MODEL_DIR="/models" \
     PATH="/app/.venv/bin:/opt/eidos/bin:${PATH}"
 
-RUN uv tool install "eidos-ai[semantic]==1.2.0"
+RUN uv tool install "eidos-ai[semantic]==1.4.0"
 
 EXPOSE 8081
 CMD ["eidos-factory", "serve-index", "--snapshot-dir", "/snapshots", "--model-dir", "/models", "--host", "0.0.0.0", "--port", "8081"]

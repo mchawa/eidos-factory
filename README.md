@@ -41,7 +41,7 @@ eidos-factory/
 
 ## Quickstart (Development)
 
-Open the repository in a **Dev Container** / **GitHub Codespace** (`.devcontainer/devcontainer.json` installs Python 3.14 via `uv`, locked Python workspace + dev/docs groups, pinned `eidos-ai==1.2.0`, Node 22 / `pnpm 12.21.0` for `apps/console/`, `prek`, and Docker-in-Docker), or run locally:
+Open the repository in a **Dev Container** / **GitHub Codespace** (`.devcontainer/devcontainer.json` installs Python 3.14 via `uv`, locked Python workspace + dev/docs groups, pinned `eidos-ai==1.4.0`, Node 22 / `pnpm 12.21.0` for `apps/console/`, `prek`, and Docker-in-Docker), or run locally:
 
 ```bash
 uv sync

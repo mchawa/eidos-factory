@@ -16,8 +16,8 @@ echo "==> Syncing eidos-factory Python workspace with Python 3.14..."
 uv sync --locked --all-groups
 
 # 3. Install pinned Eidos CLI tool (matches CI drift gate and sandbox image)
-echo "==> Installing pinned eidos-ai==1.2.0 CLI via uv tool..."
-uv tool install --force --python 3.14 eidos-ai==1.2.0
+echo "==> Installing pinned eidos-ai==1.4.0 CLI via uv tool..."
+uv tool install --force --python 3.14 eidos-ai==1.4.0
 
 # 4. Install Operator Console frontend dependencies via pnpm
 if [ -d "apps/console" ] && command -v pnpm >/dev/null 2>&1; then

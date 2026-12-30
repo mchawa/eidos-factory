@@ -34,6 +34,6 @@ ENV HOME="/home/factory" \
     UV_TOOL_BIN_DIR="/opt/eidos/bin" \
     PATH="/app/.venv/bin:/opt/eidos/bin:${PATH}"
 
-RUN uv tool install eidos-ai==1.2.0
+RUN uv tool install eidos-ai==1.4.0
 
 CMD ["eidos-factory", "serve-worker"]
