@@ -80,6 +80,7 @@ class _RecordingSession:
     def __init__(self, responses: list[Any]) -> None:
         self._responses = list(responses)
         self.compiled_sql: list[str] = []
+        self.compiled_params: list[dict[str, Any]] = []
         self.added: list[Any] = []
         self.rollbacks = 0
 
@@ -105,9 +106,12 @@ class _RecordingSession:
     async def execute(self, stmt: Any, params: Any = None) -> Any:
         del params
         if hasattr(stmt, "compile"):
-            self.compiled_sql.append(str(stmt.compile(dialect=postgresql.dialect())))
+            compiled = stmt.compile(dialect=postgresql.dialect())
+            self.compiled_sql.append(str(compiled))
+            self.compiled_params.append(dict(compiled.params))
         else:
             self.compiled_sql.append(str(stmt))
+            self.compiled_params.append({})
         if not self._responses:
             return _FakeResult()
         nxt = self._responses.pop(0)
@@ -380,26 +384,114 @@ def test_postgres_api_index_repository_sql_paths() -> None:
             "built_at": now,
             "build_duration_ms": 10,
         }
-        repo_sn, _ = _make_repo(
+        repo_sn, sess_sn = _make_repo(
             [
-                _FakeResult(mappings_rows=[snap_row]),
-                _FakeResult(mappings_rows=[snap_row]),
-                _FakeResult(mappings_rows=[snap_row]),
-                _FakeResult(mappings_rows=[snap_row]),
-                _FakeResult(scalar=1),
-                _FakeResult(mappings_rows=[snap_row]),
-                _FakeResult(rows=[(10, 2)]),
+                _FakeResult(mappings_rows=[snap_row]),  # get_snapshot
+                _FakeResult(mappings_rows=[snap_row]),  # get_latest_snapshot (default)
+                _FakeResult(mappings_rows=[snap_row]),  # get_latest_snapshot (schema_version="4")
+                _FakeResult(mappings_rows=[snap_row]),  # get_snapshot_by_sha
+                _FakeResult(mappings_rows=[snap_row]),  # list_snapshots
+                _FakeResult(scalar=1),  # count_indexed_repos
+                _FakeResult(mappings_rows=[snap_row]),  # get_latest_snapshots_for_repos
+                _FakeResult(mappings_rows=[snap_row]),  # list_snapshots_for_repos uniform high clamp
+                _FakeResult(mappings_rows=[snap_row]),  # list_snapshots_for_repos uniform override
+                _FakeResult(mappings_rows=[snap_row]),  # list_snapshots_for_repos sparse CASE + low clamp
+                _FakeResult(mappings_rows=[snap_row]),  # list_snapshots_for_repos modal grouped CASE + exclude
+                _FakeResult(rows=[(10, 2)]),  # count_snapshots_for_repos
             ]
         )
         assert (await repo_sn.get_snapshot(5)) is not None
         assert (await repo_sn.get_latest_snapshot(10)) is not None
+        sql_before_latest_sv = len(sess_sn.compiled_sql)
+        assert (await repo_sn.get_latest_snapshot(10, schema_version="4")) is not None
+        latest_sv_sql = sess_sn.compiled_sql[sql_before_latest_sv]
+        latest_sv_params = sess_sn.compiled_params[sql_before_latest_sv]
+        assert "snapshots.schema_version =" in latest_sv_sql
+        assert "ORDER BY snapshots.is_latest DESC, snapshots.built_at DESC, snapshots.id DESC" in latest_sv_sql
+        assert latest_sv_params["repo_id_1"] == 10
+        assert latest_sv_params["schema_version_1"] == "4"
+        assert latest_sv_params["param_1"] == 1
+
+        sql_before_by_sha = len(sess_sn.compiled_sql)
         assert (
             await repo_sn.get_snapshot_by_sha(10, "a" * 40, schema_version="4", embedding_schema_version="harrier-v1")
         ) is not None
+        by_sha_sql = sess_sn.compiled_sql[sql_before_by_sha]
+        assert "ORDER BY snapshots.is_latest DESC, snapshots.built_at DESC, snapshots.id DESC" in by_sha_sql
+
         assert len(await repo_sn.list_snapshots(10)) == 1
         assert await repo_sn.count_indexed_repos() == 1
         assert await repo_sn.get_latest_snapshots_for_repos([]) == {}
         assert (await repo_sn.get_latest_snapshots_for_repos([10]))[10].id == 5
+        assert await repo_sn.list_snapshots_for_repos([]) == {}
+
+        # Uniform default_limit=999 clamps to 100 with zero CASE and zero NOT IN
+        sql_before_uniform = len(sess_sn.compiled_sql)
+        uniform_snaps = await repo_sn.list_snapshots_for_repos([10, 11], default_limit=999)
+        assert len(uniform_snaps[10]) == 1 and uniform_snaps[11] == []
+        uniform_sql = sess_sn.compiled_sql[sql_before_uniform]
+        uniform_params = sess_sn.compiled_params[sql_before_uniform]
+        assert "row_number() OVER (PARTITION BY snapshots.repo_id" in uniform_sql
+        assert "snapshots.is_latest DESC, snapshots.built_at DESC, snapshots.id DESC" in uniform_sql
+        assert (
+            "ORDER BY ranked_snapshots.repo_id ASC, ranked_snapshots.built_at DESC, ranked_snapshots.id DESC"
+            in uniform_sql
+        )
+        assert "CASE" not in uniform_sql
+        assert "NOT IN" not in uniform_sql
+        assert uniform_params["repo_id_1"] == [10, 11]
+        assert 100 in uniform_params.values()
+        assert 999 not in uniform_params.values()
+
+        # Uniform override page (all repos overridden to 12) emits zero CASE and binds 12
+        sql_before_uniform_ovr = len(sess_sn.compiled_sql)
+        await repo_sn.list_snapshots_for_repos([10, 11], max_per_repo={10: 12, 11: 12}, default_limit=5)
+        uniform_ovr_sql = sess_sn.compiled_sql[sql_before_uniform_ovr]
+        uniform_ovr_params = sess_sn.compiled_params[sql_before_uniform_ovr]
+        assert "CASE" not in uniform_ovr_sql
+        assert uniform_ovr_params["repo_id_1"] == [10, 11]
+        assert 12 in uniform_ovr_params.values()
+        assert 5 not in uniform_ovr_params.values()
+
+        # Sparse CASE override with low clamping (0 -> 1) and default modal limit 5 as ELSE
+        sql_before_override = len(sess_sn.compiled_sql)
+        override_snaps = await repo_sn.list_snapshots_for_repos(
+            [10, 11],
+            max_per_repo={10: 0, 11: 5},
+            default_limit=5,
+        )
+        assert len(override_snaps[10]) == 1 and override_snaps[11] == []
+        override_sql = sess_sn.compiled_sql[sql_before_override]
+        override_params = sess_sn.compiled_params[sql_before_override]
+        assert "CASE WHEN (ranked_snapshots.repo_id IN" in override_sql
+        assert override_sql.count("WHEN") == 1
+        assert override_params["repo_id_1"] == [10, 11]
+        assert override_params["repo_id_2"] == [10]
+        assert override_params["param_1"] == 1
+        assert override_params["param_2"] == 5
+        assert 0 not in override_params.values()
+
+        # Grouped CASE using modal non-default limit (10) as ELSE + pre-ranking exclude_snapshot_ids
+        sql_before_grouped = len(sess_sn.compiled_sql)
+        await repo_sn.list_snapshots_for_repos(
+            [10, 11, 12, 13, 14],
+            max_per_repo={10: 2, 11: 2, 12: 10, 13: 10, 14: 10},
+            default_limit=5,
+            exclude_snapshot_ids=(99, 42, 42),
+        )
+        grouped_sql = sess_sn.compiled_sql[sql_before_grouped]
+        grouped_params = sess_sn.compiled_params[sql_before_grouped]
+        subquery_part, outer_part = grouped_sql.split(") AS ranked_snapshots", maxsplit=1)
+        assert "snapshots.id NOT IN" in subquery_part
+        assert "NOT IN" not in outer_part
+        assert grouped_sql.count("WHEN") == 1
+        assert grouped_params["repo_id_1"] == [10, 11, 12, 13, 14]
+        assert grouped_params["id_1"] == [42, 99]
+        assert grouped_params["repo_id_2"] == [10, 11]
+        assert grouped_params["param_1"] == 2
+        assert grouped_params["param_2"] == 10
+        assert 5 not in grouped_params.values()
+
         assert await repo_sn.count_snapshots_for_repos([]) == {}
         assert await repo_sn.count_snapshots_for_repos([10, 11]) == {10: 2, 11: 0}
 
@@ -567,7 +659,10 @@ def test_live_postgres_api_index_repository_roundtrip() -> None:
         try:
             async with engine.begin() as conn:
                 await conn.execute(
-                    text("TRUNCATE TABLE audit_events, api_token_repos, api_tokens, repos RESTART IDENTITY CASCADE")
+                    text(
+                        "TRUNCATE TABLE snapshots, audit_events, api_token_repos, api_tokens, repos "
+                        "RESTART IDENTITY CASCADE"
+                    )
                 )
             repo = PostgresApiIndexRepository(engine)
             assert await repo.check_health() is True
@@ -662,6 +757,10 @@ def test_live_postgres_api_index_repository_roundtrip() -> None:
                 await repo.create_repo(forge="github", slug="api-live/gh-app-new")
 
             r0 = upserted[0][0]
+            r1 = upserted[1][0]
+            r2 = upserted[2][0]
+            r3 = upserted[3][0]
+
             plain, pref, thash = generate_api_token("read")
             tok = await repo.create_api_token(
                 name="live-reader",
@@ -679,6 +778,201 @@ def test_live_postgres_api_index_repository_roundtrip() -> None:
                 actor=p.actor_label, action="live.ok", target_type="repo", target_id=str(r0.id)
             )
             assert len(await repo.list_audit_events(action="live.ok")) == 1
+
+            # Seed real snapshots rows across r1, r2, r3 (leaving r0 with 0 snapshots) via raw SQL.
+            base_time = datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC)
+
+            async def _insert_snapshot(
+                conn: Any,
+                *,
+                repo_id: int,
+                commit_sha: str,
+                schema_version: str = "4",
+                embedding_schema_version: str = "",
+                has_embeddings: bool = False,
+                is_latest: bool = False,
+                built_at: datetime,
+            ) -> int:
+                suffix = f"{repo_id}-{commit_sha[:8]}-{schema_version}-{embedding_schema_version or 'none'}"
+                digest = (commit_sha + "0" * 24)[:64]
+                sid = (
+                    await conn.execute(
+                        text(
+                            "INSERT INTO snapshots ("
+                            "repo_id, commit_sha, branch, schema_version, embedding_schema_version, "
+                            "uncompressed_sha256, uncompressed_bytes, zstd_object_key, zstd_sha256, zstd_bytes, "
+                            "gzip_object_key, gzip_sha256, gzip_bytes, has_embeddings, is_latest, built_at, build_duration_ms"
+                            ") VALUES ("
+                            ":repo_id, :commit_sha, 'main', :schema_version, :embedding_schema_version, "
+                            ":digest, 100, :zkey, :digest, 50, :gkey, :digest, 60, :has_embeddings, :is_latest, :built_at, 10"
+                            ") RETURNING id"
+                        ),
+                        {
+                            "repo_id": repo_id,
+                            "commit_sha": commit_sha,
+                            "schema_version": schema_version,
+                            "embedding_schema_version": embedding_schema_version,
+                            "digest": digest,
+                            "zkey": f"snapshots/{suffix}.zst",
+                            "gkey": f"snapshots/{suffix}.gz",
+                            "has_embeddings": has_embeddings,
+                            "is_latest": is_latest,
+                            "built_at": built_at,
+                        },
+                    )
+                ).scalar_one()
+                return int(sid)
+
+            async with engine.begin() as conn:
+                # r1: is_latest=True has OLDER built_at than two newer backfills.
+                s_r1_latest_old = await _insert_snapshot(
+                    conn,
+                    repo_id=r1.id,
+                    commit_sha="1" * 40,
+                    is_latest=True,
+                    built_at=base_time,
+                )
+                s_r1_bf_mid = await _insert_snapshot(
+                    conn,
+                    repo_id=r1.id,
+                    commit_sha="2" * 40,
+                    is_latest=False,
+                    built_at=base_time + timedelta(minutes=10),
+                )
+                s_r1_bf_new = await _insert_snapshot(
+                    conn,
+                    repo_id=r1.id,
+                    commit_sha="3" * 40,
+                    is_latest=False,
+                    built_at=base_time + timedelta(minutes=20),
+                )
+
+                # r2: identical built_at rows exercising id DESC tie-breaking + 4th older row dropped by limit=3.
+                tie_time = base_time + timedelta(hours=1)
+                s_r2_oldest = await _insert_snapshot(
+                    conn,
+                    repo_id=r2.id,
+                    commit_sha="d" * 40,
+                    is_latest=False,
+                    built_at=tie_time - timedelta(minutes=5),
+                )
+                s_r2_tie_1 = await _insert_snapshot(
+                    conn,
+                    repo_id=r2.id,
+                    commit_sha="a" * 40,
+                    is_latest=False,
+                    built_at=tie_time,
+                )
+                s_r2_tie_2 = await _insert_snapshot(
+                    conn,
+                    repo_id=r2.id,
+                    commit_sha="b" * 40,
+                    is_latest=False,
+                    built_at=tie_time,
+                )
+                s_r2_tie_3 = await _insert_snapshot(
+                    conn,
+                    repo_id=r2.id,
+                    commit_sha="c" * 40,
+                    is_latest=False,
+                    built_at=tie_time,
+                )
+
+                # r3: multi-schema rows for the SAME commit_sha + older v4 row.
+                multi_sha = "e" * 40
+                s_r3_v4_old_emb = await _insert_snapshot(
+                    conn,
+                    repo_id=r3.id,
+                    commit_sha=multi_sha,
+                    schema_version="4",
+                    embedding_schema_version="",
+                    has_embeddings=False,
+                    is_latest=False,
+                    built_at=base_time,
+                )
+                s_r3_v4_new_emb = await _insert_snapshot(
+                    conn,
+                    repo_id=r3.id,
+                    commit_sha=multi_sha,
+                    schema_version="4",
+                    embedding_schema_version="harrier-v1",
+                    has_embeddings=True,
+                    is_latest=False,
+                    built_at=base_time + timedelta(minutes=5),
+                )
+                s_r3_v5_latest = await _insert_snapshot(
+                    conn,
+                    repo_id=r3.id,
+                    commit_sha=multi_sha,
+                    schema_version="5",
+                    embedding_schema_version="harrier-v1",
+                    has_embeddings=True,
+                    is_latest=True,
+                    built_at=base_time + timedelta(minutes=10),
+                )
+                s_r3_older_v4 = await _insert_snapshot(
+                    conn,
+                    repo_id=r3.id,
+                    commit_sha="f" * 40,
+                    schema_version="4",
+                    embedding_schema_version="harrier-v1",
+                    has_embeddings=True,
+                    is_latest=False,
+                    built_at=base_time - timedelta(minutes=5),
+                )
+
+            # Single batched query exercising heterogeneous CASE limits across 0-snapshot, backfill, tie-break, multi-schema repos.
+            batched = await repo.list_snapshots_for_repos(
+                [r0.id, r1.id, r2.id, r3.id],
+                max_per_repo={r1.id: 2, r2.id: 3},
+                default_limit=5,
+            )
+            assert batched[r0.id] == []
+            assert [s.id for s in batched[r1.id]] == [s_r1_bf_new, s_r1_latest_old]
+            assert [s.id for s in batched[r2.id]] == [s_r2_tie_3, s_r2_tie_2, s_r2_tie_1]
+            assert s_r2_oldest not in {s.id for s in batched[r2.id]}
+            assert [s.id for s in batched[r3.id]] == [
+                s_r3_v5_latest,
+                s_r3_v4_new_emb,
+                s_r3_v4_old_emb,
+                s_r3_older_v4,
+            ]
+
+            # exclude_snapshot_ids runs BEFORE ROW_NUMBER(), promoting fallback rows into the retained window.
+            excl_r1 = await repo.list_snapshots_for_repos(
+                [r1.id],
+                max_per_repo={r1.id: 1},
+                default_limit=1,
+                exclude_snapshot_ids=(s_r1_latest_old,),
+            )
+            assert [s.id for s in excl_r1[r1.id]] == [s_r1_bf_new]
+
+            excl_both = await repo.list_snapshots_for_repos(
+                [r1.id, r2.id],
+                max_per_repo={r1.id: 2, r2.id: 3},
+                default_limit=5,
+                exclude_snapshot_ids=(s_r1_bf_new, s_r2_tie_3),
+            )
+            assert [s.id for s in excl_both[r1.id]] == [s_r1_bf_mid, s_r1_latest_old]
+            assert [s.id for s in excl_both[r2.id]] == [s_r2_tie_2, s_r2_tie_1, s_r2_oldest]
+
+            # Multi-schema get_snapshot_by_sha and get_latest_snapshot queries.
+            by_sha_default = await repo.get_snapshot_by_sha(r3.id, multi_sha)
+            assert by_sha_default is not None and by_sha_default.id == s_r3_v5_latest
+            by_sha_v4 = await repo.get_snapshot_by_sha(r3.id, multi_sha, schema_version="4")
+            assert by_sha_v4 is not None and by_sha_v4.id == s_r3_v4_new_emb
+            by_sha_v5 = await repo.get_snapshot_by_sha(r3.id, multi_sha, schema_version="5")
+            assert by_sha_v5 is not None and by_sha_v5.id == s_r3_v5_latest
+            assert await repo.get_snapshot_by_sha(r3.id, multi_sha, schema_version="99") is None
+
+            assert await repo.get_latest_snapshot(r0.id) is None
+            latest_default = await repo.get_latest_snapshot(r3.id)
+            assert latest_default is not None and latest_default.id == s_r3_v5_latest
+            latest_v5 = await repo.get_latest_snapshot(r3.id, schema_version="5")
+            assert latest_v5 is not None and latest_v5.id == s_r3_v5_latest
+            latest_v4 = await repo.get_latest_snapshot(r3.id, schema_version="4")
+            assert latest_v4 is not None and latest_v4.id == s_r3_v4_new_emb
+            assert await repo.get_latest_snapshot(r3.id, schema_version="99") is None
         finally:
             await engine.dispose()
 

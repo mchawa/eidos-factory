@@ -331,6 +331,18 @@ class SettingsUpdateRequest(BaseModel):
         return _validate_public_api_url_value(value)
 
 
+class RetainedSnapshotSummary(BaseModel):
+    """Compact retained snapshot summary exposed for closest merge-base client resolution."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    commit_sha: StrictStr
+    schema_version: StrictStr
+    embedding_schema_version: StrictStr
+    has_embeddings: StrictBool
+    built_at: StrictStr
+
+
 class HealthResponse(BaseModel):
     """Response schema for GET /healthz."""
 
@@ -362,6 +374,7 @@ __all__ = [
     "RepoBulkRequest",
     "RepoCreateRequest",
     "RepoUpdateRequest",
+    "RetainedSnapshotSummary",
     "SettingsUpdateRequest",
     "TokenCreateRequest",
     "format_validation_error",

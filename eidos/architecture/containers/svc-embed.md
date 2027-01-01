@@ -19,7 +19,7 @@ contracts:
 ## Architectural Boundary
 100% PostgreSQL-free, stateless warm Harrier ONNX embedding pool service (`python -m svc_embed`, default port `8082`, layered across `config/`, `api/`, and `services/` with app-root `openapi.yaml`, `config/.env.example`, and `scripts/.gitkeep`, depending strictly on plain `eidos-factory-core` with ZERO `[db]` extra so `sqlalchemy`, `sqlmodel`, `alembic`, and `psycopg` are never installed, packaged via `apps/svc-embed/Dockerfile` with `"eidos-ai[semantic]==1.4.0"` installed strictly inside isolated `/opt/eidos`) providing `CTR-SVC-EMBED`. Never receives `DATABASE_URL`.
 
-Authenticates `POST /v1/embed` with fail-closed constant-time Bearer checks against `EMBED_INTERNAL_TOKEN` (further isolated via Kubernetes `NetworkPolicy` to ingress strictly from `api-index` and `worker-indexer`), optionally syncs Harrier model weights from RustFS/S3 on startup (`sync_model_cache_from_store`), and manages a bounded pool (`EmbeddingWorkerPool`) of `K` persistent `eidos index embed-worker --model-dir /models` subprocesses with backpressure queuing (`EMBED_MAX_QUEUE_DEPTH`), separate startup vs request timeouts, 4 MiB StreamReader limits, bounded stderr draining, and automatic crash respawn. Exposes `GET /healthz`, `GET /readyz`, and `GET /metrics`.
+Authenticates `POST /v1/embed` with fail-closed constant-time Bearer checks against `EMBED_INTERNAL_TOKEN` (further isolated via Kubernetes `NetworkPolicy` to ingress strictly from `api-index` and `worker-indexer`, with egress strictly limited to DNS and bundled RustFS `:9000` in base manifests so pods run air-gapped under `HF_HUB_OFFLINE=1`), ships an idempotent one-shot model seeding entrypoint (`python -m svc_embed.services.model_seed`, `seed_model_to_store`) publishing payload artifacts before `model-manifest.json`, verifies downloaded weights against `model-manifest.json` SHA-256 checksums on startup (`sync_model_cache_from_store`, failing closed on corruption or missing manifests when `HF_HUB_OFFLINE=1`), and manages a bounded pool (`EmbeddingWorkerPool`) of `K` persistent `eidos index embed-worker --model-dir /models` subprocesses with backpressure queuing (`EMBED_MAX_QUEUE_DEPTH`), separate startup vs request timeouts, 4 MiB StreamReader limits, bounded stderr draining, and automatic crash respawn. Exposes `GET /healthz`, `GET /readyz`, and `GET /metrics`.
 
 ## Public Surface
 - `DEFAULT_EMBED_WORKERS`
@@ -30,6 +30,8 @@ Authenticates `POST /v1/embed` with fail-closed constant-time Bearer checks agai
 - `DEFAULT_REQUEST_TIMEOUT_SECONDS`
 - `DEFAULT_STARTUP_TIMEOUT_SECONDS`
 - `INTERNAL_TOKEN_ENV`
+- `MODEL_MANIFEST_FILENAME`
+- `MODEL_MANIFEST_SCHEMA_VERSION`
 - `SERVICE_NAME`
 - `EmbeddingPoolError`
 - `EmbeddingPoolOverloadedError`
@@ -37,11 +39,17 @@ Authenticates `POST /v1/embed` with fail-closed constant-time Bearer checks agai
 - `EmbedRequest`
 - `EmbedResponse`
 - `HealthResponse`
+- `ModelIntegrityError`
+- `ModelManifest`
+- `ModelManifestFile`
+- `ModelSeedError`
+- `ModelSeedResult`
 - `ModelSyncResult`
 - `ReadyResponse`
 - `SvcEmbedSettings`
 - `build_svc_embed_app`
 - `create_pool_from_env`
 - `load_svc_embed_settings`
+- `seed_model_to_store`
 - `serve_svc_embed`
 - `sync_model_cache_from_store`

@@ -321,9 +321,25 @@ def serialize_admin_repo(
     return payload
 
 
-def serialize_client_repo(repo: RepoRecord, *, latest_snapshot: SnapshotRecord | None) -> dict[str, Any]:
-    """Serialize RepoRecord summary for client GET /v1/repos (omits internal env-var references)."""
+def serialize_retained_snapshot(snapshot: SnapshotRecord) -> dict[str, Any]:
+    """Serialize compact SnapshotRecord summary for closest merge-base client resolution."""
     return {
+        "commit_sha": snapshot.commit_sha,
+        "schema_version": snapshot.schema_version,
+        "embedding_schema_version": snapshot.embedding_schema_version,
+        "has_embeddings": snapshot.has_embeddings,
+        "built_at": format_iso(snapshot.built_at),
+    }
+
+
+def serialize_client_repo(
+    repo: RepoRecord,
+    *,
+    latest_snapshot: SnapshotRecord | None,
+    available_snapshots: list[SnapshotRecord] | None = None,
+) -> dict[str, Any]:
+    """Serialize RepoRecord summary for client GET /v1/repos (omits internal env-var references)."""
+    payload: dict[str, Any] = {
         "id": repo.id,
         "repo_id": repo.id,
         "forge": repo.forge,
@@ -333,6 +349,9 @@ def serialize_client_repo(repo: RepoRecord, *, latest_snapshot: SnapshotRecord |
         "index_enabled": repo.index_enabled,
         "latest_snapshot": serialize_snapshot(latest_snapshot) if latest_snapshot is not None else None,
     }
+    if available_snapshots is not None:
+        payload["available_snapshots"] = [serialize_retained_snapshot(snap) for snap in available_snapshots]
+    return payload
 
 
 def serialize_token(token: ApiTokenRecord) -> dict[str, Any]:
@@ -739,6 +758,7 @@ __all__ = [
     "serialize_audit_event",
     "serialize_client_repo",
     "serialize_job",
+    "serialize_retained_snapshot",
     "serialize_settings",
     "serialize_snapshot",
     "serialize_token",
