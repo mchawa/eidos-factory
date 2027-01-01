@@ -276,6 +276,8 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert "http://svc-embed:8082" in api_svc["environment"]["EMBED_SERVICE_URL"]
     assert "35" in str(api_svc["environment"]["EMBED_PROXY_TIMEOUT_SECONDS"])
     assert "S3_FORCE_PATH_STYLE" in api_svc["environment"]
+    assert "API_INDEX_ALLOW_PRIVATE_CLONE_HOSTS" in api_svc["environment"]
+    assert "API_INDEX_ALLOW_LOOPBACK_CLONE_HOSTS" in api_svc["environment"]
     assert "GITHUB_TOKEN" not in api_svc["environment"] and "GITLAB_TOKEN" not in api_svc["environment"]
 
     embed_svc = compose_apps["services"]["svc-embed"]
@@ -293,6 +295,19 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert ":?" in indexer_svc["environment"]["EMBED_INTERNAL_TOKEN"]
     assert "http://svc-embed:8082" in indexer_svc["environment"]["EMBED_SERVICE_URL"]
     assert "S3_FORCE_PATH_STYLE" in indexer_svc["environment"]
+    assert {
+        "INDEXER_DISCOVERY_ENABLED",
+        "INDEXER_DISCOVERY_TICK_SECONDS",
+        "INDEXER_DISCOVERY_CONCURRENCY",
+        "INDEXER_DISCOVERY_HTTP_TIMEOUT_SECONDS",
+        "INDEXER_DISCOVERY_MAX_PAGES",
+        "INDEXER_DISCOVERY_BASE_BACKOFF_SECONDS",
+        "INDEXER_DISCOVERY_MAX_BACKOFF_SECONDS",
+        "INDEXER_ALLOW_PRIVATE_CLONE_HOSTS",
+        "INDEXER_ALLOW_LOOPBACK_CLONE_HOSTS",
+        "GITHUB_WEBHOOK_SECRET",
+        "GITLAB_WEBHOOK_TOKEN",
+    } <= set(indexer_svc["environment"])
     assert any(str(t).startswith("/work") for t in indexer_svc.get("tmpfs", []))
 
     web_svc = compose_apps["services"]["web-console"]
@@ -431,9 +446,29 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert api_c["readinessProbe"]["timeoutSeconds"] >= 5
     api_env_map = {e["name"]: e for e in api_c["env"]}
     api_env_names = set(api_env_map)
-    assert {"DATABASE_URL", "ADMIN_API_TOKEN", "EMBED_SERVICE_URL", "EMBED_INTERNAL_TOKEN"} <= api_env_names
+    assert {
+        "DATABASE_URL",
+        "ADMIN_API_TOKEN",
+        "EMBED_SERVICE_URL",
+        "EMBED_INTERNAL_TOKEN",
+        "API_INDEX_ALLOW_PRIVATE_CLONE_HOSTS",
+        "API_INDEX_ALLOW_LOOPBACK_CLONE_HOSTS",
+    } <= api_env_names
     assert "GITHUB_TOKEN" not in api_env_names and "GITLAB_TOKEN" not in api_env_names
     cm_data = parsed["deploy/k8s/base/configmap.yaml"][0]["data"]
+    assert {
+        "API_INDEX_ALLOW_PRIVATE_CLONE_HOSTS",
+        "API_INDEX_ALLOW_LOOPBACK_CLONE_HOSTS",
+        "INDEXER_DISCOVERY_ENABLED",
+        "INDEXER_DISCOVERY_TICK_SECONDS",
+        "INDEXER_DISCOVERY_CONCURRENCY",
+        "INDEXER_DISCOVERY_HTTP_TIMEOUT_SECONDS",
+        "INDEXER_DISCOVERY_MAX_PAGES",
+        "INDEXER_DISCOVERY_BASE_BACKOFF_SECONDS",
+        "INDEXER_DISCOVERY_MAX_BACKOFF_SECONDS",
+        "INDEXER_ALLOW_PRIVATE_CLONE_HOSTS",
+        "INDEXER_ALLOW_LOOPBACK_CLONE_HOSTS",
+    } <= set(cm_data)
     assert api_env_map["EMBED_PROXY_TIMEOUT_SECONDS"]["valueFrom"]["configMapKeyRef"]["key"] == (
         "EMBED_PROXY_TIMEOUT_SECONDS"
     )
@@ -472,6 +507,20 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert indexer_c["livenessProbe"]["timeoutSeconds"] >= 5
     assert indexer_c["readinessProbe"]["httpGet"]["path"] == "/readyz"
     assert indexer_c["readinessProbe"]["timeoutSeconds"] >= 5
+    indexer_env_names = {e["name"] for e in indexer_c["env"]}
+    assert {
+        "INDEXER_DISCOVERY_ENABLED",
+        "INDEXER_DISCOVERY_TICK_SECONDS",
+        "INDEXER_DISCOVERY_CONCURRENCY",
+        "INDEXER_DISCOVERY_HTTP_TIMEOUT_SECONDS",
+        "INDEXER_DISCOVERY_MAX_PAGES",
+        "INDEXER_DISCOVERY_BASE_BACKOFF_SECONDS",
+        "INDEXER_DISCOVERY_MAX_BACKOFF_SECONDS",
+        "INDEXER_ALLOW_PRIVATE_CLONE_HOSTS",
+        "INDEXER_ALLOW_LOOPBACK_CLONE_HOSTS",
+        "GITHUB_WEBHOOK_SECRET",
+        "GITLAB_WEBHOOK_TOKEN",
+    } <= indexer_env_names
     assert any(m["mountPath"] == "/work" for m in indexer_c["volumeMounts"])
 
     # web-console: Deployment (ZERO DATABASE_URL, ZERO Forge/admin secrets), PDB
@@ -506,6 +555,9 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     } <= set(secrets_by_name)
     assert "DATABASE_URL" not in secrets_by_name["eidos-factory-embed-secrets"]["stringData"]
     assert "DATABASE_URL" not in secrets_by_name["eidos-factory-console-secrets"]["stringData"]
+    assert {"GITHUB_WEBHOOK_SECRET", "GITLAB_WEBHOOK_TOKEN"} <= set(
+        secrets_by_name["eidos-factory-indexer-secrets"]["stringData"]
+    )
 
     # 6. Least-privilege NetworkPolicies
     netpol_docs = {doc["metadata"]["name"]: doc for doc in parsed["deploy/k8s/base/networkpolicy.yaml"]}

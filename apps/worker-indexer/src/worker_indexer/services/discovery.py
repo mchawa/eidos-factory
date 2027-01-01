@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import random
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import Protocol
 from urllib.parse import quote, urlsplit
 
@@ -53,7 +55,11 @@ DEFAULT_MAX_HTTP_RETRIES = 3
 DEFAULT_MAX_RETRY_SLEEP_SECONDS = 30.0
 DEFAULT_DISCOVERY_JITTER_FRACTION = 0.15
 
-_LINK_NEXT_RE = re.compile(r'<([^>]+)>;\s*rel="next"', re.IGNORECASE)
+_LINK_NEXT_RE = re.compile(
+    r'<([^>]+)>(?:\s*;\s*[^,;="]+(?:=(?:"[^"]*"|[^,;\s]+))?)*'
+    r'\s*;\s*rel\s*=\s*(?:"(?:[^"]*\s)?next(?:\s[^"]*)?"|next(?=\s*[;,]|$))',
+    re.IGNORECASE,
+)
 _POSITIVE_INT_RE = re.compile(r"\A[1-9][0-9]*\Z")
 
 
@@ -80,6 +86,10 @@ class DiscoveredRepo:
     archived: bool
     topics: tuple[str, ...] = ()
     forge_project_id: str | None = None
+    disabled: bool = False
+    empty_repo: bool = False
+    repository_disabled: bool = False
+    pending_delete: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,21 +180,51 @@ def _origin_tuple(url: str) -> tuple[str, str, int | None]:
     return (scheme, host, port)
 
 
+def _parse_json_response(
+    response: httpx.Response,
+    *,
+    context: str,
+    redact_secrets: tuple[str, ...],
+) -> object:
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise ForgeDiscoveryError(
+            _redact_all(f"{context} returned invalid JSON (HTTP {response.status_code}): {exc}", redact_secrets)
+        ) from exc
+
+
 def _parse_retry_after_seconds(headers: httpx.Headers, *, now: datetime) -> float | None:
     retry_after = (headers.get("retry-after") or "").strip()
     if retry_after:
         try:
-            return max(1.0, float(retry_after))
+            parsed_num: float | None = float(retry_after)
         except ValueError:
-            pass
+            parsed_num = None
+        if parsed_num is not None:
+            if math.isfinite(parsed_num):
+                return max(1.0, parsed_num)
+        else:
+            try:
+                parsed_dt = parsedate_to_datetime(retry_after)
+            except (TypeError, ValueError, OverflowError):
+                parsed_dt = None
+            if parsed_dt is not None:
+                if parsed_dt.tzinfo is None:
+                    parsed_dt = parsed_dt.replace(tzinfo=UTC)
+                delta = (parsed_dt.astimezone(UTC) - now).total_seconds()
+                if math.isfinite(delta):
+                    return max(1.0, delta)
     reset_raw = (headers.get("x-ratelimit-reset") or "").strip()
     if reset_raw:
         try:
             reset_epoch = float(reset_raw)
         except ValueError:
             return None
+        if not math.isfinite(reset_epoch):
+            return None
         delta = reset_epoch - now.timestamp()
-        if delta > 0:
+        if math.isfinite(delta) and delta > 0:
             return max(1.0, delta)
     return None
 
@@ -213,7 +253,10 @@ def _resolve_github_api_base(api_base_url: str | None) -> str:
         return GITHUB_DEFAULT_API_BASE
     cleaned = api_base_url.strip().rstrip("/")
     parsed = urlsplit(cleaned)
-    if (parsed.hostname or "").lower() == "api.github.com":
+    hostname = (parsed.hostname or "").lower()
+    if hostname == "github.com":
+        return GITHUB_DEFAULT_API_BASE
+    if hostname == "api.github.com" or (hostname.startswith("api.") and hostname.endswith(".ghe.com")):
         return cleaned
     if not parsed.path or parsed.path == "/":
         return f"{cleaned}/api/v3"
@@ -371,7 +414,11 @@ class GitHubDiscoveryClient:
                         redact_secrets,
                     )
                 )
-            payload = resp.json()
+            payload = _parse_json_response(
+                resp,
+                context=f"GitHub org listing for '{source.org_or_group}'",
+                redact_secrets=redact_secrets,
+            )
             if not isinstance(payload, list):
                 raise ForgeDiscoveryError("Unexpected non-list response from GitHub org repos endpoint.")
             for item in payload:
@@ -383,11 +430,13 @@ class GitHubDiscoveryClient:
                 raw_branch = item.get("default_branch")
                 default_branch = raw_branch.strip() if isinstance(raw_branch, str) and raw_branch.strip() else "main"
                 raw_clone = item.get("clone_url")
-                clone_url = (
-                    raw_clone.strip()
-                    if isinstance(raw_clone, str) and raw_clone.strip()
-                    else (default_clone_url_for_repo("github", full_name) or "")
-                )
+                if isinstance(raw_clone, str) and raw_clone.strip():
+                    clone_url = raw_clone.strip()
+                else:
+                    try:
+                        clone_url = default_clone_url_for_repo("github", full_name) or ""
+                    except ValueError:
+                        clone_url = ""
                 raw_topics = item.get("topics")
                 topics = (
                     tuple(str(t).strip().lower() for t in raw_topics if isinstance(t, str) and t.strip())
@@ -402,6 +451,8 @@ class GitHubDiscoveryClient:
                         clone_url=clone_url,
                         archived=bool(item.get("archived", False)),
                         topics=topics,
+                        disabled=bool(item.get("disabled", False)),
+                        empty_repo=bool(item.get("empty_repo", False)),
                     )
                 )
             candidate_next = _extract_next_github_link(resp.headers.get("link"))
@@ -441,7 +492,12 @@ class GitHubDiscoveryClient:
             max_retry_sleep_seconds=self._max_retry_sleep_seconds,
         )
         if resp.status_code == 200:
-            return isinstance(resp.json(), list)
+            body = _parse_json_response(
+                resp,
+                context=f"GitHub eidos/ check for '{repo.slug}'",
+                redact_secrets=redact_secrets,
+            )
+            return isinstance(body, list)
         if resp.status_code == 404:
             return False
         raise ForgeDiscoveryError(
@@ -486,7 +542,11 @@ class GitHubDiscoveryClient:
                     all_secrets,
                 )
             )
-        hooks = resp.json()
+        hooks = _parse_json_response(
+            resp,
+            context=f"GitHub webhook list for '{repo.slug}'",
+            redact_secrets=all_secrets,
+        )
         if isinstance(hooks, list):
             for hook in hooks:
                 if not isinstance(hook, Mapping):
@@ -497,13 +557,17 @@ class GitHubDiscoveryClient:
                 if str(cfg.get("url") or "").rstrip("/") != webhook_url.rstrip("/"):
                     continue
                 events = hook.get("events")
-                has_push = isinstance(events, list) and "push" in events
-                if hook.get("active") is True and has_push:
+                events_iter = events if isinstance(events, list) else ()
+                has_push = "push" in events_iter
+                content_type = str(cfg.get("content_type") or "").strip().lower()
+                insecure_ssl = cfg.get("insecure_ssl")
+                ssl_secure = insecure_ssl in ("0", 0, False, None)
+                if hook.get("active") is True and has_push and content_type == "json" and ssl_secure:
                     return "verified"
                 hook_id = hook.get("id")
                 if not isinstance(hook_id, int) or isinstance(hook_id, bool) or hook_id <= 0:
-                    break
-                merged_events = sorted(set(str(e) for e in events if isinstance(e, str)) | {"push"})
+                    continue
+                merged_events = sorted({str(e) for e in events_iter if isinstance(e, str)} | {"push"})
                 patch_resp = await _request_with_retry(
                     self._http,
                     "PATCH",
@@ -555,7 +619,7 @@ class GitHubDiscoveryClient:
             redact_secrets=all_secrets,
             clock=self._clock,
             sleep_fn=self._sleep,
-            max_retries=self._max_retries,
+            max_retries=0,
             max_retry_sleep_seconds=self._max_retry_sleep_seconds,
         )
         if create_resp.status_code not in (200, 201):
@@ -628,7 +692,11 @@ class GitLabDiscoveryClient:
                         redact_secrets,
                     )
                 )
-            payload = resp.json()
+            payload = _parse_json_response(
+                resp,
+                context=f"GitLab group listing for '{source.org_or_group}'",
+                redact_secrets=redact_secrets,
+            )
             if not isinstance(payload, list):
                 raise ForgeDiscoveryError("Unexpected non-list response from GitLab group projects endpoint.")
             for item in payload:
@@ -640,11 +708,13 @@ class GitLabDiscoveryClient:
                 raw_branch = item.get("default_branch")
                 default_branch = raw_branch.strip() if isinstance(raw_branch, str) and raw_branch.strip() else "main"
                 raw_clone = item.get("http_url_to_repo")
-                clone_url = (
-                    raw_clone.strip()
-                    if isinstance(raw_clone, str) and raw_clone.strip()
-                    else (default_clone_url_for_repo("gitlab", path_ns) or "")
-                )
+                if isinstance(raw_clone, str) and raw_clone.strip():
+                    clone_url = raw_clone.strip()
+                else:
+                    try:
+                        clone_url = default_clone_url_for_repo("gitlab", path_ns) or ""
+                    except ValueError:
+                        clone_url = ""
                 raw_topics = item.get("topics")
                 if not isinstance(raw_topics, list):
                     raw_topics = item.get("tag_list")
@@ -654,6 +724,13 @@ class GitLabDiscoveryClient:
                     else ()
                 )
                 project_id = item.get("id")
+                repo_access = item.get("repository_access_level")
+                repository_disabled = isinstance(repo_access, str) and repo_access.strip().lower() == "disabled"
+                pending_delete = bool(
+                    item.get("pending_delete", False)
+                    or item.get("marked_for_deletion_on")
+                    or item.get("marked_for_deletion_at")
+                )
                 results.append(
                     DiscoveredRepo(
                         forge="gitlab",
@@ -663,6 +740,10 @@ class GitLabDiscoveryClient:
                         archived=bool(item.get("archived", False)),
                         topics=topics,
                         forge_project_id=str(project_id) if project_id is not None else None,
+                        disabled=bool(item.get("disabled", False)),
+                        empty_repo=bool(item.get("empty_repo", False)),
+                        repository_disabled=repository_disabled,
+                        pending_delete=pending_delete,
                     )
                 )
             next_page_raw = (resp.headers.get("x-next-page") or "").strip()
@@ -709,7 +790,11 @@ class GitLabDiscoveryClient:
             max_retry_sleep_seconds=self._max_retry_sleep_seconds,
         )
         if resp.status_code == 200:
-            body = resp.json()
+            body = _parse_json_response(
+                resp,
+                context=f"GitLab eidos/ check for '{repo.slug}'",
+                redact_secrets=redact_secrets,
+            )
             return isinstance(body, list) and len(body) > 0
         if resp.status_code == 404:
             return False
@@ -754,18 +839,22 @@ class GitLabDiscoveryClient:
                     all_secrets,
                 )
             )
-        hooks = resp.json()
+        hooks = _parse_json_response(
+            resp,
+            context=f"GitLab webhook list for '{repo.slug}'",
+            redact_secrets=all_secrets,
+        )
         if isinstance(hooks, list):
             for hook in hooks:
                 if not isinstance(hook, Mapping):
                     continue
                 if str(hook.get("url") or "").rstrip("/") != webhook_url.rstrip("/"):
                     continue
-                if hook.get("push_events") is True:
+                if hook.get("push_events") is True and hook.get("enable_ssl_verification") is True:
                     return "verified"
                 hook_id = hook.get("id")
                 if not isinstance(hook_id, int) or isinstance(hook_id, bool) or hook_id <= 0:
-                    break
+                    continue
                 update_resp = await _request_with_retry(
                     self._http,
                     "PUT",
@@ -808,7 +897,7 @@ class GitLabDiscoveryClient:
             redact_secrets=all_secrets,
             clock=self._clock,
             sleep_fn=self._sleep,
-            max_retries=self._max_retries,
+            max_retries=0,
             max_retry_sleep_seconds=self._max_retry_sleep_seconds,
         )
         if create_resp.status_code not in (200, 201):
@@ -918,7 +1007,7 @@ class DiscoveryRunner:
     ) -> datetime:
         exponent = min(max(0, source.sync_failure_count), 10)
         computed = min(float(self.max_backoff_seconds), float(self.base_backoff_seconds * (2**exponent)))
-        if retry_after is not None:
+        if retry_after is not None and math.isfinite(retry_after):
             computed = max(computed, min(float(self.max_backoff_seconds), float(retry_after)))
         jitter = self._rng.uniform(0.0, computed * self.jitter_fraction) if self.jitter_fraction > 0 else 0.0
         return now + timedelta(seconds=min(float(self.max_backoff_seconds), computed + jitter))
@@ -957,7 +1046,6 @@ class DiscoveryRunner:
 
     async def sync_source(self, source: DiscoverySourceRecord) -> DiscoverySyncResult:
         """Synchronize one discovery source: enumerate, filter, upsert/enqueue, safe auto-disable, webhooks."""
-        now = self._now()
         clear_before = source.sync_requested_at
         redact_secrets: tuple[str, ...] = ()
         client = self._client_for(source.forge)
@@ -977,10 +1065,11 @@ class DiscoveryRunner:
             enumerated = await client.list_repos(source, headers=headers, redact_secrets=redact_secrets)
         except ForgeRateLimitError as exc:
             msg = truncate_error_message(_redact_all(str(exc), redact_secrets))
-            next_at = self._backoff_at(source, now, retry_after=exc.retry_after_seconds)
+            finished_at = self._now()
+            next_at = self._backoff_at(source, finished_at, retry_after=exc.retry_after_seconds)
             await self.state_store.record_discovery_source_sync_result(
                 source.id,
-                synced_at=now,
+                synced_at=finished_at,
                 next_sync_at=next_at,
                 discovered_count=0,
                 registered_count=0,
@@ -1000,10 +1089,11 @@ class DiscoveryRunner:
             )
         except Exception as exc:
             msg = truncate_error_message(_redact_all(str(exc) or exc.__class__.__name__, redact_secrets))
-            next_at = self._backoff_at(source, now)
+            finished_at = self._now()
+            next_at = self._backoff_at(source, finished_at)
             await self.state_store.record_discovery_source_sync_result(
                 source.id,
-                synced_at=now,
+                synced_at=finished_at,
                 next_sync_at=next_at,
                 discovered_count=0,
                 registered_count=0,
@@ -1023,9 +1113,10 @@ class DiscoveryRunner:
 
         topic_set = frozenset(t.strip().lower() for t in source.topic_filter if t.strip())
         candidates: list[DiscoveredRepo] = []
+        seen_candidate_slugs: set[str] = set()
         skipped_invalid = 0
         for item in enumerated:
-            if item.archived:
+            if item.archived or item.disabled or item.pending_delete or item.empty_repo or item.repository_disabled:
                 continue
             try:
                 norm_slug = validate_repo_slug(item.slug)
@@ -1044,6 +1135,9 @@ class DiscoveryRunner:
             if len(norm_slug) > MAX_DISCOVERY_REGEX_TARGET_LEN:
                 skipped_invalid += 1
                 continue
+            if norm_slug in seen_candidate_slugs:
+                continue
+            seen_candidate_slugs.add(norm_slug)
             if topic_set and topic_set.isdisjoint(item.topics):
                 continue
             if include_re is not None and include_re.search(norm_slug) is None:
@@ -1083,12 +1177,14 @@ class DiscoveryRunner:
 
             check_outcomes = await asyncio.gather(*(_check_eidos(r) for r in candidates), return_exceptions=True)
             for repo_item, outcome in zip(candidates, check_outcomes, strict=True):
+                if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
+                    raise outcome
                 if isinstance(outcome, ForgeRateLimitError):
                     rate_limited = True
                     if outcome.retry_after_seconds is not None:
                         rate_limit_retry_after = max(rate_limit_retry_after or 0.0, outcome.retry_after_seconds)
                     check_errors.append(_redact_all(str(outcome), redact_secrets))
-                elif isinstance(outcome, BaseException):
+                elif isinstance(outcome, Exception):
                     check_errors.append(_redact_all(f"{repo_item.slug}: {outcome}", redact_secrets))
                 else:
                     checked_repo, has_eidos = outcome
@@ -1099,10 +1195,11 @@ class DiscoveryRunner:
 
         if rate_limited:
             msg = truncate_error_message("; ".join(check_errors[:5]))
-            next_at = self._backoff_at(source, now, retry_after=rate_limit_retry_after)
+            finished_at = self._now()
+            next_at = self._backoff_at(source, finished_at, retry_after=rate_limit_retry_after)
             await self.state_store.record_discovery_source_sync_result(
                 source.id,
-                synced_at=now,
+                synced_at=finished_at,
                 next_sync_at=next_at,
                 discovered_count=len(matched_repos),
                 registered_count=0,
@@ -1129,6 +1226,7 @@ class DiscoveryRunner:
         disabled = 0
         matched_slugs = {r.slug for r in matched_repos}
         registered_or_owned_repos: list[DiscoveredRepo] = []
+        seen_hook_slugs: set[str] = set()
 
         for repo_item in matched_repos:
             upsert_res = await self.state_store.upsert_discovered_repo(
@@ -1142,7 +1240,13 @@ class DiscoveryRunner:
                 default_index_enabled=source.default_index_enabled,
             )
             rec = upsert_res.repo
-            if upsert_res.outcome != "skipped_manual":
+            if (
+                upsert_res.outcome != "skipped_manual"
+                and rec.enabled
+                and rec.index_enabled
+                and repo_item.slug not in seen_hook_slugs
+            ):
+                seen_hook_slugs.add(repo_item.slug)
                 registered_or_owned_repos.append(repo_item)
 
             if upsert_res.outcome == "registered":
@@ -1205,16 +1309,26 @@ class DiscoveryRunner:
                     },
                 )
 
-        # Safe auto-disable: only run when full enumeration and all eidos/ checks succeeded cleanly.
-        if not check_errors and skipped_invalid == 0:
+        # Safe auto-disable: run whenever full enumeration and all eidos/ checks succeeded cleanly.
+        if not check_errors:
             archived_slugs = {r.slug.strip().strip("/").lower() for r in enumerated if r.archived}
+            disabled_slugs = {
+                r.slug.strip().strip("/").lower()
+                for r in enumerated
+                if r.disabled or r.pending_delete or r.repository_disabled
+            }
             existing_owned = await self.state_store.list_repos_for_discovery_source(source.id)
             for owned in existing_owned:
                 if not owned.enabled:
                     continue
                 if owned.slug in matched_slugs:
                     continue
-                reason = "archived" if owned.slug in archived_slugs else "deleted_or_filtered"
+                if owned.slug in archived_slugs:
+                    reason = "archived"
+                elif owned.slug in disabled_slugs:
+                    reason = "disabled_or_pending_delete"
+                else:
+                    reason = "deleted_or_filtered"
                 disabled_rec = await self.state_store.disable_discovered_repo(owned.id, source_id=source.id)
                 if disabled_rec is not None:
                     disabled += 1
@@ -1267,6 +1381,8 @@ class DiscoveryRunner:
                         return_exceptions=True,
                     )
                     for repo_item, hook_out in zip(registered_or_owned_repos, hook_outcomes, strict=True):
+                        if isinstance(hook_out, BaseException) and not isinstance(hook_out, Exception):
+                            raise hook_out
                         if isinstance(hook_out, ForgeRateLimitError):
                             webhook_rate_limited = True
                             if hook_out.retry_after_seconds is not None:
@@ -1277,7 +1393,7 @@ class DiscoveryRunner:
                                     (*redact_secrets, webhook_secret),
                                 )
                             )
-                        elif isinstance(hook_out, BaseException):
+                        elif isinstance(hook_out, Exception):
                             webhook_errors.append(
                                 _redact_all(
                                     f"webhook {repo_item.slug}: {hook_out}",
@@ -1292,14 +1408,15 @@ class DiscoveryRunner:
         all_warnings = check_errors + webhook_errors
         final_error = truncate_error_message("; ".join(all_warnings[:5])) if all_warnings else None
         failed = bool(check_errors) or webhook_rate_limited
+        finished_at = self._now()
         next_at = (
-            self._backoff_at(source, now, retry_after=webhook_retry_after)
+            self._backoff_at(source, finished_at, retry_after=webhook_retry_after)
             if failed
-            else self._next_interval_at(source, now)
+            else self._next_interval_at(source, finished_at)
         )
         await self.state_store.record_discovery_source_sync_result(
             source.id,
-            synced_at=now,
+            synced_at=finished_at,
             next_sync_at=next_at,
             discovered_count=len(matched_repos),
             registered_count=registered,
@@ -1309,7 +1426,14 @@ class DiscoveryRunner:
             clear_sync_request_before=clear_before,
         )
         if self.metrics is not None:
-            outcome = "rate_limited" if webhook_rate_limited else ("error" if check_errors else "ok")
+            if webhook_rate_limited:
+                outcome = "rate_limited"
+            elif check_errors:
+                outcome = "error"
+            elif webhook_errors:
+                outcome = "webhook_error"
+            else:
+                outcome = "ok"
             self.metrics.discovery_sources_synced.inc(forge=source.forge, outcome=outcome)
         return DiscoverySyncResult(
             source_id=source.id,
@@ -1345,7 +1469,28 @@ class DiscoveryRunner:
 
             results: list[DiscoverySyncResult] = []
             for source in due_sources:
-                results.append(await self.sync_source(source))
+                try:
+                    results.append(await self.sync_source(source))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    msg = truncate_error_message(str(exc) or exc.__class__.__name__)
+                    _logger.exception(
+                        "Discovery sync failed unexpectedly for source %d (%s:%s); continuing remaining sources.",
+                        source.id,
+                        source.forge,
+                        source.org_or_group,
+                    )
+                    if self.metrics is not None:
+                        self.metrics.discovery_sources_synced.inc(forge=source.forge, outcome="error")
+                    results.append(
+                        DiscoverySyncResult(
+                            source_id=source.id,
+                            forge=source.forge,
+                            org_or_group=source.org_or_group,
+                            error=msg,
+                        )
+                    )
             return DiscoveryCycleResult(
                 acquired_lock=True,
                 sources_synced=len(results),

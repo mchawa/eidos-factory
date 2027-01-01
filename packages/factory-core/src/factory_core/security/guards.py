@@ -60,7 +60,7 @@ FORBIDDEN_SECRET_ENV_PREFIXES: tuple[str, ...] = (
 )
 
 _ENV_VAR_NAME_RE = re.compile(r"\A[A-Z][A-Z0-9_]{0,127}\Z")
-_SLUG_SEGMENT_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,127}\Z")
+_SLUG_SEGMENT_RE = re.compile(r"\A[a-z0-9._][a-z0-9._-]{0,127}\Z")
 _FORBIDDEN_BRANCH_CHARS = frozenset({"~", "^", ":", "?", "*", "[", "\\"})
 
 
@@ -321,11 +321,13 @@ def validate_repo_slug(slug: str) -> str:
     if not isinstance(slug, str):
         raise ValueError("Repository slug must be a string.")
     cleaned = slug.strip().strip("/").lower()
+    if "\\" in cleaned or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError(f"Invalid repository slug {slug!r}")
     segments = cleaned.split("/")
     if len(segments) < 2:
         raise ValueError(f"Repository slug must include owner and repo segments (e.g. 'org/repo'): {slug!r}")
     for seg in segments:
-        if seg in ("", ".", "..") or not _SLUG_SEGMENT_RE.fullmatch(seg):
+        if seg in ("", ".", "..") or ".." in seg or seg.endswith(".git") or not _SLUG_SEGMENT_RE.fullmatch(seg):
             raise ValueError(f"Invalid repository slug segment {seg!r} in {slug!r}")
     return cleaned
 

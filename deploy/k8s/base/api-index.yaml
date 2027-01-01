@@ -162,6 +162,16 @@ spec:
                   name: eidos-factory-api-secrets
                   key: GITLAB_WEBHOOK_TOKEN
                   optional: true
+            - name: API_INDEX_ALLOW_PRIVATE_CLONE_HOSTS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: API_INDEX_ALLOW_PRIVATE_CLONE_HOSTS
+            - name: API_INDEX_ALLOW_LOOPBACK_CLONE_HOSTS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: API_INDEX_ALLOW_LOOPBACK_CLONE_HOSTS
             - name: LOG_LEVEL
               valueFrom:
                 configMapKeyRef:

@@ -4,6 +4,7 @@ import {
   Cpu,
   Database,
   HardDrive,
+  Pencil,
   Plus,
   Radar,
   RefreshCw,
@@ -62,9 +63,9 @@ import type { DiscoveryForge, DiscoverySourceRecord } from "~/lib/types";
 import {
   parseIntStrict,
   parseTopicFilterInput,
+  validateDiscoveryApiBaseUrl,
   validateDiscoveryRegex,
   validateEnvVarRef,
-  validateHttpsCloneUrl,
   validateOrgOrGroup,
   validatePublicApiUrl,
 } from "~/lib/validation";
@@ -142,7 +143,8 @@ export interface SettingsActionResult {
 export async function action({ request }: Route.ActionArgs) {
   const session = requireAdminSession(request);
   const formData = await request.formData();
-  const intent = String(formData.get("intent") ?? "save_settings").trim();
+  const rawIntent = formData.get("intent");
+  const intent = rawIntent === null ? "save_settings" : String(rawIntent).trim();
 
   const client = createApiIndexClient({
     apiToken: session.token,
@@ -152,7 +154,7 @@ export async function action({ request }: Route.ActionArgs) {
   if (intent === "sync_discovery_source") {
     const sourceId = parseIntStrict(formData.get("source_id"), { min: 1 });
     if (sourceId === null) {
-      return Response.json({ error: "Invalid discovery source ID." }, { status: 400 });
+      return Response.json({ error: "Invalid discovery source ID.", intent }, { status: 400 });
     }
     try {
       const res = await client.triggerDiscoverySourceSync(sourceId);
@@ -174,7 +176,7 @@ export async function action({ request }: Route.ActionArgs) {
   if (intent === "toggle_discovery_source") {
     const sourceId = parseIntStrict(formData.get("source_id"), { min: 1 });
     if (sourceId === null) {
-      return Response.json({ error: "Invalid discovery source ID." }, { status: 400 });
+      return Response.json({ error: "Invalid discovery source ID.", intent }, { status: 400 });
     }
     const enabled = String(formData.get("enabled") ?? "") === "true";
     try {
@@ -197,7 +199,7 @@ export async function action({ request }: Route.ActionArgs) {
   if (intent === "delete_discovery_source") {
     const sourceId = parseIntStrict(formData.get("source_id"), { min: 1 });
     if (sourceId === null) {
-      return Response.json({ error: "Invalid discovery source ID." }, { status: 400 });
+      return Response.json({ error: "Invalid discovery source ID.", intent }, { status: 400 });
     }
     try {
       await client.deleteDiscoverySource(sourceId);
@@ -229,9 +231,9 @@ export async function action({ request }: Route.ActionArgs) {
     if (!orgRes.ok) {
       return Response.json({ error: orgRes.error, intent }, { status: 400 });
     }
-    const apiBaseRes = validateHttpsCloneUrl(String(formData.get("api_base_url") ?? ""));
+    const apiBaseRes = validateDiscoveryApiBaseUrl(String(formData.get("api_base_url") ?? ""));
     if (!apiBaseRes.ok) {
-      return Response.json({ error: apiBaseRes.error.replace("Clone URL", "API base URL"), intent }, { status: 400 });
+      return Response.json({ error: apiBaseRes.error, intent }, { status: 400 });
     }
     const tokenEnvRes = validateEnvVarRef(String(formData.get("token_env") ?? ""), "token_env");
     if (!tokenEnvRes.ok) {
@@ -299,13 +301,90 @@ export async function action({ request }: Route.ActionArgs) {
     }
   }
 
+  if (intent === "update_discovery_source") {
+    const sourceId = parseIntStrict(formData.get("source_id"), { min: 1 });
+    if (sourceId === null) {
+      return Response.json({ error: "Invalid discovery source ID.", intent }, { status: 400 });
+    }
+    const apiBaseRes = validateDiscoveryApiBaseUrl(String(formData.get("api_base_url") ?? ""));
+    if (!apiBaseRes.ok) {
+      return Response.json({ error: apiBaseRes.error, intent }, { status: 400 });
+    }
+    const tokenEnvRes = validateEnvVarRef(String(formData.get("token_env") ?? ""), "token_env");
+    if (!tokenEnvRes.ok) {
+      return Response.json({ error: tokenEnvRes.error, intent }, { status: 400 });
+    }
+    const webhookEnvRes = validateEnvVarRef(
+      String(formData.get("webhook_secret_env") ?? ""),
+      "webhook_secret_env",
+    );
+    if (!webhookEnvRes.ok) {
+      return Response.json({ error: webhookEnvRes.error, intent }, { status: 400 });
+    }
+    const topicsRes = parseTopicFilterInput(String(formData.get("topic_filter") ?? ""));
+    if (!topicsRes.ok) {
+      return Response.json({ error: topicsRes.error, intent }, { status: 400 });
+    }
+    const includeRes = validateDiscoveryRegex(String(formData.get("include_regex") ?? ""), "include_regex");
+    if (!includeRes.ok) {
+      return Response.json({ error: includeRes.error, intent }, { status: 400 });
+    }
+    const excludeRes = validateDiscoveryRegex(String(formData.get("exclude_regex") ?? ""), "exclude_regex");
+    if (!excludeRes.ok) {
+      return Response.json({ error: excludeRes.error, intent }, { status: 400 });
+    }
+    const syncInterval = parseIntStrict(formData.get("sync_interval_seconds"), {
+      min: 0,
+      max: 86_400,
+      defaultValue: 3600,
+    });
+    if (syncInterval === null || (syncInterval > 0 && syncInterval < 60)) {
+      return Response.json(
+        { error: "sync_interval_seconds must be 0 (manual only) or between 60 and 86400.", intent },
+        { status: 400 },
+      );
+    }
+
+    try {
+      const updated = await client.updateDiscoverySource(sourceId, {
+        api_base_url: apiBaseRes.value,
+        token_env: tokenEnvRes.value,
+        webhook_secret_env: webhookEnvRes.value,
+        require_eidos_dir: formData.get("require_eidos_dir") === "on",
+        topic_filter: topicsRes.value,
+        include_regex: includeRes.value,
+        exclude_regex: excludeRes.value,
+        default_index_enabled: formData.get("default_index_enabled") === "on",
+        auto_provision_webhook: formData.get("auto_provision_webhook") === "on",
+        sync_interval_seconds: syncInterval,
+        enabled: formData.get("enabled") === "on",
+      });
+      return {
+        ok: true,
+        intent,
+        message: `Updated discovery source ${updated.forge}:${updated.org_or_group}.`,
+      } satisfies SettingsActionResult;
+    } catch (err) {
+      rethrowIfAuthError(err, request);
+      const message = err instanceof ApiIndexError ? err.message : "Failed to update discovery source.";
+      return Response.json(
+        { error: message, intent },
+        { status: err instanceof ApiIndexError ? err.status : 500 },
+      );
+    }
+  }
+
+  if (intent !== "save_settings") {
+    return Response.json({ error: `Unknown settings action intent '${intent}'.`, intent }, { status: 400 });
+  }
+
   const defaultHistoryDepth = parseIntStrict(formData.get("default_history_depth"), {
     min: 1,
     max: 100_000,
   });
   if (defaultHistoryDepth === null) {
     return Response.json(
-      { error: "default_history_depth must be an integer between 1 and 100000." },
+      { error: "default_history_depth must be an integer between 1 and 100000.", intent: "save_settings" },
       { status: 400 },
     );
   }
@@ -316,7 +395,7 @@ export async function action({ request }: Route.ActionArgs) {
   });
   if (defaultMaxSnapshots === null) {
     return Response.json(
-      { error: "default_max_snapshots must be an integer between 1 and 100." },
+      { error: "default_max_snapshots must be an integer between 1 and 100.", intent: "save_settings" },
       { status: 400 },
     );
   }
@@ -327,7 +406,7 @@ export async function action({ request }: Route.ActionArgs) {
   });
   if (defaultPollInterval === null) {
     return Response.json(
-      { error: "default_poll_interval_seconds must be an integer between 0 and 86400." },
+      { error: "default_poll_interval_seconds must be an integer between 0 and 86400.", intent: "save_settings" },
       { status: 400 },
     );
   }
@@ -338,7 +417,7 @@ export async function action({ request }: Route.ActionArgs) {
   });
   if (defaultRateLimitRpm === null) {
     return Response.json(
-      { error: "default_rate_limit_rpm must be an integer between 1 and 100000." },
+      { error: "default_rate_limit_rpm must be an integer between 1 and 100000.", intent: "save_settings" },
       { status: 400 },
     );
   }
@@ -349,14 +428,14 @@ export async function action({ request }: Route.ActionArgs) {
   });
   if (presignedTtlSeconds === null) {
     return Response.json(
-      { error: "presigned_ttl_seconds must be an integer between 30 and 3600." },
+      { error: "presigned_ttl_seconds must be an integer between 30 and 3600.", intent: "save_settings" },
       { status: 400 },
     );
   }
 
   const publicUrlRes = validatePublicApiUrl(String(formData.get("public_api_url") ?? ""));
   if (!publicUrlRes.ok) {
-    return Response.json({ error: publicUrlRes.error }, { status: 400 });
+    return Response.json({ error: publicUrlRes.error, intent: "save_settings" }, { status: 400 });
   }
 
   const enableEmbeddings = formData.get("enable_embeddings") === "on";
@@ -471,7 +550,9 @@ function CreateDiscoverySourceSheet({
                 }
                 spellCheck={false}
               />
-              <FieldDescription>HTTPS only; leave blank for github.com / gitlab.com.</FieldDescription>
+              <FieldDescription>
+                Leave blank for github.com / gitlab.com; private http:// hosts require server allowlist.
+              </FieldDescription>
             </Field>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -606,14 +687,243 @@ function CreateDiscoverySourceSheet({
   );
 }
 
-function discoveryStatusTone(
+function EditDiscoverySourceSheet({
+  source,
+  onSuccess,
+  onClose,
+}: {
+  source: DiscoverySourceRecord;
+  onSuccess: (message: string) => void;
+  onClose: () => void;
+}) {
+  const fetcher = useFetcher<SettingsActionResult>();
+  const busy = fetcher.state !== "idle";
+
+  useEffect(() => {
+    if (fetcher.state === "idle" && fetcher.data?.ok && fetcher.data.message) {
+      onSuccess(fetcher.data.message);
+      onClose();
+    }
+  }, [fetcher.state, fetcher.data, onSuccess, onClose]);
+
+  return (
+    <Sheet open onOpenChange={(open) => !open && onClose()}>
+      <SheetContent className="overflow-y-auto sm:max-w-[520px]">
+        <SheetHeader>
+          <SheetTitle>Edit Discovery Source</SheetTitle>
+          <SheetDescription>
+            Update filters, credential env var names, webhook provisioning, or sync interval for{" "}
+            <code className="mono">
+              {source.forge}:{source.org_or_group}
+            </code>
+            . Clear any optional field to unset it.
+          </SheetDescription>
+        </SheetHeader>
+
+        {fetcher.data?.error && (
+          <Alert variant="danger" role="alert" className="mt-3">
+            <AlertTriangle />
+            <AlertDescription>{fetcher.data.error}</AlertDescription>
+          </Alert>
+        )}
+
+        <fetcher.Form key={source.id} method="post" className="mt-4 flex flex-col gap-3.5">
+          <input type="hidden" name="intent" value="update_discovery_source" />
+          <input type="hidden" name="source_id" value={String(source.id)} />
+          <FieldGroup>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <Field>
+                <FieldLabel htmlFor="edit-disc-forge">Forge</FieldLabel>
+                <Input
+                  id="edit-disc-forge"
+                  type="text"
+                  className="font-mono text-xs"
+                  value={source.forge}
+                  disabled
+                  readOnly
+                />
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="edit-disc-org">
+                  {source.forge === "github" ? "GitHub Org" : "GitLab Group Path"}
+                </FieldLabel>
+                <Input
+                  id="edit-disc-org"
+                  type="text"
+                  className="font-mono text-xs"
+                  value={source.org_or_group}
+                  disabled
+                  readOnly
+                />
+              </Field>
+            </div>
+
+            <Field>
+              <FieldLabel htmlFor="edit-disc-api-base-url">API Base URL (optional)</FieldLabel>
+              <Input
+                id="edit-disc-api-base-url"
+                name="api_base_url"
+                type="url"
+                className="font-mono text-xs"
+                defaultValue={source.api_base_url ?? ""}
+                placeholder={
+                  source.forge === "github"
+                    ? "https://api.github.com"
+                    : "https://gitlab.com"
+                }
+                spellCheck={false}
+              />
+              <FieldDescription>
+                Leave blank to reset to default github.com / gitlab.com endpoint.
+              </FieldDescription>
+            </Field>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <Field>
+                <FieldLabel htmlFor="edit-disc-token-env">Token Env Var Name</FieldLabel>
+                <Input
+                  id="edit-disc-token-env"
+                  name="token_env"
+                  type="text"
+                  className="font-mono text-xs"
+                  defaultValue={source.token_env ?? ""}
+                  placeholder={source.forge === "github" ? "GITHUB_TOKEN" : "GITLAB_TOKEN"}
+                  spellCheck={false}
+                />
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="edit-disc-webhook-env">Webhook Secret Env Var</FieldLabel>
+                <Input
+                  id="edit-disc-webhook-env"
+                  name="webhook_secret_env"
+                  type="text"
+                  className="font-mono text-xs"
+                  defaultValue={source.webhook_secret_env ?? ""}
+                  placeholder={
+                    source.forge === "github" ? "GITHUB_WEBHOOK_SECRET" : "GITLAB_WEBHOOK_TOKEN"
+                  }
+                  spellCheck={false}
+                />
+              </Field>
+            </div>
+
+            <Field>
+              <FieldLabel htmlFor="edit-disc-topics">Topic Filter (optional, comma-separated)</FieldLabel>
+              <Input
+                id="edit-disc-topics"
+                name="topic_filter"
+                type="text"
+                className="font-mono text-xs"
+                defaultValue={source.topic_filter.join(", ")}
+                placeholder="eidos, backend"
+                spellCheck={false}
+              />
+            </Field>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <Field>
+                <FieldLabel htmlFor="edit-disc-include-regex">Include Regex (optional)</FieldLabel>
+                <Input
+                  id="edit-disc-include-regex"
+                  name="include_regex"
+                  type="text"
+                  className="font-mono text-xs"
+                  defaultValue={source.include_regex ?? ""}
+                  placeholder="^acme/svc-"
+                  spellCheck={false}
+                />
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="edit-disc-exclude-regex">Exclude Regex (optional)</FieldLabel>
+                <Input
+                  id="edit-disc-exclude-regex"
+                  name="exclude_regex"
+                  type="text"
+                  className="font-mono text-xs"
+                  defaultValue={source.exclude_regex ?? ""}
+                  placeholder="-deprecated$"
+                  spellCheck={false}
+                />
+              </Field>
+            </div>
+
+            <Field>
+              <FieldLabel htmlFor="edit-disc-sync-interval">Sync Interval (seconds)</FieldLabel>
+              <Input
+                id="edit-disc-sync-interval"
+                name="sync_interval_seconds"
+                type="number"
+                min={0}
+                max={86400}
+                defaultValue={source.sync_interval_seconds}
+                className="font-mono text-xs"
+                required
+              />
+              <FieldDescription>0 = manual sync only, or 60–86400 seconds.</FieldDescription>
+            </Field>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <label className="inline-flex cursor-pointer items-center gap-2 rounded-sm border border-border bg-secondary px-2.5 py-2 text-xs text-foreground">
+                <input
+                  type="checkbox"
+                  name="require_eidos_dir"
+                  defaultChecked={source.require_eidos_dir}
+                  className="accent-primary"
+                />
+                <span>Require <code className="mono">eidos/</code> dir</span>
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-2 rounded-sm border border-border bg-secondary px-2.5 py-2 text-xs text-foreground">
+                <input
+                  type="checkbox"
+                  name="default_index_enabled"
+                  defaultChecked={source.default_index_enabled}
+                  className="accent-primary"
+                />
+                <span>Enable indexing</span>
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-2 rounded-sm border border-border bg-secondary px-2.5 py-2 text-xs text-foreground">
+                <input
+                  type="checkbox"
+                  name="auto_provision_webhook"
+                  defaultChecked={source.auto_provision_webhook}
+                  className="accent-primary"
+                />
+                <span>Auto-provision webhook</span>
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-2 rounded-sm border border-border bg-secondary px-2.5 py-2 text-xs text-foreground">
+                <input
+                  type="checkbox"
+                  name="enabled"
+                  defaultChecked={source.enabled}
+                  className="accent-primary"
+                />
+                <span>Enabled</span>
+              </label>
+            </div>
+          </FieldGroup>
+
+          <div className="mt-2 flex items-center justify-end gap-2">
+            <Button type="button" variant="outline" size="sm" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="default" size="sm" disabled={busy}>
+              {busy ? "Saving…" : "Save Changes"}
+            </Button>
+          </div>
+        </fetcher.Form>
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+export function discoveryStatusTone(
   source: DiscoverySourceRecord,
 ): { value: string; tone: "neutral" | "info" | "warning" | "success" | "danger"; label: string } {
-  if (!source.enabled) {
-    return { value: "paused", tone: "neutral", label: "paused" };
-  }
   if (source.sync_requested_at) {
     return { value: "syncing", tone: "info", label: "sync queued" };
+  }
+  if (!source.enabled) {
+    return { value: "paused", tone: "neutral", label: "paused" };
   }
   if (source.last_error) {
     return { value: "error", tone: "danger", label: "error" };
@@ -642,28 +952,40 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
   const actionFetcher = useFetcher<SettingsActionResult>();
   const [searchParams, setSearchParams] = useSearchParams();
   const [createOpen, setCreateOpen] = useState(false);
-  const [banner, setBanner] = useState<{ kind: "success" | "danger"; text: string } | null>(null);
+  const [editingSource, setEditingSource] = useState<DiscoverySourceRecord | null>(null);
+  const [dismissedActionData, setDismissedActionData] = useState<SettingsActionResult | undefined>(undefined);
+  const [banner, setBanner] = useState<{
+    tab: "settings" | "discovery";
+    kind: "success" | "danger";
+    text: string;
+  } | null>(null);
   const settingsHeadingId = useId();
   const auditHeadingId = useId();
   const discoveryHeadingId = useId();
 
-  const activeTab = searchParams.get("tab") === "discovery" ? "discovery" : "settings";
+  const activeTab: "settings" | "discovery" =
+    searchParams.get("tab") === "discovery" ? "discovery" : "settings";
   const saving = navigation.state === "submitting";
   const totalPages = Math.max(1, Math.ceil(auditTotal / pageSize));
   const hasFilters = Boolean(filters.actor || filters.action || filters.targetType);
 
   useEffect(() => {
     if (actionFetcher.state === "idle" && actionFetcher.data) {
+      const targetTab: "settings" | "discovery" =
+        !actionFetcher.data.intent || actionFetcher.data.intent === "save_settings"
+          ? "settings"
+          : "discovery";
       if (actionFetcher.data.error) {
-        setBanner({ kind: "danger", text: actionFetcher.data.error });
+        setBanner({ tab: targetTab, kind: "danger", text: actionFetcher.data.error });
       } else if (actionFetcher.data.message) {
-        setBanner({ kind: "success", text: actionFetcher.data.message });
+        setBanner({ tab: targetTab, kind: "success", text: actionFetcher.data.message });
       }
     }
   }, [actionFetcher.state, actionFetcher.data]);
 
   const switchTab = (tab: "settings" | "discovery") => {
     setBanner(null);
+    setDismissedActionData(actionData);
     const next = new URLSearchParams(searchParams);
     if (tab === "discovery") {
       next.set("tab", "discovery");
@@ -672,6 +994,18 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
     }
     setSearchParams(next);
   };
+
+  const activeActionData =
+    actionData && actionData !== dismissedActionData
+      ? (!actionData.intent || actionData.intent === "save_settings") === (activeTab === "settings")
+        ? actionData
+        : undefined
+      : undefined;
+  const visibleBanner = banner && banner.tab === activeTab ? banner : null;
+  const successFeedback =
+    visibleBanner?.kind === "success" ? visibleBanner.text : activeActionData?.message;
+  const errorFeedback =
+    visibleBanner?.kind === "danger" ? visibleBanner.text : activeActionData?.error;
 
   const goToPage = (nextPage: number) => {
     const next = new URLSearchParams();
@@ -727,16 +1061,16 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
         </div>
       </div>
 
-      {(actionData?.message || banner?.kind === "success") && (
+      {successFeedback && (
         <Alert id="settings-feedback" variant="success" role="status">
           <CheckCircle2 />
-          <AlertDescription>{banner?.kind === "success" ? banner.text : actionData?.message}</AlertDescription>
+          <AlertDescription>{successFeedback}</AlertDescription>
         </Alert>
       )}
-      {(actionData?.error || banner?.kind === "danger") && (
+      {errorFeedback && (
         <Alert id="settings-error" variant="danger" role="alert">
           <AlertTriangle />
-          <AlertDescription>{banner?.kind === "danger" ? banner.text : actionData?.error}</AlertDescription>
+          <AlertDescription>{errorFeedback}</AlertDescription>
         </Alert>
       )}
 
@@ -852,6 +1186,7 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
               aria-labelledby={settingsHeadingId}
               className="flex flex-col gap-4"
             >
+              <input type="hidden" name="intent" value="save_settings" />
               <FieldGroup>
                 <label className="inline-flex cursor-pointer items-start gap-2.5 rounded-sm border border-border bg-secondary px-3 py-2.5 text-xs font-medium text-foreground">
                   <input
@@ -1187,13 +1522,19 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
                     <TableHead>Filters &amp; Auth Ref</TableHead>
                     <TableHead>Last Sync Counts</TableHead>
                     <TableHead>Interval</TableHead>
-                    <TableHead>Last Synced</TableHead>
+                    <TableHead>Sync Schedule</TableHead>
                     <TableHead className="text-right">Actions</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {discoverySources.map((src) => {
                     const status = discoveryStatusTone(src);
+                    const regexSummary = [
+                      src.include_regex ? `+/${src.include_regex}/` : "",
+                      src.exclude_regex ? `-/${src.exclude_regex}/` : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ");
                     return (
                       <TableRow key={src.id}>
                         <TableCell>
@@ -1201,8 +1542,19 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
                             <span className="mono text-xs font-semibold text-foreground">
                               {src.org_or_group}
                             </span>
+                            {src.api_base_url && (
+                              <span
+                                className="mono max-w-[220px] truncate text-[11px] text-muted-foreground"
+                                title={src.api_base_url}
+                              >
+                                {src.api_base_url}
+                              </span>
+                            )}
                             <div className="flex flex-wrap items-center gap-1">
                               <Badge variant="neutral">{src.forge}</Badge>
+                              <Badge variant={src.default_index_enabled ? "info" : "neutral"}>
+                                {src.default_index_enabled ? "index: on" : "index: off"}
+                              </Badge>
                               {src.auto_provision_webhook && (
                                 <Badge variant="info">webhooks</Badge>
                               )}
@@ -1232,15 +1584,20 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
                               auth: {src.token_env ?? "public"}
                               {src.require_eidos_dir ? " · eidos/" : ""}
                             </span>
+                            {src.webhook_secret_env && (
+                              <span className="mono">webhook: {src.webhook_secret_env}</span>
+                            )}
                             {src.topic_filter.length > 0 && (
                               <span className="mono">
                                 topics: {src.topic_filter.join(", ")}
                               </span>
                             )}
-                            {(src.include_regex || src.exclude_regex) && (
-                              <span className="mono truncate max-w-[200px]">
-                                {src.include_regex ? `+/${src.include_regex}/ ` : ""}
-                                {src.exclude_regex ? `-/${src.exclude_regex}/` : ""}
+                            {regexSummary && (
+                              <span
+                                className="mono max-w-[200px] truncate"
+                                title={regexSummary}
+                              >
+                                {regexSummary}
                               </span>
                             )}
                           </div>
@@ -1260,12 +1617,33 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
                             : `${src.sync_interval_seconds}s`}
                         </TableCell>
                         <TableCell className="mono text-xs text-muted-foreground">
-                          {src.last_synced_at
-                            ? formatRelativeAge(src.last_synced_at, serverNowMs)
-                            : "never"}
+                          <div className="flex flex-col gap-0.5">
+                            <span>
+                              last:{" "}
+                              {src.last_synced_at
+                                ? formatRelativeAge(src.last_synced_at, serverNowMs)
+                                : "never"}
+                            </span>
+                            <span className="text-[11px]">
+                              next:{" "}
+                              {src.next_sync_at
+                                ? formatRelativeAge(src.next_sync_at, serverNowMs)
+                                : "manual"}
+                            </span>
+                          </div>
                         </TableCell>
                         <TableCell className="text-right">
                           <div className="inline-flex items-center justify-end gap-1.5">
+                            <Button
+                              id={`edit-discovery-${src.id}-btn`}
+                              type="button"
+                              variant="ghost"
+                              size="icon-sm"
+                              aria-label={`Edit discovery source ${src.org_or_group}`}
+                              onClick={() => setEditingSource(src)}
+                            >
+                              <Pencil />
+                            </Button>
                             <Button
                               id={`sync-discovery-${src.id}-btn`}
                               type="button"
@@ -1328,8 +1706,16 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
 
       {createOpen && (
         <CreateDiscoverySourceSheet
-          onSuccess={(msg) => setBanner({ kind: "success", text: msg })}
+          onSuccess={(msg) => setBanner({ tab: "discovery", kind: "success", text: msg })}
           onClose={() => setCreateOpen(false)}
+        />
+      )}
+
+      {editingSource && (
+        <EditDiscoverySourceSheet
+          source={editingSource}
+          onSuccess={(msg) => setBanner({ tab: "discovery", kind: "success", text: msg })}
+          onClose={() => setEditingSource(null)}
         />
       )}
     </>

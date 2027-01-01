@@ -106,7 +106,7 @@ class IndexerMetrics:
         )
         self.discovery_sources_synced = self.registry.counter(
             "indexer_discovery_sources_synced_total",
-            "Total discovery source sync attempts by forge and outcome (ok, rate_limited, error).",
+            "Total discovery source sync attempts by forge and outcome (ok, webhook_error, rate_limited, error).",
             labels=("forge", "outcome"),
         )
         self.discovery_repos = self.registry.counter(

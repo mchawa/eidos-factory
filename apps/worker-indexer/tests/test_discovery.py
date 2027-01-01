@@ -625,3 +625,478 @@ def test_github_api_base_webhook_rate_limit_and_eidos_dir_guards() -> None:
             assert 'outcome="rate_limited"' in prom
 
     asyncio.run(_run())
+
+
+def test_discovery_hardening_slugs_inactive_webhooks_retry_after_and_isolation(tmp_path: Path) -> None:
+    """Verify .github/_internal slugs, skipped_invalid non-blocking auto-disable, disabled/empty/pending-delete repos,
+    webhook verification/non-JSON/POST max_retries=0/dedup/index_enabled skip/webhook_error metric, RFC 8288 Link,
+    Retry-After inf/HTTP-date, github.com/api.*.ghe.com resolution, CancelledError re-raise, finished_at timestamp,
+    per-source fault isolation, and MirrorCache private/loopback forwarding.
+    """
+    from factory_core.storage import FilesystemSnapshotStore
+    from worker_indexer.services.discovery import (
+        DiscoveredRepo,
+        _extract_next_github_link,
+        _parse_retry_after_seconds,
+        _resolve_github_api_base,
+    )
+    from worker_indexer.services.worker import build_worker_runtime
+
+    # 1. _resolve_github_api_base: github.com and api.*.ghe.com
+    assert _resolve_github_api_base("https://github.com") == "https://api.github.com"
+    assert _resolve_github_api_base("https://github.com/") == "https://api.github.com"
+    assert _resolve_github_api_base("https://api.acme.ghe.com") == "https://api.acme.ghe.com"
+    assert _resolve_github_api_base("https://api.acme.ghe.com/") == "https://api.acme.ghe.com"
+
+    # 2. _LINK_NEXT_RE: RFC 8288 unquoted rel=next and intervening link params
+    assert (
+        _extract_next_github_link(
+            "<https://api.github.com/orgs/acme/repos?page=1>; rel=prev, "
+            '<https://api.github.com/orgs/acme/repos?page=2>; type="application/json"; rel=next; title="p2"'
+        )
+        == "https://api.github.com/orgs/acme/repos?page=2"
+    )
+    assert _extract_next_github_link('<https://api.github.com/p2>; rel="prev next"') == "https://api.github.com/p2"
+    assert _extract_next_github_link('<https://api.github.com/p2>; rel="nextpage"') is None
+
+    # 3. _parse_retry_after_seconds: rejects inf/NaN and parses RFC 9110 HTTP-date
+    now = datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC)
+    assert _parse_retry_after_seconds(httpx.Headers({"Retry-After": "inf"}), now=now) is None
+    assert _parse_retry_after_seconds(httpx.Headers({"Retry-After": "nan"}), now=now) is None
+    assert _parse_retry_after_seconds(httpx.Headers({"X-RateLimit-Reset": "inf"}), now=now) is None
+    http_date_secs = _parse_retry_after_seconds(
+        httpx.Headers({"Retry-After": "Fri, 01 Jan 2027 12:02:30 GMT"}),
+        now=now,
+    )
+    assert http_date_secs == pytest.approx(150.0, abs=1.0)
+
+    # 4. build_worker_runtime forwards allow_private_clone_hosts & allow_loopback_clone_hosts to MirrorCache
+    cfg = load_worker_config_from_env(
+        {
+            "INDEXER_WORK_DIR": str(tmp_path / "work"),
+            "INDEXER_ALLOW_PRIVATE_CLONE_HOSTS": "true",
+            "INDEXER_ALLOW_LOOPBACK_CLONE_HOSTS": "true",
+        }
+    )
+    rt_store = _new_fake_store()
+    worker, _app = build_worker_runtime(
+        state_store=rt_store,
+        snapshot_store=FilesystemSnapshotStore(tmp_path / "snaps"),
+        config=cfg,
+    )
+    assert worker.builder.mirror_cache.allow_private_host is True
+    assert worker.builder.mirror_cache.allow_loopback is True
+
+    async def _run() -> None:
+        clock = [datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC)]
+        store = _new_fake_store(clock=lambda: clock[0])
+        await store.update_server_settings(public_api_url="https://index.acme.example")
+        metrics = IndexerMetrics()
+
+        eidos_calls: list[str] = []
+        hook_post_calls = 0
+        hook_patch_calls: list[str] = []
+        gl_put_calls: list[str] = []
+        gl_post_calls = 0
+
+        async def _handler(request: httpx.Request) -> httpx.Response:
+            nonlocal hook_post_calls, gl_post_calls
+            host = request.url.host
+            path = request.url.path
+            if host == "api.github.com":
+                if path == "/orgs/acme/repos":
+                    # Simulate elapsed sync time so finished_at > initial start time
+                    clock[0] = clock[0] + timedelta(seconds=45)
+                    return httpx.Response(
+                        200,
+                        json=[
+                            # Valid .github and _internal repos + duplicate entry
+                            {
+                                "full_name": "acme/.github",
+                                "default_branch": "main",
+                                "clone_url": "https://github.com/acme/.github.git",
+                                "archived": False,
+                            },
+                            {
+                                "full_name": "acme/.github",
+                                "default_branch": "main",
+                                "clone_url": "https://github.com/acme/.github.git",
+                                "archived": False,
+                            },
+                            {
+                                "full_name": "acme/_internal",
+                                "default_branch": "main",
+                                "clone_url": "https://github.com/acme/_internal.git",
+                                "archived": False,
+                            },
+                            # Disabled repo (should auto-disable without calling has_eidos_dir)
+                            {
+                                "full_name": "acme/disabled-repo",
+                                "default_branch": "main",
+                                "clone_url": "https://github.com/acme/disabled-repo.git",
+                                "archived": False,
+                                "disabled": True,
+                            },
+                            # Empty repo (should skip before has_eidos_dir)
+                            {
+                                "full_name": "acme/empty-repo",
+                                "default_branch": "main",
+                                "clone_url": "https://github.com/acme/empty-repo.git",
+                                "archived": False,
+                                "empty_repo": True,
+                            },
+                            # Malformed entry (skipped_invalid=1 must NOT block auto-disable!)
+                            {
+                                "full_name": "acme/-bad-option",
+                                "default_branch": "main",
+                                "clone_url": "https://github.com/acme/bad.git",
+                                "archived": False,
+                            },
+                        ],
+                    )
+                if path.endswith("/contents/eidos"):
+                    eidos_calls.append(path)
+                    return httpx.Response(200, json=[{"name": "system.md"}])
+                if path == "/repos/acme/.github/hooks" and request.method == "GET":
+                    # First entry has invalid id -> must CONTINUE to second entry (which has wrong content_type & events=None)
+                    return httpx.Response(
+                        200,
+                        json=[
+                            {
+                                "id": "bad",
+                                "active": False,
+                                "events": None,
+                                "config": {"url": "https://index.acme.example/webhooks/github"},
+                            },
+                            {
+                                "id": 77,
+                                "active": True,
+                                "events": None,
+                                "config": {
+                                    "url": "https://index.acme.example/webhooks/github",
+                                    "content_type": "form",
+                                    "insecure_ssl": "1",
+                                },
+                            },
+                        ],
+                    )
+                if path == "/repos/acme/.github/hooks/77" and request.method == "PATCH":
+                    hook_patch_calls.append(path)
+                    return httpx.Response(200, json={"id": 77})
+                if path == "/repos/acme/_internal/hooks" and request.method == "GET":
+                    return httpx.Response(200, json=[])
+                if path == "/repos/acme/_internal/hooks" and request.method == "POST":
+                    hook_post_calls += 1
+                    # 500 on POST must NOT be retried (max_retries=0)
+                    return httpx.Response(500, text="internal server error")
+                if path == "/orgs/nonjson/repos":
+                    return httpx.Response(200, content=b"<html>not json secret-tok</html>")
+            if host == "gitlab.example.com":
+                raw_path = request.url.raw_path.decode("ascii").split("?", 1)[0]
+                if raw_path == "/api/v4/groups/gl-org/projects":
+                    return httpx.Response(
+                        200,
+                        json=[
+                            {
+                                "id": 201,
+                                "path_with_namespace": "gl-org/ok-svc",
+                                "default_branch": "main",
+                                "http_url_to_repo": "https://gitlab.example.com/gl-org/ok-svc.git",
+                                "archived": False,
+                                "empty_repo": False,
+                                "repository_access_level": "enabled",
+                            },
+                            {
+                                "id": 202,
+                                "path_with_namespace": "gl-org/empty-svc",
+                                "default_branch": "main",
+                                "http_url_to_repo": "https://gitlab.example.com/gl-org/empty-svc.git",
+                                "archived": False,
+                                "empty_repo": True,
+                            },
+                            {
+                                "id": 203,
+                                "path_with_namespace": "gl-org/no-repo-svc",
+                                "default_branch": "main",
+                                "http_url_to_repo": "https://gitlab.example.com/gl-org/no-repo-svc.git",
+                                "archived": False,
+                                "repository_access_level": "disabled",
+                            },
+                            {
+                                "id": 204,
+                                "path_with_namespace": "gl-org/deleting-svc",
+                                "default_branch": "main",
+                                "http_url_to_repo": "https://gitlab.example.com/gl-org/deleting-svc.git",
+                                "archived": False,
+                                "marked_for_deletion_on": "2027-02-01",
+                            },
+                        ],
+                    )
+                if path == "/api/v4/projects/201/repository/tree":
+                    eidos_calls.append(path)
+                    return httpx.Response(200, json=[{"name": "system.md"}])
+                if path == "/api/v4/projects/201/hooks" and request.method == "GET":
+                    # enable_ssl_verification=False must trigger PUT update, not 'verified'
+                    return httpx.Response(
+                        200,
+                        json=[
+                            {"id": 0, "url": "https://index.acme.example/webhooks/gitlab", "push_events": False},
+                            {
+                                "id": 55,
+                                "url": "https://index.acme.example/webhooks/gitlab",
+                                "push_events": True,
+                                "enable_ssl_verification": False,
+                            },
+                        ],
+                    )
+                if path == "/api/v4/projects/201/hooks/55" and request.method == "PUT":
+                    gl_put_calls.append(path)
+                    return httpx.Response(200, json={"id": 55})
+                if path == "/api/v4/projects/201/hooks" and request.method == "POST":
+                    gl_post_calls += 1
+                    return httpx.Response(500)
+            raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
+            # Non-JSON response is wrapped as redacted ForgeDiscoveryError
+            gh_cli = GitHubDiscoveryClient(http_client, max_retries=2)
+            with pytest.raises(ForgeDiscoveryError, match="invalid JSON") as exc_info:
+                await gh_cli.list_repos(
+                    DiscoverySourceRecord(id=99, forge="github", org_or_group="nonjson"),
+                    headers={},
+                    redact_secrets=("secret-tok",),
+                )
+            assert "secret-tok" not in str(exc_info.value)
+
+            # Seed pre-existing owned repos that should be auto-disabled (even with skipped_invalid=1!)
+            src_gh = store.add_discovery_source(
+                DiscoverySourceRecord(
+                    id=20,
+                    forge="github",
+                    org_or_group="acme",
+                    webhook_secret_env="GH_WH",
+                    require_eidos_dir=True,
+                    auto_provision_webhook=True,
+                    sync_interval_seconds=600,
+                    enabled=True,
+                )
+            )
+            await store.upsert_discovered_repo(
+                source_id=20,
+                forge="github",
+                slug="acme/disabled-repo",
+                default_branch="main",
+                clone_url="https://github.com/acme/disabled-repo.git",
+                token_env=None,
+                webhook_secret_env=None,
+                default_index_enabled=True,
+            )
+
+            src_gl = store.add_discovery_source(
+                DiscoverySourceRecord(
+                    id=21,
+                    forge="gitlab",
+                    org_or_group="gl-org",
+                    api_base_url="https://gitlab.example.com",
+                    webhook_secret_env="GL_WH",
+                    require_eidos_dir=True,
+                    auto_provision_webhook=True,
+                    sync_interval_seconds=600,
+                    enabled=True,
+                )
+            )
+            await store.upsert_discovered_repo(
+                source_id=21,
+                forge="gitlab",
+                slug="gl-org/deleting-svc",
+                default_branch="main",
+                clone_url="https://gitlab.example.com/gl-org/deleting-svc.git",
+                token_env=None,
+                webhook_secret_env=None,
+                default_index_enabled=True,
+            )
+
+            runner = DiscoveryRunner(
+                state_store=store,
+                metrics=metrics,
+                http_client=http_client,
+                allowed_secret_envs=frozenset({"GH_WH", "GL_WH"}),
+                host_env={"GH_WH": "gh-wh-sec", "GL_WH": "gl-wh-sec"},
+                clock=lambda: clock[0],
+                rng=random.Random(0),
+                jitter_fraction=0.0,
+            )
+
+            gh_res = await runner.sync_source(src_gh)
+            assert gh_res.skipped_invalid == 1
+            assert gh_res.registered == 2  # .github and _internal (deduplicated!)
+            assert gh_res.disabled == 1  # disabled-repo auto-disabled despite skipped_invalid == 1!
+            assert eidos_calls.count("/repos/acme/.github/contents/eidos") == 1
+            assert "/repos/acme/disabled-repo/contents/eidos" not in eidos_calls
+            assert "/repos/acme/empty-repo/contents/eidos" not in eidos_calls
+            assert hook_patch_calls == ["/repos/acme/.github/hooks/77"]
+            assert hook_post_calls == 1  # POST /hooks NOT retried on 500!
+            assert gh_res.error is not None
+            # finished_at was captured after the +45s list_repos call
+            assert store._discovery_sources[20].last_synced_at == datetime(2027, 1, 1, 12, 0, 45, tzinfo=UTC)
+            prom = metrics.registry.render_prometheus()
+            assert 'outcome="webhook_error"' in prom
+
+            gl_res = await runner.sync_source(src_gl)
+            assert gl_res.registered == 1
+            assert gl_res.disabled == 1  # deleting-svc auto-disabled
+            assert gl_put_calls == ["/api/v4/projects/201/hooks/55"]
+            assert gl_post_calls == 0
+
+            # Skip webhook provisioning when default_index_enabled=False (rec.index_enabled is False)
+            src_noindex = store.add_discovery_source(
+                DiscoverySourceRecord(
+                    id=22,
+                    forge="gitlab",
+                    org_or_group="gl-org",
+                    api_base_url="https://gitlab.example.com",
+                    webhook_secret_env="GL_WH",
+                    require_eidos_dir=True,
+                    default_index_enabled=False,
+                    auto_provision_webhook=True,
+                    sync_interval_seconds=600,
+                    enabled=True,
+                )
+            )
+            # Use a fresh slug not owned by source 21
+            gl_put_calls.clear()
+            no_idx_client_calls: list[str] = []
+
+            class _NoIndexForgeClient:
+                async def list_repos(self, *_a, **_kw):
+                    return [
+                        DiscoveredRepo(
+                            forge="gitlab",
+                            slug="gl-org/noindex-svc",
+                            default_branch="main",
+                            clone_url="https://gitlab.example.com/gl-org/noindex-svc.git",
+                            archived=False,
+                        )
+                    ]
+
+                async def has_eidos_dir(self, *_a, **_kw):
+                    return True
+
+                async def ensure_push_webhook(self, *_a, **_kw):
+                    no_idx_client_calls.append("hook")
+                    return "created"
+
+            runner_noindex = DiscoveryRunner(
+                state_store=store,
+                gitlab_client=_NoIndexForgeClient(),
+                github_client=_NoIndexForgeClient(),
+                allowed_secret_envs=frozenset({"GL_WH"}),
+                host_env={"GL_WH": "gl-wh-sec"},
+            )
+            res_ni = await runner_noindex.sync_source(src_noindex)
+            assert res_ni.registered == 1
+            assert no_idx_client_calls == []
+
+            # CancelledError inside _check_eidos and _ensure_hook must propagate (never swallowed)
+            class _CancelEidosClient:
+                async def list_repos(self, *_a, **_kw):
+                    return [
+                        DiscoveredRepo(
+                            forge="github",
+                            slug="acme/cancel-eidos",
+                            default_branch="main",
+                            clone_url="https://github.com/acme/cancel-eidos.git",
+                            archived=False,
+                        )
+                    ]
+
+                async def has_eidos_dir(self, *_a, **_kw):
+                    raise asyncio.CancelledError
+
+                async def ensure_push_webhook(self, *_a, **_kw):
+                    return "verified"
+
+            runner_cancel1 = DiscoveryRunner(
+                state_store=store,
+                github_client=_CancelEidosClient(),
+                gitlab_client=_CancelEidosClient(),
+            )
+            with pytest.raises(asyncio.CancelledError):
+                await runner_cancel1.sync_source(src_gh)
+
+            class _CancelHookClient:
+                async def list_repos(self, *_a, **_kw):
+                    return [
+                        DiscoveredRepo(
+                            forge="github",
+                            slug="acme/cancel-hook",
+                            default_branch="main",
+                            clone_url="https://github.com/acme/cancel-hook.git",
+                            archived=False,
+                        )
+                    ]
+
+                async def has_eidos_dir(self, *_a, **_kw):
+                    return True
+
+                async def ensure_push_webhook(self, *_a, **_kw):
+                    raise asyncio.CancelledError
+
+            runner_cancel2 = DiscoveryRunner(
+                state_store=store,
+                github_client=_CancelHookClient(),
+                gitlab_client=_CancelHookClient(),
+                allowed_secret_envs=frozenset({"GH_WH"}),
+                host_env={"GH_WH": "gh-wh-sec"},
+            )
+            with pytest.raises(asyncio.CancelledError):
+                await runner_cancel2.sync_source(src_gh)
+
+            # Per-source fault isolation in discover_once: DB error on source 1 must not abort source 2
+            iso_store = _new_fake_store(clock=lambda: clock[0])
+            iso_store.add_discovery_source(
+                DiscoverySourceRecord(id=30, forge="github", org_or_group="broken-db", require_eidos_dir=False)
+            )
+            iso_store.add_discovery_source(
+                DiscoverySourceRecord(id=31, forge="github", org_or_group="healthy-org", require_eidos_dir=False)
+            )
+            orig_record = iso_store.record_discovery_source_sync_result
+
+            async def _flaky_record(source_id: int, **kwargs):
+                if source_id == 30:
+                    raise RuntimeError("simulated FK violation on deleted source 30")
+                return await orig_record(source_id, **kwargs)
+
+            iso_store.record_discovery_source_sync_result = _flaky_record  # type: ignore[method-assign]
+
+            class _SimpleClient:
+                async def list_repos(self, source: DiscoverySourceRecord, **_kw):
+                    return [
+                        DiscoveredRepo(
+                            forge="github",
+                            slug=f"{source.org_or_group}/app",
+                            default_branch="main",
+                            clone_url=f"https://github.com/{source.org_or_group}/app.git",
+                            archived=False,
+                        )
+                    ]
+
+                async def has_eidos_dir(self, *_a, **_kw):
+                    return True
+
+                async def ensure_push_webhook(self, *_a, **_kw):
+                    return "verified"
+
+            runner_iso = DiscoveryRunner(
+                state_store=iso_store,
+                github_client=_SimpleClient(),
+                gitlab_client=_SimpleClient(),
+            )
+            cycle = await runner_iso.discover_once()
+            assert cycle.acquired_lock is True
+            assert cycle.sources_synced == 2
+            by_id = {r.source_id: r for r in cycle.results}
+            assert by_id[30].error is not None and "FK violation" in by_id[30].error
+            assert by_id[31].error is None and by_id[31].registered == 1
+
+    asyncio.run(_run())

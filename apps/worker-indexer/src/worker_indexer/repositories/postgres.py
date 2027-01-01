@@ -955,20 +955,8 @@ class PostgresWorkerIndexerRepository:
 
     def leader_lock(self, lock_key: int = POLLER_LEADER_LOCK_KEY) -> AbstractAsyncContextManager[bool]:
         @asynccontextmanager
-        async def _ctx() -> AsyncGenerator[bool]:
-            if self._engine is None:
-                async with self._open_session() as session:
-                    acquired = bool(
-                        (await session.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": lock_key})).scalar()
-                    )
-                    try:
-                        yield acquired
-                    finally:
-                        if acquired:
-                            await session.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": lock_key})
-                return
-
-            async with self._engine.connect() as conn:
+        async def _lock_on_engine(engine: AsyncEngine) -> AsyncGenerator[bool]:
+            async with engine.connect() as conn:
                 acquired = False
                 try:
                     acquired = bool(
@@ -983,6 +971,41 @@ class PostgresWorkerIndexerRepository:
                             await conn.commit()
                         except BaseException:
                             await conn.invalidate()
+                            raise
+
+        @asynccontextmanager
+        async def _ctx() -> AsyncGenerator[bool]:
+            if self._engine is not None:
+                async with _lock_on_engine(self._engine) as acquired:
+                    yield acquired
+                return
+
+            async with self._open_session() as session:
+                bind = getattr(session, "bind", None)
+                if bind is not None and callable(getattr(bind, "connect", None)):
+                    async with _lock_on_engine(cast(AsyncEngine, bind)) as acquired:
+                        yield acquired
+                    return
+
+                acquired = False
+                try:
+                    acquired = bool(
+                        (await session.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": lock_key})).scalar()
+                    )
+                    if callable(getattr(session, "commit", None)):
+                        await session.commit()
+                    yield acquired
+                finally:
+                    if acquired:
+                        try:
+                            await session.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": lock_key})
+                            if callable(getattr(session, "commit", None)):
+                                await session.commit()
+                        except BaseException:
+                            if callable(getattr(session, "invalidate", None)):
+                                await session.invalidate()
+                            elif callable(getattr(session, "close", None)):
+                                await session.close()
                             raise
 
         return _ctx()

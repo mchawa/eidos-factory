@@ -39,3 +39,5 @@ Communicates directly with `CNT-API-INDEX` `/v1/admin/*` (including `/v1/admin/d
 - `validateOrgOrGroup`
 - `parseTopicFilterInput`
 - `validateDiscoveryRegex`
+- `validateDiscoveryApiBaseUrl`
+- `discoveryStatusTone`

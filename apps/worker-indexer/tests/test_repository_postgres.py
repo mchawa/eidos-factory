@@ -15,12 +15,20 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 from sqlalchemy import text
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import OperationalError
 
 from factory_core.db.engine import create_async_db_engine
 from factory_core.db.types import SnapshotCreate
 from worker_indexer.db.migrate import run_downgrade, run_upgrade
-from worker_indexer.db.models import IndexJob, RepoPollState, Snapshot
+from worker_indexer.db.models import (
+    AUDIT_EVENTS_TABLE,
+    DISCOVERY_SOURCES_TABLE,
+    REPOS_TABLE,
+    IndexJob,
+    RepoPollState,
+    Snapshot,
+)
 from worker_indexer.repositories import PostgresWorkerIndexerRepository
 
 if TYPE_CHECKING:
@@ -666,6 +674,198 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
                 assert got_bad is True
         assert conn_bad.invalidated is True
 
+        # Core table explicit types prevent Psycopg v3 JSONB/BIGINT binding errors
+        assert isinstance(AUDIT_EVENTS_TABLE.c.details.type, JSONB)
+        assert isinstance(DISCOVERY_SOURCES_TABLE.c.topic_filter.type, JSONB)
+        assert REPOS_TABLE.c.id.type is not None
+
+        # session_factory leader_lock: commit immediately after acquire, invalidate/close on unlock error, or delegate to bind.connect()
+        class _FakeLockSession:
+            def __init__(self, *, fail_unlock: bool = False, with_invalidate: bool = True, bind: Any = None) -> None:
+                self.fail_unlock = fail_unlock
+                self.committed = 0
+                self.invalidated = False
+                self.closed = False
+                self.bind = bind
+                self._with_invalidate = with_invalidate
+
+            async def execute(self, stmt: Any, _params: Any = None) -> _FakeResult:
+                if "pg_advisory_unlock" in str(stmt) and self.fail_unlock:
+                    raise asyncio.CancelledError
+                return _FakeResult(scalar=True)
+
+            async def commit(self) -> None:
+                self.committed += 1
+
+            async def close(self) -> None:
+                self.closed = True
+
+            async def invalidate(self) -> None:
+                self.invalidated = True
+
+        sess_commit_ok = _FakeLockSession()
+
+        @asynccontextmanager
+        async def _lock_sess_factory_ok() -> AsyncGenerator[Any]:
+            yield sess_commit_ok
+
+        pg_sess_lock = PostgresWorkerIndexerRepository(session_factory=_lock_sess_factory_ok)
+        async with pg_sess_lock.leader_lock() as held_sess:
+            assert held_sess is True
+            # Must commit immediately after acquire so the connection is never idle in transaction
+            assert sess_commit_ok.committed == 1
+        assert sess_commit_ok.committed == 2 and sess_commit_ok.invalidated is False
+
+        sess_unlock_err = _FakeLockSession(fail_unlock=True)
+
+        @asynccontextmanager
+        async def _lock_sess_factory_err() -> AsyncGenerator[Any]:
+            yield sess_unlock_err
+
+        pg_sess_err = PostgresWorkerIndexerRepository(session_factory=_lock_sess_factory_err)
+        with pytest.raises(asyncio.CancelledError):
+            async with pg_sess_err.leader_lock() as held_err:
+                assert held_err is True
+        assert sess_unlock_err.invalidated is True
+
+        # Real AsyncSession exposes .bind (AsyncEngine); delegate directly to bind.connect()
+        bound_conn = _FakeConn(fail_unlock=False)
+        sess_bound = _FakeLockSession(bind=_FakeEngine(bound_conn))
+
+        @asynccontextmanager
+        async def _lock_sess_factory_bound() -> AsyncGenerator[Any]:
+            yield sess_bound
+
+        pg_sess_bound = PostgresWorkerIndexerRepository(session_factory=_lock_sess_factory_bound)
+        async with pg_sess_bound.leader_lock() as held_bound:
+            assert held_bound is True
+            assert bound_conn.committed == 1
+        assert bound_conn.committed == 2 and sess_bound.committed == 0
+
+        # Worker discovery repository SQL paths (due sources, list repos, upsert outcomes, disable, record sync, audit JSONB)
+        ds_row_map: dict[str, Any] = {
+            "id": 3,
+            "forge": "github",
+            "org_or_group": "acme",
+            "api_base_url": None,
+            "token_env": "GITHUB_TOKEN",
+            "webhook_secret_env": "GITHUB_WEBHOOK_SECRET",
+            "require_eidos_dir": True,
+            "topic_filter": ["eidos"],
+            "include_regex": None,
+            "exclude_regex": None,
+            "default_index_enabled": True,
+            "auto_provision_webhook": False,
+            "sync_interval_seconds": 3600,
+            "enabled": True,
+            "last_synced_at": None,
+            "last_error": None,
+            "last_discovered_count": 0,
+            "last_registered_count": 0,
+            "last_disabled_count": 0,
+            "sync_requested_at": None,
+            "next_sync_at": now,
+            "sync_failure_count": 0,
+            "created_at": now,
+            "updated_at": now,
+        }
+        owned_repo_map = {**repo_map, "id": 11, "slug": "acme/disc", "discovery_source_id": 3}
+        manual_repo_map = {**repo_map, "id": 12, "slug": "acme/manual", "discovery_source_id": None}
+        disabled_repo_map = {**owned_repo_map, "enabled": False}
+        pg_disc, disc_sessions = _pg_repo_with(
+            [
+                _FakeResult(mappings_list=[ds_row_map]),  # list_discovery_sources_due_for_sync
+                _FakeResult(mappings_list=[owned_repo_map]),  # list_repos_for_discovery_source
+                _FakeResult(mapping=owned_repo_map),  # upsert -> registered
+                _FakeResult(mapping=None),  # upsert conflict -> skipped_manual
+                _FakeResult(mapping=manual_repo_map),
+                _FakeResult(mapping=None),  # upsert conflict -> unchanged
+                _FakeResult(mapping={**owned_repo_map, "clone_url": "https://github.com/acme/disc.git"}),
+                _FakeResult(mapping=None),  # upsert conflict -> enabled (was disabled)
+                _FakeResult(mapping=disabled_repo_map),
+                _FakeResult(mapping=owned_repo_map),
+                _FakeResult(mapping=disabled_repo_map),  # disable_discovered_repo
+                _FakeResult(rowcount=1),  # record_discovery_source_sync_result (ok)
+                _FakeResult(rowcount=1),  # record_discovery_source_sync_result (failed)
+                _FakeResult(rowcount=1),  # append_audit_event
+            ]
+        )
+        assert len(await pg_disc.list_discovery_sources_due_for_sync(now=now)) == 1
+        assert len(await pg_disc.list_repos_for_discovery_source(3)) == 1
+        r_reg = await pg_disc.upsert_discovered_repo(
+            source_id=3,
+            forge="github",
+            slug="acme/disc",
+            default_branch="main",
+            clone_url="https://github.com/acme/disc.git",
+            token_env=None,
+            webhook_secret_env=None,
+            default_index_enabled=True,
+        )
+        assert r_reg.outcome == "registered"
+        r_man = await pg_disc.upsert_discovered_repo(
+            source_id=3,
+            forge="github",
+            slug="acme/manual",
+            default_branch="main",
+            clone_url="https://github.com/acme/manual.git",
+            token_env=None,
+            webhook_secret_env=None,
+            default_index_enabled=True,
+        )
+        assert r_man.outcome == "skipped_manual"
+        r_unch = await pg_disc.upsert_discovered_repo(
+            source_id=3,
+            forge="github",
+            slug="acme/disc",
+            default_branch="main",
+            clone_url="https://github.com/acme/disc.git",
+            token_env=None,
+            webhook_secret_env=None,
+            default_index_enabled=True,
+        )
+        assert r_unch.outcome == "unchanged"
+        r_en = await pg_disc.upsert_discovered_repo(
+            source_id=3,
+            forge="github",
+            slug="acme/disc",
+            default_branch="main",
+            clone_url="https://github.com/acme/disc.git",
+            token_env=None,
+            webhook_secret_env=None,
+            default_index_enabled=True,
+        )
+        assert r_en.outcome == "enabled"
+        dis = await pg_disc.disable_discovered_repo(11, source_id=3)
+        assert dis is not None and dis.enabled is False
+        await pg_disc.record_discovery_source_sync_result(
+            3,
+            synced_at=now,
+            next_sync_at=now + timedelta(hours=1),
+            discovered_count=5,
+            registered_count=1,
+            disabled_count=1,
+            clear_sync_request_before=now,
+        )
+        await pg_disc.record_discovery_source_sync_result(
+            3,
+            synced_at=now,
+            next_sync_at=now + timedelta(minutes=2),
+            discovered_count=0,
+            registered_count=0,
+            disabled_count=0,
+            error="rate limited",
+            failed=True,
+        )
+        await pg_disc.append_audit_event(
+            actor="worker-indexer:discovery",
+            action="discovery.repo_registered",
+            target_type="repo",
+            target_id="11",
+            details={"source_id": 3, "slug": "acme/disc"},
+        )
+        assert any("INSERT INTO audit_events" in sql for sess in disc_sessions for sql in sess.executed_sql)
+
     asyncio.run(_run())
 
 
@@ -675,7 +875,7 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
     reason="Set EIDOS_FACTORY_TEST_DATABASE_URL to run live PostgreSQL 18 integration tests.",
 )
 def test_live_postgres_worker_indexer_queue_and_fencing() -> None:
-    """Live PG 18 integration test for PostgresWorkerIndexerRepository SKIP LOCKED claiming, poll state, and fencing."""
+    """Live PG 18 integration test for PostgresWorkerIndexerRepository SKIP LOCKED claiming, poll state, discovery, and fencing."""
     assert _TEST_DB_URL
     run_upgrade("head", database_url=_TEST_DB_URL)
     run_downgrade("base", database_url=_TEST_DB_URL)
@@ -686,7 +886,10 @@ def test_live_postgres_worker_indexer_queue_and_fencing() -> None:
         try:
             async with engine.begin() as conn:
                 await conn.execute(
-                    text("TRUNCATE TABLE repo_poll_state, index_jobs, snapshots RESTART IDENTITY CASCADE")
+                    text(
+                        "TRUNCATE TABLE repo_poll_state, index_jobs, snapshots, audit_events, repos, discovery_sources "
+                        "RESTART IDENTITY CASCADE"
+                    )
                 )
                 repo_ids: list[int] = []
                 for idx in range(4):
@@ -702,6 +905,19 @@ def test_live_postgres_worker_indexer_queue_and_fencing() -> None:
                         )
                     ).scalar_one()
                     repo_ids.append(int(rid))
+
+                src_id = int(
+                    (
+                        await conn.execute(
+                            text(
+                                "INSERT INTO discovery_sources "
+                                "(forge, org_or_group, topic_filter, sync_interval_seconds, enabled, next_sync_at) "
+                                "VALUES ('github', 'acme-live-disc', '[\"eidos\"]'::jsonb, 3600, TRUE, now() - interval '1 minute') "
+                                "RETURNING id"
+                            )
+                        )
+                    ).scalar_one()
+                )
 
             repo_store = PostgresWorkerIndexerRepository(engine)
             assert await repo_store.check_health() is True
@@ -734,6 +950,82 @@ def test_live_postgres_worker_indexer_queue_and_fencing() -> None:
             )
             assert snap is not None and snap.is_latest is True
             assert snap.zstd_object_key in await repo_store.list_all_snapshot_object_keys()
+
+            # Discovery repository methods + JSONB append_audit_event against live PostgreSQL 18 (Psycopg v3)
+            due_sources = await repo_store.list_discovery_sources_due_for_sync(limit=10)
+            assert any(s.id == src_id and s.topic_filter == ("eidos",) for s in due_sources)
+
+            reg = await repo_store.upsert_discovered_repo(
+                source_id=src_id,
+                forge="github",
+                slug="acme-live-disc/.github",
+                default_branch="main",
+                clone_url="https://github.com/acme-live-disc/.github.git",
+                token_env="GITHUB_TOKEN",
+                webhook_secret_env="GITHUB_WEBHOOK_SECRET",
+                default_index_enabled=True,
+            )
+            assert reg.outcome == "registered" and reg.repo.discovery_source_id == src_id
+
+            # Manually registered repo must NOT be adopted by discovery
+            manual = await repo_store.upsert_discovered_repo(
+                source_id=src_id,
+                forge="github",
+                slug="acme/live-worker-0",
+                default_branch="main",
+                clone_url="https://github.com/acme/live-worker-0.git",
+                token_env=None,
+                webhook_secret_env=None,
+                default_index_enabled=True,
+            )
+            assert manual.outcome == "skipped_manual" and manual.repo.discovery_source_id is None
+
+            owned = await repo_store.list_repos_for_discovery_source(src_id)
+            assert [r.id for r in owned] == [reg.repo.id]
+
+            disabled = await repo_store.disable_discovered_repo(reg.repo.id, source_id=src_id)
+            assert disabled is not None and disabled.enabled is False
+
+            # Re-discovering re-enables the owned repo
+            reenabled = await repo_store.upsert_discovered_repo(
+                source_id=src_id,
+                forge="github",
+                slug="acme-live-disc/.github",
+                default_branch="main",
+                clone_url="https://github.com/acme-live-disc/.github.git",
+                token_env="GITHUB_TOKEN",
+                webhook_secret_env="GITHUB_WEBHOOK_SECRET",
+                default_index_enabled=True,
+            )
+            assert reenabled.outcome == "enabled" and reenabled.repo.enabled is True
+
+            sync_now = datetime.now(UTC)
+            await repo_store.record_discovery_source_sync_result(
+                src_id,
+                synced_at=sync_now,
+                next_sync_at=sync_now + timedelta(hours=1),
+                discovered_count=1,
+                registered_count=1,
+                disabled_count=0,
+                clear_sync_request_before=sync_now,
+            )
+            assert not any(s.id == src_id for s in await repo_store.list_discovery_sources_due_for_sync(limit=10))
+
+            # Directly verify Psycopg v3 JSONB dict binding on AUDIT_EVENTS_TABLE
+            await repo_store.append_audit_event(
+                actor="worker-indexer:discovery",
+                action="discovery.repo_registered",
+                target_type="repo",
+                target_id=str(reg.repo.id),
+                details={"source_id": src_id, "slug": reg.repo.slug, "nested": {"ok": True}},
+            )
+            async with engine.connect() as conn:
+                audit_details = (
+                    await conn.execute(
+                        text("SELECT details FROM audit_events WHERE action = 'discovery.repo_registered' LIMIT 1")
+                    )
+                ).scalar_one()
+                assert audit_details["source_id"] == src_id and audit_details["nested"]["ok"] is True
 
             async with repo_store.leader_lock() as got_1:
                 assert got_1 is True

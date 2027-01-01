@@ -215,6 +215,7 @@ def validate_discovery_bounds(*, sync_interval_seconds: int | None = None) -> No
 class _RegexFrame:
     has_quantifier: bool = False
     has_alternation: bool = False
+    alt_count: int = 1
     started_after_unbounded: bool = False
     cur_ends_unbounded: bool = False
     any_ends_unbounded: bool = False
@@ -278,10 +279,11 @@ def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | N
     """Validate a discovery include/exclude regex against syntax errors and catastrophic backtracking (ReDoS).
 
     Rejects patterns longer than MAX_DISCOVERY_REGEX_LEN, control chars, lookarounds, backreferences,
-    conditional/atomic groups, possessive quantifiers, nested quantifiers, quantified alternations,
-    bounded quantifier branching products > 32, more than 1 dot wildcard, consecutive unbounded
-    quantifiers (including across alternation branches and nullable atoms/groups), more than 1 unbounded
-    quantifier in unanchored/top-level-alternation patterns, or more than 2 in start-anchored patterns.
+    conditional/atomic groups, possessive quantifiers, nested quantifiers, any quantified alternation
+    (including nested or exact ``{n}`` repetitions), bounded quantifier/alternation branching products > 32,
+    more than 1 dot wildcard, consecutive unbounded quantifiers (including across alternation branches and
+    nullable atoms/groups), more than 1 unbounded quantifier in unanchored/top-level-alternation patterns,
+    or more than 2 in start-anchored (``^`` or ``\\A``) patterns.
     """
     if pattern is None:
         return None
@@ -321,7 +323,7 @@ def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | N
             if is_group and closed_frame is not None:
                 if repeats and closed_frame.has_quantifier:
                     raise ValueError(f"'{label}' contains nested quantifiers which risk ReDoS backtracking.")
-                if repeats and closed_frame.has_alternation:
+                if closed_frame.has_alternation:
                     raise ValueError(f"'{label}' contains a quantified alternation which risks ReDoS backtracking.")
             if max_val is None:
                 if saved_prev_unbounded:
@@ -471,6 +473,15 @@ def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | N
             closed.any_branch_nullable = closed.any_branch_nullable or (not closed.cur_branch_has_non_nullable)
             if closed.has_quantifier:
                 frames[-1].has_quantifier = True
+            if closed.has_alternation:
+                frames[-1].has_alternation = True
+            if closed.alt_count > 1:
+                branch_product *= closed.alt_count
+                if branch_product > _MAX_BOUNDED_BRANCH_PRODUCT:
+                    raise ValueError(
+                        f"'{label}' exceeds maximum allowed quantifier branching budget "
+                        f"({_MAX_BOUNDED_BRANCH_PRODUCT})."
+                    )
             idx += 1
             _apply_atom(
                 saved_prev_unbounded=closed.started_after_unbounded,
@@ -485,6 +496,7 @@ def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | N
         if ch == "|":
             cur = frames[-1]
             cur.has_alternation = True
+            cur.alt_count += 1
             cur.any_ends_unbounded = cur.any_ends_unbounded or cur.cur_ends_unbounded
             cur.any_branch_nullable = cur.any_branch_nullable or (not cur.cur_branch_has_non_nullable)
             cur.cur_ends_unbounded = False
@@ -513,7 +525,8 @@ def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | N
     if len(frames) != 1:
         raise ValueError(f"'{label}' has unclosed brackets or parentheses.")
 
-    anchored = cleaned.startswith("^") and not frames[0].has_alternation
+    has_top_level_alternation = frames[0].alt_count > 1
+    anchored = (cleaned.startswith("^") or cleaned.startswith(r"\A")) and not has_top_level_alternation
     max_unbounded = _MAX_UNBOUNDED_ANCHORED if anchored else _MAX_UNBOUNDED_UNANCHORED
     if unbounded_count > max_unbounded:
         raise ValueError(

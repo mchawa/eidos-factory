@@ -950,6 +950,24 @@ paths:
           in: path
           required: true
           schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                api_base_url: { type: [string, "null"] }
+                token_env: { type: [string, "null"] }
+                webhook_secret_env: { type: [string, "null"] }
+                require_eidos_dir: { type: boolean }
+                topic_filter: { type: array, items: { type: string } }
+                include_regex: { type: [string, "null"] }
+                exclude_regex: { type: [string, "null"] }
+                default_index_enabled: { type: boolean }
+                auto_provision_webhook: { type: boolean }
+                sync_interval_seconds: { type: integer, minimum: 0, maximum: 86400 }
+                enabled: { type: boolean }
       responses:
         "200":
           description: Discovery source updated

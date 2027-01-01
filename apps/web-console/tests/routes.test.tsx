@@ -28,6 +28,7 @@ import ReposOverviewPage, {
 } from "../app/routes/repos";
 import ServerSettingsPage, {
   action as settingsAction,
+  discoveryStatusTone,
   loader as settingsLoader,
   meta as settingsMeta,
 } from "../app/routes/settings";
@@ -230,7 +231,7 @@ const SAMPLE_DISCOVERY_SOURCE: DiscoverySourceRecord = {
   id: 3,
   forge: "github",
   org_or_group: "acme-eng",
-  api_base_url: null,
+  api_base_url: "https://ghe.acme.internal/api/v3",
   token_env: "GITHUB_TOKEN",
   webhook_secret_env: "GITHUB_WEBHOOK_SECRET",
   require_eidos_dir: true,
@@ -600,6 +601,77 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
 
       expect(
         await postForm(settingsAction, "http://console.local/settings", {
+          intent: "update_discovery_source",
+          source_id: "3",
+          api_base_url: "http://gitlab.internal:8080",
+          token_env: "A",
+          webhook_secret_env: "GITHUB_WEBHOOK_SECRET",
+          topic_filter: "eidos, platform",
+          include_regex: "^(?P<team>[a-z]+)/svc-[0-9]{1,3}$",
+          exclude_regex: "",
+          sync_interval_seconds: "1800",
+          require_eidos_dir: "on",
+          default_index_enabled: "on",
+          auto_provision_webhook: "on",
+          enabled: "on",
+        }),
+      ).toMatchObject({ ok: true, intent: "update_discovery_source" });
+
+      // Clearing optional nullable fields explicitly sends null / [] in PATCH body
+      expect(
+        await postForm(settingsAction, "http://console.local/settings", {
+          intent: "update_discovery_source",
+          source_id: "3",
+          api_base_url: "",
+          token_env: "",
+          webhook_secret_env: "",
+          topic_filter: "",
+          include_regex: "",
+          exclude_regex: "",
+          sync_interval_seconds: "0",
+        }),
+      ).toMatchObject({ ok: true, intent: "update_discovery_source" });
+
+      const clearPatch = requests
+        .filter((r) => r.url.includes("/v1/admin/discovery-sources/3") && r.method === "PATCH")
+        .at(-1);
+      expect(clearPatch?.body).toEqual({
+        api_base_url: null,
+        token_env: null,
+        webhook_secret_env: null,
+        require_eidos_dir: false,
+        topic_filter: [],
+        include_regex: null,
+        exclude_regex: null,
+        default_index_enabled: false,
+        auto_provision_webhook: false,
+        sync_interval_seconds: 0,
+        enabled: false,
+      });
+
+      const unknownIntentRes = (await postForm(settingsAction, "http://console.local/settings", {
+        intent: "nonexistent_intent",
+      })) as Response;
+      expect(unknownIntentRes.status).toBe(400);
+
+      // discoveryStatusTone prioritizes sync_requested_at ("sync queued") over !enabled ("paused")
+      expect(
+        discoveryStatusTone({
+          ...SAMPLE_DISCOVERY_SOURCE,
+          enabled: false,
+          sync_requested_at: "2026-12-30T12:00:00Z",
+        }),
+      ).toEqual({ value: "syncing", tone: "info", label: "sync queued" });
+      expect(
+        discoveryStatusTone({
+          ...SAMPLE_DISCOVERY_SOURCE,
+          enabled: false,
+          sync_requested_at: null,
+        }),
+      ).toEqual({ value: "paused", tone: "neutral", label: "paused" });
+
+      expect(
+        await postForm(settingsAction, "http://console.local/settings", {
           intent: "sync_discovery_source",
           source_id: "3",
         }),
@@ -775,7 +847,11 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
             action: async ({ request }) => {
               const fields = await readForm(request);
               submitted.push({ route: "/settings", fields });
-              return { ok: true, message: "Settings saved." };
+              const intent = fields.intent || "save_settings";
+              if (intent === "update_discovery_source") {
+                return { ok: true, intent, message: "Updated discovery source github:acme-eng." };
+              }
+              return { ok: true, intent, message: "Settings saved." };
             },
           },
         ],
@@ -890,12 +966,24 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
     expect(screen.getByText(/Embed Service \(svc-embed\)/i)).toBeInTheDocument();
     expect(screen.getByText("repos.bulk_upsert")).toBeInTheDocument();
 
-    // Switch to Discovery Sources tab and verify status, counts, and Sync Now action
+    // Save settings on Tab 1, verify banner, then switch to Tab 2 and ensure Tab 1 banner does NOT leak
+    await user.click(document.getElementById("save-settings-btn")!);
+    expect(await screen.findByText("Settings saved.")).toBeInTheDocument();
+
+    // Switch to Discovery Sources tab and verify status, metadata, tooltip, Sync Now, and Edit sheet
     await user.click(screen.getByRole("tab", { name: /Discovery Sources \(1\)/i }));
     expect(await screen.findByText("acme-eng")).toBeInTheDocument();
+    expect(screen.queryByText("Settings saved.")).not.toBeInTheDocument();
+    expect(screen.getByText("https://ghe.acme.internal/api/v3")).toBeInTheDocument();
+    expect(screen.getByText("webhook: GITHUB_WEBHOOK_SECRET")).toBeInTheDocument();
+    expect(screen.getByText("index: on")).toBeInTheDocument();
+    expect(screen.getByText(/next:\s*in 50m/i)).toBeInTheDocument();
+    const regexEl = screen.getByText("+/^acme-eng// -/-deprecated$/");
+    expect(regexEl).toHaveAttribute("title", "+/^acme-eng// -/-deprecated$/");
     expect(screen.getByText("14 found")).toBeInTheDocument();
     expect(screen.getByText("2 added")).toBeInTheDocument();
     expect(screen.getByText("1 disabled")).toBeInTheDocument();
+
     await user.click(document.getElementById("sync-discovery-3-btn")!);
     await waitFor(() => {
       expect(
@@ -907,6 +995,32 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
         ),
       ).toBe(true);
     });
+
+    // Open Edit Discovery Source sheet, clear include_regex, update interval, and save
+    await user.click(document.getElementById("edit-discovery-3-btn")!);
+    const editDialog = await screen.findByRole("dialog");
+    expect(within(editDialog).getByText("Edit Discovery Source")).toBeInTheDocument();
+    const includeInput = within(editDialog).getByLabelText("Include Regex (optional)");
+    expect(includeInput).toHaveValue("^acme-eng/");
+    await user.clear(includeInput);
+    const intervalInput = within(editDialog).getByLabelText("Sync Interval (seconds)");
+    await user.clear(intervalInput);
+    await user.type(intervalInput, "1800");
+    await user.click(within(editDialog).getByRole("button", { name: "Save Changes" }));
+    await waitFor(() => {
+      expect(
+        submitted.some(
+          (s) =>
+            s.route === "/settings" &&
+            s.fields.intent === "update_discovery_source" &&
+            s.fields.source_id === "3" &&
+            s.fields.include_regex === "" &&
+            s.fields.sync_interval_seconds === "1800",
+        ),
+      ).toBe(true);
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    expect(await screen.findByText("Updated discovery source github:acme-eng.")).toBeInTheDocument();
   }, 15_000);
 
   it("renders /login with fail-closed alert when CONSOLE_SESSION_SECRET is unconfigured", async () => {

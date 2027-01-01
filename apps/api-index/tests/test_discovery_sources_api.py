@@ -170,6 +170,16 @@ def test_discovery_sources_crud_validation_audit_and_sync(tmp_path: Path) -> Non
             ).status_code
             == 400
         )
+        # Invalid api_base_url error messages must reference 'api_base_url', never 'clone_url'
+        bad_api_base = client.post(
+            "/v1/admin/discovery-sources",
+            json={"forge": "github", "org_or_group": "acme-bad-url", "api_base_url": "file:///etc/passwd"},
+            headers=admin_headers,
+        )
+        assert bad_api_base.status_code == 400
+        assert "'api_base_url'" in bad_api_base.json()["error"]
+        assert "'clone_url'" not in bad_api_base.json()["error"]
+
         patch_resp = client.patch(
             f"/v1/admin/discovery-sources/{gh_id}",
             json={
@@ -178,6 +188,7 @@ def test_discovery_sources_crud_validation_audit_and_sync(tmp_path: Path) -> Non
                 "exclude_regex": None,
                 "token_env": "",
                 "topic_filter": ["platform"],
+                "ignored_unknown_key": "should-not-appear-in-audit",
             },
             headers=admin_headers,
         )
@@ -211,6 +222,15 @@ def test_discovery_sources_crud_validation_audit_and_sync(tmp_path: Path) -> Non
         assert "discovery_source.sync_requested" in actions
         assert "discovery_source.delete" in actions
         assert all(ev["actor"] == "ops@acme.test" for ev in audits)
+        upd_audit = next(ev for ev in audits if ev["action"] == "discovery_source.update")
+        assert upd_audit["details"]["fields"] == [
+            "enabled",
+            "exclude_regex",
+            "include_regex",
+            "token_env",
+            "topic_filter",
+        ]
+        assert "ignored_unknown_key" not in upd_audit["details"]["fields"]
 
 
 def test_discovery_safe_regex_and_validators_edge_cases() -> None:
@@ -263,8 +283,17 @@ def test_discovery_safe_regex_and_validators_edge_cases() -> None:
         "^a*(?:x|)a*b",
         "^a*x{0,3}a*b",
         "^a|b*c*d",
+        r"\Aa|b*c*d",
         r"^a*\bb*c",
         "a{65}",
+        "((a|aa))+$",
+        "^((?:a|aa))+$",
+        "^((a|aa)){24}!$",
+        "^" + "(a|aa)" * 24 + "!$",
+        "^" + "(?:a|aa)" * 6 + "!$",
+        "^(((a|aa))){12}!$",
+        "^(a|aa){2}$",
+        "^(a|aa)?$",
     ):
         with pytest.raises(ValueError):
             validate_safe_regex(dangerous)
@@ -275,6 +304,8 @@ def test_discovery_safe_regex_and_validators_edge_cases() -> None:
         "^acme/(api|web|core)-[a-z0-9_-]+$",
         r"^(?P<team>[a-z]+)/svc-[0-9]{1,3}$",
         "^acme/.*-svc$",
+        r"\Aacme/[a-z]+/[a-z]+\Z",
+        "^acme/(api|web)-[a-z]+/[a-z]+$",
         "^org/[a-z0-9_-]+/[a-z0-9_-]+$",
         "^a*aa*b",
         ".*-deprecated$",
@@ -283,7 +314,7 @@ def test_discovery_safe_regex_and_validators_edge_cases() -> None:
         assert compiled is not None
         t0 = time.perf_counter()
         compiled.search("a" * 512)
-        assert (time.perf_counter() - t0) < 0.05
+        assert (time.perf_counter() - t0) < 0.01
 
     assert validate_org_or_group("github", "/Acme-Org/") == "acme-org"
     assert validate_org_or_group("gitlab", "/Org/Sub_Group/Team/") == "org/sub_group/team"

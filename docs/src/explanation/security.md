@@ -20,15 +20,16 @@ Every boundary in `eidos-factory` follows fail-closed least-privilege defaults v
 - Logout requires `POST /logout` (`GET /logout` returns `405`) and clears the cookie with `Expires=Thu, 01 Jan 1970 00:00:00 GMT`. Upstream `401`/`403` responses automatically clear the cookie and redirect to `/login`.
 - Post-login `next` redirect paths re-check `//` after `new URL(...)` normalization to prevent open redirects.
 
-## 4. SSRF & Secret-Env Reference Hardening
+## 4. SSRF, ReDoS & Secret-Env Reference Hardening
 
-- HTTP admin APIs reject `file://` URLs and local filesystem paths (`allow_local_paths=False`), enforce `https://`, and block cloud metadata hosts, AWS IMDSv2 IPv6 (`fd00:ec2::/64`), `0.0.0.0/8`, CGNAT (`100.64.0.0/10`), deprecated site-local IPv6 (`fec0::/10`), mixed Teredo IPv6 addresses, link-local, loopback, and private/cluster-internal hosts.
-- Repositories never store raw Forge tokens or webhook secrets in PostgreSQL — only env-var names (`token_env`, `webhook_secret_env`).
+- HTTP admin APIs and `worker-indexer` discovery HTTP calls reject `file://` URLs and local filesystem paths (`allow_local_paths=False`), block cloud metadata hosts (`169.254.169.254`, AWS IMDSv2 IPv6 `fd00:ec2::/64`), `0.0.0.0/8`, CGNAT (`100.64.0.0/10`), deprecated site-local IPv6 (`fec0::/10`), mixed Teredo IPv6 addresses, link-local, loopback, and private/cluster-internal hosts by default (explicit `*_ALLOW_PRIVATE_CLONE_HOSTS` / `*_ALLOW_LOOPBACK_CLONE_HOSTS` opt-ins never relax cloud metadata/link-local blocks). Discovery HTTP clients disable automatic redirect following and reject cross-origin pagination links (`Link: rel="next"`) to prevent credential exfiltration.
+- Discovery `include_regex` and `exclude_regex` patterns pass strict static ReDoS validation (`validate_safe_regex`: rejecting backreferences, lookarounds, nested quantifiers, quantified alternations, exponential chained alternations, and unanchored multi-quantifier backtracking) before persistence or compilation.
+- Repositories and discovery sources never store raw Forge tokens or webhook secrets in PostgreSQL — only env-var names (`token_env`, `webhook_secret_env`).
 - `validate_secret_env_ref` enforces a hard built-in denylist (`DATABASE_URL`, `ADMIN_API_TOKEN`, `EMBED_INTERNAL_TOKEN`, `CONSOLE_SESSION_SECRET`, `S3_*`, `RUSTFS_*`, `POSTGRES_*`, `EIDOS_*`, `INDEXER_*`, `KUBERNETES_*`, `LD_*`, `PYTHON*`, `UV_*`, `PATH`, etc.) plus an optional strict operator allowlist (`ALLOWED_SECRET_ENVS`).
 
 ## 5. Container & Kubernetes Network Isolation
 
-- **Secrets partitioning**: `eidos-factory-db-secrets` is never mounted into `svc-embed` or `web-console`; `eidos-factory-indexer-secrets` (Forge clone PATs) is mounted strictly into `worker-indexer`.
+- **Secrets partitioning**: `eidos-factory-db-secrets` is never mounted into `svc-embed` or `web-console`; `eidos-factory-indexer-secrets` (Forge PATs and optional auto-provision webhook secrets) is mounted strictly into `worker-indexer`.
 - **NetworkPolicies**:
   - `postgres` (`5432`) accepts connections **only** from `api-index`, `worker-indexer`, and `migration`.
   - `svc-embed` (`8082`) accepts connections **only** from `api-index` and `worker-indexer`, and its egress policy blocks TCP `5432` and all private/CGNAT/metadata CIDRs.

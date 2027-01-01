@@ -70,6 +70,12 @@ Built with **FastAPI**, **Pydantic v2**, and **`orjson`**. Canonical OpenAPI 3.1
 | `DELETE /v1/admin/tokens/{token_id}` | Immediately revoke a token |
 | `GET /v1/admin/settings` | Read singleton `server_settings` |
 | `PUT /v1/admin/settings` | Update singleton `server_settings` |
+| `GET /v1/admin/discovery-sources` | List configured GitHub Org / GitLab Group auto-discovery sources (`forge`, `enabled`, `limit`, `offset`) |
+| `POST /v1/admin/discovery-sources` | Register a GitHub Org or GitLab Group discovery source (SSRF-validated `api_base_url`, env-ref-only `token_env`/`webhook_secret_env`, ReDoS-checked `include_regex`/`exclude_regex`) |
+| `GET /v1/admin/discovery-sources/{source_id}` | Fetch single discovery source configuration and last sync counters/status |
+| `PATCH /v1/admin/discovery-sources/{source_id}` | Update discovery source filters, env refs, webhook provisioning, schedule, or enabled flag (supports explicit `null` clearing) |
+| `DELETE /v1/admin/discovery-sources/{source_id}` | Remove discovery source (`ON DELETE SET NULL` preserves previously discovered repositories and audit events) |
+| `POST /v1/admin/discovery-sources/{source_id}/sync` | Queue an immediate on-demand discovery sync (`202 Accepted`) picked up by the leader `worker-indexer` |
 | `GET /v1/admin/audit` | Query append-only `audit_events` (`actor`, `action`, `target_type`, `limit`, `offset`) |
 
 ### Probes & Telemetry (Unauthenticated)
@@ -99,4 +105,4 @@ Built with **FastAPI**, **Pydantic v2**, and **`orjson`** (configured via Pydant
 
 - `GET /healthz` — process liveness (`200`)
 - `GET /readyz` — `200` when PostgreSQL 18 and `SnapshotStore` are healthy; `503` otherwise
-- `GET /metrics` — Prometheus metrics (jobs claimed/succeeded/failed/retried, build duration histogram, incremental seed hits, poller runs, orphan GC deletions)
+- `GET /metrics` — Prometheus metrics (jobs claimed/succeeded/failed/retried, build duration histogram, incremental seed hits, poller runs, org/group discovery cycles/sources/repo mutations, orphan GC deletions)

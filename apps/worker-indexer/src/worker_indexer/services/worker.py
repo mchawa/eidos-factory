@@ -22,6 +22,7 @@ from worker_indexer.api.health import IndexerMetrics, build_indexer_health_app
 from worker_indexer.config.settings import (
     DEFAULT_BASE_RETRY_BACKOFF_SECONDS,
     DEFAULT_CLAIM_POLL_SECONDS,
+    DEFAULT_DISCOVERY_TICK_SECONDS,
     DEFAULT_INDEXER_WORK_DIR,
     DEFAULT_LEASE_SECONDS,
     DEFAULT_MAX_CONCURRENCY,
@@ -83,7 +84,7 @@ class IndexerWorker:
         poller_enabled: bool = True,
         poll_tick_seconds: float = DEFAULT_POLL_TICK_SECONDS,
         discovery_enabled: bool = True,
-        discovery_tick_seconds: float = 15.0,
+        discovery_tick_seconds: float = DEFAULT_DISCOVERY_TICK_SECONDS,
         base_retry_backoff_seconds: int = DEFAULT_BASE_RETRY_BACKOFF_SECONDS,
         max_retry_backoff_seconds: int = DEFAULT_MAX_RETRY_BACKOFF_SECONDS,
     ) -> None:
@@ -399,6 +400,8 @@ def build_worker_runtime(
         allowed_secret_envs=config.allowed_secret_envs,
         host_env=host_env,
         allow_local_paths=allow_local_paths,
+        allow_private_host=config.allow_private_clone_hosts,
+        allow_loopback=config.allow_loopback_clone_hosts,
     )
     builder = IncrementalSnapshotBuilder(
         state_store=state_store,
@@ -511,10 +514,11 @@ def serve_worker_indexer(*, host: str = "127.0.0.1", port: int = 8083) -> None:
         lifespan=_managed_lifespan,
     )
     _logger.info(
-        "Starting worker-indexer daemon worker_id=%s concurrency=%d poller=%s on %s:%d",
+        "Starting worker-indexer daemon worker_id=%s concurrency=%d poller=%s discovery=%s on %s:%d",
         config.worker_id,
         config.max_concurrency,
         config.poller_enabled,
+        config.discovery_enabled,
         host,
         port,
     )

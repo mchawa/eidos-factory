@@ -6,8 +6,8 @@ export interface ParseIntOptions {
   defaultValue?: number;
 }
 
-const REPO_SLUG_SEGMENT_RE = /^[a-z0-9][a-z0-9._-]*$/;
-const ENV_VAR_NAME_RE = /^[A-Z][A-Z0-9_]{1,127}$/;
+const REPO_SLUG_SEGMENT_RE = /^[a-z0-9._][a-z0-9._-]{0,127}$/;
+const ENV_VAR_NAME_RE = /^[A-Z][A-Z0-9_]{0,127}$/;
 
 /**
  * Built-in secret environment variable denylist mirroring Blueprint v2 (factory_core.security.guards).
@@ -108,22 +108,27 @@ export function safeNextPath(raw: string | null | undefined): string {
 }
 
 export function validateRepoSlug(raw: string): { ok: true; value: string } | { ok: false; error: string } {
-  const normalized = raw.trim().toLowerCase();
+  const normalized = raw.trim().replace(/^\/+|\/+$/g, "").toLowerCase();
   if (!normalized || normalized.length > 200) {
     return { ok: false, error: "Repository slug is required (max 200 characters)." };
   }
-  if (normalized.includes("://") || normalized.includes("\\") || normalized.includes("..")) {
-    return { ok: false, error: "Repository slug must use 'owner/name' format without schemes or '..'." };
+  if (
+    normalized.includes("://") ||
+    normalized.includes("\\") ||
+    normalized.includes("..") ||
+    /[\s\x00-\x1f\x7f]/.test(normalized)
+  ) {
+    return { ok: false, error: "Repository slug must use 'owner/name' format without schemes, whitespace, or '..'." };
   }
   const parts = normalized.split("/");
   if (parts.length < 2) {
     return { ok: false, error: "Repository slug must use 'owner/name' format." };
   }
   for (const part of parts) {
-    if (!REPO_SLUG_SEGMENT_RE.test(part)) {
+    if (!part || part === "." || part === ".." || part.endsWith(".git") || !REPO_SLUG_SEGMENT_RE.test(part)) {
       return {
         ok: false,
-        error: `Invalid slug segment '${part}'. Use lowercase letters, numbers, '.', '_', or '-'.`,
+        error: `Invalid slug segment '${part}'. Use lowercase letters, numbers, '.', '_', or '-' (cannot be '.', '..', start with '-', or end with '.git').`,
       };
     }
   }
@@ -307,6 +312,37 @@ export function parseTopicFilterInput(
   return { ok: true, value: topics };
 }
 
+export function validateDiscoveryApiBaseUrl(
+  raw: string | null | undefined,
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) {
+    return { ok: true, value: null };
+  }
+  if (/[\s\x00-\x1f\x7f\\]/.test(trimmed)) {
+    return { ok: false, error: "API base URL must not contain whitespace, control characters, or backslashes." };
+  }
+  if (trimmed.includes("?") || trimmed.includes("#")) {
+    return { ok: false, error: "API base URL must not contain query parameters or fragments." };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "API base URL must be a valid https:// or http:// URL." };
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return { ok: false, error: "API base URL must use https:// or http://." };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: "API base URL must not embed credentials. Reference a token via token_env instead." };
+  }
+  if (!parsed.hostname) {
+    return { ok: false, error: "API base URL must include a valid hostname." };
+  }
+  return { ok: true, value: trimmed.replace(/\/+$/, "") };
+}
+
 export function validateDiscoveryRegex(
   raw: string | null | undefined,
   label: string,
@@ -322,7 +358,8 @@ export function validateDiscoveryRegex(
     return { ok: false, error: `${label} must not contain control characters.` };
   }
   try {
-    new RegExp(trimmed, "i");
+    const jsCompat = trimmed.replace(/\(\?P</g, "(?<");
+    new RegExp(jsCompat, "i");
   } catch {
     return { ok: false, error: `${label} is not a valid regular expression.` };
   }

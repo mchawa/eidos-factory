@@ -72,6 +72,19 @@ def _actor_for_request(request: Request, principal: AuthenticatedPrincipal) -> s
     return sanitize_actor_header(request.headers.get("x-eidos-actor"), fallback=principal.actor_label)
 
 
+def _validate_api_base_url(url: str, *, runtime: ApiIndexRuntime) -> str:
+    """Validate an optional discovery api_base_url using SSRF rules and report errors under 'api_base_url'."""
+    try:
+        return validate_clone_url(
+            url.strip().rstrip("/"),
+            allow_local_paths=False,
+            allow_private_host=runtime.allow_private_clone_hosts,
+            allow_loopback=runtime.allow_loopback_clone_hosts,
+        )
+    except ValueError as exc:
+        raise ValueError(str(exc).replace("'clone_url'", "'api_base_url'")) from exc
+
+
 def _repo_model_to_upsert_input(
     model: RepoCreateRequest,
     *,
@@ -1092,12 +1105,7 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             create_req = DiscoverySourceCreateRequest.model_validate(payload_or_err)
             api_base_url: str | None = None
             if create_req.api_base_url is not None and create_req.api_base_url.strip():
-                api_base_url = validate_clone_url(
-                    create_req.api_base_url.strip().rstrip("/"),
-                    allow_local_paths=False,
-                    allow_private_host=runtime.allow_private_clone_hosts,
-                    allow_loopback=runtime.allow_loopback_clone_hosts,
-                )
+                api_base_url = _validate_api_base_url(create_req.api_base_url, runtime=runtime)
             token_env = validate_secret_env_ref(
                 create_req.token_env,
                 label="token_env",
@@ -1205,12 +1213,7 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 if update_req.api_base_url is None or not update_req.api_base_url.strip():
                     clear_api_base_url = True
                 else:
-                    api_base_url = validate_clone_url(
-                        update_req.api_base_url.strip().rstrip("/"),
-                        allow_local_paths=False,
-                        allow_private_host=runtime.allow_private_clone_hosts,
-                        allow_loopback=runtime.allow_loopback_clone_hosts,
-                    )
+                    api_base_url = _validate_api_base_url(update_req.api_base_url, runtime=runtime)
 
             token_env: str | None = None
             clear_token_env = False
@@ -1271,7 +1274,7 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             action="discovery_source.update",
             target_type="discovery_source",
             target_id=str(parsed_source_id),
-            details={"org_or_group": updated.org_or_group, "fields": sorted(payload.keys())},
+            details={"org_or_group": updated.org_or_group, "fields": sorted(fields_set)},
         )
         return orjson_response(serialize_discovery_source(updated))
 
