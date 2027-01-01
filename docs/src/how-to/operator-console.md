@@ -40,8 +40,13 @@ Issue least-privilege credentials instead of sharing `ADMIN_API_TOKEN`:
 2. Copy the **reveal-once** `plaintext_token` (`eidos_rk_...` or `eidos_ak_...`) from the confirmation banner. PostgreSQL stores only its SHA-256 hex digest and short prefix.
 3. Click **Revoke** to immediately invalidate leaked or expired credentials without restarting any service.
 
-## 5. Tune Settings & Review Audit Trail (`/settings`)
+## 5. Tune Settings, Manage Auto-Discovery & Review Audit Trail (`/settings`)
 
-- Update singleton `server_settings`: `enable_embeddings`, `default_history_depth`, `default_max_snapshots`, `default_poll_interval_seconds`, `public_api_url`, `default_rate_limit_rpm`, `presigned_redirect_enabled`, and `presigned_ttl_seconds`.
-- Check live health cards for **PostgreSQL 18**, **RustFS / S3 Object Storage**, and **`svc-embed`** (ready workers, loaded model ID, and embedding dimension).
-- Filter the append-only `audit_events` log by actor, action, or target type.
+- **Settings & Audit tab**:
+  - Update singleton `server_settings`: `enable_embeddings`, `default_history_depth`, `default_max_snapshots`, `default_poll_interval_seconds`, `public_api_url`, `default_rate_limit_rpm`, `presigned_redirect_enabled`, and `presigned_ttl_seconds`.
+  - Check live health cards for **PostgreSQL 18**, **RustFS / S3 Object Storage**, and **`svc-embed`** (ready workers, loaded model ID, and embedding dimension).
+  - Filter the append-only `audit_events` log by actor, action, or target type.
+- **Discovery Sources tab**:
+  - Click **Add Source** to register a GitHub Organization or GitLab Group (including nested subgroups and optional self-hosted `api_base_url`), env-var credential references (`token_env`, `webhook_secret_env`), `eidos/` requirement, topic filter, ReDoS-validated `include_regex`/`exclude_regex`, default indexing toggle, optional webhook auto-provisioning, and periodic sync interval (`0` for manual-only or `60..86400`s).
+  - Click the **Edit** button on any row to modify settings or clear optional fields (sending explicit `null`/`[]` values via `PATCH /v1/admin/discovery-sources/{source_id}`).
+  - Click **Sync Now** (`POST /v1/admin/discovery-sources/{source_id}/sync`) to queue an immediate out-of-band discovery run, **Pause / Resume** to toggle periodic scheduling, or **Delete** (confirming via dialog; previously discovered repositories and audit history are preserved).

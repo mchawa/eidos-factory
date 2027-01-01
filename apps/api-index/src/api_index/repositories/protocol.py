@@ -9,6 +9,8 @@ from typing import Any, Protocol
 from factory_core.db.types import (
     ApiTokenRecord,
     AuditEventRecord,
+    DiscoveryForgeKind,
+    DiscoverySourceRecord,
     ForgeKind,
     IndexJobRecord,
     JobStatus,
@@ -333,6 +335,74 @@ class ApiIndexRepository(Protocol):
         offset: int = 0,
     ) -> list[AuditEventRecord]:
         """List audit events ordered newest-first."""
+        ...
+
+    # --- Discovery Sources ---
+    async def create_discovery_source(
+        self,
+        *,
+        forge: DiscoveryForgeKind,
+        org_or_group: str,
+        api_base_url: str | None = None,
+        token_env: str | None = None,
+        webhook_secret_env: str | None = None,
+        require_eidos_dir: bool = True,
+        topic_filter: Sequence[str] = (),
+        include_regex: str | None = None,
+        exclude_regex: str | None = None,
+        default_index_enabled: bool = True,
+        auto_provision_webhook: bool = False,
+        sync_interval_seconds: int = 3600,
+        enabled: bool = True,
+    ) -> DiscoverySourceRecord:
+        """Create a discovery source, raising ValueError if (forge, org_or_group) already exists."""
+        ...
+
+    async def get_discovery_source(self, source_id: int) -> DiscoverySourceRecord | None:
+        """Fetch a discovery source by primary key."""
+        ...
+
+    async def list_discovery_sources(
+        self,
+        *,
+        forge: DiscoveryForgeKind | None = None,
+        enabled_only: bool | None = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[DiscoverySourceRecord]:
+        """List discovery sources ordered by ID."""
+        ...
+
+    async def update_discovery_source(
+        self,
+        source_id: int,
+        *,
+        api_base_url: str | None = None,
+        clear_api_base_url: bool = False,
+        token_env: str | None = None,
+        clear_token_env: bool = False,
+        webhook_secret_env: str | None = None,
+        clear_webhook_secret_env: bool = False,
+        require_eidos_dir: bool | None = None,
+        topic_filter: Sequence[str] | None = None,
+        include_regex: str | None = None,
+        clear_include_regex: bool = False,
+        exclude_regex: str | None = None,
+        clear_exclude_regex: bool = False,
+        default_index_enabled: bool | None = None,
+        auto_provision_webhook: bool | None = None,
+        sync_interval_seconds: int | None = None,
+        enabled: bool | None = None,
+    ) -> DiscoverySourceRecord:
+        """Partially update a discovery source by ID, raising KeyError if not found."""
+        ...
+
+    async def delete_discovery_source(self, source_id: int) -> bool:
+        """Delete a discovery source by ID (repos keep history with discovery_source_id=NULL)."""
+        ...
+
+    async def request_discovery_source_sync(self, source_id: int) -> DiscoverySourceRecord:
+        """Mark sync_requested_at=NOW() and next_sync_at=NOW() so the leader worker runs sync promptly."""
         ...
 
 

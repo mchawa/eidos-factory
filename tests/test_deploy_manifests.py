@@ -279,6 +279,8 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert "http://svc-embed:8082" in api_svc["environment"]["EMBED_SERVICE_URL"]
     assert "35" in str(api_svc["environment"]["EMBED_PROXY_TIMEOUT_SECONDS"])
     assert "S3_FORCE_PATH_STYLE" in api_svc["environment"]
+    assert "API_INDEX_ALLOW_PRIVATE_CLONE_HOSTS" in api_svc["environment"]
+    assert "API_INDEX_ALLOW_LOOPBACK_CLONE_HOSTS" in api_svc["environment"]
     assert "PORTAL_SIGNING_SECRET" in api_svc["environment"]
     assert "3600" in str(api_svc["environment"]["PORTAL_TICKET_TTL_SECONDS"])
     assert "ALLOWED_SECRET_FILE_DIRS" in api_svc["environment"]
@@ -315,6 +317,20 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert "120" in str(indexer_svc["environment"]["INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS"])
     assert "PORTAL_SIGNING_SECRET" not in indexer_svc["environment"]
     assert "ALLOWED_SECRET_FILE_DIRS" in indexer_svc["environment"]
+    assert {
+        "INDEXER_MAX_MATCHED_BRANCHES_PER_REPO",
+        "INDEXER_DISCOVERY_ENABLED",
+        "INDEXER_DISCOVERY_TICK_SECONDS",
+        "INDEXER_DISCOVERY_CONCURRENCY",
+        "INDEXER_DISCOVERY_HTTP_TIMEOUT_SECONDS",
+        "INDEXER_DISCOVERY_MAX_PAGES",
+        "INDEXER_DISCOVERY_BASE_BACKOFF_SECONDS",
+        "INDEXER_DISCOVERY_MAX_BACKOFF_SECONDS",
+        "INDEXER_ALLOW_PRIVATE_CLONE_HOSTS",
+        "INDEXER_ALLOW_LOOPBACK_CLONE_HOSTS",
+        "GITHUB_WEBHOOK_SECRET",
+        "GITLAB_WEBHOOK_TOKEN",
+    } <= set(indexer_svc["environment"])
     assert any(str(t).startswith("/work") for t in indexer_svc.get("tmpfs", []))
 
     web_svc = compose_apps["services"]["web-console"]
@@ -513,6 +529,8 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         "ADMIN_API_TOKEN",
         "EMBED_SERVICE_URL",
         "EMBED_INTERNAL_TOKEN",
+        "API_INDEX_ALLOW_PRIVATE_CLONE_HOSTS",
+        "API_INDEX_ALLOW_LOOPBACK_CLONE_HOSTS",
         "PORTAL_SIGNING_SECRET",
         "PORTAL_TICKET_TTL_SECONDS",
         "ALLOWED_SECRET_FILE_DIRS",
@@ -528,6 +546,20 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         "key": "PORTAL_TICKET_TTL_SECONDS",
     }
     cm_data = parsed["deploy/k8s/base/configmap.yaml"][0]["data"]
+    assert {
+        "API_INDEX_ALLOW_PRIVATE_CLONE_HOSTS",
+        "API_INDEX_ALLOW_LOOPBACK_CLONE_HOSTS",
+        "INDEXER_MAX_MATCHED_BRANCHES_PER_REPO",
+        "INDEXER_DISCOVERY_ENABLED",
+        "INDEXER_DISCOVERY_TICK_SECONDS",
+        "INDEXER_DISCOVERY_CONCURRENCY",
+        "INDEXER_DISCOVERY_HTTP_TIMEOUT_SECONDS",
+        "INDEXER_DISCOVERY_MAX_PAGES",
+        "INDEXER_DISCOVERY_BASE_BACKOFF_SECONDS",
+        "INDEXER_DISCOVERY_MAX_BACKOFF_SECONDS",
+        "INDEXER_ALLOW_PRIVATE_CLONE_HOSTS",
+        "INDEXER_ALLOW_LOOPBACK_CLONE_HOSTS",
+    } <= set(cm_data)
     assert cm_data["PORTAL_TICKET_TTL_SECONDS"] == "3600"
     assert cm_data["INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS"] == "120"
     assert "CONSOLE_PUBLIC_ORIGIN" in cm_data
@@ -582,6 +614,21 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert indexer_c["readinessProbe"]["httpGet"]["path"] == "/readyz"
     assert indexer_c["readinessProbe"]["timeoutSeconds"] >= 5
     indexer_env_map = {e["name"]: e for e in indexer_c["env"]}
+    indexer_env_names = set(indexer_env_map)
+    assert {
+        "INDEXER_MAX_MATCHED_BRANCHES_PER_REPO",
+        "INDEXER_DISCOVERY_ENABLED",
+        "INDEXER_DISCOVERY_TICK_SECONDS",
+        "INDEXER_DISCOVERY_CONCURRENCY",
+        "INDEXER_DISCOVERY_HTTP_TIMEOUT_SECONDS",
+        "INDEXER_DISCOVERY_MAX_PAGES",
+        "INDEXER_DISCOVERY_BASE_BACKOFF_SECONDS",
+        "INDEXER_DISCOVERY_MAX_BACKOFF_SECONDS",
+        "INDEXER_ALLOW_PRIVATE_CLONE_HOSTS",
+        "INDEXER_ALLOW_LOOPBACK_CLONE_HOSTS",
+        "GITHUB_WEBHOOK_SECRET",
+        "GITLAB_WEBHOOK_TOKEN",
+    } <= indexer_env_names
     assert "PORTAL_SIGNING_SECRET" not in indexer_env_map
     assert indexer_env_map["INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS"]["valueFrom"]["configMapKeyRef"] == {
         "name": "eidos-factory-config",
@@ -660,6 +707,9 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     } <= set(secrets_by_name)
     assert "DATABASE_URL" not in secrets_by_name["eidos-factory-embed-secrets"]["stringData"]
     assert "DATABASE_URL" not in secrets_by_name["eidos-factory-console-secrets"]["stringData"]
+    assert {"GITHUB_WEBHOOK_SECRET", "GITLAB_WEBHOOK_TOKEN"} <= set(
+        secrets_by_name["eidos-factory-indexer-secrets"]["stringData"]
+    )
     assert "PORTAL_SIGNING_SECRET" in secrets_by_name["eidos-factory-api-secrets"]["stringData"]
     for other_secret_name in (
         "eidos-factory-db-secrets",

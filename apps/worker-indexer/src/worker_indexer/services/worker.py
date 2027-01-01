@@ -22,6 +22,7 @@ from worker_indexer.api.health import IndexerMetrics, build_indexer_health_app
 from worker_indexer.config.settings import (
     DEFAULT_BASE_RETRY_BACKOFF_SECONDS,
     DEFAULT_CLAIM_POLL_SECONDS,
+    DEFAULT_DISCOVERY_TICK_SECONDS,
     DEFAULT_INDEXER_WORK_DIR,
     DEFAULT_LEASE_SECONDS,
     DEFAULT_MAX_CONCURRENCY,
@@ -40,6 +41,7 @@ from worker_indexer.services.builder import (
     LeaseLostError,
     OrphanGarbageCollector,
 )
+from worker_indexer.services.discovery import DiscoveryRunner
 from worker_indexer.services.mirror_cache import MirrorCache
 from worker_indexer.services.poller import RepoPoller
 
@@ -61,7 +63,7 @@ class JobOutcome:
 
 
 class IndexerWorker:
-    """Horizontally scalable background worker daemon for PostgreSQL index_jobs, polling, and orphan GC."""
+    """Horizontally scalable background worker daemon for PostgreSQL index_jobs, polling, discovery, and orphan GC."""
 
     def __init__(
         self,
@@ -70,6 +72,7 @@ class IndexerWorker:
         snapshot_store: SnapshotStore,
         builder: IncrementalSnapshotBuilder,
         poller: RepoPoller | None = None,
+        discovery_runner: DiscoveryRunner | None = None,
         orphan_gc: OrphanGarbageCollector | None = None,
         metrics: IndexerMetrics | None = None,
         worker_id: str | None = None,
@@ -81,6 +84,8 @@ class IndexerWorker:
         orphan_gc_interval_seconds: int = DEFAULT_ORPHAN_GC_INTERVAL_SECONDS,
         poller_enabled: bool = True,
         poll_tick_seconds: float = DEFAULT_POLL_TICK_SECONDS,
+        discovery_enabled: bool = True,
+        discovery_tick_seconds: float = DEFAULT_DISCOVERY_TICK_SECONDS,
         base_retry_backoff_seconds: int = DEFAULT_BASE_RETRY_BACKOFF_SECONDS,
         max_retry_backoff_seconds: int = DEFAULT_MAX_RETRY_BACKOFF_SECONDS,
     ) -> None:
@@ -93,6 +98,7 @@ class IndexerWorker:
         self.snapshot_store = snapshot_store
         self.builder = builder
         self.poller = poller
+        self.discovery_runner = discovery_runner
         self.orphan_gc = orphan_gc
         self.metrics = metrics or IndexerMetrics()
         self.worker_id = (worker_id or default_worker_id()).strip()
@@ -108,6 +114,8 @@ class IndexerWorker:
         self.orphan_gc_interval_seconds = max(0, int(orphan_gc_interval_seconds))
         self.poller_enabled = bool(poller_enabled)
         self.poll_tick_seconds = max(0.05, float(poll_tick_seconds))
+        self.discovery_enabled = bool(discovery_enabled)
+        self.discovery_tick_seconds = max(0.05, float(discovery_tick_seconds))
         self.base_retry_backoff_seconds = max(0, int(base_retry_backoff_seconds))
         self.max_retry_backoff_seconds = max(1, int(max_retry_backoff_seconds))
 
@@ -374,7 +382,7 @@ class IndexerWorker:
             await self.run_orphan_gc_once()
 
     def start(self) -> None:
-        """Start concurrent worker slots, expired-job reclaimer, optional poller, and periodic orphan GC."""
+        """Start concurrent worker slots, reclaimer, optional poller, optional discovery loop, and orphan GC."""
         if self._tasks:
             return
         stop_event = asyncio.Event()
@@ -386,6 +394,12 @@ class IndexerWorker:
         if self.poller_enabled and self.poller is not None:
             self._tasks.append(
                 asyncio.create_task(self.poller.run_forever(stop_event, tick_seconds=self.poll_tick_seconds))
+            )
+        if self.discovery_enabled and self.discovery_runner is not None:
+            self._tasks.append(
+                asyncio.create_task(
+                    self.discovery_runner.run_forever(stop_event, tick_seconds=self.discovery_tick_seconds)
+                )
             )
         if self.orphan_gc is not None and self.orphan_gc_interval_seconds > 0:
             self._tasks.append(asyncio.create_task(self._orphan_gc_loop(stop_event)))
@@ -402,6 +416,8 @@ class IndexerWorker:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         await self.builder.drain_background_cleanups()
+        if self.discovery_runner is not None:
+            await self.discovery_runner.aclose()
 
 
 def build_worker_runtime(
@@ -412,7 +428,7 @@ def build_worker_runtime(
     host_env: Mapping[str, str] | None = None,
     allow_local_paths: bool = False,
 ) -> tuple[IndexerWorker, FastAPI]:
-    """Assemble MirrorCache, Builder, Poller, OrphanGC, IndexerWorker, and :8083 FastAPI ops app."""
+    """Assemble MirrorCache, Builder, Poller, DiscoveryRunner, OrphanGC, IndexerWorker, and :8083 FastAPI ops app."""
     metrics = IndexerMetrics()
     mirror_cache = MirrorCache(
         config.work_dir,
@@ -421,6 +437,8 @@ def build_worker_runtime(
         allowed_secret_file_dirs=config.allowed_secret_file_dirs,
         host_env=host_env,
         allow_local_paths=allow_local_paths,
+        allow_private_host=config.allow_private_clone_hosts,
+        allow_loopback=config.allow_loopback_clone_hosts,
     )
     builder = IncrementalSnapshotBuilder(
         state_store=state_store,
@@ -441,6 +459,19 @@ def build_worker_runtime(
         poll_concurrency=config.poll_concurrency,
         max_matched_branches_per_repo=config.max_matched_branches_per_repo,
     )
+    discovery_runner = DiscoveryRunner(
+        state_store=state_store,
+        metrics=metrics,
+        allowed_secret_envs=config.allowed_secret_envs,
+        host_env=host_env,
+        allow_private_clone_hosts=config.allow_private_clone_hosts,
+        allow_loopback_clone_hosts=config.allow_loopback_clone_hosts,
+        discovery_concurrency=config.discovery_concurrency,
+        http_timeout_seconds=config.discovery_http_timeout_seconds,
+        max_pages=config.discovery_max_pages,
+        base_backoff_seconds=config.discovery_base_backoff_seconds,
+        max_backoff_seconds=config.discovery_max_backoff_seconds,
+    )
     orphan_gc = OrphanGarbageCollector(
         state_store=state_store,
         snapshot_store=snapshot_store,
@@ -452,6 +483,7 @@ def build_worker_runtime(
         snapshot_store=snapshot_store,
         builder=builder,
         poller=poller,
+        discovery_runner=discovery_runner,
         orphan_gc=orphan_gc,
         metrics=metrics,
         worker_id=config.worker_id,
@@ -462,6 +494,8 @@ def build_worker_runtime(
         orphan_gc_interval_seconds=config.orphan_gc_interval_seconds,
         poller_enabled=config.poller_enabled,
         poll_tick_seconds=config.poll_tick_seconds,
+        discovery_enabled=config.discovery_enabled,
+        discovery_tick_seconds=config.discovery_tick_seconds,
         base_retry_backoff_seconds=config.base_retry_backoff_seconds,
         max_retry_backoff_seconds=config.max_retry_backoff_seconds,
     )
@@ -522,10 +556,11 @@ def serve_worker_indexer(*, host: str = "127.0.0.1", port: int = 8083) -> None:
         lifespan=_managed_lifespan,
     )
     _logger.info(
-        "Starting worker-indexer daemon worker_id=%s concurrency=%d poller=%s on %s:%d",
+        "Starting worker-indexer daemon worker_id=%s concurrency=%d poller=%s discovery=%s on %s:%d",
         config.worker_id,
         config.max_concurrency,
         config.poller_enabled,
+        config.discovery_enabled,
         host,
         port,
     )

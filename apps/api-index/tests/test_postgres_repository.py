@@ -16,7 +16,7 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 
 from api_index.db.migrate import run_downgrade, run_upgrade
-from api_index.db.models import ApiToken, AuditEvent, Repo, ServerSettings
+from api_index.db.models import ApiToken, AuditEvent, DiscoverySource, Repo, ServerSettings
 from api_index.db.seed import seed_server_defaults, seed_server_defaults_in_session
 from api_index.repositories import PostgresApiIndexRepository
 from api_index.repositories.postgres import _is_undefined_table_error
@@ -712,6 +712,99 @@ def test_postgres_api_index_repository_sql_paths() -> None:
         assert appended.action == "repo.create"
         assert len(await repo_aud.list_audit_events(target_type="repo", action="repo.create")) == 1
 
+        # 7. Discovery Sources SQL paths (create, duplicate, get, list, update+clear, request_sync, delete)
+        ds_m = DiscoverySource(
+            id=1,
+            forge="github",
+            org_or_group="acme",
+            api_base_url="https://ghe.acme.internal/api/v3",
+            token_env="GITHUB_TOKEN",
+            webhook_secret_env="GITHUB_WEBHOOK_SECRET",
+            require_eidos_dir=True,
+            topic_filter=["eidos"],
+            include_regex="^acme/",
+            exclude_regex="-old$",
+            default_index_enabled=True,
+            auto_provision_webhook=True,
+            sync_interval_seconds=3600,
+            enabled=True,
+            next_sync_at=now,
+            created_at=now,
+            updated_at=now,
+        )
+        repo_ds_create, _ = _make_repo([])
+        created_ds = await repo_ds_create.create_discovery_source(
+            forge="github",
+            org_or_group="Acme",
+            api_base_url="https://ghe.acme.internal/api/v3",
+            token_env="GITHUB_TOKEN",
+            webhook_secret_env="GITHUB_WEBHOOK_SECRET",
+            topic_filter=["eidos"],
+            include_regex="^acme/",
+            exclude_regex="-old$",
+            auto_provision_webhook=True,
+        )
+        assert created_ds.org_or_group == "acme"
+
+        repo_ds_dup, _ = _make_repo([])
+        _RecordingSession.flush = _dup_flush  # type: ignore[method-assign]
+        try:
+            with pytest.raises(ValueError, match="already exists"):
+                await repo_ds_dup.create_discovery_source(forge="github", org_or_group="acme")
+        finally:
+            _RecordingSession.flush = orig_flush  # type: ignore[method-assign]
+
+        repo_ds, _ = _make_repo(
+            [
+                _FakeResult(scalar=ds_m),  # get_discovery_source
+                _FakeResult(scalar=None),  # get_discovery_source missing
+                _FakeResult(scalars=[ds_m]),  # list_discovery_sources
+                _FakeResult(scalar=ds_m),  # update_discovery_source set
+                _FakeResult(scalar=ds_m),  # update_discovery_source clear
+                _FakeResult(scalar=None),  # update_discovery_source missing
+                _FakeResult(scalar=ds_m),  # request_discovery_source_sync
+                _FakeResult(scalar=None),  # request_discovery_source_sync missing
+                _FakeResult(rowcount=1),  # delete_discovery_source
+                _FakeResult(rowcount=0),  # delete_discovery_source missing
+            ]
+        )
+        assert (await repo_ds.get_discovery_source(1)) is not None
+        assert (await repo_ds.get_discovery_source(999)) is None
+        assert len(await repo_ds.list_discovery_sources(forge="github", enabled_only=True)) == 1
+        upd_ds = await repo_ds.update_discovery_source(
+            1,
+            api_base_url="https://api.github.com",
+            token_env="GITHUB_TOKEN",
+            webhook_secret_env="GITHUB_WEBHOOK_SECRET",
+            require_eidos_dir=False,
+            topic_filter=["backend"],
+            include_regex="^acme/svc-",
+            exclude_regex="-deprecated$",
+            default_index_enabled=False,
+            auto_provision_webhook=False,
+            sync_interval_seconds=1800,
+            enabled=True,
+        )
+        assert upd_ds.sync_interval_seconds == 1800
+        clr_ds = await repo_ds.update_discovery_source(
+            1,
+            clear_api_base_url=True,
+            clear_token_env=True,
+            clear_webhook_secret_env=True,
+            clear_include_regex=True,
+            clear_exclude_regex=True,
+            topic_filter=[],
+        )
+        assert clr_ds.api_base_url is None and clr_ds.include_regex is None and clr_ds.topic_filter == ()
+        with pytest.raises(KeyError):
+            await repo_ds.update_discovery_source(999, enabled=False)
+        req_ds = await repo_ds.request_discovery_source_sync(1)
+        assert req_ds.sync_requested_at is not None
+        with pytest.raises(KeyError):
+            await repo_ds.request_discovery_source_sync(999)
+        assert await repo_ds.delete_discovery_source(1) is True
+        assert await repo_ds.delete_discovery_source(999) is False
+
     asyncio.run(_run())
 
 
@@ -736,7 +829,7 @@ def test_live_postgres_api_index_repository_roundtrip() -> None:
             async with engine.begin() as conn:
                 await conn.execute(
                     text(
-                        "TRUNCATE TABLE snapshots, audit_events, api_token_repos, api_tokens, repos "
+                        "TRUNCATE TABLE snapshots, audit_events, api_token_repos, api_tokens, repos, discovery_sources "
                         "RESTART IDENTITY CASCADE"
                     )
                 )
@@ -974,6 +1067,86 @@ def test_live_postgres_api_index_repository_roundtrip() -> None:
                 actor=p.actor_label, action="live.ok", target_type="repo", target_id=str(r0.id)
             )
             assert len(await repo.list_audit_events(action="live.ok")) == 1
+
+            # Discovery sources CRUD, unique/CHECK constraints, request_sync, and ON DELETE SET NULL on repos
+            ds_gh = await repo.create_discovery_source(
+                forge="github",
+                org_or_group="Acme-Live",
+                api_base_url="https://ghe.acme.internal/api/v3",
+                token_env="GITHUB_TOKEN",
+                webhook_secret_env="GITHUB_WEBHOOK_SECRET",
+                topic_filter=["eidos", "backend"],
+                include_regex="^acme-live/",
+                exclude_regex="-archived$",
+                auto_provision_webhook=True,
+                sync_interval_seconds=1800,
+            )
+            assert ds_gh.org_or_group == "acme-live" and ds_gh.topic_filter == ("eidos", "backend")
+            ds_gl = await repo.create_discovery_source(
+                forge="gitlab",
+                org_or_group="acme/platform",
+                sync_interval_seconds=0,
+                enabled=False,
+            )
+            assert (await repo.get_discovery_source(ds_gh.id)) is not None
+            assert len(await repo.list_discovery_sources(forge="github")) == 1
+            assert len(await repo.list_discovery_sources(enabled_only=True)) == 1
+            assert len(await repo.list_discovery_sources()) == 2
+
+            # Unique constraint (forge, org_or_group)
+            with pytest.raises(ValueError, match="already exists"):
+                await repo.create_discovery_source(forge="github", org_or_group="acme-live")
+
+            # DB CHECK constraints (forge, sync_interval_seconds, non-negative counts)
+            async with engine.begin() as conn:
+                with pytest.raises(IntegrityError):
+                    async with conn.begin_nested():
+                        await conn.execute(
+                            text("INSERT INTO discovery_sources (forge, org_or_group) VALUES ('bitbucket', 'bad-org')")
+                        )
+                with pytest.raises(IntegrityError):
+                    async with conn.begin_nested():
+                        await conn.execute(
+                            text(
+                                "INSERT INTO discovery_sources (forge, org_or_group, sync_interval_seconds) "
+                                "VALUES ('github', 'bad-interval', 30)"
+                            )
+                        )
+                with pytest.raises(IntegrityError):
+                    async with conn.begin_nested():
+                        await conn.execute(
+                            text(
+                                "INSERT INTO discovery_sources (forge, org_or_group, last_discovered_count) "
+                                "VALUES ('github', 'bad-count', -1)"
+                            )
+                        )
+
+            # Update & clear nullable fields + request_discovery_source_sync
+            updated_ds = await repo.update_discovery_source(
+                ds_gh.id,
+                clear_api_base_url=True,
+                clear_token_env=True,
+                clear_webhook_secret_env=True,
+                clear_include_regex=True,
+                clear_exclude_regex=True,
+                topic_filter=[],
+                sync_interval_seconds=3600,
+            )
+            assert updated_ds.api_base_url is None and updated_ds.token_env is None
+            assert updated_ds.include_regex is None and updated_ds.topic_filter == ()
+            queued_ds = await repo.request_discovery_source_sync(ds_gl.id)
+            assert queued_ds.sync_requested_at is not None and queued_ds.next_sync_at is not None
+
+            # Verify ON DELETE SET NULL preserves repo while clearing repos.discovery_source_id
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text("UPDATE repos SET discovery_source_id = :sid WHERE id = :rid"),
+                    {"sid": ds_gh.id, "rid": r0.id},
+                )
+            assert await repo.delete_discovery_source(ds_gh.id) is True
+            assert await repo.delete_discovery_source(ds_gh.id) is False
+            r0_after = await repo.get_repo(r0.id)
+            assert r0_after is not None and r0_after.discovery_source_id is None
 
             # Seed real snapshots rows across r1, r2, r3 (leaving r0 with 0 snapshots) via raw SQL.
             base_time = datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC)

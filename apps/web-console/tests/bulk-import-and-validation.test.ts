@@ -21,6 +21,8 @@ import {
   parseTrackedBranchesInput,
   validateBranchName,
   validateBranchPattern,
+  validateDiscoveryApiBaseUrl,
+  validateDiscoveryRegex,
   validateEnvVarRef,
   validateHttpsCloneUrl,
   validatePublicApiUrl,
@@ -308,8 +310,14 @@ describe("Bulk JSON/YAML repository import parser", () => {
 describe("Validation and formatting helpers", () => {
   it("validates slugs, branches, HTTPS URLs, env-var references, secret-file refs, and strict integers", () => {
     expect(validateRepoSlug("Acme/Payments")).toEqual({ ok: true, value: "acme/payments" });
+    expect(validateRepoSlug("acme/.github")).toEqual({ ok: true, value: "acme/.github" });
+    expect(validateRepoSlug("acme/_internal")).toEqual({ ok: true, value: "acme/_internal" });
+    expect(validateRepoSlug("_sub/.config")).toEqual({ ok: true, value: "_sub/.config" });
     expect(validateRepoSlug("invalid-slug").ok).toBe(false);
     expect(validateRepoSlug("acme/../evil").ok).toBe(false);
+    expect(validateRepoSlug("acme/.").ok).toBe(false);
+    expect(validateRepoSlug("acme/-bad").ok).toBe(false);
+    expect(validateRepoSlug("acme/foo.git").ok).toBe(false);
 
     expect(validateBranchName("main")).toEqual({ ok: true, value: "main" });
     expect(validateBranchName("-u=evil").ok).toBe(false);
@@ -343,6 +351,23 @@ describe("Validation and formatting helpers", () => {
     expect(validateHttpsCloneUrl("ssh://git@github.com/acme/api.git").ok).toBe(false);
     expect(validateHttpsCloneUrl("", { required: true }).ok).toBe(false);
 
+    expect(validateDiscoveryApiBaseUrl("https://ghe.acme.internal/api/v3/")).toEqual({
+      ok: true,
+      value: "https://ghe.acme.internal/api/v3",
+    });
+    expect(validateDiscoveryApiBaseUrl("http://gitlab.internal:8080/")).toEqual({
+      ok: true,
+      value: "http://gitlab.internal:8080",
+    });
+    expect(validateDiscoveryApiBaseUrl("file:///tmp/gitlab").ok).toBe(false);
+    expect(validateDiscoveryApiBaseUrl("https://user:pass@ghe.acme.internal").ok).toBe(false);
+
+    expect(validateDiscoveryRegex("^(?P<team>[a-z]+)/svc-[0-9]{1,3}$", "include_regex")).toEqual({
+      ok: true,
+      value: "^(?P<team>[a-z]+)/svc-[0-9]{1,3}$",
+    });
+    expect(validateDiscoveryRegex("[unclosed", "include_regex").ok).toBe(false);
+
     expect(validatePublicApiUrl("https://index.acme.internal/")).toEqual({
       ok: true,
       value: "https://index.acme.internal",
@@ -354,6 +379,7 @@ describe("Validation and formatting helpers", () => {
       ok: true,
       value: "GITHUB_TOKEN",
     });
+    expect(validateEnvVarRef("A", "token_env")).toEqual({ ok: true, value: "A" });
     expect(validateEnvVarRef("raw-secret-value", "token_env").ok).toBe(false);
     expect(validateEnvVarRef("DATABASE_URL", "token_env").ok).toBe(false);
     expect(validateEnvVarRef("ADMIN_API_TOKEN", "webhook_secret_env").ok).toBe(false);

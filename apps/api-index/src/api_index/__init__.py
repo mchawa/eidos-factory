@@ -12,6 +12,8 @@ from api_index.api.app import (
 )
 from api_index.api.schemas import (
     CancelJobRequest,
+    DiscoverySourceCreateRequest,
+    DiscoverySourceUpdateRequest,
     EmbedRequest,
     EmbedResponse,
     HealthResponse,
@@ -61,6 +63,8 @@ __all__ = [
     "AuthError",
     "AuthenticatedPrincipal",
     "CancelJobRequest",
+    "DiscoverySourceCreateRequest",
+    "DiscoverySourceUpdateRequest",
     "EmbedHealthStatus",
     "EmbedProxyClient",
     "EmbedProxyError",

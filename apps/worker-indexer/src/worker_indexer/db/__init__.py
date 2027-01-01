@@ -6,6 +6,8 @@ from typing import Any
 
 from worker_indexer.db.models import (
     API_TOKENS_TABLE,
+    AUDIT_EVENTS_TABLE,
+    DISCOVERY_SOURCES_TABLE,
     REPOS_TABLE,
     SERVER_SETTINGS_TABLE,
     WORKER_INDEXER_METADATA,
@@ -31,6 +33,8 @@ def __getattr__(name: str) -> Any:
 
 __all__ = [
     "API_TOKENS_TABLE",
+    "AUDIT_EVENTS_TABLE",
+    "DISCOVERY_SOURCES_TABLE",
     "REPOS_TABLE",
     "SERVER_SETTINGS_TABLE",
     "WORKER_INDEXER_METADATA",

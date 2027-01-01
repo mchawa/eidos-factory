@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import Interval, delete, desc, exists, func, literal, or_, select, text, update
+from sqlalchemy import Interval, and_, case, delete, desc, exists, func, literal, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import SQLAlchemyError
@@ -18,6 +18,7 @@ from sqlmodel import col
 from factory_core.db.engine import (
     check_db_health,
     create_session_factory,
+    discovery_source_to_record,
     enqueue_index_job_in_session,
     job_to_record,
     poll_state_to_record,
@@ -27,6 +28,8 @@ from factory_core.db.engine import (
 )
 from factory_core.db.types import (
     POLLER_LEADER_LOCK_KEY,
+    DiscoverySourceRecord,
+    ForgeKind,
     IndexJobRecord,
     QueueStats,
     RepoRecord,
@@ -35,16 +38,21 @@ from factory_core.db.types import (
     SnapshotRecord,
     TriggerSource,
     ensure_utc,
+    normalize_repo_slug,
     truncate_error_message,
+    validate_forge,
 )
 from worker_indexer.db.models import (
     API_TOKENS_TABLE,
+    AUDIT_EVENTS_TABLE,
+    DISCOVERY_SOURCES_TABLE,
     REPOS_TABLE,
     SERVER_SETTINGS_TABLE,
     IndexJob,
     RepoPollState,
     Snapshot,
 )
+from worker_indexer.repositories.protocol import DiscoveredRepoUpsertResult
 
 _MAX_CLAIM_SCAN_ITERATIONS = 32
 _REPO_PRUNE_LOCK_OFFSET = -1_000_000_000
@@ -70,6 +78,7 @@ _REPO_WITH_POLL_COLS = (
     REPOS_TABLE.c.history_depth,
     REPOS_TABLE.c.max_snapshots,
     REPOS_TABLE.c.poll_interval_seconds,
+    REPOS_TABLE.c.discovery_source_id,
     REPOS_TABLE.c.created_at,
     REPOS_TABLE.c.updated_at,
     REPOS_TABLE.c.github_app_id,
@@ -903,24 +912,225 @@ class PostgresWorkerIndexerRepository:
             jobs_cancelled=counts["cancelled"],
         )
 
+    # --- Discovery Sources ---
+
+    async def list_discovery_sources_due_for_sync(
+        self,
+        *,
+        now: datetime | None = None,
+        limit: int = 100,
+    ) -> list[DiscoverySourceRecord]:
+        cutoff = ensure_utc(now) or _utc_now()
+        scheduled_due = and_(
+            DISCOVERY_SOURCES_TABLE.c.enabled.is_(True),
+            DISCOVERY_SOURCES_TABLE.c.sync_interval_seconds > 0,
+            or_(
+                DISCOVERY_SOURCES_TABLE.c.next_sync_at.is_(None),
+                DISCOVERY_SOURCES_TABLE.c.next_sync_at <= cutoff,
+            ),
+        )
+        stmt = (
+            select(DISCOVERY_SOURCES_TABLE)
+            .where(or_(DISCOVERY_SOURCES_TABLE.c.sync_requested_at.is_not(None), scheduled_due))
+            .order_by(
+                DISCOVERY_SOURCES_TABLE.c.sync_requested_at.asc().nulls_last(),
+                DISCOVERY_SOURCES_TABLE.c.next_sync_at.asc().nulls_first(),
+                DISCOVERY_SOURCES_TABLE.c.id.asc(),
+            )
+            .limit(limit)
+        )
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).mappings().all()
+            return [discovery_source_to_record(r) for r in rows]
+
+    async def list_repos_for_discovery_source(self, source_id: int) -> list[RepoRecord]:
+        stmt = (
+            select(*_REPO_WITH_POLL_COLS)
+            .select_from(REPOS_TABLE.outerjoin(RepoPollState, col(RepoPollState.repo_id) == REPOS_TABLE.c.id))
+            .where(REPOS_TABLE.c.discovery_source_id == source_id)
+            .order_by(REPOS_TABLE.c.id.asc())
+        )
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).mappings().all()
+            return [repo_to_record(r) for r in rows]
+
+    async def upsert_discovered_repo(
+        self,
+        *,
+        source_id: int,
+        forge: ForgeKind,
+        slug: str,
+        default_branch: str,
+        clone_url: str,
+        token_env: str | None,
+        webhook_secret_env: str | None,
+        default_index_enabled: bool,
+    ) -> DiscoveredRepoUpsertResult:
+        valid_forge = validate_forge(forge)
+        norm_slug = normalize_repo_slug(slug)
+        clean_branch = default_branch.strip() or "main"
+        now = _utc_now()
+        async with self._open_session() as session, session.begin():
+            insert_stmt = (
+                pg_insert(REPOS_TABLE)
+                .values(
+                    forge=valid_forge,
+                    slug=norm_slug,
+                    default_branch=clean_branch,
+                    tracked_branches=[clean_branch],
+                    clone_url=clone_url,
+                    token_env=token_env,
+                    webhook_secret_env=webhook_secret_env,
+                    enabled=True,
+                    index_enabled=default_index_enabled,
+                    discovery_source_id=source_id,
+                    created_at=now,
+                    updated_at=now,
+                )
+                .on_conflict_do_nothing(index_elements=[REPOS_TABLE.c.forge, REPOS_TABLE.c.slug])
+                .returning(REPOS_TABLE)
+            )
+            inserted = (await session.execute(insert_stmt)).mappings().one_or_none()
+            if inserted is not None:
+                return DiscoveredRepoUpsertResult(repo=repo_to_record(inserted), outcome="registered")
+
+            existing = (
+                (
+                    await session.execute(
+                        select(REPOS_TABLE)
+                        .where(REPOS_TABLE.c.forge == valid_forge, REPOS_TABLE.c.slug == norm_slug)
+                        .with_for_update()
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            existing_rec = repo_to_record(existing)
+            if existing_rec.discovery_source_id != source_id:
+                return DiscoveredRepoUpsertResult(repo=existing_rec, outcome="skipped_manual")
+
+            was_disabled = not existing_rec.enabled
+            effective_token_env = existing_rec.token_env if existing_rec.github_app_id is not None else token_env
+            metadata_changed = (
+                existing_rec.default_branch != clean_branch
+                or existing_rec.clone_url != clone_url
+                or existing_rec.token_env != effective_token_env
+                or existing_rec.webhook_secret_env != webhook_secret_env
+            )
+            if not was_disabled and not metadata_changed:
+                return DiscoveredRepoUpsertResult(repo=existing_rec, outcome="unchanged")
+
+            updated = (
+                (
+                    await session.execute(
+                        update(REPOS_TABLE)
+                        .where(REPOS_TABLE.c.id == existing_rec.id)
+                        .values(
+                            default_branch=clean_branch,
+                            clone_url=clone_url,
+                            token_env=effective_token_env,
+                            webhook_secret_env=webhook_secret_env,
+                            enabled=True,
+                            updated_at=now,
+                        )
+                        .returning(REPOS_TABLE)
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            return DiscoveredRepoUpsertResult(
+                repo=repo_to_record(updated),
+                outcome="enabled" if was_disabled else "updated",
+            )
+
+    async def disable_discovered_repo(self, repo_id: int, *, source_id: int) -> RepoRecord | None:
+        now = _utc_now()
+        async with self._open_session() as session, session.begin():
+            row = (
+                (
+                    await session.execute(
+                        update(REPOS_TABLE)
+                        .where(
+                            REPOS_TABLE.c.id == repo_id,
+                            REPOS_TABLE.c.discovery_source_id == source_id,
+                            REPOS_TABLE.c.enabled.is_(True),
+                        )
+                        .values(enabled=False, updated_at=now)
+                        .returning(REPOS_TABLE)
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+            return repo_to_record(row) if row is not None else None
+
+    async def record_discovery_source_sync_result(
+        self,
+        source_id: int,
+        *,
+        synced_at: datetime,
+        next_sync_at: datetime | None,
+        discovered_count: int,
+        registered_count: int,
+        disabled_count: int,
+        error: str | None = None,
+        failed: bool = False,
+        clear_sync_request_before: datetime | None = None,
+    ) -> None:
+        when = ensure_utc(synced_at) or _utc_now()
+        next_at = ensure_utc(next_sync_at)
+        err_val = truncate_error_message(error) if error else None
+        clear_before = ensure_utc(clear_sync_request_before)
+        values: dict[str, Any] = {
+            "last_synced_at": when,
+            "last_error": err_val,
+            "next_sync_at": next_at,
+            "sync_failure_count": (func.coalesce(DISCOVERY_SOURCES_TABLE.c.sync_failure_count, 0) + 1 if failed else 0),
+            "updated_at": when,
+        }
+        if not failed:
+            values["last_discovered_count"] = max(0, int(discovered_count))
+            values["last_registered_count"] = max(0, int(registered_count))
+            values["last_disabled_count"] = max(0, int(disabled_count))
+        if clear_before is not None:
+            values["sync_requested_at"] = case(
+                (DISCOVERY_SOURCES_TABLE.c.sync_requested_at <= clear_before, None),
+                else_=DISCOVERY_SOURCES_TABLE.c.sync_requested_at,
+            )
+        async with self._open_session() as session, session.begin():
+            await session.execute(
+                update(DISCOVERY_SOURCES_TABLE).where(DISCOVERY_SOURCES_TABLE.c.id == source_id).values(**values)
+            )
+
+    async def append_audit_event(
+        self,
+        *,
+        actor: str,
+        action: str,
+        target_type: str,
+        target_id: str,
+        details: Mapping[str, Any] | None = None,
+    ) -> None:
+        now = _utc_now()
+        async with self._open_session() as session, session.begin():
+            await session.execute(
+                pg_insert(AUDIT_EVENTS_TABLE).values(
+                    actor=actor.strip() or "worker-indexer:discovery",
+                    action=action.strip(),
+                    target_type=target_type.strip(),
+                    target_id=str(target_id),
+                    details=dict(details) if details else {},
+                    created_at=now,
+                )
+            )
+
     # --- Leader Lock ---
 
     def leader_lock(self, lock_key: int = POLLER_LEADER_LOCK_KEY) -> AbstractAsyncContextManager[bool]:
         @asynccontextmanager
-        async def _ctx() -> AsyncGenerator[bool]:
-            if self._engine is None:
-                async with self._open_session() as session:
-                    acquired = bool(
-                        (await session.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": lock_key})).scalar()
-                    )
-                    try:
-                        yield acquired
-                    finally:
-                        if acquired:
-                            await session.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": lock_key})
-                return
-
-            async with self._engine.connect() as conn:
+        async def _lock_on_engine(engine: AsyncEngine) -> AsyncGenerator[bool]:
+            async with engine.connect() as conn:
                 acquired = False
                 try:
                     acquired = bool(
@@ -935,6 +1145,41 @@ class PostgresWorkerIndexerRepository:
                             await conn.commit()
                         except BaseException:
                             await conn.invalidate()
+                            raise
+
+        @asynccontextmanager
+        async def _ctx() -> AsyncGenerator[bool]:
+            if self._engine is not None:
+                async with _lock_on_engine(self._engine) as acquired:
+                    yield acquired
+                return
+
+            async with self._open_session() as session:
+                bind = getattr(session, "bind", None)
+                if bind is not None and callable(getattr(bind, "connect", None)):
+                    async with _lock_on_engine(cast(AsyncEngine, bind)) as acquired:
+                        yield acquired
+                    return
+
+                acquired = False
+                try:
+                    acquired = bool(
+                        (await session.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": lock_key})).scalar()
+                    )
+                    if callable(getattr(session, "commit", None)):
+                        await session.commit()
+                    yield acquired
+                finally:
+                    if acquired:
+                        try:
+                            await session.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": lock_key})
+                            if callable(getattr(session, "commit", None)):
+                                await session.commit()
+                        except BaseException:
+                            if callable(getattr(session, "invalidate", None)):
+                                await session.invalidate()
+                            elif callable(getattr(session, "close", None)):
+                                await session.close()
                             raise
 
         return _ctx()

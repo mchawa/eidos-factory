@@ -25,7 +25,7 @@ For running a single service directly on your host during development, each serv
 | `api-index` | `127.0.0.1:8081` | Stateless client, webhook, embed-proxy, and `/v1/admin/*` HTTP API |
 | `svc-embed` | `127.0.0.1:8082` | DB-free warm Harrier ONNX embedding pool (`/models` volume, `HF_HUB_OFFLINE=1` default) |
 | `model-seed` | optional profile (`model-seed`) | One-shot CPU/ONNX seeder (`python -m svc_embed.services.model_seed`, disk-backed `embed_seed_staging:/staging` volume) uploading pinned Harrier artifacts + `model-manifest.json` last into RustFS/S3 |
-| `worker-indexer` | `127.0.0.1:8083` | Stateless Git + Eidos incremental snapshot builder, poller, and GC |
+| `worker-indexer` | `127.0.0.1:8083` | Stateless Git + Eidos incremental snapshot builder, poller, org/group auto-discovery, and GC |
 | `web-console` | `127.0.0.1:3000` | React Router v8 SSR Operator Web Console |
 
 ## 1. Start Infrastructure (`infra.yml`)
@@ -50,8 +50,9 @@ Replace every placeholder secret in `deploy/compose/.env.apps`:
 - `ADMIN_API_TOKEN` (bootstrap admin token for `/v1/admin/*` and initial Web Console login)
 - `EMBED_INTERNAL_TOKEN` (shared secret between `api-index`, `worker-indexer`, and `svc-embed`)
 - `CONSOLE_SESSION_SECRET` (minimum 32 random characters; `web-console` fails closed if shorter)
-- Optional `GITHUB_TOKEN` / `GITLAB_TOKEN` (read-only clone PATs mounted **only** into `worker-indexer`)
-- Optional `GITHUB_WEBHOOK_SECRET` / `GITLAB_WEBHOOK_TOKEN` (mounted **only** into `api-index`)
+- Optional `GITHUB_TOKEN` / `GITLAB_TOKEN` (Forge PATs for cloning & org/group auto-discovery, mounted **only** into `worker-indexer`)
+- Optional `GITHUB_WEBHOOK_SECRET` / `GITLAB_WEBHOOK_TOKEN` (mounted into `api-index` for webhook verification, and optionally into `worker-indexer` when discovery `auto_provision_webhook=true` is enabled)
+- Optional `INDEXER_DISCOVERY_*` and `*_ALLOW_PRIVATE_CLONE_HOSTS` tuning (for self-hosted GitHub Enterprise / GitLab instances)
 
 Launch the application services:
 

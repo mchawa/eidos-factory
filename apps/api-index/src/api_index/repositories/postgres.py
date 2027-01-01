@@ -18,6 +18,7 @@ from api_index.db.models import (
     ApiToken,
     ApiTokenRepo,
     AuditEvent,
+    DiscoverySource,
     Repo,
     ServerSettings,
     index_jobs_table,
@@ -28,6 +29,7 @@ from factory_core.db.engine import (
     audit_to_record,
     check_db_health,
     create_session_factory,
+    discovery_source_to_record,
     enqueue_index_job_in_session,
     job_to_record,
     poll_state_to_record,
@@ -39,6 +41,8 @@ from factory_core.db.engine import (
 from factory_core.db.types import (
     ApiTokenRecord,
     AuditEventRecord,
+    DiscoveryForgeKind,
+    DiscoverySourceRecord,
     ForgeKind,
     IndexJobRecord,
     JobStateConflictError,
@@ -57,11 +61,16 @@ from factory_core.db.types import (
     ensure_utc,
     normalize_repo_slug,
     truncate_error_message,
+    validate_discovery_bounds,
+    validate_discovery_forge,
     validate_forge,
     validate_job_status,
+    validate_org_or_group,
     validate_repo_bounds,
+    validate_safe_regex,
     validate_server_settings_bounds,
     validate_token_policy,
+    validate_topic_filter,
 )
 from factory_core.security import validate_tracked_branches
 
@@ -1247,6 +1256,179 @@ class PostgresApiIndexRepository:
         async with self._open_session() as session:
             rows = (await session.execute(stmt)).scalars().all()
             return [audit_to_record(ev) for ev in rows]
+
+    # --- Discovery Sources ---
+
+    async def create_discovery_source(
+        self,
+        *,
+        forge: DiscoveryForgeKind,
+        org_or_group: str,
+        api_base_url: str | None = None,
+        token_env: str | None = None,
+        webhook_secret_env: str | None = None,
+        require_eidos_dir: bool = True,
+        topic_filter: Sequence[str] = (),
+        include_regex: str | None = None,
+        exclude_regex: str | None = None,
+        default_index_enabled: bool = True,
+        auto_provision_webhook: bool = False,
+        sync_interval_seconds: int = 3600,
+        enabled: bool = True,
+    ) -> DiscoverySourceRecord:
+        valid_forge = validate_discovery_forge(forge)
+        norm_org = validate_org_or_group(valid_forge, org_or_group)
+        topics = list(validate_topic_filter(list(topic_filter)))
+        clean_inc = validate_safe_regex(include_regex, label="include_regex")
+        clean_exc = validate_safe_regex(exclude_regex, label="exclude_regex")
+        validate_discovery_bounds(sync_interval_seconds=sync_interval_seconds)
+        now = _utc_now()
+        try:
+            async with self._open_session() as session, session.begin():
+                row = DiscoverySource(
+                    forge=valid_forge,
+                    org_or_group=norm_org,
+                    api_base_url=api_base_url,
+                    token_env=token_env,
+                    webhook_secret_env=webhook_secret_env,
+                    require_eidos_dir=require_eidos_dir,
+                    topic_filter=topics,
+                    include_regex=clean_inc,
+                    exclude_regex=clean_exc,
+                    default_index_enabled=default_index_enabled,
+                    auto_provision_webhook=auto_provision_webhook,
+                    sync_interval_seconds=sync_interval_seconds,
+                    enabled=enabled,
+                    next_sync_at=now if enabled and sync_interval_seconds > 0 else None,
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(row)
+                await session.flush()
+                return discovery_source_to_record(row)
+        except IntegrityError as exc:
+            raise ValueError(f"Discovery source '{valid_forge}:{norm_org}' already exists.") from exc
+
+    async def get_discovery_source(self, source_id: int) -> DiscoverySourceRecord | None:
+        async with self._open_session() as session:
+            row = (
+                await session.execute(select(DiscoverySource).where(col(DiscoverySource.id) == source_id))
+            ).scalar_one_or_none()
+            return discovery_source_to_record(row) if row is not None else None
+
+    async def list_discovery_sources(
+        self,
+        *,
+        forge: DiscoveryForgeKind | None = None,
+        enabled_only: bool | None = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[DiscoverySourceRecord]:
+        stmt = select(DiscoverySource)
+        if forge is not None:
+            stmt = stmt.where(col(DiscoverySource.forge) == validate_discovery_forge(forge))
+        if enabled_only is not None:
+            stmt = stmt.where(col(DiscoverySource.enabled).is_(enabled_only))
+        stmt = stmt.order_by(col(DiscoverySource.id).asc()).offset(offset).limit(limit)
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+            return [discovery_source_to_record(row) for row in rows]
+
+    async def update_discovery_source(
+        self,
+        source_id: int,
+        *,
+        api_base_url: str | None = None,
+        clear_api_base_url: bool = False,
+        token_env: str | None = None,
+        clear_token_env: bool = False,
+        webhook_secret_env: str | None = None,
+        clear_webhook_secret_env: bool = False,
+        require_eidos_dir: bool | None = None,
+        topic_filter: Sequence[str] | None = None,
+        include_regex: str | None = None,
+        clear_include_regex: bool = False,
+        exclude_regex: str | None = None,
+        clear_exclude_regex: bool = False,
+        default_index_enabled: bool | None = None,
+        auto_provision_webhook: bool | None = None,
+        sync_interval_seconds: int | None = None,
+        enabled: bool | None = None,
+    ) -> DiscoverySourceRecord:
+        validate_discovery_bounds(sync_interval_seconds=sync_interval_seconds)
+        topics_list = list(validate_topic_filter(list(topic_filter))) if topic_filter is not None else None
+        clean_inc = None if clear_include_regex else validate_safe_regex(include_regex, label="include_regex")
+        clean_exc = None if clear_exclude_regex else validate_safe_regex(exclude_regex, label="exclude_regex")
+        async with self._open_session() as session, session.begin():
+            row = (
+                await session.execute(
+                    select(DiscoverySource).where(col(DiscoverySource.id) == source_id).with_for_update()
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                raise KeyError(f"Discovery source {source_id} not found.")
+            if clear_api_base_url:
+                row.api_base_url = None
+            elif api_base_url is not None:
+                row.api_base_url = api_base_url
+            if clear_token_env:
+                row.token_env = None
+            elif token_env is not None:
+                row.token_env = token_env
+            if clear_webhook_secret_env:
+                row.webhook_secret_env = None
+            elif webhook_secret_env is not None:
+                row.webhook_secret_env = webhook_secret_env
+            if require_eidos_dir is not None:
+                row.require_eidos_dir = require_eidos_dir
+            if topics_list is not None:
+                row.topic_filter = topics_list
+            if clear_include_regex:
+                row.include_regex = None
+            elif include_regex is not None:
+                row.include_regex = clean_inc
+            if clear_exclude_regex:
+                row.exclude_regex = None
+            elif exclude_regex is not None:
+                row.exclude_regex = clean_exc
+            if default_index_enabled is not None:
+                row.default_index_enabled = default_index_enabled
+            if auto_provision_webhook is not None:
+                row.auto_provision_webhook = auto_provision_webhook
+            if sync_interval_seconds is not None:
+                row.sync_interval_seconds = sync_interval_seconds
+            if enabled is not None:
+                row.enabled = enabled
+            now = _utc_now()
+            if row.enabled and row.sync_interval_seconds > 0 and row.next_sync_at is None:
+                row.next_sync_at = now
+            row.updated_at = now
+            await session.flush()
+            return discovery_source_to_record(row)
+
+    async def delete_discovery_source(self, source_id: int) -> bool:
+        async with self._open_session() as session, session.begin():
+            res = cast(
+                CursorResult[Any],
+                await session.execute(delete(DiscoverySource).where(col(DiscoverySource.id) == source_id)),
+            )
+            return (res.rowcount or 0) > 0
+
+    async def request_discovery_source_sync(self, source_id: int) -> DiscoverySourceRecord:
+        now = _utc_now()
+        async with self._open_session() as session, session.begin():
+            row = (
+                await session.execute(
+                    select(DiscoverySource).where(col(DiscoverySource.id) == source_id).with_for_update()
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                raise KeyError(f"Discovery source {source_id} not found.")
+            row.sync_requested_at = now
+            row.next_sync_at = now
+            row.updated_at = now
+            await session.flush()
+            return discovery_source_to_record(row)
 
 
 __all__ = ["PostgresApiIndexRepository"]

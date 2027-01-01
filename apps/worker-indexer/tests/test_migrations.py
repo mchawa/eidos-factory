@@ -45,6 +45,7 @@ _SIBLING_EXCLUDE_TABLES = frozenset(
     {
         "server_settings",
         "repos",
+        "discovery_sources",
         "api_tokens",
         "api_token_repos",
         "audit_events",
@@ -148,7 +149,14 @@ def test_worker_indexer_alembic_migrations_offline_sql_and_model_parity(monkeypa
     upgrade_sql = sql_buf.getvalue()
 
     expected_tables = ("snapshots", "index_jobs", "repo_poll_state")
-    forbidden_api_tables = ("server_settings", "repos", "api_tokens", "api_token_repos", "audit_events")
+    forbidden_api_tables = (
+        "server_settings",
+        "repos",
+        "discovery_sources",
+        "api_tokens",
+        "api_token_repos",
+        "audit_events",
+    )
     for tbl in expected_tables:
         assert f"CREATE TABLE {tbl}" in upgrade_sql
     for other_tbl in forbidden_api_tables:

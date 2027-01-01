@@ -421,10 +421,143 @@ class ReadyResponse(BaseModel):
     embed_ok: bool
 
 
+class DiscoverySourceCreateRequest(BaseModel):
+    """Request schema for POST /v1/admin/discovery-sources."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    forge: StrictStr
+    org_or_group: StrictStr
+    api_base_url: StrictStr | None = None
+    token_env: StrictStr | None = None
+    webhook_secret_env: StrictStr | None = None
+    require_eidos_dir: StrictBool = True
+    topic_filter: list[StrictStr] | None = Field(default_factory=list)
+    include_regex: StrictStr | None = None
+    exclude_regex: StrictStr | None = None
+    default_index_enabled: StrictBool = True
+    auto_provision_webhook: StrictBool = False
+    sync_interval_seconds: StrictInt = Field(default=3600, ge=0, le=86_400)
+    enabled: StrictBool = True
+
+    @field_validator("forge")
+    @classmethod
+    def _validate_forge(cls, value: str) -> str:
+        from factory_core.db.types import validate_discovery_forge
+
+        return validate_discovery_forge(value.strip().lower())
+
+    @field_validator("org_or_group")
+    @classmethod
+    def _validate_org_not_blank(cls, value: str) -> str:
+        cleaned = value.strip().strip("/")
+        if not cleaned:
+            raise ValueError("'org_or_group' must not be empty.")
+        return cleaned
+
+    @field_validator("topic_filter")
+    @classmethod
+    def _validate_topics(cls, value: list[str] | None) -> list[str]:
+        from factory_core.db.types import validate_topic_filter
+
+        return list(validate_topic_filter(value))
+
+    @field_validator("include_regex")
+    @classmethod
+    def _validate_include_regex(cls, value: str | None) -> str | None:
+        from factory_core.db.types import validate_safe_regex
+
+        return validate_safe_regex(value, label="include_regex")
+
+    @field_validator("exclude_regex")
+    @classmethod
+    def _validate_exclude_regex(cls, value: str | None) -> str | None:
+        from factory_core.db.types import validate_safe_regex
+
+        return validate_safe_regex(value, label="exclude_regex")
+
+    @field_validator("sync_interval_seconds")
+    @classmethod
+    def _validate_sync_interval(cls, value: int) -> int:
+        from factory_core.db.types import validate_discovery_bounds
+
+        validate_discovery_bounds(sync_interval_seconds=value)
+        return value
+
+    @model_validator(mode="after")
+    def _validate_org_for_forge(self) -> DiscoverySourceCreateRequest:
+        from factory_core.db.types import validate_org_or_group
+
+        self.org_or_group = validate_org_or_group(self.forge, self.org_or_group)
+        return self
+
+
+class DiscoverySourceUpdateRequest(BaseModel):
+    """Partial update request schema for PATCH /v1/admin/discovery-sources/{source_id}."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    forge: StrictStr | None = None
+    org_or_group: StrictStr | None = None
+    api_base_url: StrictStr | None = None
+    token_env: StrictStr | None = None
+    webhook_secret_env: StrictStr | None = None
+    require_eidos_dir: StrictBool | None = None
+    topic_filter: list[StrictStr] | None = None
+    include_regex: StrictStr | None = None
+    exclude_regex: StrictStr | None = None
+    default_index_enabled: StrictBool | None = None
+    auto_provision_webhook: StrictBool | None = None
+    sync_interval_seconds: StrictInt | None = Field(default=None, ge=0, le=86_400)
+    enabled: StrictBool | None = None
+
+    @field_validator("forge")
+    @classmethod
+    def _validate_forge(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        from factory_core.db.types import validate_discovery_forge
+
+        return validate_discovery_forge(value.strip().lower())
+
+    @field_validator("topic_filter")
+    @classmethod
+    def _validate_topics(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        from factory_core.db.types import validate_topic_filter
+
+        return list(validate_topic_filter(value))
+
+    @field_validator("include_regex")
+    @classmethod
+    def _validate_include_regex(cls, value: str | None) -> str | None:
+        from factory_core.db.types import validate_safe_regex
+
+        return validate_safe_regex(value, label="include_regex")
+
+    @field_validator("exclude_regex")
+    @classmethod
+    def _validate_exclude_regex(cls, value: str | None) -> str | None:
+        from factory_core.db.types import validate_safe_regex
+
+        return validate_safe_regex(value, label="exclude_regex")
+
+    @field_validator("sync_interval_seconds")
+    @classmethod
+    def _validate_sync_interval(cls, value: int | None) -> int | None:
+        from factory_core.db.types import validate_discovery_bounds
+
+        validate_discovery_bounds(sync_interval_seconds=value)
+        return value
+
+
 __all__ = [
     "MAX_EMBED_TEXTS",
     "MAX_EMBED_TEXT_CHARS",
     "CancelJobRequest",
+    "DiscoverySourceCreateRequest",
+    "DiscoverySourceUpdateRequest",
     "EmbedRequest",
     "EmbedResponse",
     "HealthResponse",

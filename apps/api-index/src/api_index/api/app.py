@@ -39,6 +39,7 @@ from factory_core.db.engine import create_async_db_engine
 from factory_core.db.types import (
     ApiTokenRecord,
     AuditEventRecord,
+    DiscoverySourceRecord,
     IndexJobRecord,
     RepoRecord,
     ServerSettingsRecord,
@@ -330,6 +331,7 @@ def serialize_admin_repo(
         "history_depth": repo.history_depth,
         "max_snapshots": repo.max_snapshots,
         "poll_interval_seconds": repo.poll_interval_seconds,
+        "discovery_source_id": repo.discovery_source_id,
         "last_polled_at": format_iso(repo.last_polled_at),
         "last_remote_sha": repo.last_remote_sha,
         "poll_failure_count": repo.poll_failure_count,
@@ -361,6 +363,36 @@ def serialize_admin_repo(
         )
         payload["active_jobs"] = [serialize_job(job, repo_slug=repo.slug) for job in resolved_active_jobs]
     return payload
+
+
+def serialize_discovery_source(source: DiscoverySourceRecord) -> dict[str, Any]:
+    """Serialize DiscoverySourceRecord for /v1/admin/discovery-sources (env-var refs only; zero raw secrets)."""
+    return {
+        "id": source.id,
+        "forge": source.forge,
+        "org_or_group": source.org_or_group,
+        "api_base_url": source.api_base_url,
+        "token_env": source.token_env,
+        "webhook_secret_env": source.webhook_secret_env,
+        "require_eidos_dir": source.require_eidos_dir,
+        "topic_filter": list(source.topic_filter),
+        "include_regex": source.include_regex,
+        "exclude_regex": source.exclude_regex,
+        "default_index_enabled": source.default_index_enabled,
+        "auto_provision_webhook": source.auto_provision_webhook,
+        "sync_interval_seconds": source.sync_interval_seconds,
+        "enabled": source.enabled,
+        "last_synced_at": format_iso(source.last_synced_at),
+        "last_error": source.last_error,
+        "last_discovered_count": source.last_discovered_count,
+        "last_registered_count": source.last_registered_count,
+        "last_disabled_count": source.last_disabled_count,
+        "sync_requested_at": format_iso(source.sync_requested_at),
+        "next_sync_at": format_iso(source.next_sync_at),
+        "sync_failure_count": source.sync_failure_count,
+        "created_at": format_iso(source.created_at),
+        "updated_at": format_iso(source.updated_at),
+    }
 
 
 def serialize_retained_snapshot(snapshot: SnapshotRecord) -> dict[str, Any]:
@@ -832,6 +864,7 @@ __all__ = [
     "serialize_admin_repo",
     "serialize_audit_event",
     "serialize_client_repo",
+    "serialize_discovery_source",
     "serialize_job",
     "serialize_retained_snapshot",
     "serialize_settings",

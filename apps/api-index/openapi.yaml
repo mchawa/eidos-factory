@@ -1123,3 +1123,168 @@ paths:
           description: Unauthorized
         "403":
           description: Admin role required
+  /v1/admin/discovery-sources:
+    get:
+      summary: List configured GitHub Org and GitLab Group auto-discovery sources
+      security:
+        - adminBearer: []
+      parameters:
+        - name: forge
+          in: query
+          schema:
+            type: string
+            enum: [github, gitlab]
+        - name: enabled
+          in: query
+          schema: { type: boolean }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 50 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        "200":
+          description: Paginated discovery sources
+        "400":
+          description: Invalid filter or pagination parameters
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+    post:
+      summary: Create a GitHub Org or GitLab Group discovery source (env-var secret refs only)
+      security:
+        - adminBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [forge, org_or_group]
+              properties:
+                forge: { type: string, enum: [github, gitlab] }
+                org_or_group: { type: string }
+                api_base_url: { type: [string, "null"] }
+                token_env: { type: [string, "null"] }
+                webhook_secret_env: { type: [string, "null"] }
+                require_eidos_dir: { type: boolean, default: true }
+                topic_filter: { type: array, items: { type: string } }
+                include_regex: { type: [string, "null"] }
+                exclude_regex: { type: [string, "null"] }
+                default_index_enabled: { type: boolean, default: true }
+                auto_provision_webhook: { type: boolean, default: false }
+                sync_interval_seconds: { type: integer, minimum: 0, maximum: 86400, default: 3600 }
+                enabled: { type: boolean, default: true }
+      responses:
+        "201":
+          description: Discovery source created
+        "400":
+          description: Validation error (invalid regex/ReDoS, forbidden env ref, invalid api_base_url)
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+        "409":
+          description: Discovery source already exists for (forge, org_or_group)
+  /v1/admin/discovery-sources/{source_id}:
+    get:
+      summary: Get a single discovery source by ID
+      security:
+        - adminBearer: []
+      parameters:
+        - name: source_id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Discovery source detail
+        "400":
+          description: Invalid source_id
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+        "404":
+          description: Discovery source not found
+    patch:
+      summary: Partially update a discovery source (env-var secret refs and ReDoS-safe regexes only)
+      security:
+        - adminBearer: []
+      parameters:
+        - name: source_id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                api_base_url: { type: [string, "null"] }
+                token_env: { type: [string, "null"] }
+                webhook_secret_env: { type: [string, "null"] }
+                require_eidos_dir: { type: boolean }
+                topic_filter: { type: array, items: { type: string } }
+                include_regex: { type: [string, "null"] }
+                exclude_regex: { type: [string, "null"] }
+                default_index_enabled: { type: boolean }
+                auto_provision_webhook: { type: boolean }
+                sync_interval_seconds: { type: integer, minimum: 0, maximum: 86400 }
+                enabled: { type: boolean }
+      responses:
+        "200":
+          description: Discovery source updated
+        "400":
+          description: Validation error
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+        "404":
+          description: Discovery source not found
+    delete:
+      summary: Delete a discovery source without deleting historical repos, snapshots, or audit events
+      security:
+        - adminBearer: []
+      parameters:
+        - name: source_id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Discovery source deleted
+        "400":
+          description: Invalid source_id
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+        "404":
+          description: Discovery source not found
+  /v1/admin/discovery-sources/{source_id}/sync:
+    post:
+      summary: Request an immediate leader-elected discovery sync for a discovery source
+      security:
+        - adminBearer: []
+      parameters:
+        - name: source_id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        "202":
+          description: Discovery sync requested
+        "400":
+          description: Invalid source_id
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+        "404":
+          description: Discovery source not found

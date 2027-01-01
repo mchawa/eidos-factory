@@ -6,8 +6,8 @@ export interface ParseIntOptions {
   defaultValue?: number;
 }
 
-const REPO_SLUG_SEGMENT_RE = /^[a-z0-9][a-z0-9._-]*$/;
-const ENV_VAR_NAME_RE = /^[A-Z][A-Z0-9_]{1,127}$/;
+const REPO_SLUG_SEGMENT_RE = /^[a-z0-9._][a-z0-9._-]{0,127}$/;
+const ENV_VAR_NAME_RE = /^[A-Z][A-Z0-9_]{0,127}$/;
 
 /**
  * Built-in secret environment variable denylist mirroring Blueprint v2 (factory_core.security.guards).
@@ -110,22 +110,27 @@ export function safeNextPath(raw: string | null | undefined): string {
 }
 
 export function validateRepoSlug(raw: string): { ok: true; value: string } | { ok: false; error: string } {
-  const normalized = raw.trim().toLowerCase();
+  const normalized = raw.trim().replace(/^\/+|\/+$/g, "").toLowerCase();
   if (!normalized || normalized.length > 200) {
     return { ok: false, error: "Repository slug is required (max 200 characters)." };
   }
-  if (normalized.includes("://") || normalized.includes("\\") || normalized.includes("..")) {
-    return { ok: false, error: "Repository slug must use 'owner/name' format without schemes or '..'." };
+  if (
+    normalized.includes("://") ||
+    normalized.includes("\\") ||
+    normalized.includes("..") ||
+    /[\s\x00-\x1f\x7f]/.test(normalized)
+  ) {
+    return { ok: false, error: "Repository slug must use 'owner/name' format without schemes, whitespace, or '..'." };
   }
   const parts = normalized.split("/");
   if (parts.length < 2) {
     return { ok: false, error: "Repository slug must use 'owner/name' format." };
   }
   for (const part of parts) {
-    if (!REPO_SLUG_SEGMENT_RE.test(part)) {
+    if (!part || part === "." || part === ".." || part.endsWith(".git") || !REPO_SLUG_SEGMENT_RE.test(part)) {
       return {
         ok: false,
-        error: `Invalid slug segment '${part}'. Use lowercase letters, numbers, '.', '_', or '-'.`,
+        error: `Invalid slug segment '${part}'. Use lowercase letters, numbers, '.', '_', or '-' (cannot be '.', '..', start with '-', or end with '.git').`,
       };
     }
   }
@@ -346,6 +351,124 @@ export function validateEnvVarRef(
       ok: false,
       error: `${label} '${trimmed}' is reserved by the control plane and cannot be referenced by repositories.`,
     };
+  }
+  return { ok: true, value: trimmed };
+}
+
+const GITHUB_ORG_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/;
+const GITLAB_GROUP_SEGMENT_RE = /^[a-z0-9_][a-z0-9._-]{0,127}$/;
+const TOPIC_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+export function validateOrgOrGroup(
+  forge: "github" | "gitlab",
+  raw: string,
+): { ok: true; value: string } | { ok: false; error: string } {
+  const cleaned = raw.trim().replace(/^\/+|\/+$/g, "").toLowerCase();
+  if (!cleaned) {
+    return {
+      ok: false,
+      error: forge === "github" ? "GitHub organization name is required." : "GitLab group path is required.",
+    };
+  }
+  if (cleaned.includes("..") || cleaned.includes("\\") || /[\s\x00-\x1f\x7f]/.test(cleaned)) {
+    return { ok: false, error: "Organization/group contains disallowed characters." };
+  }
+  if (forge === "github") {
+    if (cleaned.includes("/") || !GITHUB_ORG_RE.test(cleaned)) {
+      return {
+        ok: false,
+        error: "GitHub organization must be a single 1..39 character login (letters, digits, hyphens).",
+      };
+    }
+    return { ok: true, value: cleaned };
+  }
+  for (const seg of cleaned.split("/")) {
+    if (!seg || seg === "." || seg === ".." || seg.endsWith(".git") || !GITLAB_GROUP_SEGMENT_RE.test(seg)) {
+      return { ok: false, error: `Invalid GitLab group segment '${seg}'.` };
+    }
+  }
+  return { ok: true, value: cleaned };
+}
+
+export function parseTopicFilterInput(
+  raw: string | null | undefined,
+): { ok: true; value: string[] } | { ok: false; error: string } {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) {
+    return { ok: true, value: [] };
+  }
+  const seen = new Set<string>();
+  const topics: string[] = [];
+  for (const part of trimmed.split(",")) {
+    const t = part.trim().toLowerCase();
+    if (!t) continue;
+    if (!TOPIC_RE.test(t)) {
+      return {
+        ok: false,
+        error: `Invalid topic '${t}'. Use lowercase letters, digits, '.', '_', or '-'.`,
+      };
+    }
+    if (!seen.has(t)) {
+      seen.add(t);
+      topics.push(t);
+    }
+  }
+  if (topics.length > 32) {
+    return { ok: false, error: "At most 32 topic filters are supported." };
+  }
+  return { ok: true, value: topics };
+}
+
+export function validateDiscoveryApiBaseUrl(
+  raw: string | null | undefined,
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) {
+    return { ok: true, value: null };
+  }
+  if (/[\s\x00-\x1f\x7f\\]/.test(trimmed)) {
+    return { ok: false, error: "API base URL must not contain whitespace, control characters, or backslashes." };
+  }
+  if (trimmed.includes("?") || trimmed.includes("#")) {
+    return { ok: false, error: "API base URL must not contain query parameters or fragments." };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "API base URL must be a valid https:// or http:// URL." };
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return { ok: false, error: "API base URL must use https:// or http://." };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: "API base URL must not embed credentials. Reference a token via token_env instead." };
+  }
+  if (!parsed.hostname) {
+    return { ok: false, error: "API base URL must include a valid hostname." };
+  }
+  return { ok: true, value: trimmed.replace(/\/+$/, "") };
+}
+
+export function validateDiscoveryRegex(
+  raw: string | null | undefined,
+  label: string,
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) {
+    return { ok: true, value: null };
+  }
+  if (trimmed.length > 256) {
+    return { ok: false, error: `${label} must be 256 characters or fewer.` };
+  }
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    return { ok: false, error: `${label} must not contain control characters.` };
+  }
+  try {
+    const jsCompat = trimmed.replace(/\(\?P</g, "(?<");
+    new RegExp(jsCompat, "i");
+  } catch {
+    return { ok: false, error: `${label} is not a valid regular expression.` };
   }
   return { ok: true, value: trimmed };
 }

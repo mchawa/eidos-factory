@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from factory_core.db.types import (
     ApiTokenRecord,
     AuditEventRecord,
+    DiscoverySourceRecord,
     IndexJobRecord,
     RepoPollStateRecord,
     RepoRecord,
@@ -23,6 +24,7 @@ from factory_core.db.types import (
     SnapshotRecord,
     TriggerSource,
     _audit_model_to_record,
+    _discovery_source_model_to_record,
     _job_model_to_record,
     _poll_state_model_to_record,
     _repo_model_to_record,
@@ -200,6 +202,11 @@ def audit_to_record(model: Any) -> AuditEventRecord:
     return _audit_model_to_record(model)
 
 
+def discovery_source_to_record(model: Any) -> DiscoverySourceRecord:
+    """Convert a DiscoverySource row or mapping to an immutable DiscoverySourceRecord."""
+    return _discovery_source_model_to_record(model)
+
+
 async def enqueue_index_job_in_session(
     session: Any,
     *,
@@ -253,6 +260,7 @@ __all__ = [
     "create_async_db_engine",
     "create_postgres_engine",
     "create_session_factory",
+    "discovery_source_to_record",
     "enqueue_index_job_in_session",
     "job_to_record",
     "normalize_psycopg_url",

@@ -1,5 +1,7 @@
 export type RepoForge = "github" | "gitlab" | "bare_git";
 
+export type DiscoveryForge = "github" | "gitlab";
+
 export type IndexJobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 
 export type IndexJobTriggerSource = "webhook" | "poll" | "admin" | "bulk";
@@ -91,6 +93,7 @@ export interface AdminRepoItem {
   last_remote_sha: string | null;
   poll_failure_count: number;
   next_poll_at: string | null;
+  discovery_source_id?: number | null;
   created_at: string;
   updated_at: string;
   latest_snapshot?: SnapshotRecord | null;
@@ -268,4 +271,66 @@ export interface UpdateSettingsInput {
   presigned_redirect_enabled?: boolean;
   presigned_ttl_seconds?: number;
   portal_enabled?: boolean;
+}
+
+export interface DiscoverySourceRecord {
+  id: number;
+  forge: DiscoveryForge;
+  org_or_group: string;
+  api_base_url: string | null;
+  token_env: string | null;
+  webhook_secret_env: string | null;
+  require_eidos_dir: boolean;
+  topic_filter: string[];
+  include_regex: string | null;
+  exclude_regex: string | null;
+  default_index_enabled: boolean;
+  auto_provision_webhook: boolean;
+  sync_interval_seconds: number;
+  enabled: boolean;
+  last_synced_at: string | null;
+  last_error: string | null;
+  last_discovered_count: number;
+  last_registered_count: number;
+  last_disabled_count: number;
+  sync_requested_at: string | null;
+  next_sync_at: string | null;
+  sync_failure_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateDiscoverySourceInput {
+  forge: DiscoveryForge;
+  org_or_group: string;
+  api_base_url?: string | null;
+  token_env?: string | null;
+  webhook_secret_env?: string | null;
+  require_eidos_dir?: boolean;
+  topic_filter?: string[];
+  include_regex?: string | null;
+  exclude_regex?: string | null;
+  default_index_enabled?: boolean;
+  auto_provision_webhook?: boolean;
+  sync_interval_seconds?: number;
+  enabled?: boolean;
+}
+
+export interface UpdateDiscoverySourceInput {
+  api_base_url?: string | null;
+  token_env?: string | null;
+  webhook_secret_env?: string | null;
+  require_eidos_dir?: boolean;
+  topic_filter?: string[];
+  include_regex?: string | null;
+  exclude_regex?: string | null;
+  default_index_enabled?: boolean;
+  auto_provision_webhook?: boolean;
+  sync_interval_seconds?: number;
+  enabled?: boolean;
+}
+
+export interface TriggerDiscoverySyncResult {
+  status: string;
+  discovery_source: DiscoverySourceRecord;
 }

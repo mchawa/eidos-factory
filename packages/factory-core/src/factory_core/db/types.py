@@ -9,22 +9,38 @@ from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
 ForgeKind = Literal["github", "gitlab", "bare_git"]
+DiscoveryForgeKind = Literal["github", "gitlab"]
 TriggerSource = Literal["webhook", "poll", "admin", "bulk"]
 JobStatus = Literal["queued", "running", "succeeded", "failed", "cancelled"]
 TokenRole = Literal["read", "admin"]
 TokenScopeMode = Literal["all_repos", "selected_repos"]
 
 VALID_FORGES: frozenset[str] = frozenset({"github", "gitlab", "bare_git"})
+VALID_DISCOVERY_FORGES: frozenset[str] = frozenset({"github", "gitlab"})
 VALID_TRIGGER_SOURCES: frozenset[str] = frozenset({"webhook", "poll", "admin", "bulk"})
 VALID_JOB_STATUSES: frozenset[str] = frozenset({"queued", "running", "succeeded", "failed", "cancelled"})
 VALID_TOKEN_ROLES: frozenset[str] = frozenset({"read", "admin"})
 VALID_TOKEN_SCOPE_MODES: frozenset[str] = frozenset({"all_repos", "selected_repos"})
 
-# Negative int64 key so session-level poller/GC advisory locks never collide with positive repo_id locks.
+# Negative int64 keys so session-level advisory locks never collide with positive repo_id locks.
 POLLER_LEADER_LOCK_KEY: int = -4540740
+DISCOVERY_LEADER_LOCK_KEY: int = -4540741
+
+MAX_DISCOVERY_REGEX_LEN: int = 256
+MAX_DISCOVERY_TOPICS: int = 32
+MAX_DISCOVERY_REGEX_TARGET_LEN: int = 512
 
 _HEX_64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_GITHUB_ORG_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\Z")
+_GITLAB_GROUP_SEGMENT_RE = re.compile(r"\A[a-z0-9_][a-z0-9._-]{0,127}\Z")
+_TOPIC_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,63}\Z")
+_BRACE_QUANTIFIER_RE = re.compile(r"\{(\d+)(?:,(\d*))?\}")
 _MAX_ERROR_MESSAGE_LEN = 4000
+_MAX_UNBOUNDED_UNANCHORED = 1
+_MAX_UNBOUNDED_ANCHORED = 2
+_MAX_DOT_WILDCARDS = 1
+_MAX_BOUNDED_BRANCH_PRODUCT = 32
+_MAX_QUANTIFIER_BOUND = 64
 
 
 class JobStateConflictError(RuntimeError):
@@ -133,6 +149,406 @@ def validate_token_policy(
     return cast(TokenRole, role), cast(TokenScopeMode, scope_mode), clean_hash
 
 
+def validate_discovery_forge(forge: str) -> DiscoveryForgeKind:
+    """Validate that a discovery source forge is either 'github' or 'gitlab'."""
+    if forge not in VALID_DISCOVERY_FORGES:
+        raise ValueError(f"Unsupported discovery forge '{forge}'; expected 'github' or 'gitlab'.")
+    return cast(DiscoveryForgeKind, forge)
+
+
+def validate_org_or_group(forge: str, org_or_group: str) -> str:
+    """Validate and normalize a GitHub org login or GitLab group/subgroup path."""
+    valid_forge = validate_discovery_forge(forge)
+    if not isinstance(org_or_group, str):
+        raise ValueError("'org_or_group' must be a string.")
+    cleaned = org_or_group.strip().strip("/").lower()
+    if not cleaned:
+        raise ValueError("'org_or_group' must not be empty.")
+    if ".." in cleaned or "\\" in cleaned or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError(f"Invalid 'org_or_group': {org_or_group!r}")
+    if valid_forge == "github":
+        if "/" in cleaned or not _GITHUB_ORG_RE.fullmatch(cleaned):
+            raise ValueError(
+                f"Invalid GitHub organization name {org_or_group!r}; expected a single 1..39 character org login."
+            )
+        return cleaned
+    segments = cleaned.split("/")
+    for seg in segments:
+        if seg in ("", ".", "..") or seg.endswith(".git") or not _GITLAB_GROUP_SEGMENT_RE.fullmatch(seg):
+            raise ValueError(f"Invalid GitLab group segment {seg!r} in {org_or_group!r}.")
+    return cleaned
+
+
+def validate_topic_filter(topics: Any) -> tuple[str, ...]:
+    """Validate and deduplicate optional lowercase repository topic filters."""
+    if topics is None:
+        return ()
+    if isinstance(topics, (str, bytes)) or not isinstance(topics, (list, tuple, set, frozenset)):
+        raise ValueError("'topic_filter' must be a list of topic strings.")
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw in topics:
+        if not isinstance(raw, str):
+            raise ValueError("'topic_filter' entries must be strings.")
+        cleaned = raw.strip().lower()
+        if not cleaned:
+            continue
+        if not _TOPIC_RE.fullmatch(cleaned):
+            raise ValueError(f"Invalid topic filter entry {raw!r}; use lowercase alphanumeric, '.', '_', or '-'.")
+        if cleaned not in seen:
+            seen.add(cleaned)
+            deduped.append(cleaned)
+    if len(deduped) > MAX_DISCOVERY_TOPICS:
+        raise ValueError(f"'topic_filter' supports at most {MAX_DISCOVERY_TOPICS} topics.")
+    return tuple(deduped)
+
+
+def validate_discovery_bounds(*, sync_interval_seconds: int | None = None) -> None:
+    """Validate discovery_sources bounds matching DB CHECK constraints (0 = manual only, or 60..86400)."""
+    if sync_interval_seconds is not None and not (
+        sync_interval_seconds == 0 or (60 <= sync_interval_seconds <= 86_400)
+    ):
+        raise ValueError("sync_interval_seconds must be 0 (manual only) or between 60 and 86400.")
+
+
+@dataclass(slots=True)
+class _RegexFrame:
+    has_quantifier: bool = False
+    has_alternation: bool = False
+    alt_count: int = 1
+    started_after_unbounded: bool = False
+    cur_ends_unbounded: bool = False
+    any_ends_unbounded: bool = False
+    cur_branch_has_non_nullable: bool = False
+    any_branch_nullable: bool = False
+
+
+def _consume_quantifier(pattern: str, idx: int) -> tuple[bool, bool, int, int | None, int]:
+    """Inspect a quantifier starting at ``idx``.
+
+    Returns ``(is_quant, repeats_gt_1_or_unbounded, min_val, max_val_or_None, end_idx)``.
+    """
+    ch = pattern[idx]
+    if ch == "+":
+        end = idx + 1
+        if end < len(pattern) and pattern[end] == "+":
+            raise ValueError("Possessive quantifiers are not permitted in discovery regexes.")
+        if end < len(pattern) and pattern[end] == "?":
+            end += 1
+        return True, True, 1, None, end
+    if ch == "*":
+        end = idx + 1
+        if end < len(pattern) and pattern[end] == "+":
+            raise ValueError("Possessive quantifiers are not permitted in discovery regexes.")
+        if end < len(pattern) and pattern[end] == "?":
+            end += 1
+        return True, True, 0, None, end
+    if ch == "?":
+        end = idx + 1
+        if end < len(pattern) and pattern[end] == "?":
+            end += 1
+        return True, False, 0, 1, end
+    if ch == "{":
+        match = _BRACE_QUANTIFIER_RE.match(pattern, idx)
+        if match is not None:
+            min_val = int(match.group(1))
+            max_raw = match.group(2)
+            if min_val > _MAX_QUANTIFIER_BOUND:
+                raise ValueError(f"Quantifier lower bound exceeds {_MAX_QUANTIFIER_BOUND} in discovery regex.")
+            if max_raw is None:
+                max_val: int | None = min_val
+                repeats = min_val > 1
+            elif max_raw == "":
+                max_val = None
+                repeats = True
+            else:
+                max_val = int(max_raw)
+                if max_val < min_val:
+                    raise ValueError(f"Invalid quantifier range in discovery regex: {match.group(0)!r}.")
+                if max_val > _MAX_QUANTIFIER_BOUND:
+                    raise ValueError(f"Quantifier upper bound exceeds {_MAX_QUANTIFIER_BOUND} in discovery regex.")
+                repeats = max_val > 1
+            end = match.end()
+            if end < len(pattern) and pattern[end] == "?":
+                end += 1
+            return True, repeats, min_val, max_val, end
+    return False, False, 1, 1, idx
+
+
+def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | None:
+    """Validate a discovery include/exclude regex against syntax errors and catastrophic backtracking (ReDoS).
+
+    Rejects patterns longer than MAX_DISCOVERY_REGEX_LEN, control chars, lookarounds, backreferences,
+    conditional/atomic groups, possessive quantifiers, nested quantifiers, any quantified alternation
+    (including nested or exact ``{n}`` repetitions), bounded quantifier/alternation branching products > 32,
+    more than 1 dot wildcard, consecutive unbounded quantifiers (including across alternation branches and
+    nullable atoms/groups), more than 1 unbounded quantifier in unanchored/top-level-alternation patterns,
+    or more than 2 in start-anchored (``^`` or ``\\A``) patterns.
+    """
+    if pattern is None:
+        return None
+    if not isinstance(pattern, str):
+        raise ValueError(f"'{label}' must be a string.")
+    cleaned = pattern.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_DISCOVERY_REGEX_LEN:
+        raise ValueError(f"'{label}' exceeds maximum length of {MAX_DISCOVERY_REGEX_LEN} characters.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError(f"'{label}' must not contain control characters.")
+
+    frames: list[_RegexFrame] = [_RegexFrame()]
+    unbounded_count = 0
+    dot_wildcard_count = 0
+    branch_product = 1
+    prev_was_unbounded = False
+    idx = 0
+    length = len(cleaned)
+
+    def _apply_atom(
+        *,
+        saved_prev_unbounded: bool,
+        atom_ends_unbounded: bool,
+        atom_nullable: bool,
+        is_dot: bool,
+        is_group: bool,
+        closed_frame: _RegexFrame | None,
+    ) -> None:
+        nonlocal idx, unbounded_count, dot_wildcard_count, branch_product, prev_was_unbounded
+        is_quant, repeats, min_val, max_val, end_idx = (
+            _consume_quantifier(cleaned, idx) if idx < length else (False, False, 1, 1, idx)
+        )
+        cur = frames[-1]
+        if is_quant:
+            if is_group and closed_frame is not None:
+                if repeats and closed_frame.has_quantifier:
+                    raise ValueError(f"'{label}' contains nested quantifiers which risk ReDoS backtracking.")
+                if closed_frame.has_alternation:
+                    raise ValueError(f"'{label}' contains a quantified alternation which risks ReDoS backtracking.")
+            if max_val is None:
+                if saved_prev_unbounded:
+                    raise ValueError(
+                        f"'{label}' contains consecutive unbounded quantifiers which risk ReDoS backtracking."
+                    )
+                unbounded_count += 1
+                if unbounded_count > _MAX_UNBOUNDED_ANCHORED:
+                    raise ValueError(
+                        f"'{label}' exceeds maximum allowed unbounded quantifiers ({_MAX_UNBOUNDED_ANCHORED})."
+                    )
+                if is_dot:
+                    dot_wildcard_count += 1
+                    if dot_wildcard_count > _MAX_DOT_WILDCARDS:
+                        raise ValueError(f"'{label}' exceeds maximum allowed dot wildcards ({_MAX_DOT_WILDCARDS}).")
+                prev_was_unbounded = True
+                cur.cur_ends_unbounded = True
+            else:
+                if max_val > min_val:
+                    branch_product *= max_val - min_val + 1
+                    if branch_product > _MAX_BOUNDED_BRANCH_PRODUCT:
+                        raise ValueError(
+                            f"'{label}' exceeds maximum allowed quantifier branching budget "
+                            f"({_MAX_BOUNDED_BRANCH_PRODUCT})."
+                        )
+                if min_val == 0:
+                    prev_was_unbounded = saved_prev_unbounded or atom_ends_unbounded
+                    cur.cur_ends_unbounded = prev_was_unbounded
+                else:
+                    prev_was_unbounded = atom_ends_unbounded
+                    cur.cur_ends_unbounded = atom_ends_unbounded
+                    if not atom_nullable:
+                        cur.cur_branch_has_non_nullable = True
+            cur.has_quantifier = True
+            idx = end_idx
+            return
+
+        if atom_nullable:
+            prev_was_unbounded = saved_prev_unbounded or atom_ends_unbounded
+            cur.cur_ends_unbounded = prev_was_unbounded
+        else:
+            prev_was_unbounded = atom_ends_unbounded
+            cur.cur_ends_unbounded = atom_ends_unbounded
+            cur.cur_branch_has_non_nullable = True
+
+    while idx < length:
+        ch = cleaned[idx]
+        if ch == "\\":
+            if idx + 1 >= length:
+                raise ValueError(f"'{label}' ends with a dangling escape backslash.")
+            nxt = cleaned[idx + 1]
+            if nxt in "123456789":
+                raise ValueError(f"'{label}' must not contain backreferences (\\{nxt}).")
+            saved_prev = prev_was_unbounded
+            idx += 2
+            if nxt in ("b", "B", "A", "Z"):
+                # Zero-width assertions do not break adjacency between unbounded quantifiers.
+                continue
+            _apply_atom(
+                saved_prev_unbounded=saved_prev,
+                atom_ends_unbounded=False,
+                atom_nullable=False,
+                is_dot=False,
+                is_group=False,
+                closed_frame=None,
+            )
+            continue
+
+        if ch in ("^", "$"):
+            idx += 1
+            continue
+
+        if ch == "[":
+            saved_prev = prev_was_unbounded
+            char_class_start = idx + 1 if idx + 1 < length and cleaned[idx + 1] == "^" else idx
+            idx += 1
+            closed_bracket = False
+            while idx < length:
+                cch = cleaned[idx]
+                if cch == "\\":
+                    if idx + 1 >= length:
+                        raise ValueError(f"'{label}' ends with a dangling escape backslash.")
+                    idx += 2
+                    continue
+                if cch == "]" and idx > char_class_start + 1:
+                    idx += 1
+                    closed_bracket = True
+                    break
+                idx += 1
+            if not closed_bracket:
+                raise ValueError(f"'{label}' has unclosed brackets or parentheses.")
+            _apply_atom(
+                saved_prev_unbounded=saved_prev,
+                atom_ends_unbounded=False,
+                atom_nullable=False,
+                is_dot=False,
+                is_group=False,
+                closed_frame=None,
+            )
+            continue
+
+        if ch == "(":
+            started_after_unbounded = prev_was_unbounded
+            if idx + 1 < length and cleaned[idx + 1] == "?":
+                if idx + 2 >= length:
+                    raise ValueError(f"'{label}' has an incomplete group extension.")
+                ext = cleaned[idx + 2]
+                if ext in ("=", "!", "("):
+                    raise ValueError(f"'{label}' must not use lookahead or conditional groups.")
+                if ext == "<":
+                    if idx + 3 < length and cleaned[idx + 3] in ("=", "!"):
+                        raise ValueError(f"'{label}' must not use lookbehind groups.")
+                    raise ValueError(f"'{label}' contains an unsupported group modifier '(?<'")
+                if ext == "P":
+                    if idx + 3 < length and cleaned[idx + 3] == "=":
+                        raise ValueError(f"'{label}' must not use named backreferences.")
+                    if idx + 3 < length and cleaned[idx + 3] == "<":
+                        end_name = cleaned.find(">", idx + 4)
+                        if end_name == -1:
+                            raise ValueError(f"'{label}' has an unclosed named capture group.")
+                        frames.append(_RegexFrame(started_after_unbounded=started_after_unbounded))
+                        idx = end_name + 1
+                        continue
+                    raise ValueError(f"'{label}' contains an unsupported '(?P' group extension.")
+                if ext == ">":
+                    raise ValueError(f"'{label}' must not use atomic groups.")
+                if ext == "#":
+                    end_comment = cleaned.find(")", idx + 3)
+                    if end_comment == -1:
+                        raise ValueError(f"'{label}' contains an unclosed comment group.")
+                    idx = end_comment + 1
+                    continue
+                if ext == ":":
+                    frames.append(_RegexFrame(started_after_unbounded=started_after_unbounded))
+                    idx += 3
+                    continue
+                raise ValueError(f"'{label}' contains an unsupported group modifier '(?{ext}'.")
+            frames.append(_RegexFrame(started_after_unbounded=started_after_unbounded))
+            idx += 1
+            continue
+
+        if ch == ")":
+            if len(frames) == 1:
+                raise ValueError(f"'{label}' has an unmatched closing parenthesis.")
+            closed = frames.pop()
+            closed.any_ends_unbounded = closed.any_ends_unbounded or closed.cur_ends_unbounded
+            closed.any_branch_nullable = closed.any_branch_nullable or (not closed.cur_branch_has_non_nullable)
+            if closed.has_quantifier:
+                frames[-1].has_quantifier = True
+            if closed.has_alternation:
+                frames[-1].has_alternation = True
+            if closed.alt_count > 1:
+                branch_product *= closed.alt_count
+                if branch_product > _MAX_BOUNDED_BRANCH_PRODUCT:
+                    raise ValueError(
+                        f"'{label}' exceeds maximum allowed quantifier branching budget "
+                        f"({_MAX_BOUNDED_BRANCH_PRODUCT})."
+                    )
+            idx += 1
+            _apply_atom(
+                saved_prev_unbounded=closed.started_after_unbounded,
+                atom_ends_unbounded=closed.any_ends_unbounded,
+                atom_nullable=closed.any_branch_nullable,
+                is_dot=False,
+                is_group=True,
+                closed_frame=closed,
+            )
+            continue
+
+        if ch == "|":
+            cur = frames[-1]
+            cur.has_alternation = True
+            cur.alt_count += 1
+            cur.any_ends_unbounded = cur.any_ends_unbounded or cur.cur_ends_unbounded
+            cur.any_branch_nullable = cur.any_branch_nullable or (not cur.cur_branch_has_non_nullable)
+            cur.cur_ends_unbounded = False
+            cur.cur_branch_has_non_nullable = False
+            prev_was_unbounded = cur.started_after_unbounded
+            idx += 1
+            continue
+
+        if ch in ("+", "*", "?", "{"):
+            is_quant, _repeats, _min_v, _max_v, _end_i = _consume_quantifier(cleaned, idx)
+            if is_quant:
+                raise ValueError(f"'{label}' has an unexpected dangling quantifier '{ch}'.")
+
+        saved_prev = prev_was_unbounded
+        is_dot = ch == "."
+        idx += 1
+        _apply_atom(
+            saved_prev_unbounded=saved_prev,
+            atom_ends_unbounded=False,
+            atom_nullable=False,
+            is_dot=is_dot,
+            is_group=False,
+            closed_frame=None,
+        )
+
+    if len(frames) != 1:
+        raise ValueError(f"'{label}' has unclosed brackets or parentheses.")
+
+    has_top_level_alternation = frames[0].alt_count > 1
+    anchored = (cleaned.startswith("^") or cleaned.startswith(r"\A")) and not has_top_level_alternation
+    max_unbounded = _MAX_UNBOUNDED_ANCHORED if anchored else _MAX_UNBOUNDED_UNANCHORED
+    if unbounded_count > max_unbounded:
+        raise ValueError(
+            f"'{label}' exceeds maximum allowed unbounded quantifiers ({max_unbounded} "
+            f"for {'start-anchored' if anchored else 'unanchored'} regex)."
+        )
+
+    try:
+        re.compile(cleaned, re.IGNORECASE)
+    except re.error as exc:
+        raise ValueError(f"Invalid '{label}' regular expression: {exc}") from exc
+    return cleaned
+
+
+def compile_safe_regex(pattern: str | None, *, label: str = "regex") -> re.Pattern[str] | None:
+    """Validate and compile a ReDoS-safe case-insensitive regex pattern, or return None if unset."""
+    validated = validate_safe_regex(pattern, label=label)
+    if validated is None:
+        return None
+    return re.compile(validated, re.IGNORECASE)
+
+
 def truncate_error_message(message: str) -> str:
     """Truncate error messages to fit bounded job storage."""
     if len(message) <= _MAX_ERROR_MESSAGE_LEN:
@@ -202,6 +618,7 @@ class RepoRecord:
     branch_heads: dict[str, str] = field(default_factory=dict)
     poll_failure_count: int = 0
     next_poll_at: datetime | None = None
+    discovery_source_id: int | None = None
     created_at: datetime = field(default_factory=_utc_now)
     updated_at: datetime = field(default_factory=_utc_now)
     portal_enabled: bool | None = None
@@ -231,11 +648,61 @@ class RepoUpsertInput:
     history_depth: int | None = None
     max_snapshots: int | None = None
     poll_interval_seconds: int | None = None
+    discovery_source_id: int | None = None
     portal_enabled: bool | None = None
     github_app_id: int | None = None
     github_app_installation_id: int | None = None
     github_app_private_key_env: str | None = None
     github_app_private_key_file: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoverySourceRecord:
+    """Immutable view of a discovery_sources row configuring org/group auto-discovery."""
+
+    id: int
+    forge: DiscoveryForgeKind
+    org_or_group: str
+    api_base_url: str | None = None
+    token_env: str | None = None
+    webhook_secret_env: str | None = None
+    require_eidos_dir: bool = True
+    topic_filter: tuple[str, ...] = ()
+    include_regex: str | None = None
+    exclude_regex: str | None = None
+    default_index_enabled: bool = True
+    auto_provision_webhook: bool = False
+    sync_interval_seconds: int = 3600
+    enabled: bool = True
+    last_synced_at: datetime | None = None
+    last_error: str | None = None
+    last_discovered_count: int = 0
+    last_registered_count: int = 0
+    last_disabled_count: int = 0
+    sync_requested_at: datetime | None = None
+    next_sync_at: datetime | None = None
+    sync_failure_count: int = 0
+    created_at: datetime = field(default_factory=_utc_now)
+    updated_at: datetime = field(default_factory=_utc_now)
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoverySourceUpsertInput:
+    """Input DTO for creating a discovery_sources configuration row."""
+
+    forge: DiscoveryForgeKind
+    org_or_group: str
+    api_base_url: str | None = None
+    token_env: str | None = None
+    webhook_secret_env: str | None = None
+    require_eidos_dir: bool = True
+    topic_filter: tuple[str, ...] = ()
+    include_regex: str | None = None
+    exclude_regex: str | None = None
+    default_index_enabled: bool = True
+    auto_provision_webhook: bool = False
+    sync_interval_seconds: int = 3600
+    enabled: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -454,6 +921,9 @@ def _repo_model_to_record(model: Any, *, poll_state: RepoPollStateRecord | None 
         branch_heads=branch_heads,
         poll_failure_count=poll_failure_count,
         next_poll_at=next_poll_at,
+        discovery_source_id=(
+            int(_field(model, "discovery_source_id")) if _field(model, "discovery_source_id") is not None else None
+        ),
         created_at=ensure_utc(_field(model, "created_at")) or _utc_now(),
         updated_at=ensure_utc(_field(model, "updated_at")) or _utc_now(),
         portal_enabled=None if raw_portal_enabled is None else bool(raw_portal_enabled),
@@ -465,6 +935,42 @@ def _repo_model_to_record(model: Any, *, poll_state: RepoPollStateRecord | None 
         ),
         github_app_private_key_env=_field(model, "github_app_private_key_env"),
         github_app_private_key_file=_field(model, "github_app_private_key_file"),
+    )
+
+
+def _discovery_source_model_to_record(model: Any) -> DiscoverySourceRecord:
+    raw_id = _field(model, "id")
+    assert raw_id is not None
+    raw_topics = _field(model, "topic_filter")
+    if isinstance(raw_topics, (list, tuple)):
+        topics = tuple(str(t).strip().lower() for t in raw_topics if str(t).strip())
+    else:
+        topics = ()
+    return DiscoverySourceRecord(
+        id=int(raw_id),
+        forge=cast(DiscoveryForgeKind, _field(model, "forge")),
+        org_or_group=str(_field(model, "org_or_group")),
+        api_base_url=_field(model, "api_base_url"),
+        token_env=_field(model, "token_env"),
+        webhook_secret_env=_field(model, "webhook_secret_env"),
+        require_eidos_dir=bool(_field(model, "require_eidos_dir", True)),
+        topic_filter=topics,
+        include_regex=_field(model, "include_regex"),
+        exclude_regex=_field(model, "exclude_regex"),
+        default_index_enabled=bool(_field(model, "default_index_enabled", True)),
+        auto_provision_webhook=bool(_field(model, "auto_provision_webhook", False)),
+        sync_interval_seconds=int(_field(model, "sync_interval_seconds", 3600)),
+        enabled=bool(_field(model, "enabled", True)),
+        last_synced_at=ensure_utc(_field(model, "last_synced_at")),
+        last_error=_field(model, "last_error"),
+        last_discovered_count=int(_field(model, "last_discovered_count", 0) or 0),
+        last_registered_count=int(_field(model, "last_registered_count", 0) or 0),
+        last_disabled_count=int(_field(model, "last_disabled_count", 0) or 0),
+        sync_requested_at=ensure_utc(_field(model, "sync_requested_at")),
+        next_sync_at=ensure_utc(_field(model, "next_sync_at")),
+        sync_failure_count=int(_field(model, "sync_failure_count", 0) or 0),
+        created_at=ensure_utc(_field(model, "created_at")) or _utc_now(),
+        updated_at=ensure_utc(_field(model, "updated_at")) or _utc_now(),
     )
 
 
@@ -558,7 +1064,12 @@ def _audit_model_to_record(model: Any) -> AuditEventRecord:
 
 
 __all__ = [
+    "DISCOVERY_LEADER_LOCK_KEY",
+    "MAX_DISCOVERY_REGEX_LEN",
+    "MAX_DISCOVERY_REGEX_TARGET_LEN",
+    "MAX_DISCOVERY_TOPICS",
     "POLLER_LEADER_LOCK_KEY",
+    "VALID_DISCOVERY_FORGES",
     "VALID_FORGES",
     "VALID_JOB_STATUSES",
     "VALID_TOKEN_ROLES",
@@ -566,6 +1077,9 @@ __all__ = [
     "VALID_TRIGGER_SOURCES",
     "ApiTokenRecord",
     "AuditEventRecord",
+    "DiscoveryForgeKind",
+    "DiscoverySourceRecord",
+    "DiscoverySourceUpsertInput",
     "ForgeKind",
     "IndexJobRecord",
     "JobStateConflictError",
@@ -580,13 +1094,19 @@ __all__ = [
     "TokenRole",
     "TokenScopeMode",
     "TriggerSource",
+    "compile_safe_regex",
     "ensure_utc",
     "normalize_repo_slug",
     "truncate_error_message",
+    "validate_discovery_bounds",
+    "validate_discovery_forge",
     "validate_forge",
     "validate_job_status",
+    "validate_org_or_group",
     "validate_repo_bounds",
+    "validate_safe_regex",
     "validate_server_settings_bounds",
     "validate_token_policy",
+    "validate_topic_filter",
     "validate_trigger_source",
 ]

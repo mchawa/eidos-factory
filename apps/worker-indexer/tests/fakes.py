@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from factory_core.db.types import (
     POLLER_LEADER_LOCK_KEY,
+    AuditEventRecord,
+    DiscoverySourceRecord,
     ForgeKind,
     IndexJobRecord,
     JobStateConflictError,
@@ -26,6 +29,7 @@ from factory_core.db.types import (
     validate_server_settings_bounds,
     validate_trigger_source,
 )
+from worker_indexer.repositories.protocol import DiscoveredRepoUpsertResult
 
 
 def _utc_now() -> datetime:
@@ -49,6 +53,12 @@ class InMemoryWorkerIndexerRepository:
 
         self._job_seq: int = 0
         self._jobs: dict[int, IndexJobRecord] = {}
+
+        self._discovery_seq: int = 0
+        self._discovery_sources: dict[int, DiscoverySourceRecord] = {}
+
+        self._audit_seq: int = 0
+        self._audits: list[AuditEventRecord] = []
 
         self._held_leader_locks: set[int] = set()
         self._held_repo_locks: set[int] = set()
@@ -751,6 +761,168 @@ class InMemoryWorkerIndexerRepository:
             jobs_succeeded=counts["succeeded"],
             jobs_failed=counts["failed"],
             jobs_cancelled=counts["cancelled"],
+        )
+
+    def add_discovery_source(self, source: DiscoverySourceRecord) -> DiscoverySourceRecord:
+        self._discovery_sources[source.id] = source
+        self._discovery_seq = max(self._discovery_seq, source.id)
+        return source
+
+    async def list_discovery_sources_due_for_sync(
+        self,
+        *,
+        now: datetime | None = None,
+        limit: int = 100,
+    ) -> list[DiscoverySourceRecord]:
+        cutoff = ensure_utc(now) or self._now()
+        due: list[DiscoverySourceRecord] = []
+        for src in self._discovery_sources.values():
+            scheduled = (
+                src.enabled
+                and src.sync_interval_seconds > 0
+                and (src.next_sync_at is None or src.next_sync_at <= cutoff)
+            )
+            if src.sync_requested_at is not None or scheduled:
+                due.append(src)
+        due.sort(key=lambda s: (s.sync_requested_at is None, s.next_sync_at or cutoff, s.id))
+        return due[:limit]
+
+    async def list_repos_for_discovery_source(self, source_id: int) -> list[RepoRecord]:
+        return sorted(
+            (r for r in self._repos.values() if r.discovery_source_id == source_id),
+            key=lambda r: r.id,
+        )
+
+    async def upsert_discovered_repo(
+        self,
+        *,
+        source_id: int,
+        forge: ForgeKind,
+        slug: str,
+        default_branch: str,
+        clone_url: str,
+        token_env: str | None,
+        webhook_secret_env: str | None,
+        default_index_enabled: bool,
+    ) -> DiscoveredRepoUpsertResult:
+        valid_forge = validate_forge(forge)
+        norm_slug = normalize_repo_slug(slug)
+        clean_branch = default_branch.strip() or "main"
+        key = (valid_forge, norm_slug)
+        now = self._now()
+        existing_id = self._repos_by_key.get(key)
+        if existing_id is None:
+            self._repo_seq += 1
+            rec = RepoRecord(
+                id=self._repo_seq,
+                forge=valid_forge,
+                slug=norm_slug,
+                default_branch=clean_branch,
+                tracked_branches=(clean_branch,),
+                clone_url=clone_url,
+                token_env=token_env,
+                webhook_secret_env=webhook_secret_env,
+                enabled=True,
+                index_enabled=default_index_enabled,
+                history_depth=None,
+                max_snapshots=None,
+                poll_interval_seconds=None,
+                discovery_source_id=source_id,
+                created_at=now,
+                updated_at=now,
+            )
+            self._repos[rec.id] = rec
+            self._repos_by_key[key] = rec.id
+            return DiscoveredRepoUpsertResult(repo=rec, outcome="registered")
+
+        existing = self._repos[existing_id]
+        if existing.discovery_source_id != source_id:
+            return DiscoveredRepoUpsertResult(repo=existing, outcome="skipped_manual")
+
+        was_disabled = not existing.enabled
+        effective_token_env = existing.token_env if existing.github_app_id is not None else token_env
+        metadata_changed = (
+            existing.default_branch != clean_branch
+            or existing.clone_url != clone_url
+            or existing.token_env != effective_token_env
+            or existing.webhook_secret_env != webhook_secret_env
+        )
+        if not was_disabled and not metadata_changed:
+            return DiscoveredRepoUpsertResult(repo=existing, outcome="unchanged")
+        updated = replace(
+            existing,
+            default_branch=clean_branch,
+            clone_url=clone_url,
+            token_env=effective_token_env,
+            webhook_secret_env=webhook_secret_env,
+            enabled=True,
+            updated_at=now,
+        )
+        self._repos[existing_id] = updated
+        return DiscoveredRepoUpsertResult(repo=updated, outcome="enabled" if was_disabled else "updated")
+
+    async def disable_discovered_repo(self, repo_id: int, *, source_id: int) -> RepoRecord | None:
+        existing = self._repos.get(repo_id)
+        if existing is None or existing.discovery_source_id != source_id or not existing.enabled:
+            return None
+        updated = replace(existing, enabled=False, updated_at=self._now())
+        self._repos[repo_id] = updated
+        return updated
+
+    async def record_discovery_source_sync_result(
+        self,
+        source_id: int,
+        *,
+        synced_at: datetime,
+        next_sync_at: datetime | None,
+        discovered_count: int,
+        registered_count: int,
+        disabled_count: int,
+        error: str | None = None,
+        failed: bool = False,
+        clear_sync_request_before: datetime | None = None,
+    ) -> None:
+        existing = self._discovery_sources.get(source_id)
+        if existing is None:
+            return
+        clear_before = ensure_utc(clear_sync_request_before)
+        new_sync_req = existing.sync_requested_at
+        if clear_before is not None and new_sync_req is not None and new_sync_req <= clear_before:
+            new_sync_req = None
+        updated = replace(
+            existing,
+            last_synced_at=ensure_utc(synced_at),
+            next_sync_at=ensure_utc(next_sync_at),
+            last_error=truncate_error_message(error) if error else None,
+            last_discovered_count=existing.last_discovered_count if failed else max(0, int(discovered_count)),
+            last_registered_count=existing.last_registered_count if failed else max(0, int(registered_count)),
+            last_disabled_count=existing.last_disabled_count if failed else max(0, int(disabled_count)),
+            sync_failure_count=(existing.sync_failure_count + 1) if failed else 0,
+            sync_requested_at=new_sync_req,
+            updated_at=ensure_utc(synced_at) or self._now(),
+        )
+        self._discovery_sources[source_id] = updated
+
+    async def append_audit_event(
+        self,
+        *,
+        actor: str,
+        action: str,
+        target_type: str,
+        target_id: str,
+        details: Mapping[str, Any] | None = None,
+    ) -> None:
+        self._audit_seq += 1
+        self._audits.append(
+            AuditEventRecord(
+                id=self._audit_seq,
+                actor=actor.strip() or "worker-indexer:discovery",
+                action=action.strip(),
+                target_type=target_type.strip(),
+                target_id=str(target_id),
+                details=dict(details) if details else {},
+                created_at=self._now(),
+            )
         )
 
     def leader_lock(self, lock_key: int = POLLER_LEADER_LOCK_KEY) -> AbstractAsyncContextManager[bool]:

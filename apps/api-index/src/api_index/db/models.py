@@ -96,6 +96,68 @@ class ServerSettings(ApiIndexSQLModel, table=True):
     )
 
 
+class DiscoverySource(ApiIndexSQLModel, table=True):
+    """GitHub Organization or GitLab Group auto-discovery configuration and sync status."""
+
+    __tablename__ = "discovery_sources"  # type: ignore[assignment]
+    __table_args__ = (
+        UniqueConstraint("forge", "org_or_group", name="discovery_sources_forge_org_key"),
+        CheckConstraint("forge IN ('github', 'gitlab')", name="discovery_sources_forge_check"),
+        CheckConstraint(
+            "sync_interval_seconds = 0 OR (sync_interval_seconds >= 60 AND sync_interval_seconds <= 86400)",
+            name="discovery_sources_sync_interval_check",
+        ),
+        CheckConstraint(
+            "last_discovered_count >= 0 AND last_registered_count >= 0 AND last_disabled_count >= 0 "
+            "AND sync_failure_count >= 0",
+            name="discovery_sources_counts_check",
+        ),
+        Index("idx_discovery_sources_next_sync", "enabled", "next_sync_at"),
+    )
+
+    id: int | None = Field(default=None, sa_column=Column(BigInteger(), primary_key=True, autoincrement=True))
+    forge: str = Field(sa_column=Column(Text(), nullable=False))
+    org_or_group: str = Field(sa_column=Column(Text(), nullable=False))
+    api_base_url: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    token_env: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    webhook_secret_env: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    require_eidos_dir: bool = Field(
+        default=True, sa_column=Column(Boolean(), nullable=False, server_default=text("true"))
+    )
+    topic_filter: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(JSONB(astext_type=Text()), nullable=False, server_default=text("'[]'::jsonb")),
+    )
+    include_regex: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    exclude_regex: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    default_index_enabled: bool = Field(
+        default=True, sa_column=Column(Boolean(), nullable=False, server_default=text("true"))
+    )
+    auto_provision_webhook: bool = Field(
+        default=False, sa_column=Column(Boolean(), nullable=False, server_default=text("false"))
+    )
+    sync_interval_seconds: int = Field(
+        default=3600, sa_column=Column(Integer(), nullable=False, server_default=text("3600"))
+    )
+    enabled: bool = Field(default=True, sa_column=Column(Boolean(), nullable=False, server_default=text("true")))
+    last_synced_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+    last_error: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    last_discovered_count: int = Field(default=0, sa_column=Column(Integer(), nullable=False, server_default=text("0")))
+    last_registered_count: int = Field(default=0, sa_column=Column(Integer(), nullable=False, server_default=text("0")))
+    last_disabled_count: int = Field(default=0, sa_column=Column(Integer(), nullable=False, server_default=text("0")))
+    sync_requested_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+    next_sync_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+    sync_failure_count: int = Field(default=0, sa_column=Column(Integer(), nullable=False, server_default=text("0")))
+    created_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
+    updated_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
+
+
 class Repo(ApiIndexSQLModel, table=True):
     """Registered Git repository configuration owned by api-index (poll telemetry lives in worker-indexer)."""
 
@@ -135,6 +197,7 @@ class Repo(ApiIndexSQLModel, table=True):
             name="repos_github_app_config_check",
         ),
         Index("idx_repos_enabled", "enabled", "index_enabled"),
+        Index("idx_repos_discovery_source_id", "discovery_source_id"),
     )
 
     id: int | None = Field(default=None, sa_column=Column(BigInteger(), primary_key=True, autoincrement=True))
@@ -158,6 +221,10 @@ class Repo(ApiIndexSQLModel, table=True):
     history_depth: int | None = Field(default=None, sa_column=Column(Integer(), nullable=True))
     max_snapshots: int | None = Field(default=None, sa_column=Column(Integer(), nullable=True))
     poll_interval_seconds: int | None = Field(default=None, sa_column=Column(Integer(), nullable=True))
+    discovery_source_id: int | None = Field(
+        default=None,
+        sa_column=Column(BigInteger(), ForeignKey("discovery_sources.id", ondelete="SET NULL"), nullable=True),
+    )
     created_at: datetime | None = Field(
         default=None,
         sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
@@ -304,6 +371,7 @@ __all__ = [
     "ApiToken",
     "ApiTokenRepo",
     "AuditEvent",
+    "DiscoverySource",
     "Repo",
     "ServerSettings",
     "index_jobs_table",

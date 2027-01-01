@@ -173,7 +173,24 @@ def test_ssrf_and_secret_env_guards() -> None:
 
     assert validate_repo_slug("Acme/Widgets") == "acme/widgets"
     assert validate_repo_slug("Group/Sub/Repo") == "group/sub/repo"
-    for bad_slug in ("single", "org/../evil", "org/bad space"):
+    assert validate_repo_slug("Acme/.github") == "acme/.github"
+    assert validate_repo_slug("Acme/_internal") == "acme/_internal"
+    assert validate_repo_slug("org/_sub/.config") == "org/_sub/.config"
+    for bad_slug in (
+        "single",
+        "org/.",
+        "org/..",
+        "org/../evil",
+        "org/..hidden",
+        "org/a..b",
+        "org/-upload-pack",
+        "-org/repo",
+        "org/repo.git",
+        "org/sub.git/repo",
+        "org/bad space",
+        "org/bad\\path",
+        "org/bad\x00ctrl",
+    ):
         with pytest.raises(ValueError):
             validate_repo_slug(bad_slug)
 

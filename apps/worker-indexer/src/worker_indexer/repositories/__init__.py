@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 from worker_indexer.repositories.postgres import PostgresWorkerIndexerRepository
-from worker_indexer.repositories.protocol import WorkerIndexerRepository
+from worker_indexer.repositories.protocol import (
+    DiscoveredRepoOutcome,
+    DiscoveredRepoUpsertResult,
+    WorkerIndexerRepository,
+)
 
 __all__ = [
+    "DiscoveredRepoOutcome",
+    "DiscoveredRepoUpsertResult",
     "PostgresWorkerIndexerRepository",
     "WorkerIndexerRepository",
 ]

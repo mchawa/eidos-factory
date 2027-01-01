@@ -186,6 +186,51 @@ spec:
                 configMapKeyRef:
                   name: eidos-factory-config
                   key: INDEXER_MAX_MATCHED_BRANCHES_PER_REPO
+            - name: INDEXER_DISCOVERY_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: INDEXER_DISCOVERY_ENABLED
+            - name: INDEXER_DISCOVERY_TICK_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: INDEXER_DISCOVERY_TICK_SECONDS
+            - name: INDEXER_DISCOVERY_CONCURRENCY
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: INDEXER_DISCOVERY_CONCURRENCY
+            - name: INDEXER_DISCOVERY_HTTP_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: INDEXER_DISCOVERY_HTTP_TIMEOUT_SECONDS
+            - name: INDEXER_DISCOVERY_MAX_PAGES
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: INDEXER_DISCOVERY_MAX_PAGES
+            - name: INDEXER_DISCOVERY_BASE_BACKOFF_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: INDEXER_DISCOVERY_BASE_BACKOFF_SECONDS
+            - name: INDEXER_DISCOVERY_MAX_BACKOFF_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: INDEXER_DISCOVERY_MAX_BACKOFF_SECONDS
+            - name: INDEXER_ALLOW_PRIVATE_CLONE_HOSTS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: INDEXER_ALLOW_PRIVATE_CLONE_HOSTS
+            - name: INDEXER_ALLOW_LOOPBACK_CLONE_HOSTS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: INDEXER_ALLOW_LOOPBACK_CLONE_HOSTS
             - name: GITHUB_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -197,6 +242,18 @@ spec:
                 secretKeyRef:
                   name: eidos-factory-indexer-secrets
                   key: GITLAB_TOKEN
+                  optional: true
+            - name: GITHUB_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-indexer-secrets
+                  key: GITHUB_WEBHOOK_SECRET
+                  optional: true
+            - name: GITLAB_WEBHOOK_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-indexer-secrets
+                  key: GITLAB_WEBHOOK_TOKEN
                   optional: true
             - name: LOG_LEVEL
               valueFrom:

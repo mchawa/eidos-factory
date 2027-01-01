@@ -41,11 +41,14 @@ technical:
     - id: INV-API-ADMIN-BULK-AUDIT-NO-SECRETS
       rule: "All /v1/admin/* endpoints on api-index must require admin role (read tokens rejected 403), support atomic bulk repo upsert (up to 500 repos with HTTPS-only clone_url and secret-env denylist), record append-only audit_events on every mutation, expose only env-var names, reject admin+selected_repos (400), and reveal plaintext API tokens strictly once on creation."
       test_binding: "apps/api-index/tests/test_admin_api.py::test_admin_role_guard_bulk_upsert_audit_and_token_reveal_once"
+    - id: INV-API-DISCOVERY-SOURCES-CRUD-AND-GUARDS
+      rule: "All /v1/admin/discovery-sources endpoints must require admin role, store strictly uppercase env-var secret refs validated against denylist and ALLOWED_SECRET_ENVS, validate SSRF-hardened api_base_url and ReDoS-safe include/exclude regexes, reject duplicate (forge, org_or_group) with 409, preserve repos/snapshots/audit_events on delete, queue sync requests with 202, and record audit_events on every mutation."
+      test_binding: "apps/api-index/tests/test_discovery_sources_api.py::test_discovery_sources_crud_validation_audit_and_sync"
     - id: INV-WEB-CONSOLE-SESSION-NO-TOKEN-LEAK
       rule: "apps/web-console must fail closed when CONSOLE_SESSION_SECRET is unset or <32 chars, seal admin sessions in HKDF+AES-256-GCM HttpOnly SameSite=Strict cookies with fresh IV and exp, enforce POST-only /logout (Expires=epoch) and auto-clear on upstream 401/403, block // redirect bypasses after URL normalization, and never expose tokens to browser JS or eidos.yaml snippets."
       test_binding: "apps/web-console/tests/session.server.test.ts::test_session_cookie_security_redirect_guard_and_no_token_leak"
     - id: INV-WEB-CONSOLE-ROUTES-AND-WORKFLOWS
-      rule: "apps/web-console routes (/, /jobs, /tokens, /settings, /healthz) must talk directly to api-index /v1/admin/* supporting bulk JSON/YAML repo import, Rebuild Now, job retry/cancel, scoped token create/reveal-once/revoke, and settings/health/audit inspection."
+      rule: "apps/web-console routes (/, /jobs, /tokens, /settings, /healthz) must talk directly to api-index /v1/admin/* supporting bulk JSON/YAML repo import, Rebuild Now, job retry/cancel, scoped token create/reveal-once/revoke, and settings/discovery-sources/health/audit inspection."
       test_binding: "apps/web-console/tests/routes.test.tsx::test_console_repos_bulk_import_jobs_tokens_and_settings"
     - id: INV-WEB-CONSOLE-PORTAL-PROXY-ISOLATION
       rule: "apps/web-console /repos/:repoId/portal must require an authenticated admin session and redirect to /portal/:ticket/ without exposing bearer tokens, and /portal/:ticket/* must strip Cookie/Authorization/Set-Cookie, reject non-GET and encoded traversal, rewrite HTML Content-Security-Policy with sandbox allow-scripts (never allow-same-origin/forms/top-navigation/popups), enforce strict sandbox CSP (no allow-scripts/allow-same-origin) plus X-Frame-Options: DENY on image/svg+xml, and show Open Portal links, portal_warning, and portal_enabled toggles."
@@ -61,6 +64,7 @@ Equip [`PER-FACTORY-OPERATOR`](../../../personas/factory-operator.md) with a fas
 
 ## Active Invariants
 - `INV-API-ADMIN-BULK-AUDIT-NO-SECRETS`
+- `INV-API-DISCOVERY-SOURCES-CRUD-AND-GUARDS`
 - `INV-WEB-CONSOLE-SESSION-NO-TOKEN-LEAK`
 - `INV-WEB-CONSOLE-ROUTES-AND-WORKFLOWS`
 - `INV-WEB-CONSOLE-PORTAL-PROXY-ISOLATION`
