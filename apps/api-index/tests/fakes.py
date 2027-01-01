@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
 from typing import Any
@@ -423,11 +423,26 @@ class InMemoryApiIndexRepository:
     async def get_snapshot(self, snapshot_id: int) -> SnapshotRecord | None:
         return self._snapshots.get(snapshot_id)
 
-    async def get_latest_snapshot(self, repo_id: int) -> SnapshotRecord | None:
-        for snap in self._snapshots.values():
-            if snap.repo_id == repo_id and snap.is_latest:
-                return snap
-        return None
+    async def get_latest_snapshot(
+        self,
+        repo_id: int,
+        *,
+        schema_version: str | None = None,
+    ) -> SnapshotRecord | None:
+        if schema_version is None:
+            for snap in self._snapshots.values():
+                if snap.repo_id == repo_id and snap.is_latest:
+                    return snap
+            return None
+        matches = [
+            snap
+            for snap in self._snapshots.values()
+            if snap.repo_id == repo_id and snap.schema_version == schema_version
+        ]
+        if not matches:
+            return None
+        matches.sort(key=lambda s: (s.is_latest, s.built_at, s.id), reverse=True)
+        return matches[0]
 
     async def get_snapshot_by_sha(
         self,
@@ -448,7 +463,7 @@ class InMemoryApiIndexRepository:
         ]
         if not matches:
             return None
-        matches.sort(key=lambda s: (s.built_at, s.id), reverse=True)
+        matches.sort(key=lambda s: (s.is_latest, s.built_at, s.id), reverse=True)
         return matches[0]
 
     async def list_snapshots(self, repo_id: int, *, limit: int = 50) -> list[SnapshotRecord]:
@@ -466,6 +481,35 @@ class InMemoryApiIndexRepository:
         return {
             snap.repo_id: snap for snap in self._snapshots.values() if snap.is_latest and snap.repo_id in target_ids
         }
+
+    async def list_snapshots_for_repos(
+        self,
+        repo_ids: Sequence[int],
+        *,
+        max_per_repo: Mapping[int, int] | None = None,
+        default_limit: int = 5,
+        exclude_snapshot_ids: Collection[int] | None = None,
+    ) -> dict[int, list[SnapshotRecord]]:
+        unique_ids = sorted(set(int(rid) for rid in repo_ids))
+        if not unique_ids:
+            return {}
+        excluded = {int(sid) for sid in exclude_snapshot_ids} if exclude_snapshot_ids else set()
+        clamped_default = max(1, min(100, int(default_limit)))
+        grouped: dict[int, list[SnapshotRecord]] = {rid: [] for rid in unique_ids}
+        for snap in self._snapshots.values():
+            if snap.repo_id in grouped and snap.id not in excluded:
+                grouped[snap.repo_id].append(snap)
+        for rid in unique_ids:
+            limit = (
+                max(1, min(100, int(max_per_repo[rid])))
+                if max_per_repo is not None and rid in max_per_repo
+                else clamped_default
+            )
+            ranked = sorted(grouped[rid], key=lambda s: (s.is_latest, s.built_at, s.id), reverse=True)
+            selected = ranked[:limit]
+            selected.sort(key=lambda s: (s.built_at, s.id), reverse=True)
+            grouped[rid] = selected
+        return grouped
 
     async def count_snapshots_for_repos(self, repo_ids: Sequence[int]) -> dict[int, int]:
         unique_ids = sorted(set(repo_ids))

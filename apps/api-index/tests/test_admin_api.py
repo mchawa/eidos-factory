@@ -644,9 +644,9 @@ def test_admin_overview_and_repos_avoid_n_plus_one_queries(tmp_path: Path) -> No
             self.batch_latest_calls = 0
             self.batch_counts_calls = 0
 
-        async def get_latest_snapshot(self, repo_id: int):  # type: ignore[override]
+        async def get_latest_snapshot(self, repo_id: int, *, schema_version: str | None = None):  # type: ignore[override]
             self.single_latest_calls += 1
-            return await super().get_latest_snapshot(repo_id)
+            return await super().get_latest_snapshot(repo_id, schema_version=schema_version)
 
         async def list_snapshots(self, repo_id: int, *, limit: int = 50):  # type: ignore[override]
             self.list_snapshots_calls += 1
