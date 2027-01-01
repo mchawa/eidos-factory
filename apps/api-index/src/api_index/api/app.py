@@ -8,7 +8,7 @@ import math
 import os
 import re
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -287,22 +287,43 @@ def serialize_job(job: IndexJobRecord, *, repo_slug: str | None = None) -> dict[
     return payload
 
 
+def _sort_branch_snapshots(
+    branch_snapshots: Sequence[SnapshotRecord],
+    *,
+    default_branch: str,
+) -> list[SnapshotRecord]:
+    return sorted(branch_snapshots, key=lambda snap: (snap.branch != default_branch, snap.branch))
+
+
 def serialize_admin_repo(
     repo: RepoRecord,
     *,
     latest_snapshot: SnapshotRecord | None = None,
+    branch_snapshots: Sequence[SnapshotRecord] | None = None,
     snapshot_count: int | None = None,
     active_job: IndexJobRecord | None = None,
+    active_jobs: Sequence[IndexJobRecord] | None = None,
 ) -> dict[str, Any]:
     """Serialize RepoRecord for /v1/admin/repos endpoints (env-var refs only; zero raw secrets)."""
+    resolved_active_jobs = (
+        list(active_jobs) if active_jobs is not None else ([active_job] if active_job is not None else [])
+    )
+    resolved_active_job = (
+        active_job if active_job is not None else (resolved_active_jobs[0] if resolved_active_jobs else None)
+    )
     payload: dict[str, Any] = {
         "id": repo.id,
         "forge": repo.forge,
         "slug": repo.slug,
         "default_branch": repo.default_branch,
+        "tracked_branches": list(repo.tracked_branches),
         "clone_url": repo.clone_url,
         "token_env": repo.token_env,
         "webhook_secret_env": repo.webhook_secret_env,
+        "github_app_id": repo.github_app_id,
+        "github_app_installation_id": repo.github_app_installation_id,
+        "github_app_private_key_env": repo.github_app_private_key_env,
+        "github_app_private_key_file": repo.github_app_private_key_file,
         "enabled": repo.enabled,
         "index_enabled": repo.index_enabled,
         "portal_enabled": repo.portal_enabled,
@@ -316,27 +337,71 @@ def serialize_admin_repo(
         "created_at": format_iso(repo.created_at),
         "updated_at": format_iso(repo.updated_at),
     }
-    if latest_snapshot is not None or snapshot_count is not None or active_job is not None:
+    if (
+        latest_snapshot is not None
+        or snapshot_count is not None
+        or resolved_active_job is not None
+        or active_jobs is not None
+    ):
         payload["latest_snapshot"] = serialize_snapshot(latest_snapshot) if latest_snapshot is not None else None
+    if branch_snapshots is not None:
+        payload["branch_snapshots"] = [
+            serialize_snapshot(snap)
+            for snap in _sort_branch_snapshots(branch_snapshots, default_branch=repo.default_branch)
+        ]
+    elif latest_snapshot is not None:
+        payload["branch_snapshots"] = [serialize_snapshot(latest_snapshot)]
+    elif snapshot_count is not None:
+        payload["branch_snapshots"] = []
     if snapshot_count is not None:
         payload["snapshot_count"] = snapshot_count
-    if active_job is not None or snapshot_count is not None:
-        payload["active_job"] = serialize_job(active_job, repo_slug=repo.slug) if active_job is not None else None
+    if resolved_active_job is not None or active_jobs is not None or snapshot_count is not None:
+        payload["active_job"] = (
+            serialize_job(resolved_active_job, repo_slug=repo.slug) if resolved_active_job is not None else None
+        )
+        payload["active_jobs"] = [serialize_job(job, repo_slug=repo.slug) for job in resolved_active_jobs]
     return payload
 
 
-def serialize_client_repo(repo: RepoRecord, *, latest_snapshot: SnapshotRecord | None) -> dict[str, Any]:
-    """Serialize RepoRecord summary for client GET /v1/repos (omits internal env-var references)."""
+def serialize_retained_snapshot(snapshot: SnapshotRecord) -> dict[str, Any]:
+    """Serialize compact SnapshotRecord summary for closest merge-base client resolution."""
     return {
+        "commit_sha": snapshot.commit_sha,
+        "schema_version": snapshot.schema_version,
+        "embedding_schema_version": snapshot.embedding_schema_version,
+        "has_embeddings": snapshot.has_embeddings,
+        "built_at": format_iso(snapshot.built_at),
+    }
+
+
+def serialize_client_repo(
+    repo: RepoRecord,
+    *,
+    latest_snapshot: SnapshotRecord | None,
+    branch_snapshots: Sequence[SnapshotRecord] | None = None,
+    available_snapshots: Sequence[SnapshotRecord] | None = None,
+) -> dict[str, Any]:
+    """Serialize RepoRecord summary for client GET /v1/repos (omits internal env-var references)."""
+    resolved_branch_snaps = (
+        _sort_branch_snapshots(branch_snapshots, default_branch=repo.default_branch)
+        if branch_snapshots is not None
+        else ([latest_snapshot] if latest_snapshot is not None else [])
+    )
+    payload: dict[str, Any] = {
         "id": repo.id,
         "repo_id": repo.id,
         "forge": repo.forge,
         "slug": repo.slug,
         "default_branch": repo.default_branch,
+        "tracked_branches": list(repo.tracked_branches),
         "enabled": repo.enabled,
         "index_enabled": repo.index_enabled,
         "latest_snapshot": serialize_snapshot(latest_snapshot) if latest_snapshot is not None else None,
+        "branch_snapshots": [serialize_snapshot(snap) for snap in resolved_branch_snaps],
     }
+    if available_snapshots is not None:
+        payload["available_snapshots"] = [serialize_retained_snapshot(snap) for snap in available_snapshots]
+    return payload
 
 
 def serialize_token(token: ApiTokenRecord) -> dict[str, Any]:
@@ -424,6 +489,7 @@ class ApiIndexRuntime:
     metrics_registry: MetricsRegistry
     metrics: ApiIndexMetrics
     allowed_secret_envs: frozenset[str] | None = None
+    allowed_secret_file_dirs: tuple[str, ...] | None = None
     host_env: Mapping[str, str] | None = None
     allow_private_clone_hosts: bool = False
     allow_loopback_clone_hosts: bool = False
@@ -531,6 +597,7 @@ def build_api_index_runtime_from_env(env: Mapping[str, str] | None = None) -> Ap
         metrics_registry=registry,
         metrics=metrics,
         allowed_secret_envs=settings.allowed_secret_envs,
+        allowed_secret_file_dirs=settings.allowed_secret_file_dirs,
         host_env=source,
         allow_private_clone_hosts=settings.allow_private_clone_hosts,
         allow_loopback_clone_hosts=settings.allow_loopback_clone_hosts,
@@ -558,6 +625,7 @@ def build_api_index_app(
     embed_proxy: EmbedProxyClient | None = None,
     metrics_registry: MetricsRegistry | None = None,
     allowed_secret_envs: frozenset[str] | None = None,
+    allowed_secret_file_dirs: tuple[str, ...] | None = None,
     host_env: Mapping[str, str] | None = None,
     bootstrap_admin_token: str | None = None,
     portal_signing_secret: str | None = None,
@@ -597,6 +665,7 @@ def build_api_index_app(
             metrics_registry=resolved_registry,
             metrics=create_api_index_metrics(resolved_registry),
             allowed_secret_envs=allowed_secret_envs,
+            allowed_secret_file_dirs=allowed_secret_file_dirs,
             host_env=host_env,
             allow_private_clone_hosts=allow_private_clone_hosts,
             allow_loopback_clone_hosts=allow_loopback_clone_hosts,
@@ -764,6 +833,7 @@ __all__ = [
     "serialize_audit_event",
     "serialize_client_repo",
     "serialize_job",
+    "serialize_retained_snapshot",
     "serialize_settings",
     "serialize_snapshot",
     "serialize_token",

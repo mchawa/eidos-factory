@@ -150,7 +150,24 @@ def test_ssrf_and_secret_env_guards() -> None:
     # 3. Branch, slug, default clone URL, and secret redaction
     assert validate_branch_name("main") == "main"
     assert validate_branch_name("release/v1.2") == "release/v1.2"
-    for bad_branch in ("", "-bad", "a..b", "bad~1", "bad.lock", "bad/", "a//b", "bad@{1}"):
+    for bad_branch in (
+        "",
+        "-bad",
+        "a..b",
+        "bad~1",
+        "bad.lock",
+        "a.lock/b",
+        "a/.hidden",
+        "a/b.lock/c",
+        "bad]name",
+        "bad[name",
+        "café",
+        "feat/🚀",
+        "bad\x7fname",
+        "bad/",
+        "a//b",
+        "bad@{1}",
+    ):
         with pytest.raises(ValueError):
             validate_branch_name(bad_branch)
 
@@ -173,3 +190,124 @@ def test_ssrf_and_secret_env_guards() -> None:
     assert "tok%2Fwith" not in scrubbed
     assert scrubbed.count("[REDACTED]") == 2
     assert redact_secret("untouched", "") == "untouched"
+
+
+@pytest.mark.invariant
+def test_branch_pattern_validation_and_glob_matching() -> None:
+    """Verify INV-SECURITY-BRANCH-PATTERN-GLOB: validation bounds, case sensitivity, slash boundaries, and ReDoS safety."""
+    from factory_core.security import (
+        MAX_TRACKED_BRANCHES,
+        match_branch_pattern,
+        match_tracked_branches,
+        validate_branch_pattern,
+        validate_tracked_branches,
+    )
+
+    # Validation
+    assert validate_branch_pattern("main") == "main"
+    assert validate_branch_pattern("release/*") == "release/*"
+    assert validate_branch_pattern("release/**") == "release/**"
+    assert validate_branch_pattern("release/**/hotfix") == "release/**/hotfix"
+    assert validate_branch_pattern("release/v?.x") == "release/v?.x"
+    assert validate_branch_pattern("**") == "**"
+    for bad in (
+        "",
+        "   ",
+        "-bad",
+        "/leading",
+        "trailing/",
+        ".hidden",
+        "a/.hidden",
+        "bad.",
+        "bad.lock",
+        "a.lock/b",
+        "a/b.lock/c",
+        "a..b",
+        "a//b",
+        "a@{1}",
+        "release/***",
+        "release/[12]",
+        "release/bad]1",
+        "release/bad~1",
+        "release/bad^1",
+        "release/bad:1",
+        "release\\sub",
+        "release with space",
+        "release/café",
+        "feat/🚀/*",
+        "bad\x7f/*",
+        "a" * 256,
+    ):
+        with pytest.raises(ValueError):
+            validate_branch_pattern(bad)
+
+    assert validate_tracked_branches(None, default_branch="trunk") == ("trunk",)
+    assert validate_tracked_branches([], default_branch="trunk") == ("trunk",)
+    assert validate_tracked_branches(["  ", ""], default_branch="main") == ("main",)
+    assert validate_tracked_branches(["main", "release/*", "main"], default_branch="main") == (
+        "main",
+        "release/*",
+    )
+    with pytest.raises(ValueError, match="list"):
+        validate_tracked_branches("main")
+    with pytest.raises(ValueError, match=str(MAX_TRACKED_BRANCHES)):
+        validate_tracked_branches([f"release/v{i}" for i in range(MAX_TRACKED_BRANCHES + 1)])
+
+    # Exact & case-sensitive matching
+    assert match_branch_pattern("main", "main") is True
+    assert match_branch_pattern("Main", "main") is False
+    assert match_branch_pattern("main2", "main") is False
+    assert match_branch_pattern("Release/2.x", "release/*") is False
+
+    # Slash boundary: * and ? MUST NOT cross '/'; ** crosses '/'
+    assert match_branch_pattern("release/2.x", "release/*") is True
+    assert match_branch_pattern("release/2.x/hotfix", "release/*") is False
+    assert match_branch_pattern("release", "release/*") is False
+    assert match_branch_pattern("release", "release/**") is False
+    assert match_branch_pattern("release/2.x", "release/**") is True
+    assert match_branch_pattern("release/2.x/hotfix", "release/**") is True
+    assert match_branch_pattern("release/hotfix", "release/**/hotfix") is True
+    assert match_branch_pattern("release/2.x/hotfix", "release/**/hotfix") is True
+    assert match_branch_pattern("release/2.x/sub/hotfix", "release/**/hotfix") is True
+    assert match_branch_pattern("release/hotfix/extra", "release/**/hotfix") is False
+    assert match_branch_pattern("main", "**") is True
+    assert match_branch_pattern("release/2.x", "**") is True
+    assert match_branch_pattern("release/v2.x", "release/v?.x") is True
+    assert match_branch_pattern("release/v10.x", "release/v?.x") is False
+    assert match_branch_pattern("release/v/.x", "release/v?.x") is False
+
+    # Inline ** matches across slashes AND combines cleanly with /**/ zero-segment semantics
+    assert match_branch_pattern("rel/2.x/rc1", "rel**rc1") is True
+    assert match_branch_pattern("rel-rc1", "rel**rc1") is True
+    assert match_branch_pattern("rel/2.x/rc2", "rel**rc1") is False
+    assert match_branch_pattern("release/foo", "release/**/foo**") is True
+    assert match_branch_pattern("release/foo-bar", "release/**/foo**") is True
+    assert match_branch_pattern("release/v1/foo-bar/baz", "release/**/foo**") is True
+    assert match_branch_pattern("release/bar", "release/**/foo**") is False
+    assert match_branch_pattern("a/b", "**/b**") is True
+    assert match_branch_pattern("b-extra", "**/b**") is True
+    assert match_branch_pattern("a/x/b/c", "**/b**") is True
+    assert match_branch_pattern("release/foo", "release/**/foo/**") is False
+    assert match_branch_pattern("release/foo/x", "release/**/foo/**") is True
+
+    # Regex metacharacters matched literally ('.' must NOT match 'a')
+    assert match_branch_pattern("release/2.0", "release/2.0") is True
+    assert match_branch_pattern("release/2a0", "release/2.0") is False
+    assert match_branch_pattern("release/2a0", "release/2.*") is False
+    assert match_branch_pattern("release/2.x", "release/2.*") is True
+    assert match_branch_pattern("feat+1(test)", "feat+1(test)") is True
+
+    # ReDoS-safe worst-case inputs (including mixed /**/ and inline **) execute in milliseconds
+    import time
+
+    adversarial_pat = "*".join(["a"] * 25)
+    adversarial_branch = "a" * 120 + "b"
+    start = time.monotonic()
+    assert match_branch_pattern(adversarial_branch, adversarial_pat) is False
+    assert match_branch_pattern("a/" * 25 + "b", "**/a/**/a/**/a/**/a/**/a**c") is False
+    assert (time.monotonic() - start) < 0.2
+
+    assert match_tracked_branches("release/2.x", ("main", "release/*")) is True
+    assert match_tracked_branches("feature/x", ("main", "release/*")) is False
+    assert match_tracked_branches("", ("main",)) is False
+    assert match_tracked_branches("main", ()) is False

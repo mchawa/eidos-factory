@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection, Sequence
+from typing import Any
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import RedirectResponse, StreamingResponse
@@ -21,6 +22,7 @@ from api_index.api.app import (
     parse_positive_int,
     read_bounded_json,
     serialize_client_repo,
+    serialize_retained_snapshot,
 )
 from api_index.api.schemas import (
     MAX_EMBED_TEXT_CHARS,
@@ -39,9 +41,42 @@ from api_index.services.portal import (
     resolve_portal_asset,
     resolve_portal_csp_origin,
 )
+from factory_core.db.types import RepoRecord, SnapshotRecord
+from factory_core.security import validate_branch_name
 from factory_core.storage import ObjectNotFoundError, StorageError, validate_portal_asset_path
 
 _SNAPSHOT_SHA_QUERY_RE = re.compile(r"\A(?:latest|[0-9a-fA-F]{7,64})\Z")
+_MAX_SCHEMA_VERSION_LEN = 64
+_SCHEMA_VERSION_INVALID_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\s]")
+
+
+def _parse_schema_version_param(raw: str | None) -> tuple[str | None, Response | None]:
+    """Validate optional schema_version query parameter (1..64 printable non-whitespace characters)."""
+    if raw is None:
+        return None, None
+    if not raw or len(raw) > _MAX_SCHEMA_VERSION_LEN or _SCHEMA_VERSION_INVALID_RE.search(raw) is not None:
+        return None, error_response(
+            f"Invalid 'schema_version' query parameter; expected 1..{_MAX_SCHEMA_VERSION_LEN} printable non-whitespace characters.",
+            status_code=400,
+        )
+    return raw, None
+
+
+def _dedupe_retained_snapshots(snapshots: Sequence[SnapshotRecord]) -> list[SnapshotRecord]:
+    """Deduplicate retained rows by (commit_sha, schema_version), keeping the winning row newest-first."""
+    winners: dict[tuple[str, str], SnapshotRecord] = {}
+    for snap in snapshots:
+        key = (snap.commit_sha.lower(), snap.schema_version)
+        existing = winners.get(key)
+        if existing is None or (snap.is_latest, snap.built_at, snap.id) > (
+            existing.is_latest,
+            existing.built_at,
+            existing.id,
+        ):
+            winners[key] = snap
+    deduped = list(winners.values())
+    deduped.sort(key=lambda s: (s.built_at, s.id), reverse=True)
+    return deduped
 
 
 def _etag_matches_if_none_match(header_value: str, *, etag: str, raw_sha256: str) -> bool:
@@ -129,6 +164,35 @@ async def _stream_portal_asset(
     )
 
 
+async def _retained_snapshot_summaries(
+    runtime: ApiIndexRuntime,
+    repo: RepoRecord,
+    *,
+    exclude_snapshot_ids: Collection[int] | None = None,
+    exclude_commit_schema: tuple[str, str] | None = None,
+    default_max_snapshots: int | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch compact retained snapshot summaries for one authorized enabled repo."""
+    if repo.max_snapshots is not None:
+        effective_max = repo.max_snapshots
+    elif default_max_snapshots is not None:
+        effective_max = default_max_snapshots
+    else:
+        settings = await get_effective_settings(runtime.store)
+        effective_max = settings.default_max_snapshots
+    retained_map = await runtime.store.list_snapshots_for_repos(
+        [repo.id],
+        max_per_repo={repo.id: effective_max},
+        default_limit=effective_max,
+        exclude_snapshot_ids=exclude_snapshot_ids,
+    )
+    retained = _dedupe_retained_snapshots(retained_map.get(repo.id, []))
+    if exclude_commit_schema is not None:
+        excl_sha, excl_sv = exclude_commit_schema
+        retained = [snap for snap in retained if (snap.commit_sha.lower(), snap.schema_version) != (excl_sha, excl_sv)]
+    return [serialize_retained_snapshot(snap) for snap in retained]
+
+
 def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
     """Build FastAPI APIRouter for snapshots, embeddings, and static Eidos Portal serving."""
     router = APIRouter()
@@ -158,8 +222,39 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
             limit=limit,
             offset=offset,
         )
-        latest_by_repo = await runtime.store.get_latest_snapshots_for_repos([repo.id for repo in repos])
-        items = [serialize_client_repo(repo, latest_snapshot=latest_by_repo.get(repo.id)) for repo in repos]
+        if not repos:
+            return orjson_response({"items": [], "total": total, "limit": limit, "offset": offset})
+
+        page_ids = [repo.id for repo in repos]
+        if any(repo.max_snapshots is None for repo in repos):
+            settings = await get_effective_settings(runtime.store)
+            default_max = settings.default_max_snapshots
+        else:
+            default_max = 5
+        max_per_repo = {
+            repo.id: (repo.max_snapshots if repo.max_snapshots is not None else default_max) for repo in repos
+        }
+        retained_by_repo = await runtime.store.list_snapshots_for_repos(
+            page_ids,
+            max_per_repo=max_per_repo,
+            default_limit=default_max,
+        )
+        items: list[dict[str, Any]] = []
+        for repo in repos:
+            retained = retained_by_repo.get(repo.id, [])
+            branch_snapshots = [snap for snap in retained if snap.is_latest]
+            latest_snapshot = next(
+                (snap for snap in retained if snap.is_latest and snap.branch == repo.default_branch),
+                None,
+            )
+            items.append(
+                serialize_client_repo(
+                    repo,
+                    latest_snapshot=latest_snapshot,
+                    branch_snapshots=branch_snapshots,
+                    available_snapshots=_dedupe_retained_snapshots(retained),
+                )
+            )
         return orjson_response({"items": items, "total": total, "limit": limit, "offset": offset})
 
     @router.get("/v1/repos/{repo_id}/index-snapshot")
@@ -194,20 +289,52 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
         if encoding_raw not in ("zstd", "gzip"):
             return error_response("Unsupported 'encoding'; expected 'zstd' or 'gzip'.", status_code=400)
 
+        raw_branch = str(request.query_params.get("branch") or "").strip()
+        explicit_branch: str | None = None
+        if raw_branch:
+            try:
+                explicit_branch = validate_branch_name(raw_branch)
+            except ValueError as exc:
+                return error_response(f"Invalid 'branch' query parameter: {exc}", status_code=400)
+
+        schema_version, schema_err = _parse_schema_version_param(request.query_params.get("schema_version"))
+        if schema_err is not None:
+            return schema_err
+
         repo = await runtime.store.get_repo(parsed_repo_id)
         if repo is None or not repo.enabled:
             runtime.metrics.snapshot_downloads.inc(encoding=encoding_raw, outcome="not_found")
-            return error_response("Repository not found.", status_code=404)
+            return error_response(
+                "Repository not found.",
+                status_code=404,
+                headers={"Cache-Control": "no-store"},
+            )
 
         is_latest_query = sha.lower() == "latest"
         if is_latest_query:
-            snapshot = await runtime.store.get_latest_snapshot(parsed_repo_id)
+            target_branch = explicit_branch or repo.default_branch
+            snapshot = await runtime.store.get_latest_snapshot(
+                parsed_repo_id,
+                branch=target_branch,
+                schema_version=schema_version,
+            )
         else:
-            snapshot = await runtime.store.get_snapshot_by_sha(parsed_repo_id, sha.lower())
+            snapshot = await runtime.store.get_snapshot_by_sha(
+                parsed_repo_id,
+                sha.lower(),
+                branch=explicit_branch,
+                schema_version=schema_version,
+            )
 
         if snapshot is None:
+            available_snapshots = await _retained_snapshot_summaries(runtime, repo)
             runtime.metrics.snapshot_downloads.inc(encoding=encoding_raw, outcome="not_found")
-            return error_response("Snapshot not found.", status_code=404)
+            return error_response(
+                "Snapshot not found.",
+                status_code=404,
+                headers={"Cache-Control": "no-store"},
+                extra={"available_snapshots": available_snapshots},
+            )
 
         if encoding_raw == "zstd":
             object_key = snapshot.zstd_object_key
@@ -223,6 +350,7 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
         common_headers = {
             "ETag": etag,
             "X-Eidos-Repo-Id": str(snapshot.repo_id),
+            "X-Eidos-Branch": snapshot.branch,
             "X-Eidos-Commit-Sha": snapshot.commit_sha,
             "X-Eidos-Snapshot-Sha256": snapshot.uncompressed_sha256,
             "X-Eidos-Snapshot-Wire-Sha256": wire_sha,
@@ -259,8 +387,20 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
         try:
             first_chunk = await anext(stream, None)
         except ObjectNotFoundError:
+            available_snapshots = await _retained_snapshot_summaries(
+                runtime,
+                repo,
+                exclude_snapshot_ids=(snapshot.id,),
+                exclude_commit_schema=(snapshot.commit_sha.lower(), snapshot.schema_version),
+                default_max_snapshots=settings.default_max_snapshots,
+            )
             runtime.metrics.snapshot_downloads.inc(encoding=encoding_raw, outcome="not_found")
-            return error_response("Snapshot artifact is no longer available in object storage.", status_code=404)
+            return error_response(
+                "Snapshot artifact is no longer available in object storage.",
+                status_code=404,
+                headers={"Cache-Control": "no-store"},
+                extra={"available_snapshots": available_snapshots},
+            )
         except StorageError:
             runtime.metrics.snapshot_downloads.inc(encoding=encoding_raw, outcome="error")
             return error_response("Snapshot object storage is temporarily unavailable.", status_code=503)

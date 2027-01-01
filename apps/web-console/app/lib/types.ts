@@ -73,9 +73,14 @@ export interface AdminRepoItem {
   forge: RepoForge;
   slug: string;
   default_branch: string;
+  tracked_branches?: string[];
   clone_url: string | null;
   token_env: string | null;
   webhook_secret_env: string | null;
+  github_app_id?: number | null;
+  github_app_installation_id?: number | null;
+  github_app_private_key_env?: string | null;
+  github_app_private_key_file?: string | null;
   enabled: boolean;
   index_enabled: boolean;
   portal_enabled?: boolean | null;
@@ -89,8 +94,10 @@ export interface AdminRepoItem {
   created_at: string;
   updated_at: string;
   latest_snapshot?: SnapshotRecord | null;
+  branch_snapshots?: SnapshotRecord[];
   snapshot_count?: number;
   active_job?: IndexJobRecord | null;
+  active_jobs?: IndexJobRecord[];
 }
 
 export interface ApiTokenRecord {
@@ -169,9 +176,14 @@ export interface RepoCreateInput {
   forge: RepoForge;
   slug: string;
   default_branch?: string;
+  tracked_branches?: string[];
   clone_url?: string | null;
   token_env?: string | null;
   webhook_secret_env?: string | null;
+  github_app_id?: number | null;
+  github_app_installation_id?: number | null;
+  github_app_private_key_env?: string | null;
+  github_app_private_key_file?: string | null;
   enabled?: boolean;
   index_enabled?: boolean;
   portal_enabled?: boolean | null;
@@ -184,9 +196,14 @@ export interface RepoCreateInput {
 export interface RepoUpdateInput {
   forge?: RepoForge;
   default_branch?: string;
+  tracked_branches?: string[];
   clone_url?: string | null;
   token_env?: string | null;
   webhook_secret_env?: string | null;
+  github_app_id?: number | null;
+  github_app_installation_id?: number | null;
+  github_app_private_key_env?: string | null;
+  github_app_private_key_file?: string | null;
   enabled?: boolean;
   index_enabled?: boolean;
   portal_enabled?: boolean | null;

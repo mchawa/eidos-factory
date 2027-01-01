@@ -6,7 +6,7 @@ import asyncio
 import importlib.util
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import pytest
@@ -210,7 +210,8 @@ def test_admin_role_guard_bulk_upsert_audit_and_token_reveal_once(tmp_path: Path
         # 5. Jobs list, detail, cancel, and retry
         jobs_resp = client.get(f"/v1/admin/jobs?repo_id={repo_id}&status=queued", headers=admin_headers)
         assert jobs_resp.status_code == 200
-        assert jobs_resp.json()["total"] == 1
+        assert jobs_resp.json()["total"] == 2
+        assert sorted(j["branch"] for j in jobs_resp.json()["items"]) == ["develop", "main"]
         job_id = jobs_resp.json()["items"][0]["id"]
         assert client.get(f"/v1/admin/jobs/{job_id}", headers=admin_headers).status_code == 200
 
@@ -644,9 +645,15 @@ def test_admin_overview_and_repos_avoid_n_plus_one_queries(tmp_path: Path) -> No
             self.batch_latest_calls = 0
             self.batch_counts_calls = 0
 
-        async def get_latest_snapshot(self, repo_id: int):  # type: ignore[override]
+        async def get_latest_snapshot(
+            self,
+            repo_id: int,
+            *,
+            branch: str | None = None,
+            schema_version: str | None = None,
+        ):  # type: ignore[override]
             self.single_latest_calls += 1
-            return await super().get_latest_snapshot(repo_id)
+            return await super().get_latest_snapshot(repo_id, branch=branch, schema_version=schema_version)
 
         async def list_snapshots(self, repo_id: int, *, limit: int = 50):  # type: ignore[override]
             self.list_snapshots_calls += 1
@@ -656,9 +663,9 @@ def test_admin_overview_and_repos_avoid_n_plus_one_queries(tmp_path: Path) -> No
             self.count_indexed_calls += 1
             return await super().count_indexed_repos()
 
-        async def get_latest_snapshots_for_repos(self, repo_ids):  # type: ignore[override]
+        async def get_branch_latest_snapshots_for_repos(self, repo_ids):  # type: ignore[override]
             self.batch_latest_calls += 1
-            return await super().get_latest_snapshots_for_repos(repo_ids)
+            return await super().get_branch_latest_snapshots_for_repos(repo_ids)
 
         async def count_snapshots_for_repos(self, repo_ids):  # type: ignore[override]
             self.batch_counts_calls += 1
@@ -735,3 +742,472 @@ def test_admin_overview_and_repos_avoid_n_plus_one_queries(tmp_path: Path) -> No
     assert store.count_indexed_calls == 1
     assert store.batch_latest_calls == 1
     assert store.batch_counts_calls == 1
+
+
+def test_admin_tracked_branches_crud_exact_rebuild_and_distinct_count(tmp_path: Path) -> None:
+    """Admin CRUD persists tracked_branches, validates globs, enqueues exact branches on create, and counts distinct repos."""
+    import hashlib
+
+    from factory_core.db.types import SnapshotCreate
+
+    store = InMemoryApiIndexRepository()
+    fs_store = FilesystemSnapshotStore(tmp_path / "snaps")
+    app = build_api_index_app(store=store, snapshot_store=fs_store, bootstrap_admin_token="admin-tok")
+    headers = {"Authorization": "Bearer admin-tok", "X-Eidos-Actor": "ops-bob"}
+
+    with TestClient(app) as client:
+        # Reject invalid branch patterns with 400
+        for bad_patterns in (["release/***"], ["../evil"], ["a" * 256], [f"b/{i}" for i in range(51)]):
+            bad_resp = client.post(
+                "/v1/admin/repos",
+                json={"forge": "github", "slug": "acme/bad-br", "tracked_branches": bad_patterns},
+                headers=headers,
+            )
+            assert bad_resp.status_code == 400
+
+        # Create repo with exact branches + glob: trigger_rebuild enqueues exact branches only (not glob)
+        created = client.post(
+            "/v1/admin/repos",
+            json={
+                "forge": "github",
+                "slug": "acme/multi",
+                "default_branch": "main",
+                "tracked_branches": ["main", "release/2.x", "release/*"],
+                "trigger_rebuild": True,
+            },
+            headers=headers,
+        )
+        assert created.status_code == 201
+        repo_data = created.json()
+        repo_id = repo_data["id"]
+        assert repo_data["tracked_branches"] == ["main", "release/2.x", "release/*"]
+        jobs = asyncio.run(store.list_jobs(repo_id=repo_id))
+        assert sorted(j.branch for j in jobs) == ["main", "release/2.x"]
+
+        # Seed latest snapshots on BOTH main and release/2.x -> repos_indexed must still be 1!
+        digest = hashlib.sha256(b"x").hexdigest()
+        for br, sha in (("main", "1" * 40), ("release/2.x", "2" * 40)):
+            asyncio.run(
+                store.commit_snapshot(
+                    SnapshotCreate(
+                        repo_id=repo_id,
+                        commit_sha=sha,
+                        branch=br,
+                        schema_version="4",
+                        embedding_schema_version="",
+                        uncompressed_sha256=digest,
+                        uncompressed_bytes=1,
+                        zstd_object_key=f"k/{br}.zst",
+                        zstd_sha256=digest,
+                        zstd_bytes=1,
+                        gzip_object_key=f"k/{br}.gz",
+                        gzip_sha256=digest,
+                        gzip_bytes=1,
+                    ),
+                    update_latest=True,
+                )
+            )
+        ov = client.get("/v1/admin/overview", headers=headers)
+        assert ov.status_code == 200
+        assert ov.json()["repos_indexed"] == 1
+        assert ov.json()["snapshots_total"] == 2
+
+        detail = client.get(f"/v1/admin/repos/{repo_id}", headers=headers)
+        assert detail.status_code == 200
+        assert [s["branch"] for s in detail.json()["branch_snapshots"]] == ["main", "release/2.x"]
+
+        # PATCH with empty tracked_branches resets to [default_branch]
+        patched = client.patch(
+            f"/v1/admin/repos/{repo_id}",
+            json={"tracked_branches": []},
+            headers=headers,
+        )
+        assert patched.status_code == 200
+        assert patched.json()["tracked_branches"] == ["main"]
+
+        # PATCH default_branch when tracked_branches equals [old_default] keeps default tracking in sync
+        renamed = client.patch(
+            f"/v1/admin/repos/{repo_id}",
+            json={"default_branch": "trunk"},
+            headers=headers,
+        )
+        assert renamed.status_code == 200
+        assert renamed.json()["tracked_branches"] == ["trunk"]
+
+        # PATCH with invalid tracked_branches returns 400 (never 500)
+        for bad_patch_branches in (["release/***"], ["café"], ["a/.hidden"], ["a.lock/b"], ["bad]name"]):
+            bad_patch = client.patch(
+                f"/v1/admin/repos/{repo_id}",
+                json={"tracked_branches": bad_patch_branches},
+                headers=headers,
+            )
+            assert bad_patch.status_code == 400
+
+        # PATCH tracked_branches with custom patterns, then bulk_upsert omitting tracked_branches preserves them!
+        custom_patch = client.patch(
+            f"/v1/admin/repos/{repo_id}",
+            json={"tracked_branches": ["trunk", "release/*"]},
+            headers=headers,
+        )
+        assert custom_patch.status_code == 200
+        bulk_preserve = client.post(
+            "/v1/admin/repos/bulk",
+            json={
+                "repos": [
+                    {"forge": "github", "slug": "acme/multi", "default_branch": "trunk"},
+                ],
+                "trigger_rebuild": False,
+            },
+            headers=headers,
+        )
+        assert bulk_preserve.status_code == 200
+        assert bulk_preserve.json()["items"][0]["tracked_branches"] == ["trunk", "release/*"]
+
+        # Bulk upsert with explicit tracked_branches: [] resets to [default_branch]
+        bulk_reset = client.post(
+            "/v1/admin/repos/bulk",
+            json={
+                "repos": [
+                    {
+                        "forge": "github",
+                        "slug": "acme/multi",
+                        "default_branch": "trunk",
+                        "tracked_branches": [],
+                    },
+                ],
+                "trigger_rebuild": False,
+            },
+            headers=headers,
+        )
+        assert bulk_reset.status_code == 200
+        assert bulk_reset.json()["items"][0]["tracked_branches"] == ["trunk"]
+
+        # Bulk upsert updating default_branch on single-default repo auto-syncs tracked_branches when omitted
+        bulk_autosync = client.post(
+            "/v1/admin/repos/bulk",
+            json={
+                "repos": [
+                    {"forge": "github", "slug": "acme/multi", "default_branch": "main"},
+                ],
+                "trigger_rebuild": False,
+            },
+            headers=headers,
+        )
+        assert bulk_autosync.status_code == 200
+        assert bulk_autosync.json()["items"][0]["tracked_branches"] == ["main"]
+
+        # Glob-only tracked_branches matching default_branch (e.g. ["**"]) enqueues default_branch on trigger_rebuild=True
+        glob_all = client.post(
+            "/v1/admin/repos",
+            json={
+                "forge": "github",
+                "slug": "acme/glob-all",
+                "default_branch": "main",
+                "tracked_branches": ["**"],
+                "trigger_rebuild": True,
+            },
+            headers=headers,
+        )
+        assert glob_all.status_code == 201
+        glob_all_data = glob_all.json()
+        assert glob_all_data["active_job"] is not None
+        assert glob_all_data["active_job"]["branch"] == "main"
+        assert [j["branch"] for j in glob_all_data["active_jobs"]] == ["main"]
+
+        # Glob-only tracked_branches NOT matching default_branch (e.g. ["release/*"]) enqueues zero initial jobs
+        glob_rel = client.post(
+            "/v1/admin/repos",
+            json={
+                "forge": "github",
+                "slug": "acme/glob-rel",
+                "default_branch": "main",
+                "tracked_branches": ["release/*"],
+                "trigger_rebuild": True,
+            },
+            headers=headers,
+        )
+        assert glob_rel.status_code == 201
+        assert glob_rel.json()["active_job"] is None
+        assert glob_rel.json()["active_jobs"] == []
+
+        # Concurrent multi-branch queued jobs are ALL surfaced in active_jobs on GET /v1/admin/repos & /v1/admin/repos/{id}
+        r1 = client.post(f"/v1/admin/repos/{repo_id}/rebuild", json={"branch": "main"}, headers=headers)
+        r2 = client.post(f"/v1/admin/repos/{repo_id}/rebuild", json={"branch": "release/2.x"}, headers=headers)
+        assert r1.status_code == 202 and r2.status_code == 202
+
+        detail_active = client.get(f"/v1/admin/repos/{repo_id}", headers=headers)
+        assert detail_active.status_code == 200
+        active_branches = sorted(j["branch"] for j in detail_active.json()["active_jobs"])
+        assert active_branches == ["main", "release/2.x"]
+        assert detail_active.json()["active_job"] is not None
+
+        list_active = client.get("/v1/admin/repos?q=acme/multi", headers=headers)
+        assert list_active.status_code == 200
+        listed_multi = next(item for item in list_active.json()["items"] if item["id"] == repo_id)
+        assert sorted(j["branch"] for j in listed_multi["active_jobs"]) == ["main", "release/2.x"]
+
+
+def test_admin_github_app_repo_validation_switching_and_client_isolation(tmp_path: Path) -> None:
+    """Verify GitHub App repo create/bulk/patch/switch validation, raw PEM rejection, path traversal blocking, and client omission."""
+    store = InMemoryApiIndexRepository()
+    fs_store = FilesystemSnapshotStore(tmp_path / "snaps")
+    app = build_api_index_app(
+        store=store,
+        snapshot_store=fs_store,
+        bootstrap_admin_token="admin-tok",
+        allowed_secret_envs=frozenset({"GITHUB_TOKEN", "GH_APP_PRIVATE_KEY"}),
+        allowed_secret_file_dirs=("/var/run/secrets/eidos-factory/github-app",),
+    )
+    admin_headers = {"Authorization": "Bearer admin-tok"}
+    dashes = "-" * 5
+    raw_pem = f"{dashes}BEGIN RSA PRIVATE KEY{dashes}\nMIIBFAKE\n{dashes}END RSA PRIVATE KEY{dashes}"
+
+    with TestClient(app) as client:
+        # Mint a read token to verify GET /v1/repos omits GitHub App metadata
+        tok_resp = client.post(
+            "/v1/admin/tokens",
+            json={"name": "reader", "role": "read", "scope_mode": "all_repos"},
+            headers=admin_headers,
+        )
+        assert tok_resp.status_code == 201
+        read_headers = {"Authorization": f"Bearer {tok_resp.json()['plaintext_token']}"}
+
+        # Invalid GitHub App payloads rejected with 400
+        invalid_payloads = [
+            # Raw PEM inside credential reference fields
+            {"forge": "github", "slug": "acme/pem-tok", "token_env": raw_pem},
+            {
+                "forge": "github",
+                "slug": "acme/pem-env",
+                "github_app_id": 10,
+                "github_app_installation_id": 20,
+                "github_app_private_key_env": raw_pem,
+            },
+            {
+                "forge": "github",
+                "slug": "acme/pem-file",
+                "github_app_id": 10,
+                "github_app_installation_id": 20,
+                "github_app_private_key_file": raw_pem,
+            },
+            # Path traversal and disallowed mount root
+            {
+                "forge": "github",
+                "slug": "acme/trav",
+                "github_app_id": 10,
+                "github_app_installation_id": 20,
+                "github_app_private_key_file": "/var/run/secrets/eidos-factory/github-app/../../etc/passwd",
+            },
+            {
+                "forge": "github",
+                "slug": "acme/bad-dir",
+                "github_app_id": 10,
+                "github_app_installation_id": 20,
+                "github_app_private_key_file": "/etc/secret.pem",
+            },
+            # Non-github forge
+            {
+                "forge": "gitlab",
+                "slug": "acme/gl-app",
+                "github_app_id": 10,
+                "github_app_installation_id": 20,
+                "github_app_private_key_env": "GH_APP_PRIVATE_KEY",
+            },
+            # Dual PAT + GitHub App
+            {
+                "forge": "github",
+                "slug": "acme/dual",
+                "token_env": "GITHUB_TOKEN",
+                "github_app_id": 10,
+                "github_app_installation_id": 20,
+                "github_app_private_key_env": "GH_APP_PRIVATE_KEY",
+            },
+            # Both env + file or missing key ref
+            {
+                "forge": "github",
+                "slug": "acme/both",
+                "github_app_id": 10,
+                "github_app_installation_id": 20,
+                "github_app_private_key_env": "GH_APP_PRIVATE_KEY",
+                "github_app_private_key_file": "/var/run/secrets/eidos-factory/github-app/private-key.pem",
+            },
+            {"forge": "github", "slug": "acme/no-key", "github_app_id": 10, "github_app_installation_id": 20},
+            # Disallowed env var not in ALLOWED_SECRET_ENVS
+            {
+                "forge": "github",
+                "slug": "acme/unlisted-key",
+                "github_app_id": 10,
+                "github_app_installation_id": 20,
+                "github_app_private_key_env": "OTHER_KEY_ENV",
+            },
+            # Invalid non-positive / boolean / >INT64_MAX app_id & installation_id
+            {
+                "forge": "github",
+                "slug": "acme/zero-id",
+                "github_app_id": 0,
+                "github_app_installation_id": 20,
+                "github_app_private_key_env": "GH_APP_PRIVATE_KEY",
+            },
+            {
+                "forge": "github",
+                "slug": "acme/overflow-app-id",
+                "github_app_id": 9_223_372_036_854_775_808,
+                "github_app_installation_id": 20,
+                "github_app_private_key_env": "GH_APP_PRIVATE_KEY",
+            },
+            {
+                "forge": "github",
+                "slug": "acme/overflow-inst-id",
+                "github_app_id": 10,
+                "github_app_installation_id": 9_223_372_036_854_775_808,
+                "github_app_private_key_env": "GH_APP_PRIVATE_KEY",
+            },
+        ]
+        for bad in invalid_payloads:
+            resp = client.post("/v1/admin/repos", json=bad, headers=admin_headers)
+            assert resp.status_code == 400, f"Expected 400 for {bad}, got {resp.status_code}: {resp.text}"
+
+        # Valid GitHub App create with mounted secret file
+        create_resp = client.post(
+            "/v1/admin/repos",
+            json={
+                "forge": "github",
+                "slug": "acme/app-repo",
+                "github_app_id": 101,
+                "github_app_installation_id": 202,
+                "github_app_private_key_file": "/var/run/secrets/eidos-factory/github-app/private-key.pem",
+            },
+            headers=admin_headers,
+        )
+        assert create_resp.status_code == 201
+        created = create_resp.json()
+        repo_id = created["id"]
+        assert created["github_app_id"] == 101
+        assert created["github_app_installation_id"] == 202
+        assert created["github_app_private_key_file"] == "/var/run/secrets/eidos-factory/github-app/private-key.pem"
+        assert created["github_app_private_key_env"] is None
+
+        # PATCH rejecting >INT64_MAX returns 400
+        overflow_patch = client.patch(
+            f"/v1/admin/repos/{repo_id}",
+            json={"github_app_id": 9_223_372_036_854_775_808},
+            headers=admin_headers,
+        )
+        assert overflow_patch.status_code == 400
+
+        # Client GET /v1/repos omits all internal GitHub App credential refs
+        client_repos = client.get("/v1/repos", headers=read_headers)
+        assert client_repos.status_code == 200
+        item = client_repos.json()["items"][0]
+        for forbidden_key in (
+            "token_env",
+            "webhook_secret_env",
+            "github_app_id",
+            "github_app_installation_id",
+            "github_app_private_key_env",
+            "github_app_private_key_file",
+        ):
+            assert forbidden_key not in item
+
+        # PATCH adding token_env without clearing GitHub App fails with 400
+        bad_patch = client.patch(
+            f"/v1/admin/repos/{repo_id}",
+            json={"token_env": "GITHUB_TOKEN"},
+            headers=admin_headers,
+        )
+        assert bad_patch.status_code == 400
+
+        # PATCH switching file -> env atomically succeeds
+        switch_env = client.patch(
+            f"/v1/admin/repos/{repo_id}",
+            json={
+                "github_app_private_key_file": None,
+                "github_app_private_key_env": "GH_APP_PRIVATE_KEY",
+            },
+            headers=admin_headers,
+        )
+        assert switch_env.status_code == 200
+        assert switch_env.json()["github_app_private_key_file"] is None
+        assert switch_env.json()["github_app_private_key_env"] == "GH_APP_PRIVATE_KEY"
+
+        # PATCH switching GitHub App -> PAT atomically succeeds
+        switch_pat = client.patch(
+            f"/v1/admin/repos/{repo_id}",
+            json={
+                "github_app_id": None,
+                "github_app_installation_id": None,
+                "github_app_private_key_env": None,
+                "token_env": "GITHUB_TOKEN",
+            },
+            headers=admin_headers,
+        )
+        assert switch_pat.status_code == 200
+        assert switch_pat.json()["github_app_id"] is None
+        assert switch_pat.json()["token_env"] == "GITHUB_TOKEN"
+
+        # Audit trail records auth_mode on BOTH repo.create and repo.update and never leaks raw PEMs
+        audit_resp = client.get("/v1/admin/audit", headers=admin_headers)
+        assert audit_resp.status_code == 200
+        audit_items = audit_resp.json()["items"]
+        assert any(
+            ev["action"] == "repo.create" and ev["details"].get("auth_mode") == "github_app" for ev in audit_items
+        )
+        assert any(
+            ev["action"] == "repo.update" and ev["details"].get("auth_mode") == "github_app" for ev in audit_items
+        )
+        assert any(ev["action"] == "repo.update" and ev["details"].get("auth_mode") == "pat" for ev in audit_items)
+        assert "BEGIN RSA PRIVATE KEY" not in audit_resp.text
+
+        # Bulk upsert supports GitHub App repos
+        bulk_resp = client.post(
+            "/v1/admin/repos/bulk",
+            json={
+                "repos": [
+                    {
+                        "forge": "github",
+                        "slug": "acme/bulk-app",
+                        "github_app_id": 101,
+                        "github_app_installation_id": 202,
+                        "github_app_private_key_env": "GH_APP_PRIVATE_KEY",
+                    }
+                ]
+            },
+            headers=admin_headers,
+        )
+        assert bulk_resp.status_code == 200
+        assert bulk_resp.json()["items"][0]["github_app_id"] == 101
+
+        # Store-level CheckViolation ValueError translates cleanly to HTTP 400 (not 409 or 500) on create/update/bulk
+        orig_create = store.create_repo
+        orig_update = store.update_repo
+        orig_bulk = store.bulk_upsert_repos
+
+        async def _raise_check(*_args: object, **_kwargs: object) -> Any:
+            raise ValueError("Invalid repository configuration: database check constraint violated.")
+
+        store.create_repo = _raise_check  # type: ignore[method-assign]
+        store.update_repo = _raise_check  # type: ignore[method-assign]
+        store.bulk_upsert_repos = _raise_check  # type: ignore[method-assign]
+        try:
+            chk_create = client.post(
+                "/v1/admin/repos",
+                json={"forge": "github", "slug": "acme/chk-create"},
+                headers=admin_headers,
+            )
+            assert chk_create.status_code == 400
+            chk_patch = client.patch(
+                f"/v1/admin/repos/{repo_id}",
+                json={"enabled": True},
+                headers=admin_headers,
+            )
+            assert chk_patch.status_code == 400
+            chk_bulk = client.post(
+                "/v1/admin/repos/bulk",
+                json={"repos": [{"forge": "github", "slug": "acme/chk-bulk"}]},
+                headers=admin_headers,
+            )
+            assert chk_bulk.status_code == 400
+        finally:
+            store.create_repo = orig_create  # type: ignore[method-assign]
+            store.update_repo = orig_update  # type: ignore[method-assign]
+            store.bulk_upsert_repos = orig_bulk  # type: ignore[method-assign]

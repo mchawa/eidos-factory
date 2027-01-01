@@ -1020,3 +1020,89 @@ def test_portal_builder_timeout_missing_eidos_symlink_eidos_and_bundle_caps(
     monkeypatch.setattr(builder_mod, "MAX_PORTAL_FILES", 2)
     with pytest.raises(StorageError, match="exceeds maximum file count"):
         builder_mod._collect_portal_files(cap_dir, repo_id=1, commit_sha="a" * 40)
+
+
+def test_seed_from_latest_snapshot_prefers_branch_then_falls_back_to_default(tmp_path: Path) -> None:
+    """New tracked branch seeds from default_branch snapshot when absent, then prefers its own branch snapshot."""
+
+    async def _run() -> None:
+        from factory_core.db.types import SnapshotCreate
+
+        state_store = _new_fake_store()
+        snapshot_store = FilesystemSnapshotStore(tmp_path / "snaps")
+        mirror_cache = MirrorCache(tmp_path / "work", allow_local_paths=True)
+        builder = IncrementalSnapshotBuilder(
+            state_store=state_store,
+            snapshot_store=snapshot_store,
+            mirror_cache=mirror_cache,
+        )
+        repo = await state_store.create_repo(
+            forge="github",
+            slug="acme/seed-fallback",
+            default_branch="main",
+            tracked_branches=["main", "release/*"],
+        )
+
+        def _make_seed_bytes(tag: str) -> bytes:
+            db_file = tmp_path / f"{tag}.db"
+            conn = sqlite3.connect(str(db_file))
+            conn.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)")
+            conn.execute("INSERT INTO meta VALUES ('tag', ?)", (tag,))
+            conn.commit()
+            conn.close()
+            return zstd.compress(db_file.read_bytes())
+
+        main_zst = _make_seed_bytes("main")
+        rel_zst = _make_seed_bytes("release")
+        await snapshot_store.put_object_bytes("snapshots/main.zst", main_zst)
+        await snapshot_store.put_object_bytes("snapshots/rel.zst", rel_zst)
+
+        digest = hashlib.sha256(b"x").hexdigest()
+        s_main = await state_store.commit_snapshot(
+            SnapshotCreate(
+                repo_id=repo.id,
+                commit_sha="1" * 40,
+                branch="main",
+                schema_version="4",
+                embedding_schema_version="",
+                uncompressed_sha256=digest,
+                uncompressed_bytes=10,
+                zstd_object_key="snapshots/main.zst",
+                zstd_sha256=digest,
+                zstd_bytes=len(main_zst),
+                gzip_object_key="snapshots/main.gz",
+                gzip_sha256=digest,
+                gzip_bytes=10,
+            ),
+            update_latest=True,
+        )
+
+        wt_dir = tmp_path / "wt1"
+        tmp_dir = tmp_path / "tmp1"
+        wt_dir.mkdir()
+        tmp_dir.mkdir()
+        seed_id_1, outcome_1 = await builder._seed_from_latest_snapshot(repo, wt_dir, tmp_dir, branch="release/2.x")
+        assert seed_id_1 == s_main.id and outcome_1 == "hit"
+
+        s_rel = await state_store.commit_snapshot(
+            SnapshotCreate(
+                repo_id=repo.id,
+                commit_sha="2" * 40,
+                branch="release/2.x",
+                schema_version="4",
+                embedding_schema_version="",
+                uncompressed_sha256=digest,
+                uncompressed_bytes=10,
+                zstd_object_key="snapshots/rel.zst",
+                zstd_sha256=digest,
+                zstd_bytes=len(rel_zst),
+                gzip_object_key="snapshots/rel.gz",
+                gzip_sha256=digest,
+                gzip_bytes=10,
+            ),
+            update_latest=True,
+        )
+        seed_id_2, outcome_2 = await builder._seed_from_latest_snapshot(repo, wt_dir, tmp_dir, branch="release/2.x")
+        assert seed_id_2 == s_rel.id and outcome_2 == "hit"
+
+    asyncio.run(_run())

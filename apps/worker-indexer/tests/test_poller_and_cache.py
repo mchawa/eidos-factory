@@ -243,19 +243,19 @@ def test_mirror_lru_eviction_and_leader_elected_poller(tmp_path: Path) -> None:
         metrics = IndexerMetrics()
         active_calls = 0
         max_seen_concurrency = 0
-        orig_ls_remote = cache.ls_remote_head
+        orig_ls_remote_heads = cache.ls_remote_heads
 
-        def _instrumented_ls_remote(repo: RepoRecord, *, branch: str | None = None, timeout: int = 30) -> str | None:
+        def _instrumented_ls_remote_heads(repo: RepoRecord, *, timeout: int = 30) -> dict[str, str]:
             nonlocal active_calls, max_seen_concurrency
             active_calls += 1
             max_seen_concurrency = max(max_seen_concurrency, active_calls)
             try:
                 time.sleep(0.03)
-                return orig_ls_remote(repo, branch=branch, timeout=timeout)
+                return orig_ls_remote_heads(repo, timeout=timeout)
             finally:
                 active_calls -= 1
 
-        cache.ls_remote_head = _instrumented_ls_remote
+        cache.ls_remote_heads = _instrumented_ls_remote_heads
 
         poller = RepoPoller(
             state_store=state_store,
@@ -396,5 +396,298 @@ def test_mirror_cache_and_poller_edge_cases(tmp_path: Path) -> None:
         await asyncio.sleep(0.08)
         stop_event.set()
         await asyncio.wait_for(task, timeout=2.0)
+
+    asyncio.run(_run())
+
+
+def test_multibranch_poller_upgrade_fallback_and_mirror_branch_head(tmp_path: Path) -> None:
+    """RepoPoller discovers matching refs via ls-remote --heads, honors legacy last_remote_sha fallback, and MirrorCache tracks is_branch_head."""
+
+    async def _run() -> None:
+        origins_dir = tmp_path / "origins"
+        origin, main_shas = _create_bare_repo(origins_dir, "multi", payload_kb=4, commits=2)
+        work = origins_dir / "multi-src" if (origins_dir / "multi-src").exists() else origins_dir / "multi-work"
+
+        def _commit_branch(branch: str, filename: str) -> str:
+            _run_git(["checkout", "-B", branch], cwd=work)
+            (work / filename).write_text(f"{branch}\n", encoding="utf-8")
+            _run_git(["add", filename], cwd=work)
+            _run_git(["commit", "-m", f"update {branch}"], cwd=work)
+            sha = _run_git(["rev-parse", "HEAD"], cwd=work)
+            _run_git(["push", "origin", branch], cwd=work)
+            return sha
+
+        rel2_sha = _commit_branch("release/2.x", "rel2.txt")
+        _commit_branch("release/3.x/hotfix", "hotfix.txt")
+        _commit_branch("Release/2.x", "wrong_case.txt")
+        _commit_branch("feature/demo", "feat.txt")
+
+        now_holder = [datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC)]
+        state_store = _new_fake_store(clock=lambda: now_holder[0])
+        await state_store.update_server_settings(default_poll_interval_seconds=60)
+        repo = await state_store.create_repo(
+            forge="bare_git",
+            slug="org/multi",
+            default_branch="main",
+            tracked_branches=["main", "release/*"],
+            clone_url=str(origin),
+        )
+        # Simulate pre-upgrade poll state: last_remote_sha == main HEAD, empty branch_heads
+        await state_store.record_repo_poll_result(
+            repo.id,
+            next_poll_at=now_holder[0] - timedelta(seconds=1),
+            last_remote_sha=main_shas[-1],
+            branch_heads={},
+            failed=False,
+            polled_at=now_holder[0] - timedelta(seconds=61),
+        )
+
+        cache = MirrorCache(tmp_path / "work", allow_local_paths=True)
+        heads = cache.ls_remote_heads(repo)
+        assert heads["main"] == main_shas[-1]
+        assert heads["release/2.x"] == rel2_sha
+        assert "release/3.x/hotfix" in heads
+
+        poller = RepoPoller(
+            state_store=state_store,
+            mirror_cache=cache,
+            poll_concurrency=2,
+            jitter_fraction=0.0,
+            clock=lambda: now_holder[0],
+        )
+        res1 = await poller.poll_once()
+        assert res1.acquired_lock is True
+        assert repo.id in res1.enqueued_repo_ids
+
+        # Legacy last_remote_sha prevented re-enqueueing 'main'; ONLY 'release/2.x' was enqueued!
+        jobs_1 = await state_store.list_jobs(repo_id=repo.id)
+        assert [(j.branch, j.requested_sha) for j in jobs_1] == [("release/2.x", rel2_sha)]
+        polled_repo = await state_store.get_repo(repo.id)
+        assert polled_repo is not None
+        assert polled_repo.branch_heads == {"main": main_shas[-1], "release/2.x": rel2_sha}
+        assert polled_repo.last_remote_sha == main_shas[-1]
+
+        # Advance release/2.x only -> main stays untouched, release/2.x updates its queued job
+        rel2_sha_2 = _commit_branch("release/2.x", "rel2_v2.txt")
+        now_holder[0] += timedelta(seconds=61)
+        res2 = await poller.poll_once()
+        assert repo.id in res2.enqueued_repo_ids
+        jobs_2 = await state_store.list_jobs(repo_id=repo.id)
+        assert [(j.branch, j.requested_sha) for j in jobs_2] == [("release/2.x", rel2_sha_2)]
+
+        # MirrorCache acquire_worktree sets is_default_head=False, is_branch_head=True on release/2.x tip
+        with cache.acquire_worktree(repo, branch="release/2.x") as wt_rel:
+            assert wt_rel.branch == "release/2.x"
+            assert wt_rel.commit_sha == rel2_sha_2
+            assert wt_rel.is_default_head is False
+            assert wt_rel.is_branch_head is True
+        # Historical commit on release/2.x sets is_branch_head=False
+        with cache.acquire_worktree(repo, branch="release/2.x", requested_sha=main_shas[0]) as wt_old:
+            assert wt_old.is_default_head is False
+            assert wt_old.is_branch_head is False
+
+    asyncio.run(_run())
+
+
+def test_mirror_df_conflict_safety_and_ls_remote_tab_parsing(tmp_path: Path) -> None:
+    """MirrorCache uses flat scratch ref refs/eidos/target so replacing branch 'release' with 'release/2.x' never causes a Git D/F conflict."""
+    origins_dir = tmp_path / "origins"
+    origin, _ = _create_bare_repo(origins_dir, "df-repo", payload_kb=4, commits=1)
+    work = origins_dir / "df-repo-work"
+
+    # Push branch 'release' first and sync it into bare mirror
+    _run_git(["checkout", "-B", "release"], cwd=work)
+    (work / "r1.txt").write_text("v1\n", encoding="utf-8")
+    _run_git(["add", "r1.txt"], cwd=work)
+    _run_git(["commit", "-m", "release"], cwd=work)
+    sha_rel = _run_git(["rev-parse", "HEAD"], cwd=work)
+    _run_git(["push", "origin", "release"], cwd=work)
+
+    state_store = _new_fake_store()
+    repo = asyncio.run(
+        state_store.create_repo(
+            forge="bare_git",
+            slug="org/df-repo",
+            default_branch="main",
+            tracked_branches=["main", "release", "release/*"],
+            clone_url=str(origin),
+        )
+    )
+    cache = MirrorCache(tmp_path / "work", allow_local_paths=True)
+    _, resolved_1, is_head_1, _ = cache.sync_mirror(repo, branch="release")
+    assert resolved_1 == sha_rel and is_head_1 is True
+
+    # Delete 'release' on origin and create 'release/2.x' (classic Git D/F conflict if bare mirror writes refs/heads/release!)
+    _run_git(["push", "origin", ":refs/heads/release"], cwd=work)
+    _run_git(["checkout", "main"], cwd=work)
+    _run_git(["branch", "-D", "release"], cwd=work)
+    _run_git(["checkout", "-B", "release/2.x"], cwd=work)
+    (work / "r2.txt").write_text("v2\n", encoding="utf-8")
+    _run_git(["add", "r2.txt"], cwd=work)
+    _run_git(["commit", "-m", "release/2.x"], cwd=work)
+    sha_rel2 = _run_git(["rev-parse", "HEAD"], cwd=work)
+    _run_git(["push", "origin", "release/2.x"], cwd=work)
+
+    # Syncing 'release/2.x' on the EXACT SAME bare mirror must succeed cleanly!
+    with cache.acquire_worktree(repo, branch="release/2.x") as wt:
+        assert wt.commit_sha == sha_rel2
+        assert wt.is_branch_head is True
+        assert (wt.worktree_path / "r2.txt").read_text(encoding="utf-8") == "v2\n"
+
+    # Tab-only parsing in ls_remote_heads ignores malformed non-tab lines and keeps valid refs
+    spy_git = tmp_path / "spy-ls-remote"
+    spy_git.write_text(
+        textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            print("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\trefs/heads/main")
+            print("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb refs/heads/space-separated-bad")
+            print("cccccccccccccccccccccccccccccccccccccccc\\trefs/heads/café")
+            print("dddddddddddddddddddddddddddddddddddddddd\\trefs/heads/release/2.x")
+            """
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(spy_git, 0o755)
+    tab_cache = MirrorCache(tmp_path / "tab-work", git_binary=str(spy_git), allow_local_paths=True)
+    heads = tab_cache.ls_remote_heads(repo)
+    assert "main" in heads
+    assert "release/2.x" in heads
+    assert "space-separated-bad" not in heads
+
+
+def test_poller_branch_cap_zero_match_glob_stale_pruning_and_batch_lookup(tmp_path: Path) -> None:
+    """Verify max_matched_branches_per_repo cap, 0-match glob unchanged, stale branch snapshot pruning, and zero N+1 queries."""
+    from factory_core.db.types import SnapshotCreate
+    from factory_core.storage import FilesystemSnapshotStore
+
+    async def _run() -> None:
+        origins_dir = tmp_path / "origins"
+        origin, main_shas = _create_bare_repo(origins_dir, "cap-repo", payload_kb=4, commits=1)
+        work = origins_dir / "cap-repo-work"
+
+        branch_shas: dict[str, str] = {"main": main_shas[-1]}
+        for br in ("release/1.x", "release/2.x", "release/3.x", "release/4.x"):
+            _run_git(["checkout", "-B", br], cwd=work)
+            (work / f"{br.replace('/', '_')}.txt").write_text(br, encoding="utf-8")
+            _run_git(["add", "."], cwd=work)
+            _run_git(["commit", "-m", br], cwd=work)
+            branch_shas[br] = _run_git(["rev-parse", "HEAD"], cwd=work)
+            _run_git(["push", "origin", br], cwd=work)
+
+        now_holder = [datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC)]
+        base_store = _new_fake_store(clock=lambda: now_holder[0])
+        single_latest_calls = 0
+        orig_get_latest = base_store.get_latest_snapshot
+
+        async def _counting_get_latest(repo_id: int, *, branch: str | None = None):
+            nonlocal single_latest_calls
+            single_latest_calls += 1
+            return await orig_get_latest(repo_id, branch=branch)
+
+        base_store.get_latest_snapshot = _counting_get_latest  # type: ignore[method-assign]
+        await base_store.update_server_settings(default_poll_interval_seconds=60)
+        snap_store = FilesystemSnapshotStore(tmp_path / "snaps")
+
+        # 1. Repo with glob matching 5 branches (main + 4 release/*) capped at 3 -> keeps 'main' + first 2 sorted!
+        repo_cap = await base_store.create_repo(
+            forge="bare_git",
+            slug="org/cap-repo",
+            default_branch="main",
+            tracked_branches=["main", "release/*"],
+            clone_url=str(origin),
+        )
+        # 2. Repo with glob-only pattern matching ZERO branches -> MUST record unchanged (NOT failed/backed off!)
+        repo_zero = await base_store.create_repo(
+            forge="bare_git",
+            slug="org/zero-glob",
+            default_branch="main",
+            tracked_branches=["hotfix/*"],
+            clone_url=str(origin),
+        )
+        # Seed pre-existing last_remote_sha on repo_zero to verify untracked default_branch clears it!
+        await base_store.record_repo_poll_result(
+            repo_zero.id,
+            next_poll_at=now_holder[0] - timedelta(seconds=1),
+            last_remote_sha=main_shas[-1],
+            branch_heads={"main": main_shas[-1]},
+            failed=False,
+        )
+
+        # Seed snapshots on repo_cap for:
+        # - 'release/deleted' (deleted on remote -> MUST be pruned!)
+        # - 'release/4.x' (exists on remote, skipped only due to cap -> MUST NOT be pruned!)
+        # - 'main' (exists and matched -> MUST NOT be pruned!)
+        for br, sha, key_tag in (
+            ("main", main_shas[-1], "main"),
+            ("release/4.x", branch_shas["release/4.x"], "rel4"),
+            ("release/deleted", "d" * 40, "reldel"),
+        ):
+            zkey = f"snapshots/repo-{repo_cap.id}/{key_tag}.zst"
+            gkey = f"snapshots/repo-{repo_cap.id}/{key_tag}.gz"
+            await snap_store.put_object_bytes(zkey, b"z")
+            await snap_store.put_object_bytes(gkey, b"g")
+            await base_store.commit_snapshot(
+                SnapshotCreate(
+                    repo_id=repo_cap.id,
+                    commit_sha=sha,
+                    branch=br,
+                    schema_version="4",
+                    embedding_schema_version="",
+                    uncompressed_sha256="1" * 64,
+                    uncompressed_bytes=1,
+                    zstd_object_key=zkey,
+                    zstd_sha256="1" * 64,
+                    zstd_bytes=1,
+                    gzip_object_key=gkey,
+                    gzip_sha256="1" * 64,
+                    gzip_bytes=1,
+                ),
+                update_latest=True,
+            )
+
+        cache = MirrorCache(tmp_path / "work", allow_local_paths=True)
+        metrics = IndexerMetrics()
+        poller = RepoPoller(
+            state_store=base_store,
+            mirror_cache=cache,
+            snapshot_store=snap_store,
+            metrics=metrics,
+            poll_concurrency=2,
+            jitter_fraction=0.0,
+            max_matched_branches_per_repo=3,
+            clock=lambda: now_holder[0],
+        )
+
+        res1 = await poller.poll_once()
+        assert repo_cap.id in res1.enqueued_repo_ids
+        assert repo_zero.id in res1.unchanged_repo_ids
+        assert repo_zero.id not in res1.failed_repo_ids
+
+        # Zero N+1 get_latest_snapshot calls!
+        assert single_latest_calls == 0
+
+        # Capped to 3 branches: 'main' preserved + 'release/1.x', 'release/2.x' (2 dropped -> metric incremented by 2)
+        cap_state = await base_store.get_repo(repo_cap.id)
+        assert cap_state is not None
+        assert sorted(cap_state.branch_heads.keys()) == ["main", "release/1.x", "release/2.x"]
+        assert "indexer_poller_branches_capped_total 2" in metrics.registry.render_prometheus()
+
+        # 'release/deleted' snapshot & S3 objects were pruned; 'release/4.x' (capped) and 'main' survived!
+        remaining_snaps = await base_store.get_branch_latest_snapshots_for_repo(repo_cap.id)
+        assert set(remaining_snaps.keys()) == {"main", "release/4.x"}
+        assert not (snap_store.root_dir / f"snapshots/repo-{repo_cap.id}/reldel.zst").exists()
+        assert (snap_store.root_dir / f"snapshots/repo-{repo_cap.id}/rel4.zst").exists()
+
+        # repo_zero cleared stale last_remote_sha, stayed healthy (poll_failure_count == 0), branch_heads == {}
+        zero_state = await base_store.get_repo(repo_zero.id)
+        assert zero_state is not None
+        assert zero_state.poll_failure_count == 0
+        assert zero_state.last_remote_sha is None
+        assert zero_state.branch_heads == {}
+
+        # Invalid max_matched_branches_per_repo raises ValueError
+        with pytest.raises(ValueError, match="max_matched_branches_per_repo"):
+            RepoPoller(state_store=base_store, mirror_cache=cache, max_matched_branches_per_repo=0)
 
     asyncio.run(_run())

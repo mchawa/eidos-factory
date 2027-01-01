@@ -67,7 +67,7 @@ export function parseIntStrict(
     }
     parsed = Number(trimmed);
   }
-  if (!Number.isInteger(parsed)) {
+  if (!Number.isSafeInteger(parsed)) {
     return null;
   }
   if (min !== undefined && parsed < min) {
@@ -132,23 +132,103 @@ export function validateRepoSlug(raw: string): { ok: true; value: string } | { o
   return { ok: true, value: normalized };
 }
 
+function hasDisallowedBranchSegments(value: string): boolean {
+  const segments = value.split("/");
+  for (const seg of segments) {
+    if (!seg || seg.startsWith(".") || seg.endsWith(".lock")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function validateBranchName(raw: string): { ok: true; value: string } | { ok: false; error: string } {
   const trimmed = raw.trim() || "main";
   if (trimmed.length > 255) {
     return { ok: false, error: "Branch name must be 255 characters or fewer." };
   }
   if (
+    /[^\x21-\x7e]/.test(trimmed) ||
     trimmed.startsWith("-") ||
     trimmed.startsWith("/") ||
+    trimmed.startsWith(".") ||
     trimmed.endsWith("/") ||
+    trimmed.endsWith(".") ||
     trimmed.endsWith(".lock") ||
     trimmed.includes("..") ||
+    trimmed.includes("@{") ||
     trimmed.includes("//") ||
-    /[\s~^:?*[\]\\\x00-\x1f\x7f]/.test(trimmed)
+    /[~^:?*[\]\\]/.test(trimmed) ||
+    hasDisallowedBranchSegments(trimmed)
   ) {
     return { ok: false, error: "Branch name contains disallowed Git ref characters." };
   }
   return { ok: true, value: trimmed };
+}
+
+export const MAX_TRACKED_BRANCHES = 50;
+
+export function validateBranchPattern(
+  raw: string,
+): { ok: true; value: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 255) {
+    return { ok: false, error: "Branch pattern must be between 1 and 255 characters." };
+  }
+  if (
+    /[^\x21-\x7e]/.test(trimmed) ||
+    trimmed.startsWith("-") ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith(".") ||
+    trimmed.endsWith("/") ||
+    trimmed.endsWith(".") ||
+    trimmed.endsWith(".lock") ||
+    trimmed.includes("..") ||
+    trimmed.includes("@{") ||
+    trimmed.includes("//") ||
+    trimmed.includes("***") ||
+    /[~^:[\]\\]/.test(trimmed) ||
+    hasDisallowedBranchSegments(trimmed)
+  ) {
+    return { ok: false, error: `Invalid Git branch pattern '${trimmed}'.` };
+  }
+  return { ok: true, value: trimmed };
+}
+
+export function parseTrackedBranchesInput(
+  raw: string | null | undefined,
+  defaultBranch: string,
+): { ok: true; value: string[] } | { ok: false; error: string } {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) {
+    return { ok: true, value: [defaultBranch || "main"] };
+  }
+  const parts = trimmed
+    .split(/[,\n]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    const res = validateBranchPattern(part);
+    if (!res.ok) {
+      return res;
+    }
+    if (!seen.has(res.value)) {
+      seen.add(res.value);
+      deduped.push(res.value);
+    }
+  }
+  if (deduped.length === 0) {
+    return { ok: true, value: [defaultBranch || "main"] };
+  }
+  if (deduped.length > MAX_TRACKED_BRANCHES) {
+    return {
+      ok: false,
+      error: `tracked_branches supports at most ${MAX_TRACKED_BRANCHES} patterns per repository.`,
+    };
+  }
+  return { ok: true, value: deduped };
 }
 
 /**
@@ -215,6 +295,25 @@ export function validatePublicApiUrl(
   return { ok: true, value: trimmed.replace(/\/+$/, "") };
 }
 
+const PEM_MARKERS = [
+  "-----begin",
+  "-----end",
+  "private key",
+  "rsa private",
+  "ec private",
+  "openssh private",
+  "proc-type:",
+  "dek-info:",
+] as const;
+
+/**
+ * Returns true if value appears to contain raw PEM headers or private key material.
+ */
+export function containsPemMaterial(raw: string): boolean {
+  const lowered = raw.toLowerCase();
+  return PEM_MARKERS.some((marker) => lowered.includes(marker));
+}
+
 /**
  * Validates that a credential reference is an uppercase environment variable name (never a raw secret)
  * and is not on the control-plane secret denylist.
@@ -226,6 +325,12 @@ export function validateEnvVarRef(
   const trimmed = (raw ?? "").trim();
   if (!trimmed) {
     return { ok: true, value: null };
+  }
+  if (containsPemMaterial(trimmed)) {
+    return {
+      ok: false,
+      error: `${label} must not contain raw private key or PEM material.`,
+    };
   }
   if (!ENV_VAR_NAME_RE.test(trimmed)) {
     return {
@@ -241,6 +346,46 @@ export function validateEnvVarRef(
       ok: false,
       error: `${label} '${trimmed}' is reserved by the control plane and cannot be referenced by repositories.`,
     };
+  }
+  return { ok: true, value: trimmed };
+}
+
+/**
+ * Validates a mounted GitHub App private key file path reference against raw PEM material,
+ * relative paths, traversal segments, URLs, and control characters.
+ */
+export function validateSecretFileRef(
+  raw: string | null | undefined,
+  label: string,
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  if (raw === null || raw === undefined) {
+    return { ok: true, value: null };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true, value: null };
+  }
+  if (raw !== trimmed) {
+    return { ok: false, error: `${label} must not have leading or trailing whitespace.` };
+  }
+  if (containsPemMaterial(trimmed)) {
+    return { ok: false, error: `${label} must not contain raw private key or PEM material.` };
+  }
+  if (/[\s\x00-\x1f\x7f\\]/.test(trimmed)) {
+    return { ok: false, error: `${label} must not contain whitespace, control characters, or backslashes.` };
+  }
+  if (trimmed.includes("://")) {
+    return { ok: false, error: `${label} must be an absolute filesystem path, not a URL.` };
+  }
+  if (trimmed.startsWith("-") || !trimmed.startsWith("/")) {
+    return { ok: false, error: `${label} must be an absolute path inside an allowed secrets directory.` };
+  }
+  if (trimmed.endsWith("/")) {
+    return { ok: false, error: `${label} must reference a regular file, not a directory.` };
+  }
+  const segments = trimmed.split("/");
+  if (segments.includes("..") || segments[segments.length - 1] === "" || segments[segments.length - 1] === ".") {
+    return { ok: false, error: `${label} must not contain '..' traversal segments or end with '.'.` };
   }
   return { ok: true, value: trimmed };
 }

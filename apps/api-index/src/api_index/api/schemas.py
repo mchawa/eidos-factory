@@ -21,12 +21,37 @@ from pydantic import (
 )
 
 from factory_core.db.types import VALID_TOKEN_ROLES, VALID_TOKEN_SCOPE_MODES, validate_forge
-from factory_core.security import validate_branch_name, validate_repo_slug
+from factory_core.security import (
+    INT64_MAX,
+    MAX_TRACKED_BRANCHES,
+    contains_pem_material,
+    validate_branch_name,
+    validate_branch_pattern,
+    validate_repo_slug,
+)
 
 MAX_EMBED_TEXTS = 16
 MAX_EMBED_TEXT_CHARS = 16_384
 
 _COMMIT_SHA_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
+
+
+def _validate_tracked_branches_field(value: list[str] | None) -> list[str] | None:
+    if value is None:
+        return None
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw in value:
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        validated = validate_branch_pattern(cleaned)
+        if validated not in seen:
+            seen.add(validated)
+            deduped.append(validated)
+    if len(deduped) > MAX_TRACKED_BRANCHES:
+        raise ValueError(f"'tracked_branches' supports at most {MAX_TRACKED_BRANCHES} patterns per repository.")
+    return deduped
 
 
 def format_validation_error(exc: ValidationError | RequestValidationError) -> str:
@@ -104,9 +129,14 @@ class RepoCreateRequest(BaseModel):
     forge: StrictStr
     slug: StrictStr
     default_branch: StrictStr | None = "main"
+    tracked_branches: list[StrictStr] | None = None
     clone_url: StrictStr | None = None
     token_env: StrictStr | None = None
     webhook_secret_env: StrictStr | None = None
+    github_app_id: StrictInt | None = Field(default=None, ge=1, le=INT64_MAX)
+    github_app_installation_id: StrictInt | None = Field(default=None, ge=1, le=INT64_MAX)
+    github_app_private_key_env: StrictStr | None = None
+    github_app_private_key_file: StrictStr | None = None
     enabled: StrictBool = True
     index_enabled: StrictBool = True
     portal_enabled: StrictBool | None = None
@@ -132,6 +162,18 @@ class RepoCreateRequest(BaseModel):
             return "main"
         return validate_branch_name(value)
 
+    @field_validator("tracked_branches")
+    @classmethod
+    def _validate_tracked_branches(cls, value: list[str] | None) -> list[str] | None:
+        return _validate_tracked_branches_field(value)
+
+    @field_validator("token_env", "webhook_secret_env", "github_app_private_key_env", "github_app_private_key_file")
+    @classmethod
+    def _reject_raw_pem(cls, value: str | None) -> str | None:
+        if value is not None and contains_pem_material(value):
+            raise ValueError("Credential references must not contain raw private key or PEM material.")
+        return value
+
 
 class RepoBulkItem(RepoCreateRequest):
     """Item schema for POST /v1/admin/repos/bulk."""
@@ -153,9 +195,14 @@ class RepoUpdateRequest(BaseModel):
 
     forge: StrictStr | None = None
     default_branch: StrictStr | None = None
+    tracked_branches: list[StrictStr] | None = None
     clone_url: StrictStr | None = None
     token_env: StrictStr | None = None
     webhook_secret_env: StrictStr | None = None
+    github_app_id: StrictInt | None = Field(default=None, ge=1, le=INT64_MAX)
+    github_app_installation_id: StrictInt | None = Field(default=None, ge=1, le=INT64_MAX)
+    github_app_private_key_env: StrictStr | None = None
+    github_app_private_key_file: StrictStr | None = None
     enabled: StrictBool | None = None
     index_enabled: StrictBool | None = None
     portal_enabled: StrictBool | None = None
@@ -176,6 +223,18 @@ class RepoUpdateRequest(BaseModel):
         if value is None:
             return None
         return validate_branch_name(value)
+
+    @field_validator("tracked_branches")
+    @classmethod
+    def _validate_tracked_branches(cls, value: list[str] | None) -> list[str] | None:
+        return _validate_tracked_branches_field(value)
+
+    @field_validator("token_env", "webhook_secret_env", "github_app_private_key_env", "github_app_private_key_file")
+    @classmethod
+    def _reject_raw_pem(cls, value: str | None) -> str | None:
+        if value is not None and contains_pem_material(value):
+            raise ValueError("Credential references must not contain raw private key or PEM material.")
+        return value
 
 
 class RebuildRequest(BaseModel):
@@ -332,6 +391,18 @@ class SettingsUpdateRequest(BaseModel):
         return _validate_public_api_url_value(value)
 
 
+class RetainedSnapshotSummary(BaseModel):
+    """Compact retained snapshot summary exposed for closest merge-base client resolution."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    commit_sha: StrictStr
+    schema_version: StrictStr
+    embedding_schema_version: StrictStr
+    has_embeddings: StrictBool
+    built_at: StrictStr
+
+
 class HealthResponse(BaseModel):
     """Response schema for GET /healthz."""
 
@@ -364,6 +435,7 @@ __all__ = [
     "RepoBulkRequest",
     "RepoCreateRequest",
     "RepoUpdateRequest",
+    "RetainedSnapshotSummary",
     "SettingsUpdateRequest",
     "TokenCreateRequest",
     "format_validation_error",

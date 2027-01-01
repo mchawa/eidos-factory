@@ -55,16 +55,37 @@ from factory_core.db.types import (
 )
 from factory_core.security import (
     default_clone_url_for_repo,
+    match_branch_pattern,
     validate_clone_url,
+    validate_github_app_config,
     validate_secret_env_ref,
+    validate_tracked_branches,
 )
 from factory_core.storage import S3SnapshotStore
 
 _LIST_FETCH_LIMIT = 10_000
 
 
+def _initial_rebuild_branches(repo: RepoRecord) -> list[str]:
+    """Return exact tracked branches plus repo.default_branch when matched by a glob-only pattern."""
+    branches = [pat for pat in repo.tracked_branches if "*" not in pat and "?" not in pat]
+    if repo.default_branch not in branches and any(
+        match_branch_pattern(repo.default_branch, pat) for pat in repo.tracked_branches
+    ):
+        branches.insert(0, repo.default_branch)
+    return branches
+
+
 def _actor_for_request(request: Request, principal: AuthenticatedPrincipal) -> str:
     return sanitize_actor_header(request.headers.get("x-eidos-actor"), fallback=principal.actor_label)
+
+
+def _repo_auth_mode(repo: RepoRecord) -> str:
+    if repo.github_app_id is not None:
+        return "github_app"
+    if repo.token_env:
+        return "pat"
+    return "none"
 
 
 def _repo_model_to_upsert_input(
@@ -75,6 +96,11 @@ def _repo_model_to_upsert_input(
     """Convert a validated RepoCreateRequest/RepoBulkItem into RepoUpsertInput with runtime SSRF & env-ref policy."""
     forge = cast(ForgeKind, model.forge)
     default_branch = model.default_branch or "main"
+    tracked_branches = (
+        validate_tracked_branches(model.tracked_branches, default_branch=default_branch)
+        if model.tracked_branches is not None
+        else None
+    )
 
     if model.clone_url is None or not model.clone_url.strip():
         if forge == "bare_git":
@@ -99,6 +125,16 @@ def _repo_model_to_upsert_input(
         label="webhook_secret_env",
         allowed_envs=runtime.allowed_secret_envs,
     )
+    github_app_cfg = validate_github_app_config(
+        forge=forge,
+        token_env=token_env,
+        app_id=model.github_app_id,
+        installation_id=model.github_app_installation_id,
+        private_key_env=model.github_app_private_key_env,
+        private_key_file=model.github_app_private_key_file,
+        allowed_envs=runtime.allowed_secret_envs,
+        allowed_secret_file_dirs=runtime.allowed_secret_file_dirs,
+    )
     validate_repo_bounds(
         history_depth=model.history_depth,
         max_snapshots=model.max_snapshots,
@@ -109,6 +145,7 @@ def _repo_model_to_upsert_input(
             forge=forge,
             slug=model.slug,
             default_branch=default_branch,
+            tracked_branches=tracked_branches,
             clone_url=clone_url,
             token_env=token_env,
             webhook_secret_env=webhook_secret_env,
@@ -118,44 +155,36 @@ def _repo_model_to_upsert_input(
             history_depth=model.history_depth,
             max_snapshots=model.max_snapshots,
             poll_interval_seconds=model.poll_interval_seconds,
+            github_app_id=github_app_cfg.app_id if github_app_cfg is not None else None,
+            github_app_installation_id=github_app_cfg.installation_id if github_app_cfg is not None else None,
+            github_app_private_key_env=github_app_cfg.private_key_env if github_app_cfg is not None else None,
+            github_app_private_key_file=github_app_cfg.private_key_file if github_app_cfg is not None else None,
         ),
         model.trigger_rebuild,
     )
-
-
-async def _active_jobs_by_repo(runtime: ApiIndexRuntime) -> dict[int, IndexJobRecord]:
-    """Build a mapping from repo_id to its active running (preferred) or queued job."""
-    running = await runtime.store.list_jobs(status="running", limit=1000, offset=0)
-    queued = await runtime.store.list_jobs(status="queued", limit=1000, offset=0)
-    by_repo: dict[int, IndexJobRecord] = {}
-    for job in queued:
-        by_repo.setdefault(job.repo_id, job)
-    for job in running:
-        by_repo[job.repo_id] = job
-    return by_repo
 
 
 async def _enrich_repo(
     runtime: ApiIndexRuntime,
     repo: RepoRecord,
     *,
-    active_jobs: Mapping[int, IndexJobRecord] | None = None,
+    active_jobs: Mapping[int, list[IndexJobRecord]] | None = None,
 ) -> dict[str, Any]:
-    latest = await runtime.store.get_latest_snapshot(repo.id)
+    branch_snaps_map = await runtime.store.get_branch_latest_snapshots_for_repos([repo.id])
+    branch_snaps = branch_snaps_map.get(repo.id, [])
+    latest = next((s for s in branch_snaps if s.branch == repo.default_branch), None)
     counts = await runtime.store.count_snapshots_for_repos([repo.id])
-    active_job: IndexJobRecord | None
     if active_jobs is not None:
-        active_job = active_jobs.get(repo.id)
+        repo_active_jobs = active_jobs.get(repo.id, [])
     else:
-        repo_jobs = await runtime.store.list_jobs(repo_id=repo.id, limit=20, offset=0)
-        active_job = next((j for j in repo_jobs if j.status == "running"), None) or next(
-            (j for j in repo_jobs if j.status == "queued"), None
-        )
+        active_by_repo = await runtime.store.get_active_jobs_for_repos([repo.id])
+        repo_active_jobs = active_by_repo.get(repo.id, [])
     return serialize_admin_repo(
         repo,
         latest_snapshot=latest,
+        branch_snapshots=branch_snaps,
         snapshot_count=counts.get(repo.id, 0),
-        active_job=active_job,
+        active_jobs=repo_active_jobs,
     )
 
 
@@ -282,17 +311,21 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         page_repos = matched[offset : offset + limit]
         if page_repos:
             page_ids = [repo.id for repo in page_repos]
-            latest_by_repo, counts_by_repo, active_jobs = await asyncio.gather(
-                runtime.store.get_latest_snapshots_for_repos(page_ids),
+            branch_snaps_by_repo, counts_by_repo, active_jobs_by_repo = await asyncio.gather(
+                runtime.store.get_branch_latest_snapshots_for_repos(page_ids),
                 runtime.store.count_snapshots_for_repos(page_ids),
-                _active_jobs_by_repo(runtime),
+                runtime.store.get_active_jobs_for_repos(page_ids),
             )
             items = [
                 serialize_admin_repo(
                     repo,
-                    latest_snapshot=latest_by_repo.get(repo.id),
+                    latest_snapshot=next(
+                        (s for s in branch_snaps_by_repo.get(repo.id, ()) if s.branch == repo.default_branch),
+                        None,
+                    ),
+                    branch_snapshots=branch_snaps_by_repo.get(repo.id, ()),
                     snapshot_count=counts_by_repo.get(repo.id, 0),
-                    active_job=active_jobs.get(repo.id),
+                    active_jobs=active_jobs_by_repo.get(repo.id, ()),
                 )
                 for repo in page_repos
             ]
@@ -326,6 +359,7 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 forge=item.forge,
                 slug=item.slug,
                 default_branch=item.default_branch,
+                tracked_branches=item.tracked_branches,
                 clone_url=item.clone_url,
                 token_env=item.token_env,
                 webhook_secret_env=item.webhook_secret_env,
@@ -335,17 +369,29 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 history_depth=item.history_depth,
                 max_snapshots=item.max_snapshots,
                 poll_interval_seconds=item.poll_interval_seconds,
+                github_app_id=item.github_app_id,
+                github_app_installation_id=item.github_app_installation_id,
+                github_app_private_key_env=item.github_app_private_key_env,
+                github_app_private_key_file=item.github_app_private_key_file,
             )
         except ValueError as exc:
-            return error_response(str(exc), status_code=409)
+            status = 409 if "already exists" in str(exc).lower() else 400
+            return error_response(str(exc), status_code=status)
 
         active_job: IndexJobRecord | None = None
+        enqueued_jobs: list[IndexJobRecord] = []
+        enqueued_branches: list[str] = []
         if trigger_rebuild and repo.enabled and repo.index_enabled:
-            active_job = await runtime.store.enqueue_job(
-                repo.id,
-                branch=repo.default_branch,
-                trigger_source="admin",
-            )
+            for exact_branch in _initial_rebuild_branches(repo):
+                job = await runtime.store.enqueue_job(
+                    repo.id,
+                    branch=exact_branch,
+                    trigger_source="admin",
+                )
+                enqueued_jobs.append(job)
+                enqueued_branches.append(exact_branch)
+                if active_job is None or exact_branch == repo.default_branch:
+                    active_job = job
 
         await runtime.store.append_audit_event(
             actor=actor,
@@ -356,12 +402,22 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 "forge": repo.forge,
                 "slug": repo.slug,
                 "default_branch": repo.default_branch,
+                "tracked_branches": list(repo.tracked_branches),
+                "auth_mode": _repo_auth_mode(repo),
                 "trigger_rebuild": trigger_rebuild,
+                "enqueued_branches": enqueued_branches,
                 "job_id": active_job.id if active_job is not None else None,
             },
         )
         return orjson_response(
-            serialize_admin_repo(repo, latest_snapshot=None, snapshot_count=0, active_job=active_job),
+            serialize_admin_repo(
+                repo,
+                latest_snapshot=None,
+                branch_snapshots=[],
+                snapshot_count=0,
+                active_job=active_job,
+                active_jobs=enqueued_jobs,
+            ),
             status_code=201,
         )
 
@@ -429,7 +485,11 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 extra={"errors": validation_errors},
             )
 
-        upserted = await runtime.store.bulk_upsert_repos(validated_items)
+        try:
+            upserted = await runtime.store.bulk_upsert_repos(validated_items)
+        except ValueError as exc:
+            status = 409 if "already exists" in str(exc).lower() else 400
+            return error_response(str(exc), status_code=status)
         created = sum(1 for _, is_new in upserted if is_new)
         updated = len(upserted) - created
 
@@ -438,14 +498,25 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         for repo, _is_new in upserted:
             should_trigger = bulk_req.trigger_rebuild or per_key_trigger.get((repo.forge, repo.slug), False)
             active_job: IndexJobRecord | None = None
+            enqueued_jobs: list[IndexJobRecord] = []
             if should_trigger and repo.enabled and repo.index_enabled:
-                active_job = await runtime.store.enqueue_job(
-                    repo.id,
-                    branch=repo.default_branch,
-                    trigger_source="bulk",
+                for exact_branch in _initial_rebuild_branches(repo):
+                    job = await runtime.store.enqueue_job(
+                        repo.id,
+                        branch=exact_branch,
+                        trigger_source="bulk",
+                    )
+                    enqueued_jobs.append(job)
+                    jobs_enqueued += 1
+                    if active_job is None or exact_branch == repo.default_branch:
+                        active_job = job
+            serialized_items.append(
+                serialize_admin_repo(
+                    repo,
+                    active_job=active_job,
+                    active_jobs=enqueued_jobs if enqueued_jobs else None,
                 )
-                jobs_enqueued += 1
-            serialized_items.append(serialize_admin_repo(repo, active_job=active_job))
+            )
 
         await runtime.store.append_audit_event(
             actor=actor,
@@ -560,37 +631,154 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                         label="webhook_secret_env",
                         allowed_envs=runtime.allowed_secret_envs,
                     )
+
+            tracked_branches_arg: list[str] | None = None
+            clear_tracked_branches = False
+            if "tracked_branches" in fields_set:
+                if not update_req.tracked_branches:
+                    clear_tracked_branches = True
+                else:
+                    effective_default = update_req.default_branch or existing.default_branch
+                    tracked_branches_arg = list(
+                        validate_tracked_branches(update_req.tracked_branches, default_branch=effective_default)
+                    )
+
+            github_app_id = update_req.github_app_id
+            clear_github_app_id = "github_app_id" in fields_set and update_req.github_app_id is None
+            github_app_installation_id = update_req.github_app_installation_id
+            clear_github_app_installation_id = (
+                "github_app_installation_id" in fields_set and update_req.github_app_installation_id is None
+            )
+
+            github_app_private_key_env: str | None = None
+            clear_github_app_private_key_env = False
+            if "github_app_private_key_env" in fields_set:
+                if update_req.github_app_private_key_env is None or not update_req.github_app_private_key_env.strip():
+                    clear_github_app_private_key_env = True
+                else:
+                    github_app_private_key_env = update_req.github_app_private_key_env
+
+            github_app_private_key_file: str | None = None
+            clear_github_app_private_key_file = False
+            if "github_app_private_key_file" in fields_set:
+                if update_req.github_app_private_key_file is None or not update_req.github_app_private_key_file.strip():
+                    clear_github_app_private_key_file = True
+                else:
+                    github_app_private_key_file = update_req.github_app_private_key_file
+
+            auth_fields_touched = bool(
+                fields_set
+                & {
+                    "forge",
+                    "token_env",
+                    "github_app_id",
+                    "github_app_installation_id",
+                    "github_app_private_key_env",
+                    "github_app_private_key_file",
+                }
+            )
+            if auth_fields_touched:
+                effective_token_env = (
+                    None if clear_token_env else (token_env if token_env is not None else existing.token_env)
+                )
+                effective_app_id = (
+                    None
+                    if clear_github_app_id
+                    else (github_app_id if github_app_id is not None else existing.github_app_id)
+                )
+                effective_install_id = (
+                    None
+                    if clear_github_app_installation_id
+                    else (
+                        github_app_installation_id
+                        if github_app_installation_id is not None
+                        else existing.github_app_installation_id
+                    )
+                )
+                effective_key_env = (
+                    None
+                    if clear_github_app_private_key_env
+                    else (
+                        github_app_private_key_env
+                        if github_app_private_key_env is not None
+                        else existing.github_app_private_key_env
+                    )
+                )
+                effective_key_file = (
+                    None
+                    if clear_github_app_private_key_file
+                    else (
+                        github_app_private_key_file
+                        if github_app_private_key_file is not None
+                        else existing.github_app_private_key_file
+                    )
+                )
+                validated_app_cfg = validate_github_app_config(
+                    forge=existing.forge,
+                    token_env=effective_token_env,
+                    app_id=effective_app_id,
+                    installation_id=effective_install_id,
+                    private_key_env=effective_key_env,
+                    private_key_file=effective_key_file,
+                    allowed_envs=runtime.allowed_secret_envs,
+                    allowed_secret_file_dirs=runtime.allowed_secret_file_dirs,
+                )
+                if validated_app_cfg is not None:
+                    if github_app_private_key_env is not None:
+                        github_app_private_key_env = validated_app_cfg.private_key_env
+                    if github_app_private_key_file is not None:
+                        github_app_private_key_file = validated_app_cfg.private_key_file
         except ValueError as exc:
             return error_response(str(exc), status_code=400)
 
-        updated = await runtime.store.update_repo(
-            parsed_repo_id,
-            default_branch=update_req.default_branch,
-            clone_url=clone_url,
-            clear_clone_url=clear_clone_url,
-            token_env=token_env,
-            clear_token_env=clear_token_env,
-            webhook_secret_env=webhook_secret_env,
-            clear_webhook_secret_env=clear_webhook_secret_env,
-            enabled=update_req.enabled,
-            index_enabled=update_req.index_enabled,
-            portal_enabled=update_req.portal_enabled,
-            clear_portal_enabled="portal_enabled" in fields_set and update_req.portal_enabled is None,
-            history_depth=update_req.history_depth,
-            clear_history_depth="history_depth" in fields_set and update_req.history_depth is None,
-            max_snapshots=update_req.max_snapshots,
-            clear_max_snapshots="max_snapshots" in fields_set and update_req.max_snapshots is None,
-            poll_interval_seconds=update_req.poll_interval_seconds,
-            clear_poll_interval_seconds=(
-                "poll_interval_seconds" in fields_set and update_req.poll_interval_seconds is None
-            ),
-        )
+        try:
+            updated = await runtime.store.update_repo(
+                parsed_repo_id,
+                default_branch=update_req.default_branch,
+                tracked_branches=tracked_branches_arg,
+                clear_tracked_branches=clear_tracked_branches,
+                clone_url=clone_url,
+                clear_clone_url=clear_clone_url,
+                token_env=token_env,
+                clear_token_env=clear_token_env,
+                webhook_secret_env=webhook_secret_env,
+                clear_webhook_secret_env=clear_webhook_secret_env,
+                enabled=update_req.enabled,
+                index_enabled=update_req.index_enabled,
+                portal_enabled=update_req.portal_enabled,
+                clear_portal_enabled="portal_enabled" in fields_set and update_req.portal_enabled is None,
+                history_depth=update_req.history_depth,
+                clear_history_depth="history_depth" in fields_set and update_req.history_depth is None,
+                max_snapshots=update_req.max_snapshots,
+                clear_max_snapshots="max_snapshots" in fields_set and update_req.max_snapshots is None,
+                poll_interval_seconds=update_req.poll_interval_seconds,
+                clear_poll_interval_seconds=(
+                    "poll_interval_seconds" in fields_set and update_req.poll_interval_seconds is None
+                ),
+                github_app_id=github_app_id,
+                clear_github_app_id=clear_github_app_id,
+                github_app_installation_id=github_app_installation_id,
+                clear_github_app_installation_id=clear_github_app_installation_id,
+                github_app_private_key_env=github_app_private_key_env,
+                clear_github_app_private_key_env=clear_github_app_private_key_env,
+                github_app_private_key_file=github_app_private_key_file,
+                clear_github_app_private_key_file=clear_github_app_private_key_file,
+            )
+        except KeyError:
+            return error_response(f"Repository {parsed_repo_id} not found.", status_code=404)
+        except ValueError as exc:
+            status = 409 if "already exists" in str(exc).lower() else 400
+            return error_response(str(exc), status_code=status)
         await runtime.store.append_audit_event(
             actor=actor,
             action="repo.update",
             target_type="repo",
             target_id=str(parsed_repo_id),
-            details={"slug": updated.slug, "fields": sorted(payload.keys())},
+            details={
+                "slug": updated.slug,
+                "fields": sorted(payload.keys()),
+                "auth_mode": _repo_auth_mode(updated),
+            },
         )
         return orjson_response(await _enrich_repo(runtime, updated))
 

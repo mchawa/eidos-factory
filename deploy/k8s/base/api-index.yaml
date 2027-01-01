@@ -150,6 +150,11 @@ spec:
                 configMapKeyRef:
                   name: eidos-factory-config
                   key: ALLOWED_SECRET_ENVS
+            - name: ALLOWED_SECRET_FILE_DIRS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: ALLOWED_SECRET_FILE_DIRS
             - name: GITHUB_WEBHOOK_SECRET
               valueFrom:
                 secretKeyRef:

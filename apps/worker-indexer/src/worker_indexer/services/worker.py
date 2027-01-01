@@ -212,13 +212,13 @@ class IndexerWorker:
                     lease_lost.set()
                 return ok
 
-            async def _commit_fenced(snapshot: SnapshotCreate, is_default_head: bool) -> SnapshotRecord | None:
+            async def _commit_fenced(snapshot: SnapshotCreate, is_branch_head: bool) -> SnapshotRecord | None:
                 return await self.state_store.commit_snapshot_and_complete_job(
                     job.id,
                     self.worker_id,
                     job.attempts,
                     snapshot,
-                    update_latest=is_default_head,
+                    update_latest=is_branch_head,
                 )
 
             if lease_lost.is_set():
@@ -252,9 +252,16 @@ class IndexerWorker:
                 self.metrics.mirror_evictions.inc(float(len(published.evicted_mirror_repo_ids)))
 
             max_snapshots = repo.max_snapshots or (settings.default_max_snapshots if settings is not None else 5)
-            pruned_keys = await self.state_store.prune_old_snapshots(repo.id, max_snapshots=max_snapshots)
-            if pruned_keys:
-                await self._delete_pruned_keys(pruned_keys)
+            async with self.state_store.repo_lock(repo.id) as lock_acquired:
+                pruned_keys = await self.state_store.prune_old_snapshots(
+                    repo.id,
+                    max_snapshots=max_snapshots,
+                    branch=published.snapshot.branch,
+                )
+                if pruned_keys and lock_acquired:
+                    await self._delete_pruned_keys(pruned_keys)
+                elif pruned_keys:
+                    pruned_keys = []
 
             self.metrics.jobs_completed.inc(outcome="succeeded")
             return JobOutcome(
@@ -411,6 +418,7 @@ def build_worker_runtime(
         config.work_dir,
         max_mirror_disk_mb=config.max_mirror_disk_mb,
         allowed_secret_envs=config.allowed_secret_envs,
+        allowed_secret_file_dirs=config.allowed_secret_file_dirs,
         host_env=host_env,
         allow_local_paths=allow_local_paths,
     )
@@ -428,8 +436,10 @@ def build_worker_runtime(
     poller = RepoPoller(
         state_store=state_store,
         mirror_cache=mirror_cache,
+        snapshot_store=snapshot_store,
         metrics=metrics,
         poll_concurrency=config.poll_concurrency,
+        max_matched_branches_per_repo=config.max_matched_branches_per_repo,
     )
     orphan_gc = OrphanGarbageCollector(
         state_store=state_store,
@@ -463,6 +473,7 @@ def build_worker_runtime(
             yield
         finally:
             await worker.stop()
+            mirror_cache.close()
 
     app = build_indexer_health_app(
         state_store=state_store,
@@ -499,6 +510,7 @@ def serve_worker_indexer(*, host: str = "127.0.0.1", port: int = 8083) -> None:
             yield
         finally:
             await worker.stop()
+            worker.builder.mirror_cache.close()
             await snapshot_store.aclose()
             await engine.dispose()
 

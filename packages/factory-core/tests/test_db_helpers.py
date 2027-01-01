@@ -813,7 +813,7 @@ def test_shared_db_engine_dsn_redaction_and_alembic_helpers(tmp_path: Path, monk
         assert enq_now.id == 21 and enq_now.attempts == 0 and enq_now.max_attempts == 5
         assert "pg_advisory_xact_lock" in sess_now.executed_sql[0]
         assert "SELECT default_branch FROM repos" in sess_now.executed_sql[1]
-        assert "ON CONFLICT (repo_id) WHERE status = 'queued'" in sess_now.executed_sql[2]
+        assert "ON CONFLICT (repo_id, branch) WHERE status = 'queued'" in sess_now.executed_sql[2]
         assert "attempts = 0" in sess_now.executed_sql[2] and "error_message = NULL" in sess_now.executed_sql[2]
         assert sess_now.executed_params[2]["branch"] == "main"
 
