@@ -190,7 +190,7 @@ def build_svc_embed_app(
             env=env_source,
         )
         fastapi_app.state.model_sync_result = sync_result
-        if warm_on_startup:
+        if warm_on_startup and not (resolved_pool.enabled and sync_result.integrity_error):
             await resolved_pool.start()
         workers_ready_gauge.set(resolved_pool.workers_ready)
         try:
@@ -221,6 +221,24 @@ def build_svc_embed_app(
 
     @app.get("/readyz", response_model=ReadyResponse)
     async def readyz(response: Response) -> ReadyResponse:
+        sync_result: ModelSyncResult | None = app.state.model_sync_result
+        integrity_failed = bool(resolved_pool.enabled and sync_result is not None and sync_result.integrity_error)
+        if integrity_failed:
+            status_info = resolved_pool.status
+            workers_ready_gauge.set(0)
+            queue_depth_gauge.set(status_info["queue_depth"])
+            response.status_code = 503
+            return ReadyResponse(
+                status="not_ready",
+                service=SERVICE_NAME,
+                enabled=bool(status_info["enabled"]),
+                ready=False,
+                workers_ready=0,
+                workers_total=int(status_info["workers_total"]),
+                queue_depth=int(status_info["queue_depth"]),
+                model_id=None,
+                embedding_dim=None,
+            )
         resolved_pool.trigger_recovery()
         status_info = resolved_pool.status
         workers_ready_gauge.set(status_info["workers_ready"])
@@ -286,6 +304,10 @@ def build_svc_embed_app(
             embed_req = EmbedRequest.model_validate(body)
         except ValidationError as exc:
             return _finish({"error": _format_validation_error(exc)}, status_code=400)
+
+        sync_result: ModelSyncResult | None = app.state.model_sync_result
+        if resolved_pool.enabled and sync_result is not None and sync_result.integrity_error:
+            return _finish({"error": "Embedding model integrity verification failed."}, status_code=503)
 
         try:
             result = await resolved_pool.embed(embed_req.texts, is_query=embed_req.is_query)

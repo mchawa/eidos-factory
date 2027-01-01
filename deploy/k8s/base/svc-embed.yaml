@@ -113,6 +113,8 @@ spec:
                   key: EMBED_REQUEST_TIMEOUT_SECONDS
             - name: EIDOS_SEMANTIC_MODEL_DIR
               value: /models
+            - name: HF_HUB_OFFLINE
+              value: "1"
             - name: EIDOS_SEMANTIC_VARIANT
               valueFrom:
                 configMapKeyRef:

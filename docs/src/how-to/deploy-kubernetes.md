@@ -11,15 +11,16 @@
   - `postgres.yaml` — PostgreSQL 18 `StatefulSet` (UID/GID/fsGroup `70`, `PGDATA=/var/lib/postgresql/18/docker`, 20Gi PVC).
   - `rustfs.yaml` — Apache-2.0 RustFS `StatefulSet` (UID/GID/fsGroup `10001`, ports `9000`/`9001`, 50Gi PVC).
   - `migrate-job.yaml` — two independent per-service `Job`s: `eidos-factory-migrate-api-index` (`/app/apps/api-index/scripts/migrate.sh`: `python -m api_index.db.migrate` + idempotent S3 bucket initialization) and `eidos-factory-migrate-worker-indexer` (`/app/apps/worker-indexer/scripts/migrate.sh`: `python -m worker_indexer.db.migrate`).
+  - `model-seed-job.yaml` — one-shot idempotent CPU/ONNX `Job` (`eidos-factory-model-seed`, running `python -m svc_embed.services.model_seed`) that downloads pinned Harrier ONNX weights via `/opt/eidos` (`eidos index semantic setup`), uploads payload artifacts first, and publishes `model-manifest.json` last into RustFS/S3.
   - `api-index.yaml` — `Service` (`:8081`), `Deployment` (`replicas: 2`), `HPA` (`2..10`), `PDB` (`minAvailable: 1`).
-  - `svc-embed.yaml` — `Service` (`:8082`), `Deployment` (`replicas: 2`, **zero `DATABASE_URL`**), `HPA` (`2..8`), `PDB` (`minAvailable: 1`).
+  - `svc-embed.yaml` — `Service` (`:8082`), `Deployment` (`replicas: 2`, **zero `DATABASE_URL`**, `HF_HUB_OFFLINE=1`), `HPA` (`2..8`), `PDB` (`minAvailable: 1`).
   - `worker-indexer.yaml` — `Service` (`:8083`), `Deployment` (`replicas: 2`), `HPA` (`2..10`), `PDB` (`minAvailable: 1`).
   - `web-console.yaml` — `Service` (`:3000`), `Deployment` (`replicas: 2`, **zero `DATABASE_URL`**), `PDB` (`minAvailable: 1`).
-  - `networkpolicy.yaml` — strict least-privilege Ingress + Egress policies for all 7 components.
+  - `networkpolicy.yaml` — strict least-privilege Ingress + Egress policies for all 8 components (`svc-embed` egress is strictly DNS + RustFS `:9000` with zero internet egress; `model-seed` egress allows DNS + RustFS `:9000` + public HTTPS `:443`).
 - **`deploy/k8s/overlays/external-s3/`**:
   - Deletes the bundled `rustfs` `StatefulSet`, `Service`, and `NetworkPolicy`.
   - Patches `eidos-factory-config` for external AWS S3 / GCS / Cloudflare R2 / standalone RustFS.
-  - Extends `api-index-egress` and `migration-egress` with outbound public HTTPS (`TCP 443`, excluding private/CGNAT/metadata CIDRs).
+  - Extends `api-index-egress`, `svc-embed-egress`, and `migration-egress` with outbound public HTTPS (`TCP 443`, excluding private/CGNAT/metadata CIDRs).
 
 ## 1. Provision Secrets
 
@@ -35,8 +36,11 @@ kubectl apply -f deploy/k8s/base/namespace.yaml
 ```bash
 kubectl apply -k deploy/k8s/base
 kubectl -n eidos-factory wait --for=condition=complete job/eidos-factory-migrate-api-index job/eidos-factory-migrate-worker-indexer --timeout=180s
+kubectl -n eidos-factory wait --for=condition=complete job/eidos-factory-model-seed --timeout=900s
 kubectl -n eidos-factory get pods,hpa,pdb
 ```
+
+For clusters where even the one-shot `model-seed` Job has no internet egress, pre-populate a read-only PVC with the Harrier ONNX directory, mount it at `/staging`, remove TCP `443` from `model-seed-egress`, and override container `args` to `["python", "-m", "svc_embed.services.model_seed", "--local-dir", "/staging"]`.
 
 ## 3. Or Apply External S3 Overlay (AWS S3 / GCS / R2)
 
