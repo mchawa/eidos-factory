@@ -327,7 +327,7 @@ def test_postgres_api_index_repository_sql_paths() -> None:
             "built_at": now,
             "build_duration_ms": 10,
         }
-        repo_sn, _ = _make_repo(
+        repo_sn, sess_sn = _make_repo(
             [
                 _FakeResult(mappings_rows=[snap_row]),
                 _FakeResult(mappings_rows=[snap_row]),
@@ -335,6 +335,8 @@ def test_postgres_api_index_repository_sql_paths() -> None:
                 _FakeResult(mappings_rows=[snap_row]),
                 _FakeResult(scalar=1),
                 _FakeResult(mappings_rows=[snap_row]),
+                _FakeResult(mappings_rows=[snap_row]),  # list_snapshots_for_repos uniform
+                _FakeResult(mappings_rows=[snap_row]),  # list_snapshots_for_repos CASE override
                 _FakeResult(rows=[(10, 2)]),
             ]
         )
@@ -347,6 +349,29 @@ def test_postgres_api_index_repository_sql_paths() -> None:
         assert await repo_sn.count_indexed_repos() == 1
         assert await repo_sn.get_latest_snapshots_for_repos([]) == {}
         assert (await repo_sn.get_latest_snapshots_for_repos([10]))[10].id == 5
+        assert await repo_sn.list_snapshots_for_repos([]) == {}
+        sql_before_uniform = len(sess_sn.compiled_sql)
+        uniform_snaps = await repo_sn.list_snapshots_for_repos([10, 11], default_limit=999)
+        assert len(uniform_snaps[10]) == 1 and uniform_snaps[11] == []
+        uniform_sql = sess_sn.compiled_sql[sql_before_uniform]
+        assert "row_number() OVER (PARTITION BY snapshots.repo_id" in uniform_sql
+        assert "snapshots.is_latest DESC, snapshots.built_at DESC, snapshots.id DESC" in uniform_sql
+        assert (
+            "ORDER BY ranked_snapshots.repo_id ASC, ranked_snapshots.built_at DESC, ranked_snapshots.id DESC"
+            in uniform_sql
+        )
+        assert "CASE" not in uniform_sql
+        uniform_stmt_sql_idx = sql_before_uniform
+        sql_before_override = len(sess_sn.compiled_sql)
+        override_snaps = await repo_sn.list_snapshots_for_repos(
+            [10, 11],
+            max_per_repo={10: 0, 11: 5},
+            default_limit=5,
+        )
+        assert len(override_snaps[10]) == 1 and override_snaps[11] == []
+        override_sql = sess_sn.compiled_sql[sql_before_override]
+        assert "CASE WHEN" in override_sql
+        assert uniform_stmt_sql_idx != sql_before_override
         assert await repo_sn.count_snapshots_for_repos([]) == {}
         assert await repo_sn.count_snapshots_for_repos([10, 11]) == {10: 2, 11: 0}
 

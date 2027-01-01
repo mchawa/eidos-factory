@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import re
 from collections.abc import AsyncIterator
+from typing import Any
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import RedirectResponse, StreamingResponse
@@ -21,6 +23,7 @@ from api_index.api.app import (
     parse_positive_int,
     read_bounded_json,
     serialize_client_repo,
+    serialize_retained_snapshot,
 )
 from api_index.api.schemas import (
     MAX_EMBED_TEXT_CHARS,
@@ -30,6 +33,7 @@ from api_index.api.schemas import (
 )
 from api_index.services.auth import AuthError
 from api_index.services.embed_proxy import EmbedProxyError
+from factory_core.db.types import RepoRecord
 from factory_core.storage import ObjectNotFoundError, StorageError
 
 _SNAPSHOT_SHA_QUERY_RE = re.compile(r"\A(?:latest|[0-9a-fA-F]{7,64})\Z")
@@ -67,6 +71,29 @@ async def _chain_stream(first_chunk: bytes | None, rest: AsyncIterator[bytes]) -
                 await aclose()
 
 
+async def _retained_snapshot_summaries(
+    runtime: ApiIndexRuntime,
+    repo: RepoRecord,
+    *,
+    exclude_snapshot_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch compact retained snapshot summaries for one authorized enabled repo."""
+    if repo.max_snapshots is not None:
+        effective_max = repo.max_snapshots
+    else:
+        settings = await get_effective_settings(runtime.store)
+        effective_max = settings.default_max_snapshots
+    retained_map = await runtime.store.list_snapshots_for_repos(
+        [repo.id],
+        max_per_repo={repo.id: effective_max},
+        default_limit=effective_max,
+    )
+    retained = retained_map.get(repo.id, [])
+    if exclude_snapshot_id is not None:
+        retained = [snap for snap in retained if snap.id != exclude_snapshot_id]
+    return [serialize_retained_snapshot(snap) for snap in retained]
+
+
 def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
     """Build FastAPI APIRouter for GET /v1/repos, GET /v1/repos/{repo_id}/index-snapshot, POST /v1/embed."""
     router = APIRouter()
@@ -96,8 +123,34 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
             limit=limit,
             offset=offset,
         )
-        latest_by_repo = await runtime.store.get_latest_snapshots_for_repos([repo.id for repo in repos])
-        items = [serialize_client_repo(repo, latest_snapshot=latest_by_repo.get(repo.id)) for repo in repos]
+        if not repos:
+            return orjson_response({"items": [], "total": total, "limit": limit, "offset": offset})
+
+        page_ids = [repo.id for repo in repos]
+        if any(repo.max_snapshots is None for repo in repos):
+            settings = await get_effective_settings(runtime.store)
+            default_max = settings.default_max_snapshots
+        else:
+            default_max = 5
+        max_per_repo = {
+            repo.id: (repo.max_snapshots if repo.max_snapshots is not None else default_max) for repo in repos
+        }
+        latest_by_repo, retained_by_repo = await asyncio.gather(
+            runtime.store.get_latest_snapshots_for_repos(page_ids),
+            runtime.store.list_snapshots_for_repos(
+                page_ids,
+                max_per_repo=max_per_repo,
+                default_limit=default_max,
+            ),
+        )
+        items = [
+            serialize_client_repo(
+                repo,
+                latest_snapshot=latest_by_repo.get(repo.id),
+                available_snapshots=retained_by_repo.get(repo.id, []),
+            )
+            for repo in repos
+        ]
         return orjson_response({"items": items, "total": total, "limit": limit, "offset": offset})
 
     @router.get("/v1/repos/{repo_id}/index-snapshot")
@@ -144,8 +197,14 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
             snapshot = await runtime.store.get_snapshot_by_sha(parsed_repo_id, sha.lower())
 
         if snapshot is None:
+            available_snapshots = await _retained_snapshot_summaries(runtime, repo)
             runtime.metrics.snapshot_downloads.inc(encoding=encoding_raw, outcome="not_found")
-            return error_response("Snapshot not found.", status_code=404)
+            return error_response(
+                "Snapshot not found.",
+                status_code=404,
+                headers={"Cache-Control": "no-store"},
+                extra={"available_snapshots": available_snapshots},
+            )
 
         if encoding_raw == "zstd":
             object_key = snapshot.zstd_object_key
@@ -197,8 +256,18 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
         try:
             first_chunk = await anext(stream, None)
         except ObjectNotFoundError:
+            available_snapshots = await _retained_snapshot_summaries(
+                runtime,
+                repo,
+                exclude_snapshot_id=snapshot.id,
+            )
             runtime.metrics.snapshot_downloads.inc(encoding=encoding_raw, outcome="not_found")
-            return error_response("Snapshot artifact is no longer available in object storage.", status_code=404)
+            return error_response(
+                "Snapshot artifact is no longer available in object storage.",
+                status_code=404,
+                headers={"Cache-Control": "no-store"},
+                extra={"available_snapshots": available_snapshots},
+            )
         except StorageError:
             runtime.metrics.snapshot_downloads.inc(encoding=encoding_raw, outcome="error")
             return error_response("Snapshot object storage is temporarily unavailable.", status_code=503)

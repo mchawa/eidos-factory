@@ -38,8 +38,8 @@ Built with **FastAPI**, **Pydantic v2**, and **`orjson`**. Canonical OpenAPI 3.1
 
 | Method & Path | Description |
 | :--- | :--- |
-| `GET /v1/repos` | List repositories authorized for the calling token with latest snapshot summary |
-| `GET /v1/repos/{repo_id}/index-snapshot` | Pull immutable SQLite snapshot (`?sha=latest\|<hex>&encoding=zstd\|gzip`); supports `If-None-Match` (`304`), `200` stream, or `302` presigned redirect + `ETag` & `X-Eidos-*` headers |
+| `GET /v1/repos` | List repositories authorized for the calling token with latest snapshot summary and bounded newest-first `available_snapshots` |
+| `GET /v1/repos/{repo_id}/index-snapshot` | Pull immutable SQLite snapshot (`?sha=latest\|<hex>&encoding=zstd\|gzip`); supports `If-None-Match` (`304`), `200` stream (immutable `Cache-Control` on pinned SHA), `302` presigned redirect + `ETag` & `X-Eidos-*` headers, and `404` `available_snapshots` (`Cache-Control: no-store`) on snapshot miss |
 | `POST /v1/embed` | Proxy query/doc embedding batches (`256 KiB` cap, per-token rate limit) to `svc-embed` using `EMBED_INTERNAL_TOKEN` |
 
 ### Push Webhooks (`1 MiB` Cap)

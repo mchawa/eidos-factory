@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Eidos Factory API Index Service
-  version: "1.0.0"
+  version: "1.1.0"
   description: >
     Stateless multi-repository HTTP API for read-only Eidos SQLite index snapshot distribution
     (streaming and optional presigned S3/RustFS 302 redirects), warm Harrier ONNX embedding
@@ -60,6 +60,35 @@ components:
       required: [error]
       properties:
         error: { type: string }
+    RetainedSnapshotSummary:
+      type: object
+      description: >
+        Compact retained snapshot summary ordered newest to oldest (bounded by effective max_snapshots)
+        for closest merge-base client resolution.
+      required:
+        - commit_sha
+        - schema_version
+        - embedding_schema_version
+        - has_embeddings
+        - built_at
+      properties:
+        commit_sha: { type: string }
+        schema_version: { type: string }
+        embedding_schema_version: { type: string }
+        has_embeddings: { type: boolean }
+        built_at: { type: string, format: date-time }
+    SnapshotNotFoundResponse:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+        available_snapshots:
+          type: array
+          description: >
+            Retained snapshot summaries for the repository ordered newest to oldest (bounded by effective
+            max_snapshots). Omitted when the repository itself is missing or disabled, and excludes any
+            snapshot whose backing artifact is missing from object storage.
+          items: { $ref: "#/components/schemas/RetainedSnapshotSummary" }
     SnapshotSummary:
       type: object
       required:
@@ -116,6 +145,12 @@ components:
           anyOf:
             - $ref: "#/components/schemas/SnapshotSummary"
             - type: "null"
+        available_snapshots:
+          type: array
+          description: >
+            Retained snapshot summaries for this repository ordered newest to oldest (bounded by effective
+            max_snapshots, preserving is_latest).
+          items: { $ref: "#/components/schemas/RetainedSnapshotSummary" }
     IndexJob:
       type: object
       required:
@@ -305,7 +340,7 @@ paths:
               schema: { type: string }
   /v1/repos:
     get:
-      summary: List enabled repositories authorized for the caller token with latest snapshot summary
+      summary: List enabled repositories authorized for the caller token with latest and retained snapshot summaries
       security:
         - readOrAdminBearer: []
       parameters:
@@ -397,7 +432,12 @@ paths:
         "403":
           description: Token not scoped to requested repository
         "404":
-          description: Repository or snapshot not found
+          description: Repository or snapshot not found (snapshot misses return Cache-Control no-store and available_snapshots)
+          headers:
+            Cache-Control: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SnapshotNotFoundResponse" }
   /v1/embed:
     post:
       summary: Compute warm Harrier ONNX embeddings via internal svc-embed proxy (256 KiB cap, per-token rate limited)

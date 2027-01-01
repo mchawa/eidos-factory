@@ -27,7 +27,19 @@ All client endpoints authenticate with `Authorization: Bearer <token>` (DB-manag
 
 ### Discover Authorized Repositories — `GET /v1/repos`
 
-Returns only the repositories the Bearer token is authorized to access (`all_repos` or `selected_repos` join), including each repository's latest snapshot summary (`commit_sha`, `schema_version`, `embedding_schema_version`, `has_embeddings`, `built_at`, `uncompressed_bytes`, `zstd_bytes`, `gzip_bytes`).
+Returns only the repositories the Bearer token is authorized to access (`all_repos` or `selected_repos` join), including each repository's latest snapshot summary (`commit_sha`, `schema_version`, `embedding_schema_version`, `has_embeddings`, `built_at`, `uncompressed_bytes`, `zstd_bytes`, `gzip_bytes`) and its compact `available_snapshots` array ordered newest → oldest (bounded by effective `max_snapshots`, preserving `is_latest`):
+
+```json
+"available_snapshots": [
+  {
+    "commit_sha": "e5f6a7b8...",
+    "schema_version": "4",
+    "embedding_schema_version": "harrier-v1",
+    "has_embeddings": true,
+    "built_at": "2027-01-01T17:00:00+00:00"
+  }
+]
+```
 
 ### Pull Immutable SQLite Snapshot — `GET /v1/repos/{repo_id}/index-snapshot`
 
@@ -36,11 +48,27 @@ Query parameters:
 - `sha`: `latest` (default) or a pinned Git commit hex SHA.
 - `encoding`: `zstd` (default) or `gzip`.
 
-Conditional caching & redirect semantics:
+Conditional caching, redirect & `404` fallback semantics:
 
 1. **Conditional `304 Not Modified`**: Clients send `If-None-Match: "<uncompressed_sha256>"`. `api-index` evaluates `If-None-Match` **before** generating any `302` presigned URL so unchanged clients skip both S3 signing and downloads.
 2. **Direct Stream (`200 OK`)**: Default mode when `presigned_redirect_enabled=false`. Streams compressed `.zst`/`.gz` bytes directly from `SnapshotStore` with `Content-Length`, `ETag`, and `Cache-Control: no-cache` (for `sha=latest`) or `Cache-Control: public, max-age=31536000, immutable` (for pinned SHAs).
 3. **Presigned S3 Redirect (`302 Found`)**: When `presigned_redirect_enabled=true` on S3/RustFS backends, `api-index` returns `302 Found` with `Location` signed against `S3_PUBLIC_ENDPOINT_URL` (or `S3_ENDPOINT_URL`), `Cache-Control: private, no-store`, `ETag`, and all `X-Eidos-*` headers below. Clients follow the `302` **without forwarding `Authorization`** to S3/RustFS.
+4. **Structured `404 Not Found` (Snapshot Miss)**: When a caller is authorized for an enabled repository (`all_repos` or `selected_repos`) and the requested `sha` is missing (or its backing object is no longer in object storage), `api-index` returns `Cache-Control: no-store` with `available_snapshots` so a single missed merge-base request immediately provides all retained compatible candidates:
+   ```json
+   {
+     "error": "Snapshot not found.",
+     "available_snapshots": [
+       {
+         "commit_sha": "e5f6a7b8...",
+         "schema_version": "4",
+         "embedding_schema_version": "harrier-v1",
+         "has_embeddings": true,
+         "built_at": "2027-01-01T17:00:00+00:00"
+       }
+     ]
+   }
+   ```
+   When the backing object disappeared from storage, that missing snapshot row is excluded from `available_snapshots`. When the repository itself is missing or disabled, `available_snapshots` is omitted; out-of-scope tokens continue receiving `403 Forbidden` before any repository lookup.
 
 Response headers emitted on **both `200` and `302`**:
 
@@ -59,6 +87,26 @@ Response headers emitted on **both `200` and `302`**:
 
 !!! note "Read-Only Snapshot Distribution"
     Developer tokens are strictly read-only. Snapshot upload (`PUT`/`POST`/`PATCH`/`DELETE`) is rejected; only `worker-indexer` builds and publishes snapshots from verified Git commits. All `eidos context`, `eidos index`, and blast-radius queries execute locally against the pulled `eidos/.cache/index.db`.
+
+### Closest Merge-Base Snapshot Selection Algorithm
+
+When pulling on a feature branch or ephemeral CI runner, clients avoid blindly falling back to `sha=latest` by resolving the closest compatible retained snapshot from `available_snapshots` (received from the missed `404` response or from `GET /v1/repos`):
+
+1. Resolve `merge_base` locally via `git merge-base HEAD origin/<default_branch>`.
+2. Filter `available_snapshots` to entries matching the client's compatible `schema_version` (comparing commit SHAs case-insensitively). If zero compatible snapshots remain, skip remote pull and build locally rather than downloading an incompatible schema.
+3. Select the target SHA in strict priority order:
+   1. **Exact match**: if `merge_base` is present in the compatible retained list, select `merge_base`.
+   2. **Newest cached ancestor**: walk `git rev-list --first-parent <merge_base>` and select the first commit present in the compatible retained list (handles fresh branches ahead of cache and coalesced commits).
+   3. **Oldest compatible retained snapshot**: if no compatible retained snapshot appears in `merge_base`'s first-parent history (branch is strictly older than every retained snapshot), select the oldest compatible entry (the tail of the newest → oldest `available_snapshots` list, breaking ties by `built_at`).
+   4. **Shallow-clone fallback**: when local Git history is unavailable (e.g., `--depth 1` clone where `merge_base` or ancestry cannot be computed), select the newest compatible retained snapshot (or `sha=latest` when the compatible list is not yet fetched).
+
+| Branch Position (`merge_base` vs retained `C` → `D` → `E`) | Selected Snapshot |
+| :--- | :--- |
+| Exact hit (`merge_base = D`) | `D` |
+| Fresh branch ahead of cache (`merge_base = F`) | `E` (newest cached ancestor) |
+| Coalesced commit (`merge_base = D1`, between `C` and `D2`) | `C` (newest cached ancestor) |
+| Stale branch (`merge_base = B`, older than `C`) | `C` (oldest compatible retained) |
+| Shallow `--depth 1` clone | `latest` (or newest compatible) |
 
 ### Warm Query Embeddings — `POST /v1/embed`
 
@@ -129,7 +177,7 @@ When `mchawa/eidos` honors these env vars, `eidos index semantic sync --json` ba
 
 ### Follow-Up C: Developer CLI Snapshot Pull & Remote Query Embeddings
 
-Planned `mchawa/eidos` client commands consuming `CTR-API-INDEX`:
+Planned `mchawa/eidos` client commands consuming `CTR-API-INDEX` (including companion PR #59 docs update for `docs/src/how-to/client-integration.md` in `mchawa/eidos`):
 
-- `eidos index pull` — reads `index.remote` from `eidos/eidos.yaml`, sends `GET /v1/repos/{repo_id}/index-snapshot?sha=latest&encoding=zstd` with `If-None-Match`, follows `302` redirects without forwarding `Authorization`, verifies `X-Eidos-Snapshot-Wire-Sha256` and `X-Eidos-Snapshot-Sha256`, atomically replaces `eidos/.cache/index.db`, and runs fast incremental `eidos index sync` for uncommitted local edits.
+- `eidos index pull` — reads `index.remote` from `eidos/eidos.yaml`, resolves `merge_base` locally, requests `GET /v1/repos/{repo_id}/index-snapshot?sha=<merge_base>&encoding=zstd` with `If-None-Match` (falling back via `available_snapshots` from the `404` body or `GET /v1/repos` using the closest merge-base selection algorithm above when the requested SHA misses or has an incompatible `X-Eidos-Schema-Version`), follows `302` redirects without forwarding `Authorization`, verifies `X-Eidos-Snapshot-Wire-Sha256` and `X-Eidos-Snapshot-Sha256`, atomically replaces `eidos/.cache/index.db`, and runs fast incremental `eidos index sync` for uncommitted local edits.
 - `eidos index search --semantic` — when `index.remote` is configured and no local ONNX runtime is installed, embeds the query via `POST {url}/v1/embed` (`is_query: true`) and scores against vectors inside the pulled local `index.db`.

@@ -7,7 +7,7 @@ from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from typing import Any, cast
 
-from sqlalchemy import delete, desc, func, or_, select, text, update
+from sqlalchemy import case, delete, desc, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError, ProgrammingError, SQLAlchemyError
@@ -557,6 +557,63 @@ class PostgresApiIndexRepository:
         async with self._open_session() as session:
             rows = (await session.execute(stmt)).mappings().all()
             return {int(row["repo_id"]): snapshot_to_record(row) for row in rows}
+
+    async def list_snapshots_for_repos(
+        self,
+        repo_ids: Sequence[int],
+        *,
+        max_per_repo: Mapping[int, int] | None = None,
+        default_limit: int = 5,
+    ) -> dict[int, list[SnapshotRecord]]:
+        unique_ids = sorted(set(int(rid) for rid in repo_ids))
+        if not unique_ids:
+            return {}
+        clamped_default = max(1, min(100, int(default_limit)))
+        limits = {
+            rid: (
+                max(1, min(100, int(max_per_repo[rid])))
+                if max_per_repo is not None and rid in max_per_repo
+                else clamped_default
+            )
+            for rid in unique_ids
+        }
+        row_num = (
+            func.row_number()
+            .over(
+                partition_by=snapshots_table.c.repo_id,
+                order_by=(
+                    desc(snapshots_table.c.is_latest),
+                    desc(snapshots_table.c.built_at),
+                    desc(snapshots_table.c.id),
+                ),
+            )
+            .label("_rn")
+        )
+        ranked = (
+            select(*snapshots_table.c, row_num)
+            .where(snapshots_table.c.repo_id.in_(unique_ids))
+            .subquery("ranked_snapshots")
+        )
+        distinct_limits = set(limits.values())
+        if len(distinct_limits) == 1:
+            limit_expr: Any = next(iter(distinct_limits))
+        else:
+            overrides = [
+                (ranked.c.repo_id == rid, lim) for rid, lim in sorted(limits.items()) if lim != clamped_default
+            ]
+            limit_expr = case(*overrides, else_=clamped_default)
+        stmt = (
+            select(ranked)
+            .where(ranked.c._rn <= limit_expr)
+            .order_by(ranked.c.repo_id.asc(), desc(ranked.c.built_at), desc(ranked.c.id))
+        )
+        grouped: dict[int, list[SnapshotRecord]] = {rid: [] for rid in unique_ids}
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).mappings().all()
+            for row in rows:
+                rec = snapshot_to_record(row)
+                grouped[rec.repo_id].append(rec)
+        return grouped
 
     async def count_snapshots_for_repos(self, repo_ids: Sequence[int]) -> dict[int, int]:
         unique_ids = sorted(set(int(rid) for rid in repo_ids))

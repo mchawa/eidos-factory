@@ -168,27 +168,38 @@ def test_snapshot_scoped_auth_etag_headers_and_presign_redirect(tmp_path: Path) 
         assert body["total"] == 1
         assert [item["slug"] for item in body["items"]] == ["acme/alpha"]
         assert body["items"][0]["latest_snapshot"]["commit_sha"] == sha_latest
+        avail = body["items"][0]["available_snapshots"]
+        assert [snap["commit_sha"] for snap in avail] == [sha_latest, sha_old]
+        assert [snap["has_embeddings"] for snap in avail] == [True, False]
+        assert set(avail[0].keys()) == {
+            "commit_sha",
+            "schema_version",
+            "embedding_schema_version",
+            "has_embeddings",
+            "built_at",
+        }
 
         # All-repos read token sees enabled repos only (excludes disabled repo)
         resp_all = client.get("/v1/repos", headers={"Authorization": f"Bearer {all_plain}"})
         assert resp_all.status_code == 200
-        assert [item["slug"] for item in resp_all.json()["items"]] == ["acme/alpha", "acme/beta"]
+        all_items = resp_all.json()["items"]
+        assert [item["slug"] for item in all_items] == ["acme/alpha", "acme/beta"]
+        assert all_items[1]["available_snapshots"] == []
 
-        # Scoped token forbidden (403) on repo_b AND on nonexistent repo (no existence oracle)
-        assert (
-            client.get(
-                f"/v1/repos/{repo_b_id}/index-snapshot",
-                headers={"Authorization": f"Bearer {scoped_plain}"},
-            ).status_code
-            == 403
+        # Scoped token forbidden (403) on repo_b AND on nonexistent repo (no existence oracle, no snapshot leak)
+        forb_b = client.get(
+            f"/v1/repos/{repo_b_id}/index-snapshot?sha={'f' * 40}",
+            headers={"Authorization": f"Bearer {scoped_plain}"},
         )
-        assert (
-            client.get(
-                "/v1/repos/99999/index-snapshot",
-                headers={"Authorization": f"Bearer {scoped_plain}"},
-            ).status_code
-            == 403
+        assert forb_b.status_code == 403
+        assert "available_snapshots" not in forb_b.json()
+
+        forb_missing = client.get(
+            f"/v1/repos/99999/index-snapshot?sha={'f' * 40}",
+            headers={"Authorization": f"Bearer {scoped_plain}"},
         )
+        assert forb_missing.status_code == 403
+        assert "available_snapshots" not in forb_missing.json()
 
         # 200 streaming download (latest, zstd) with full X-Eidos-* headers and no-cache
         snap_resp = client.get(
@@ -312,11 +323,33 @@ def test_snapshot_validation_and_missing_artifact_errors(tmp_path: Path) -> None
         assert client.get(f"/v1/repos/{repo_a_id}/index-snapshot?encoding=lz4", headers=headers).status_code == 400
         assert client.get("/v1/repos?limit=0", headers=headers).status_code == 400
         assert client.get("/v1/repos?offset=-1", headers=headers).status_code == 400
-        # Missing repo & repo without snapshots -> 404
-        assert client.get("/v1/repos/9999/index-snapshot", headers=headers).status_code == 404
-        assert client.get(f"/v1/repos/{repo_b_id}/index-snapshot", headers=headers).status_code == 404
-        # Snapshot row exists in DB but object missing from FilesystemSnapshotStore -> clean 404
-        assert client.get(f"/v1/repos/{repo_a_id}/index-snapshot", headers=headers).status_code == 404
+        # Missing repo & disabled repo -> 404 without available_snapshots
+        missing_repo_resp = client.get("/v1/repos/9999/index-snapshot", headers=headers)
+        assert missing_repo_resp.status_code == 404
+        assert "available_snapshots" not in missing_repo_resp.json()
+
+        disabled_repo = asyncio.run(store.get_repo_by_forge_slug("github", "acme/disabled"))
+        assert disabled_repo is not None
+        disabled_repo_resp = client.get(f"/v1/repos/{disabled_repo.id}/index-snapshot", headers=headers)
+        assert disabled_repo_resp.status_code == 404
+        assert "available_snapshots" not in disabled_repo_resp.json()
+
+        # Enabled repo without snapshots -> 404 with empty available_snapshots and Cache-Control: no-store
+        empty_repo_resp = client.get(f"/v1/repos/{repo_b_id}/index-snapshot", headers=headers)
+        assert empty_repo_resp.status_code == 404
+        assert empty_repo_resp.headers["cache-control"] == "no-store"
+        assert empty_repo_resp.json()["available_snapshots"] == []
+
+        # Snapshot row exists in DB but object missing from FilesystemSnapshotStore -> clean 404 excluding missing row
+        missing_obj_latest = client.get(f"/v1/repos/{repo_a_id}/index-snapshot", headers=headers)
+        assert missing_obj_latest.status_code == 404
+        assert missing_obj_latest.headers["cache-control"] == "no-store"
+        assert [s["commit_sha"] for s in missing_obj_latest.json()["available_snapshots"]] == [_sha_old]
+
+        missing_obj_old = client.get(f"/v1/repos/{repo_a_id}/index-snapshot?sha={_sha_old}", headers=headers)
+        assert missing_obj_old.status_code == 404
+        assert missing_obj_old.headers["cache-control"] == "no-store"
+        assert [s["commit_sha"] for s in missing_obj_old.json()["available_snapshots"]] == [_sha_latest]
 
     # StorageError during streaming -> 503
     class _BrokenSnapshotStore(FilesystemSnapshotStore):
@@ -359,6 +392,13 @@ def test_client_list_repos_pagination_total_and_zero_n_plus_one(tmp_path: Path) 
             super().__init__()
             self.single_latest_calls = 0
             self.batch_latest_calls = 0
+            self.single_list_calls = 0
+            self.batch_list_calls = 0
+            self.settings_calls = 0
+
+        async def get_server_settings(self):  # type: ignore[override]
+            self.settings_calls += 1
+            return await super().get_server_settings()
 
         async def get_latest_snapshot(self, repo_id: int):  # type: ignore[override]
             self.single_latest_calls += 1
@@ -367,6 +407,16 @@ def test_client_list_repos_pagination_total_and_zero_n_plus_one(tmp_path: Path) 
         async def get_latest_snapshots_for_repos(self, repo_ids):  # type: ignore[override]
             self.batch_latest_calls += 1
             return await super().get_latest_snapshots_for_repos(repo_ids)
+
+        async def list_snapshots(self, repo_id: int, *, limit: int = 50):  # type: ignore[override]
+            self.single_list_calls += 1
+            return await super().list_snapshots(repo_id, limit=limit)
+
+        async def list_snapshots_for_repos(self, repo_ids, *, max_per_repo=None, default_limit=5):  # type: ignore[override]
+            self.batch_list_calls += 1
+            return await super().list_snapshots_for_repos(
+                repo_ids, max_per_repo=max_per_repo, default_limit=default_limit
+            )
 
     store = _CountingStore()
     fs_store = FilesystemSnapshotStore(tmp_path / "snaps")
@@ -443,6 +493,7 @@ def test_client_list_repos_pagination_total_and_zero_n_plus_one(tmp_path: Path) 
         assert len(body["items"]) == 2
         assert [item["slug"] for item in body["items"]] == ["acme/repo-2", "acme/repo-3"]
         assert all(item["latest_snapshot"] is not None for item in body["items"])
+        assert all(len(item["available_snapshots"]) == 1 for item in body["items"])
 
         scoped_page = client.get("/v1/repos?limit=2&offset=2", headers={"Authorization": f"Bearer {scoped_plain}"})
         assert scoped_page.status_code == 200
@@ -450,6 +501,15 @@ def test_client_list_repos_pagination_total_and_zero_n_plus_one(tmp_path: Path) 
         assert scoped_body["total"] == 3
         assert len(scoped_body["items"]) == 1
         assert scoped_body["items"][0]["slug"] == "acme/repo-2"
+        assert len(scoped_body["items"][0]["available_snapshots"]) == 1
+
+        # Empty page short-circuits without querying settings or snapshot tables.
+        empty_page = client.get("/v1/repos?limit=2&offset=100", headers={"Authorization": f"Bearer {all_plain}"})
+        assert empty_page.status_code == 200
+        assert empty_page.json() == {"items": [], "total": 5, "limit": 2, "offset": 100}
 
     assert store.single_latest_calls == 0
     assert store.batch_latest_calls == 2
+    assert store.single_list_calls == 0
+    assert store.batch_list_calls == 2
+    assert store.settings_calls == 2

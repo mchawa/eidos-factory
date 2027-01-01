@@ -12,7 +12,7 @@ domain: DOM-REMOTE-INDEXING
 # Component: api-index PostgreSQL Repository
 
 ## Responsibility
-Service-owned PostgreSQL 18 repository (`ApiIndexRepository` protocol and `PostgresApiIndexRepository` built on `factory_core.db.{engine,models,types}`) encapsulating strictly the persistence queries required by `CNT-API-INDEX`: DB health probe, atomic singleton `server_settings` upsert, repository CRUD/bulk upsert/pagination counts, batched snapshot lookup/counts, coalescing `index_jobs` enqueue (delegating to `enqueue_index_job_in_session`), job listing/retry/cancel/queue stats, `api_tokens` + `api_token_repos` CRUD/hash lookup/revocation/debounced `last_used_at`, and append-only `audit_events`. Test-only in-memory fakes reside strictly in `apps/api-index/tests/fakes.py`.
+Service-owned PostgreSQL 18 repository (`ApiIndexRepository` protocol and `PostgresApiIndexRepository` built on `factory_core.db.{engine,models,types}`) encapsulating strictly the persistence queries required by `CNT-API-INDEX`: DB health probe, atomic singleton `server_settings` upsert, repository CRUD/bulk upsert/pagination counts, batched snapshot lookup/counts (including `list_snapshots_for_repos` bounded per repo via `ROW_NUMBER()` preserving `is_latest` rows and ordered newest-first), coalescing `index_jobs` enqueue (delegating to `enqueue_index_job_in_session`), job listing/retry/cancel/queue stats, `api_tokens` + `api_token_repos` CRUD/hash lookup/revocation/debounced `last_used_at`, and append-only `audit_events`. Test-only in-memory fakes reside strictly in `apps/api-index/tests/fakes.py`.
 
 ## Public Surface
 - `ApiIndexRepository`

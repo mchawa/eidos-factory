@@ -167,6 +167,16 @@ class ApiIndexRepository(Protocol):
         """Batch-fetch is_latest=True snapshots for repo_ids in a single query."""
         ...
 
+    async def list_snapshots_for_repos(
+        self,
+        repo_ids: Sequence[int],
+        *,
+        max_per_repo: Mapping[int, int] | None = None,
+        default_limit: int = 5,
+    ) -> dict[int, list[SnapshotRecord]]:
+        """Batch-fetch retained snapshots per repo ordered newest-first, preserving is_latest rows."""
+        ...
+
     async def count_snapshots_for_repos(self, repo_ids: Sequence[int]) -> dict[int, int]:
         """Batch-count snapshots per repo_id in a single GROUP BY query."""
         ...
