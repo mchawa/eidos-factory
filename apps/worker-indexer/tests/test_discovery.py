@@ -502,3 +502,126 @@ def test_discovery_cross_origin_link_retry_and_env_config() -> None:
         assert cfg.allow_private_clone_hosts is True
 
     asyncio.run(_run())
+
+
+def test_github_api_base_webhook_rate_limit_and_eidos_dir_guards() -> None:
+    """Verify api.github.com does not append /api/v3, webhook 429 triggers backoff, eidos file!=dir, and bad hook_id skipped."""
+    from worker_indexer.services.discovery import _resolve_github_api_base
+
+    assert _resolve_github_api_base(None) == "https://api.github.com"
+    assert _resolve_github_api_base("https://api.github.com") == "https://api.github.com"
+    assert _resolve_github_api_base("https://api.github.com/") == "https://api.github.com"
+    assert _resolve_github_api_base("https://github.acme.internal") == "https://github.acme.internal/api/v3"
+    assert _resolve_github_api_base("https://github.acme.internal/api/v3/") == "https://github.acme.internal/api/v3"
+
+    async def _run() -> None:
+        now = datetime(2027, 1, 1, 15, 0, 0, tzinfo=UTC)
+        store = _new_fake_store(clock=lambda: now)
+        await store.update_server_settings(public_api_url="https://index.acme.example")
+        metrics = IndexerMetrics()
+        patched_urls: list[str] = []
+
+        async def _handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/orgs/acme/repos":
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "full_name": "acme/file-eidos",
+                            "default_branch": "main",
+                            "clone_url": "https://github.com/acme/file-eidos.git",
+                            "archived": False,
+                        },
+                        {
+                            "full_name": "acme/real-repo",
+                            "default_branch": "main",
+                            "clone_url": "https://github.com/acme/real-repo.git",
+                            "archived": False,
+                        },
+                    ],
+                )
+            if path == "/repos/acme/file-eidos/contents/eidos":
+                # Regular file returns JSON object (dict), not a directory listing (list)
+                return httpx.Response(200, json={"type": "file", "name": "eidos"})
+            if path == "/repos/acme/real-repo/contents/eidos":
+                return httpx.Response(200, json=[{"type": "file", "name": "system.md"}])
+            if path == "/repos/acme/real-repo/hooks" and request.method == "GET":
+                return httpx.Response(429, headers={"Retry-After": "120"})
+            if path == "/repos/acme/bad-hook/hooks" and request.method == "GET":
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "id": "99/../evil",
+                            "active": False,
+                            "events": [],
+                            "config": {"url": "https://index.acme.example/webhooks/github"},
+                        }
+                    ],
+                )
+            if path == "/repos/acme/bad-hook/hooks" and request.method == "POST":
+                return httpx.Response(201, json={"id": 7})
+            if request.method == "PATCH":
+                patched_urls.append(str(request.url))
+                return httpx.Response(200, json={})
+            raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
+            gh_client = GitHubDiscoveryClient(http_client, max_retries=0)
+            from worker_indexer.services.discovery import DiscoveredRepo
+
+            bad_hook_res = await gh_client.ensure_push_webhook(
+                DiscoverySourceRecord(id=1, forge="github", org_or_group="acme", api_base_url="https://api.github.com"),
+                DiscoveredRepo(
+                    forge="github",
+                    slug="acme/bad-hook",
+                    default_branch="main",
+                    clone_url="https://github.com/acme/bad-hook.git",
+                    archived=False,
+                ),
+                webhook_url="https://index.acme.example/webhooks/github",
+                webhook_secret="sec",
+                headers={},
+                redact_secrets=(),
+            )
+            assert bad_hook_res == "created"
+            assert patched_urls == []
+
+            src = store.add_discovery_source(
+                DiscoverySourceRecord(
+                    id=10,
+                    forge="github",
+                    org_or_group="acme",
+                    api_base_url="https://api.github.com",
+                    webhook_secret_env="GH_WH_SECRET",
+                    require_eidos_dir=True,
+                    auto_provision_webhook=True,
+                    sync_interval_seconds=600,
+                    enabled=True,
+                )
+            )
+            runner = DiscoveryRunner(
+                state_store=store,
+                metrics=metrics,
+                http_client=http_client,
+                allowed_secret_envs=frozenset({"GH_WH_SECRET"}),
+                host_env={"GH_WH_SECRET": "test-wh-secret"},
+                base_backoff_seconds=60,
+                max_backoff_seconds=600,
+                clock=lambda: now,
+                rng=random.Random(0),
+            )
+            res = await runner.sync_source(src)
+            # Only real-repo matched (file-eidos rejected because contents/eidos returned dict, not list)
+            assert res.registered == 1
+            assert res.rate_limited is True
+            assert res.error is not None
+            updated_src = store._discovery_sources[10]
+            assert updated_src.sync_failure_count == 1
+            assert updated_src.next_sync_at is not None
+            assert (updated_src.next_sync_at - now).total_seconds() >= 120
+            prom = metrics.registry.render_prometheus()
+            assert 'outcome="rate_limited"' in prom
+
+    asyncio.run(_run())

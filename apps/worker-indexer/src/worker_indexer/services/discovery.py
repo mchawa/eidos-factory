@@ -213,6 +213,8 @@ def _resolve_github_api_base(api_base_url: str | None) -> str:
         return GITHUB_DEFAULT_API_BASE
     cleaned = api_base_url.strip().rstrip("/")
     parsed = urlsplit(cleaned)
+    if (parsed.hostname or "").lower() == "api.github.com":
+        return cleaned
     if not parsed.path or parsed.path == "/":
         return f"{cleaned}/api/v3"
     return cleaned
@@ -439,7 +441,7 @@ class GitHubDiscoveryClient:
             max_retry_sleep_seconds=self._max_retry_sleep_seconds,
         )
         if resp.status_code == 200:
-            return True
+            return isinstance(resp.json(), list)
         if resp.status_code == 404:
             return False
         raise ForgeDiscoveryError(
@@ -499,7 +501,7 @@ class GitHubDiscoveryClient:
                 if hook.get("active") is True and has_push:
                     return "verified"
                 hook_id = hook.get("id")
-                if hook_id is None:
+                if not isinstance(hook_id, int) or isinstance(hook_id, bool) or hook_id <= 0:
                     break
                 merged_events = sorted(set(str(e) for e in events if isinstance(e, str)) | {"push"})
                 patch_resp = await _request_with_retry(
@@ -762,7 +764,7 @@ class GitLabDiscoveryClient:
                 if hook.get("push_events") is True:
                     return "verified"
                 hook_id = hook.get("id")
-                if hook_id is None:
+                if not isinstance(hook_id, int) or isinstance(hook_id, bool) or hook_id <= 0:
                     break
                 update_resp = await _request_with_retry(
                     self._http,
@@ -1235,6 +1237,8 @@ class DiscoveryRunner:
         webhooks_verified = 0
         webhooks_created = 0
         webhook_errors: list[str] = []
+        webhook_rate_limited = False
+        webhook_retry_after: float | None = None
         if source.auto_provision_webhook and registered_or_owned_repos:
             settings = await self.state_store.get_server_settings()
             public_api_url = (settings.public_api_url or "").strip().rstrip("/") if settings is not None else ""
@@ -1263,7 +1267,17 @@ class DiscoveryRunner:
                         return_exceptions=True,
                     )
                     for repo_item, hook_out in zip(registered_or_owned_repos, hook_outcomes, strict=True):
-                        if isinstance(hook_out, BaseException):
+                        if isinstance(hook_out, ForgeRateLimitError):
+                            webhook_rate_limited = True
+                            if hook_out.retry_after_seconds is not None:
+                                webhook_retry_after = max(webhook_retry_after or 0.0, hook_out.retry_after_seconds)
+                            webhook_errors.append(
+                                _redact_all(
+                                    f"webhook {repo_item.slug}: {hook_out}",
+                                    (*redact_secrets, webhook_secret),
+                                )
+                            )
+                        elif isinstance(hook_out, BaseException):
                             webhook_errors.append(
                                 _redact_all(
                                     f"webhook {repo_item.slug}: {hook_out}",
@@ -1277,7 +1291,12 @@ class DiscoveryRunner:
 
         all_warnings = check_errors + webhook_errors
         final_error = truncate_error_message("; ".join(all_warnings[:5])) if all_warnings else None
-        next_at = self._backoff_at(source, now) if check_errors else self._next_interval_at(source, now)
+        failed = bool(check_errors) or webhook_rate_limited
+        next_at = (
+            self._backoff_at(source, now, retry_after=webhook_retry_after)
+            if failed
+            else self._next_interval_at(source, now)
+        )
         await self.state_store.record_discovery_source_sync_result(
             source.id,
             synced_at=now,
@@ -1286,14 +1305,12 @@ class DiscoveryRunner:
             registered_count=registered,
             disabled_count=disabled,
             error=final_error,
-            failed=bool(check_errors),
+            failed=failed,
             clear_sync_request_before=clear_before,
         )
         if self.metrics is not None:
-            self.metrics.discovery_sources_synced.inc(
-                forge=source.forge,
-                outcome="error" if check_errors else "ok",
-            )
+            outcome = "rate_limited" if webhook_rate_limited else ("error" if check_errors else "ok")
+            self.metrics.discovery_sources_synced.inc(forge=source.forge, outcome=outcome)
         return DiscoverySyncResult(
             source_id=source.id,
             forge=source.forge,
@@ -1307,6 +1324,7 @@ class DiscoveryRunner:
             webhooks_created=webhooks_created,
             skipped_invalid=skipped_invalid,
             error=final_error,
+            rate_limited=webhook_rate_limited,
         )
 
     async def discover_once(self) -> DiscoveryCycleResult:

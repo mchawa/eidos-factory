@@ -36,8 +36,9 @@ _GITLAB_GROUP_SEGMENT_RE = re.compile(r"\A[a-z0-9_][a-z0-9._-]{0,127}\Z")
 _TOPIC_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,63}\Z")
 _BRACE_QUANTIFIER_RE = re.compile(r"\{(\d+)(?:,(\d*))?\}")
 _MAX_ERROR_MESSAGE_LEN = 4000
-_MAX_UNBOUNDED_QUANTIFIERS = 6
-_MAX_DOT_WILDCARDS = 3
+_MAX_UNBOUNDED_QUANTIFIERS = 2
+_MAX_DOT_WILDCARDS = 1
+_LARGE_RANGE_QUANTIFIER_THRESHOLD = 10
 
 
 class JobStateConflictError(RuntimeError):
@@ -255,7 +256,16 @@ def _is_unbounded_quantifier_token(token: str) -> bool:
     if token.startswith(("*", "+")):
         return True
     match = _BRACE_QUANTIFIER_RE.match(token)
-    return match is not None and match.group(2) == ""
+    if match is None:
+        return False
+    max_raw = match.group(2)
+    if max_raw == "":
+        return True
+    if max_raw is not None:
+        min_val = int(match.group(1))
+        max_val = int(max_raw)
+        return (max_val - min_val) >= _LARGE_RANGE_QUANTIFIER_THRESHOLD
+    return False
 
 
 def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | None:
@@ -263,7 +273,8 @@ def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | N
 
     Rejects patterns longer than MAX_DISCOVERY_REGEX_LEN, control chars, lookarounds, backreferences,
     conditional/atomic groups, possessive quantifiers, nested quantifiers, quantified alternations,
-    adjacent dot-wildcards, and excessive unbounded quantifiers.
+    consecutive unbounded/large-range quantifiers across any atom type, more than 1 dot wildcard,
+    and more than 2 unbounded/large-range quantifiers total.
     """
     if pattern is None:
         return None
@@ -277,14 +288,15 @@ def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | N
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
         raise ValueError(f"'{label}' must not contain control characters.")
 
-    # Stack frames: [has_quantifier, has_alternation]
-    frames: list[list[bool]] = [[False, False]]
+    # Stack frames: [has_quantifier, has_alternation, started_after_unbounded, ends_unbounded]
+    frames: list[list[bool]] = [[False, False, False, False]]
     in_char_class = False
     char_class_start = -1
     unbounded_count = 0
     dot_wildcard_count = 0
-    last_was_dot_wildcard = False
     prev_was_dot = False
+    prev_atom_after_unbounded = False
+    prev_was_unbounded = False
     idx = 0
     length = len(cleaned)
 
@@ -296,16 +308,17 @@ def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | N
             nxt = cleaned[idx + 1]
             if not in_char_class and nxt in "123456789":
                 raise ValueError(f"'{label}' must not contain backreferences (\\{nxt}).")
+            if not in_char_class:
+                prev_atom_after_unbounded = prev_was_unbounded
+                prev_was_unbounded = False
+                frames[-1][3] = False
             idx += 2
             prev_was_dot = False
-            last_was_dot_wildcard = False
             continue
 
         if in_char_class:
             if ch == "]" and idx > char_class_start + 1:
                 in_char_class = False
-            elif ch == "]" and idx == char_class_start + 1 and cleaned[char_class_start + 1] != "^":
-                pass
             idx += 1
             prev_was_dot = False
             continue
@@ -315,12 +328,16 @@ def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | N
             char_class_start = idx
             if idx + 1 < length and cleaned[idx + 1] == "^":
                 char_class_start = idx + 1
+            prev_atom_after_unbounded = prev_was_unbounded
+            prev_was_unbounded = False
+            frames[-1][3] = False
             idx += 1
             prev_was_dot = False
-            last_was_dot_wildcard = False
             continue
 
         if ch == "(":
+            started_after_unbounded = prev_was_unbounded
+            prev_atom_after_unbounded = False
             if idx + 1 < length and cleaned[idx + 1] == "?":
                 if idx + 2 >= length:
                     raise ValueError(f"'{label}' has an incomplete group extension.")
@@ -338,10 +355,9 @@ def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | N
                         end_name = cleaned.find(">", idx + 4)
                         if end_name == -1:
                             raise ValueError(f"'{label}' has an unclosed named capture group.")
-                        frames.append([False, False])
+                        frames.append([False, False, started_after_unbounded, False])
                         idx = end_name + 1
                         prev_was_dot = False
-                        last_was_dot_wildcard = False
                         continue
                     raise ValueError(f"'{label}' contains an unsupported '(?P' group extension.")
                 elif ext == ">":
@@ -355,16 +371,14 @@ def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | N
                     continue
                 elif ext == ":":
                     idx += 3
-                    frames.append([False, False])
+                    frames.append([False, False, started_after_unbounded, False])
                     prev_was_dot = False
-                    last_was_dot_wildcard = False
                     continue
                 else:
                     raise ValueError(f"'{label}' contains an unsupported group modifier '(?{ext}'.")
-            frames.append([False, False])
+            frames.append([False, False, started_after_unbounded, False])
             idx += 1
             prev_was_dot = False
-            last_was_dot_wildcard = False
             continue
 
         if ch == ")":
@@ -375,29 +389,45 @@ def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | N
             is_quant, repeats, end_idx = _consume_quantifier(cleaned, idx) if idx < length else (False, False, idx)
             if is_quant:
                 token = cleaned[idx:end_idx]
+                unbounded = _is_unbounded_quantifier_token(token)
                 if repeats and closed[0]:
                     raise ValueError(f"'{label}' contains nested quantifiers which risk ReDoS backtracking.")
                 if repeats and closed[1]:
                     raise ValueError(f"'{label}' contains a quantified alternation which risks ReDoS backtracking.")
-                if _is_unbounded_quantifier_token(token):
+                if unbounded:
+                    if closed[2]:
+                        raise ValueError(
+                            f"'{label}' contains consecutive unbounded quantifiers which risk ReDoS backtracking."
+                        )
                     unbounded_count += 1
                     if unbounded_count > _MAX_UNBOUNDED_QUANTIFIERS:
                         raise ValueError(
                             f"'{label}' exceeds maximum allowed unbounded quantifiers ({_MAX_UNBOUNDED_QUANTIFIERS})."
                         )
+                    prev_was_unbounded = True
+                    frames[-1][3] = True
+                else:
+                    prev_was_unbounded = False
+                    frames[-1][3] = False
                 frames[-1][0] = True
+                prev_atom_after_unbounded = False
                 idx = end_idx
-            elif closed[0]:
-                frames[-1][0] = True
+            else:
+                if closed[0]:
+                    frames[-1][0] = True
+                prev_was_unbounded = closed[3]
+                frames[-1][3] = closed[3]
+                prev_atom_after_unbounded = False
             prev_was_dot = False
-            last_was_dot_wildcard = False
             continue
 
         if ch == "|":
             frames[-1][1] = True
+            frames[-1][3] = False
             idx += 1
             prev_was_dot = False
-            last_was_dot_wildcard = False
+            prev_atom_after_unbounded = False
+            prev_was_unbounded = False
             continue
 
         if ch in ("+", "*", "?", "{"):
@@ -406,32 +436,34 @@ def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | N
                 token = cleaned[idx:end_idx]
                 unbounded = _is_unbounded_quantifier_token(token)
                 if unbounded:
+                    if prev_atom_after_unbounded:
+                        raise ValueError(
+                            f"'{label}' contains consecutive unbounded quantifiers which risk ReDoS backtracking."
+                        )
                     unbounded_count += 1
                     if unbounded_count > _MAX_UNBOUNDED_QUANTIFIERS:
                         raise ValueError(
                             f"'{label}' exceeds maximum allowed unbounded quantifiers ({_MAX_UNBOUNDED_QUANTIFIERS})."
                         )
                     if prev_was_dot:
-                        if last_was_dot_wildcard:
-                            raise ValueError(
-                                f"'{label}' contains adjacent dot wildcards which risk ReDoS backtracking."
-                            )
                         dot_wildcard_count += 1
                         if dot_wildcard_count > _MAX_DOT_WILDCARDS:
                             raise ValueError(f"'{label}' exceeds maximum allowed dot wildcards ({_MAX_DOT_WILDCARDS}).")
-                        last_was_dot_wildcard = True
-                    else:
-                        last_was_dot_wildcard = False
+                    prev_was_unbounded = True
+                    frames[-1][3] = True
                 else:
-                    last_was_dot_wildcard = False
+                    prev_was_unbounded = False
+                    frames[-1][3] = False
                 frames[-1][0] = True
+                prev_atom_after_unbounded = False
                 idx = end_idx
                 prev_was_dot = False
                 continue
 
+        prev_atom_after_unbounded = prev_was_unbounded
+        prev_was_unbounded = False
+        frames[-1][3] = False
         prev_was_dot = ch == "."
-        if ch not in (".",):
-            last_was_dot_wildcard = False
         idx += 1
 
     if in_char_class or len(frames) != 1:

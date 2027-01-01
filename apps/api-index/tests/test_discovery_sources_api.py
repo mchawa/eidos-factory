@@ -245,9 +245,31 @@ def test_discovery_safe_regex_and_validators_edge_cases() -> None:
         "a{3,1}",
         "a+b+c+d+e+f+g+",
         ".*a.*b.*c.*d",
+        "a*a*a*a*b",
+        "[^x]*[^y]*[^z]*b",
+        "(a*a*a*a*b)",
+        r"([\s\S])*([\s\S])*b",
+        ".*a.*b.*c",
+        "a{1,500}a{1,500}a{1,500}b",
+        "a*a*a*a*a*a*b",
+        "(a*)b*",
     ):
         with pytest.raises(ValueError):
             validate_safe_regex(dangerous)
+
+    import time
+
+    for safe_pat in (
+        "^acme/(api|web|core)-[a-z0-9_-]+$",
+        r"^(?P<team>[a-z]+)/svc-[0-9]{1,3}$",
+        "^acme/.*-svc$",
+        "^org/[a-z0-9_-]+/[a-z0-9_-]+$",
+    ):
+        compiled = compile_safe_regex(safe_pat)
+        assert compiled is not None
+        t0 = time.perf_counter()
+        compiled.search("a" * 512)
+        assert (time.perf_counter() - t0) < 0.05
 
     assert validate_org_or_group("github", "/Acme-Org/") == "acme-org"
     assert validate_org_or_group("gitlab", "/Org/Sub_Group/Team/") == "org/sub_group/team"
