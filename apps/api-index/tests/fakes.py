@@ -148,6 +148,7 @@ class InMemoryApiIndexRepository:
         forge: ForgeKind,
         slug: str,
         default_branch: str = "main",
+        tracked_branches: Sequence[str] | None = None,
         clone_url: str | None = None,
         token_env: str | None = None,
         webhook_secret_env: str | None = None,
@@ -157,8 +158,12 @@ class InMemoryApiIndexRepository:
         max_snapshots: int | None = None,
         poll_interval_seconds: int | None = None,
     ) -> RepoRecord:
+        from factory_core.security import validate_tracked_branches
+
         valid_forge = validate_forge(forge)
         norm_slug = normalize_repo_slug(slug)
+        norm_default = default_branch.strip() or "main"
+        norm_tracked = validate_tracked_branches(tracked_branches, default_branch=norm_default)
         validate_repo_bounds(
             history_depth=history_depth,
             max_snapshots=max_snapshots,
@@ -173,7 +178,8 @@ class InMemoryApiIndexRepository:
             id=self._repo_seq,
             forge=valid_forge,
             slug=norm_slug,
-            default_branch=default_branch.strip() or "main",
+            default_branch=norm_default,
+            tracked_branches=norm_tracked,
             clone_url=clone_url,
             token_env=token_env,
             webhook_secret_env=webhook_secret_env,
@@ -184,6 +190,7 @@ class InMemoryApiIndexRepository:
             poll_interval_seconds=poll_interval_seconds,
             last_polled_at=None,
             last_remote_sha=None,
+            branch_heads={},
             poll_failure_count=0,
             next_poll_at=None,
             created_at=now,
@@ -194,8 +201,15 @@ class InMemoryApiIndexRepository:
         return record
 
     async def upsert_repo(self, item: RepoUpsertInput) -> tuple[RepoRecord, bool]:
+        from factory_core.security import validate_tracked_branches
+
         valid_forge = validate_forge(item.forge)
         norm_slug = normalize_repo_slug(item.slug)
+        norm_default = item.default_branch.strip() or "main"
+        norm_tracked = validate_tracked_branches(
+            item.tracked_branches if item.tracked_branches else None,
+            default_branch=norm_default,
+        )
         validate_repo_bounds(
             history_depth=item.history_depth,
             max_snapshots=item.max_snapshots,
@@ -207,7 +221,8 @@ class InMemoryApiIndexRepository:
             created = await self.create_repo(
                 forge=valid_forge,
                 slug=norm_slug,
-                default_branch=item.default_branch,
+                default_branch=norm_default,
+                tracked_branches=norm_tracked,
                 clone_url=item.clone_url,
                 token_env=item.token_env,
                 webhook_secret_env=item.webhook_secret_env,
@@ -221,7 +236,8 @@ class InMemoryApiIndexRepository:
         existing = self._repos[existing_id]
         updated = replace(
             existing,
-            default_branch=item.default_branch.strip() or "main",
+            default_branch=norm_default,
+            tracked_branches=norm_tracked,
             clone_url=item.clone_url,
             token_env=item.token_env,
             webhook_secret_env=item.webhook_secret_env,
@@ -309,6 +325,8 @@ class InMemoryApiIndexRepository:
         repo_id: int,
         *,
         default_branch: str | None = None,
+        tracked_branches: Sequence[str] | None = None,
+        clear_tracked_branches: bool = False,
         clone_url: str | None = None,
         clear_clone_url: bool = False,
         token_env: str | None = None,
@@ -324,6 +342,8 @@ class InMemoryApiIndexRepository:
         poll_interval_seconds: int | None = None,
         clear_poll_interval_seconds: bool = False,
     ) -> RepoRecord:
+        from factory_core.security import validate_tracked_branches
+
         existing = self._repos.get(repo_id)
         if existing is None:
             raise KeyError(f"Repository {repo_id} not found.")
@@ -332,9 +352,19 @@ class InMemoryApiIndexRepository:
             max_snapshots=None if clear_max_snapshots else max_snapshots,
             poll_interval_seconds=None if clear_poll_interval_seconds else poll_interval_seconds,
         )
+        next_default = existing.default_branch if default_branch is None else (default_branch.strip() or "main")
+        if clear_tracked_branches:
+            next_tracked: tuple[str, ...] = (next_default,)
+        elif tracked_branches is not None:
+            next_tracked = validate_tracked_branches(tracked_branches, default_branch=next_default)
+        elif default_branch is not None and existing.tracked_branches == (existing.default_branch,):
+            next_tracked = (next_default,)
+        else:
+            next_tracked = existing.tracked_branches
         updated = replace(
             existing,
-            default_branch=(existing.default_branch if default_branch is None else (default_branch.strip() or "main")),
+            default_branch=next_default,
+            tracked_branches=next_tracked,
             clone_url=None if clear_clone_url else (clone_url if clone_url is not None else existing.clone_url),
             token_env=None if clear_token_env else (token_env if token_env is not None else existing.token_env),
             webhook_secret_env=(
@@ -392,7 +422,7 @@ class InMemoryApiIndexRepository:
         built_at = ensure_utc(snapshot.built_at) or self._now()
         if update_latest:
             for sid, existing in list(self._snapshots.items()):
-                if existing.repo_id == snapshot.repo_id and existing.is_latest:
+                if existing.repo_id == snapshot.repo_id and existing.branch == snapshot.branch and existing.is_latest:
                     self._snapshots[sid] = replace(existing, is_latest=False)
 
         self._snapshot_seq += 1
@@ -423,9 +453,13 @@ class InMemoryApiIndexRepository:
     async def get_snapshot(self, snapshot_id: int) -> SnapshotRecord | None:
         return self._snapshots.get(snapshot_id)
 
-    async def get_latest_snapshot(self, repo_id: int) -> SnapshotRecord | None:
+    async def get_latest_snapshot(self, repo_id: int, *, branch: str | None = None) -> SnapshotRecord | None:
+        target_branch = branch.strip() if isinstance(branch, str) and branch.strip() else None
+        if target_branch is None:
+            repo = self._repos.get(repo_id)
+            target_branch = repo.default_branch if repo is not None else "main"
         for snap in self._snapshots.values():
-            if snap.repo_id == repo_id and snap.is_latest:
+            if snap.repo_id == repo_id and snap.branch == target_branch and snap.is_latest:
                 return snap
         return None
 
@@ -434,15 +468,18 @@ class InMemoryApiIndexRepository:
         repo_id: int,
         commit_sha: str,
         *,
+        branch: str | None = None,
         schema_version: str | None = None,
         embedding_schema_version: str | None = None,
     ) -> SnapshotRecord | None:
         clean_sha = commit_sha.strip().lower()
+        target_branch = branch.strip() if isinstance(branch, str) and branch.strip() else None
         matches = [
             snap
             for snap in self._snapshots.values()
             if snap.repo_id == repo_id
             and snap.commit_sha.lower() == clean_sha
+            and (target_branch is None or snap.branch == target_branch)
             and (schema_version is None or snap.schema_version == schema_version)
             and (embedding_schema_version is None or snap.embedding_schema_version == embedding_schema_version)
         ]
@@ -457,15 +494,35 @@ class InMemoryApiIndexRepository:
         return rows[:limit]
 
     async def count_indexed_repos(self) -> int:
-        return sum(1 for snap in self._snapshots.values() if snap.is_latest)
+        return len({snap.repo_id for snap in self._snapshots.values() if snap.is_latest})
 
     async def get_latest_snapshots_for_repos(self, repo_ids: Sequence[int]) -> dict[int, SnapshotRecord]:
         target_ids = set(repo_ids)
         if not target_ids:
             return {}
-        return {
-            snap.repo_id: snap for snap in self._snapshots.values() if snap.is_latest and snap.repo_id in target_ids
-        }
+        out: dict[int, SnapshotRecord] = {}
+        for snap in self._snapshots.values():
+            repo = self._repos.get(snap.repo_id)
+            if (
+                snap.is_latest
+                and snap.repo_id in target_ids
+                and repo is not None
+                and snap.branch == repo.default_branch
+            ):
+                out[snap.repo_id] = snap
+        return out
+
+    async def get_branch_latest_snapshots_for_repos(self, repo_ids: Sequence[int]) -> dict[int, list[SnapshotRecord]]:
+        target_ids = set(repo_ids)
+        if not target_ids:
+            return {}
+        grouped: dict[int, list[SnapshotRecord]] = {rid: [] for rid in sorted(target_ids)}
+        for snap in self._snapshots.values():
+            if snap.is_latest and snap.repo_id in target_ids:
+                grouped.setdefault(snap.repo_id, []).append(snap)
+        for items in grouped.values():
+            items.sort(key=lambda s: s.branch)
+        return grouped
 
     async def count_snapshots_for_repos(self, repo_ids: Sequence[int]) -> dict[int, int]:
         unique_ids = sorted(set(repo_ids))
@@ -479,9 +536,9 @@ class InMemoryApiIndexRepository:
 
     # --- Index Jobs ---
 
-    def _find_queued_job_for_repo(self, repo_id: int) -> IndexJobRecord | None:
+    def _find_queued_job_for_repo(self, repo_id: int, branch: str) -> IndexJobRecord | None:
         for job in self._jobs.values():
-            if job.repo_id == repo_id and job.status == "queued":
+            if job.repo_id == repo_id and job.branch == branch and job.status == "queued":
                 return job
         return None
 
@@ -506,12 +563,11 @@ class InMemoryApiIndexRepository:
         target_branch = (branch or repo.default_branch).strip() or repo.default_branch
         target_run_after = ensure_utc(run_after) or now
 
-        existing = self._find_queued_job_for_repo(repo_id)
+        existing = self._find_queued_job_for_repo(repo_id, target_branch)
         if existing is not None:
             updated = replace(
                 existing,
                 requested_sha=requested_sha,
-                branch=target_branch,
                 trigger_source=valid_source,
                 priority=min(existing.priority, priority),
                 attempts=0,

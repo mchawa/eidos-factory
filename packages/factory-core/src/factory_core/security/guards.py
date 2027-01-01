@@ -62,6 +62,8 @@ FORBIDDEN_SECRET_ENV_PREFIXES: tuple[str, ...] = (
 _ENV_VAR_NAME_RE = re.compile(r"\A[A-Z][A-Z0-9_]{0,127}\Z")
 _SLUG_SEGMENT_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,127}\Z")
 _FORBIDDEN_BRANCH_CHARS = frozenset({"~", "^", ":", "?", "*", "[", "\\"})
+_FORBIDDEN_BRANCH_PATTERN_CHARS = frozenset({"~", "^", ":", "[", "]", "\\"})
+MAX_TRACKED_BRANCHES = 50
 
 
 def _parse_ip_including_non_canonical(hostname: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -316,6 +318,203 @@ def validate_branch_name(branch: str) -> str:
     return cleaned
 
 
+def validate_branch_pattern(pattern: str) -> str:
+    """Validate a Git branch name or glob pattern (supports *, **, ?; rejects traversal and illegal ref chars)."""
+    if not isinstance(pattern, str):
+        raise ValueError("Branch pattern must be a string.")
+    cleaned = pattern.strip()
+    if not cleaned or len(cleaned) > 255:
+        raise ValueError("Branch pattern must be between 1 and 255 characters.")
+    if cleaned.startswith(("-", "/", ".")) or cleaned.endswith(("/", ".", ".lock")):
+        raise ValueError(f"Invalid Git branch pattern: {pattern!r}")
+    if ".." in cleaned or "@{" in cleaned or "//" in cleaned or "***" in cleaned:
+        raise ValueError(f"Invalid Git branch pattern: {pattern!r}")
+    if any(
+        ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _FORBIDDEN_BRANCH_PATTERN_CHARS for ch in cleaned
+    ):
+        raise ValueError(f"Invalid characters in Git branch pattern: {pattern!r}")
+    return cleaned
+
+
+def validate_tracked_branches(
+    patterns: Collection[str] | None,
+    *,
+    default_branch: str = "main",
+) -> tuple[str, ...]:
+    """Validate and deduplicate tracked branch patterns, defaulting empty/None input to (default_branch,)."""
+    safe_default = validate_branch_name(default_branch)
+    if patterns is None:
+        return (safe_default,)
+    if isinstance(patterns, (str, bytes)):
+        raise ValueError("tracked_branches must be a list of branch names or glob patterns.")
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw in patterns:
+        if not isinstance(raw, str):
+            raise ValueError("Each tracked_branches entry must be a string.")
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        validated = validate_branch_pattern(cleaned)
+        if validated not in seen:
+            seen.add(validated)
+            deduped.append(validated)
+    if not deduped:
+        return (safe_default,)
+    if len(deduped) > MAX_TRACKED_BRANCHES:
+        raise ValueError(f"tracked_branches supports at most {MAX_TRACKED_BRANCHES} patterns per repository.")
+    return tuple(deduped)
+
+
+def _match_segment(text: str, pattern: str) -> bool:
+    """Linear-time wildcard matcher within a single path segment (* = 0+ chars, ? = 1 char)."""
+    ti = 0
+    pi = 0
+    star_pi = -1
+    star_ti = 0
+    t_len = len(text)
+    p_len = len(pattern)
+    while ti < t_len:
+        if pi < p_len and (pattern[pi] == "?" or pattern[pi] == text[ti]):
+            ti += 1
+            pi += 1
+        elif pi < p_len and pattern[pi] == "*":
+            star_pi = pi
+            star_ti = ti
+            pi += 1
+        elif star_pi != -1:
+            pi = star_pi + 1
+            star_ti += 1
+            ti = star_ti
+        else:
+            return False
+    while pi < p_len and pattern[pi] == "*":
+        pi += 1
+    return pi == p_len
+
+
+def _match_glob_chars(branch: str, pattern: str) -> bool:
+    """Polynomial-time O(|B|*|P|) NFA matcher for patterns with inline '**' inside a segment."""
+    tokens: list[tuple[str, str]] = []
+    idx = 0
+    p_len = len(pattern)
+    while idx < p_len:
+        if pattern[idx : idx + 2] == "**":
+            if not tokens or tokens[-1][0] != "**":
+                tokens.append(("**", ""))
+            idx += 2
+        elif pattern[idx] == "*":
+            if not tokens or tokens[-1][0] not in ("*", "**"):
+                tokens.append(("*", ""))
+            idx += 1
+        elif pattern[idx] == "?":
+            tokens.append(("?", ""))
+            idx += 1
+        else:
+            tokens.append(("lit", pattern[idx]))
+            idx += 1
+
+    m = len(tokens)
+    states: set[int] = {0}
+    idx_s = 0
+    while idx_s in states and idx_s < m and tokens[idx_s][0] in ("*", "**"):
+        states.add(idx_s + 1)
+        idx_s += 1
+
+    for ch in branch:
+        next_states: set[int] = set()
+        for pos in states:
+            if pos >= m:
+                continue
+            kind, val = tokens[pos]
+            if kind == "**":
+                next_states.add(pos)
+                next_states.add(pos + 1)
+            elif kind == "*":
+                if ch != "/":
+                    next_states.add(pos)
+                    next_states.add(pos + 1)
+            elif kind == "?":
+                if ch != "/":
+                    next_states.add(pos + 1)
+            elif ch == val:
+                next_states.add(pos + 1)
+
+        if not next_states:
+            return False
+        expanded = set(next_states)
+        changed = True
+        while changed:
+            changed = False
+            for pos in tuple(expanded):
+                if pos < m and tokens[pos][0] in ("*", "**") and (pos + 1) not in expanded:
+                    expanded.add(pos + 1)
+                    changed = True
+        states = expanded
+    return m in states
+
+
+def match_branch_pattern(branch: str, pattern: str) -> bool:
+    """Case-sensitive, slash-aware, ReDoS-safe Git branch glob matcher.
+
+    - Exact patterns match strictly via string equality.
+    - ``*`` matches zero or more non-``/`` characters (single path segment).
+    - ``?`` matches exactly one non-``/`` character.
+    - ``**`` as a path segment matches zero or more segments (except trailing ``prefix/**``, which requires
+      at least one segment after ``prefix/``). Inline ``**`` matches zero or more characters including ``/``.
+    """
+    if not branch or not pattern:
+        return False
+    if "*" not in pattern and "?" not in pattern:
+        return branch == pattern
+
+    b_segs = branch.split("/")
+    p_segs = pattern.split("/")
+    if any("**" in seg and seg != "**" for seg in p_segs):
+        return _match_glob_chars(branch, pattern)
+
+    m = len(p_segs)
+    trailing_globstar_requires_one = m > 1 and p_segs[-1] == "**"
+
+    def _expand(raw_states: set[int]) -> set[int]:
+        expanded = set(raw_states)
+        changed = True
+        while changed:
+            changed = False
+            for pos in tuple(expanded):
+                if pos < m and p_segs[pos] == "**":
+                    if pos == m - 1 and trailing_globstar_requires_one:
+                        continue
+                    if (pos + 1) not in expanded:
+                        expanded.add(pos + 1)
+                        changed = True
+        return expanded
+
+    states = _expand({0})
+    for b_seg in b_segs:
+        next_states: set[int] = set()
+        for pos in states:
+            if pos >= m:
+                continue
+            p_seg = p_segs[pos]
+            if p_seg == "**":
+                next_states.add(pos)
+                next_states.add(pos + 1)
+            elif _match_segment(b_seg, p_seg):
+                next_states.add(pos + 1)
+        if not next_states:
+            return False
+        states = _expand(next_states)
+    return m in states
+
+
+def match_tracked_branches(branch: str, patterns: Collection[str]) -> bool:
+    """Return True if branch matches any configured tracked branch name or glob pattern (case-sensitive)."""
+    if not branch or not patterns:
+        return False
+    return any(match_branch_pattern(branch, pat) for pat in patterns)
+
+
 def validate_repo_slug(slug: str) -> str:
     """Validate and normalize a repository slug (owner/repo or nested GitLab group/subgroup/repo)."""
     if not isinstance(slug, str):
@@ -388,12 +587,17 @@ __all__ = [
     "DEFAULT_FORBIDDEN_SECRET_ENVS",
     "FORBIDDEN_SECRET_ENV_NAMES",
     "FORBIDDEN_SECRET_ENV_PREFIXES",
+    "MAX_TRACKED_BRANCHES",
     "default_clone_url_for_repo",
+    "match_branch_pattern",
+    "match_tracked_branches",
     "parse_allowed_secret_envs",
     "redact_secret",
     "resolve_secret_env",
     "validate_branch_name",
+    "validate_branch_pattern",
     "validate_clone_url",
     "validate_repo_slug",
     "validate_secret_env_ref",
+    "validate_tracked_branches",
 ]

@@ -743,3 +743,57 @@ def test_live_postgres_worker_indexer_queue_and_fencing() -> None:
             await engine.dispose()
 
     asyncio.run(_exercise())
+
+
+def test_multibranch_queue_coalescing_pruning_and_superseding_isolation() -> None:
+    """Verify per-(repo_id, branch) job coalescing, shared-key-safe pruning, and non-superseding retries across branches."""
+
+    async def _run() -> None:
+        clock = [datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC)]
+        store = _new_fake_store(clock=lambda: clock[0])
+        repo = await store.create_repo(
+            forge="github",
+            slug="acme/multi",
+            default_branch="main",
+            tracked_branches=["main", "release/*"],
+        )
+
+        # 1. Separate queued jobs per branch; running job remains serialized per repo_id
+        j_main = await store.enqueue_job(repo.id, requested_sha="1" * 40, branch="main", trigger_source="webhook")
+        j_rel = await store.enqueue_job(repo.id, requested_sha="2" * 40, branch="release/2.x", trigger_source="webhook")
+        assert j_main.id != j_rel.id
+        j_main_2 = await store.enqueue_job(repo.id, requested_sha="3" * 40, branch="main", trigger_source="webhook")
+        assert j_main_2.id == j_main.id
+
+        claimed_main = await store.claim_next_job("w-1", lease_seconds=60)
+        assert claimed_main is not None and claimed_main.branch == "main"
+        # Single-mirror exclusivity: release/2.x waits while main is running for the same repo
+        assert await store.claim_next_job("w-2", lease_seconds=60) is None
+
+        # 2. Failing main MUST NOT cancel/supersede just because release/2.x is queued
+        assert await store.fail_job(claimed_main.id, "w-1", 1, "transient err", retry_delay_seconds=10) is True
+        main_after_fail = await store.get_job(claimed_main.id)
+        assert main_after_fail is not None and main_after_fail.status == "queued"
+
+        # 3. Same commit SHA on both main and release/2.x keeps independent is_latest rows sharing S3 keys
+        from dataclasses import replace
+
+        shared_snap_main = _make_snapshot(repo.id, "a" * 40, suffix="a")
+        shared_snap_rel = replace(shared_snap_main, branch="release/2.x")
+        s_main = await store.commit_snapshot(shared_snap_main, update_latest=True)
+        s_rel = await store.commit_snapshot(shared_snap_rel, update_latest=True)
+        assert s_main.id != s_rel.id
+        assert (await store.get_latest_snapshot(repo.id, branch="main")) == s_main
+        assert (await store.get_latest_snapshot(repo.id, branch="release/2.x")) == s_rel
+
+        # Add a newer main snapshot so shared_snap_main becomes prunable on main
+        new_main = await store.commit_snapshot(_make_snapshot(repo.id, "b" * 40, suffix="b"), update_latest=True)
+        assert (await store.get_latest_snapshot(repo.id, branch="main")) == new_main
+        assert (await store.get_latest_snapshot(repo.id, branch="release/2.x")) == s_rel
+
+        # Pruning main with max_snapshots=1 drops s_main row but MUST NOT return object keys still used by s_rel!
+        pruned_keys = await store.prune_old_snapshots(repo.id, max_snapshots=1, branch="main")
+        assert pruned_keys == []
+        assert await store.get_latest_snapshot(repo.id, branch="release/2.x") == s_rel
+
+    asyncio.run(_run())

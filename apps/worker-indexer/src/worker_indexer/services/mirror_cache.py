@@ -67,6 +67,7 @@ class CheckedOutWorktree:
     branch: str
     is_default_head: bool
     evicted_repo_ids: tuple[int, ...] = ()
+    is_branch_head: bool = True
 
 
 def minimal_subprocess_env(
@@ -377,6 +378,43 @@ class MirrorCache:
                 with contextlib.suppress(OSError):
                     askpass_tmp.cleanup()
 
+    def ls_remote_heads(
+        self,
+        repo: RepoRecord,
+        *,
+        timeout: int = 30,
+    ) -> dict[str, str]:
+        """Query all remote branch refs via hardened git ls-remote --heads."""
+        source, is_local_source = resolve_repo_clone_source(
+            repo,
+            allow_local_paths=self.allow_local_paths,
+            allow_private_host=self.allow_private_host,
+            allow_loopback=self.allow_loopback,
+        )
+        output = self.run_git(
+            ["ls-remote", "--heads", "--", source],
+            repo=repo,
+            timeout=timeout,
+            remote_fetch=True,
+            is_local_source=is_local_source,
+        )
+        heads: dict[str, str] = {}
+        prefix = "refs/heads/"
+        for line in output.splitlines():
+            parts = line.split()
+            if len(parts) < 2 or not parts[1].startswith(prefix):
+                continue
+            sha = parts[0].strip().lower()
+            if not _COMMIT_SHA_RE.fullmatch(sha):
+                continue
+            raw_branch = parts[1][len(prefix) :]
+            try:
+                branch_name = validate_branch_name(raw_branch)
+            except ValueError:
+                continue
+            heads[branch_name] = sha
+        return heads
+
     def ls_remote_head(
         self,
         repo: RepoRecord,
@@ -418,7 +456,7 @@ class MirrorCache:
         branch: str | None = None,
         history_depth: int = 500,
     ) -> tuple[Path, str, bool, list[int]]:
-        """Sync shallow bare mirror for repo and resolve target commit SHA + default-head flag."""
+        """Sync shallow bare mirror for repo and resolve target commit SHA + branch-head flag."""
         if isinstance(history_depth, bool) or history_depth < 1:
             raise MirrorCacheError("history_depth must be >= 1.")
         source, is_local_source = resolve_repo_clone_source(
@@ -429,7 +467,7 @@ class MirrorCache:
         )
         try:
             target_branch = validate_branch_name(branch or repo.default_branch)
-            default_branch = validate_branch_name(repo.default_branch)
+            validate_branch_name(repo.default_branch)
         except ValueError as exc:
             raise MirrorCacheError(str(exc)) from exc
 
@@ -465,23 +503,21 @@ class MirrorCache:
                 )
                 resolved = self.run_git(["rev-parse", "--verify", f"{safe_req}^{{commit}}"], cwd=mirror, repo=repo)
             resolved_sha = validate_commit_sha(resolved)
-            is_default_head = False
-            if target_branch == default_branch:
-                try:
-                    default_head = validate_commit_sha(
-                        self.run_git(["rev-parse", "--verify", f"refs/heads/{default_branch}"], cwd=mirror, repo=repo)
-                    )
-                    is_default_head = resolved_sha == default_head
-                except MirrorCacheError:
-                    is_default_head = False
+            try:
+                branch_head = validate_commit_sha(
+                    self.run_git(["rev-parse", "--verify", f"refs/heads/{target_branch}"], cwd=mirror, repo=repo)
+                )
+                is_branch_head = resolved_sha == branch_head
+            except MirrorCacheError:
+                is_branch_head = False
         else:
             resolved = self.run_git(["rev-parse", "--verify", f"refs/heads/{target_branch}"], cwd=mirror, repo=repo)
             resolved_sha = validate_commit_sha(resolved)
-            is_default_head = target_branch == default_branch
+            is_branch_head = True
 
         self._touch_mirror(repo.id, mirror)
         evicted = self.evict_lru_if_needed(protect_repo_id=repo.id)
-        return mirror, resolved_sha, is_default_head, evicted
+        return mirror, resolved_sha, is_branch_head, evicted
 
     @contextlib.contextmanager
     def checkout_worktree(self, repo: RepoRecord, mirror: Path, commit_sha: str) -> Generator[Path]:
@@ -525,7 +561,8 @@ class MirrorCache:
         self._pin_repo(repo.id)
         try:
             target_branch = validate_branch_name(branch or repo.default_branch)
-            mirror, resolved_sha, is_default_head, evicted = self.sync_mirror(
+            default_branch = validate_branch_name(repo.default_branch)
+            mirror, resolved_sha, is_branch_head, evicted = self.sync_mirror(
                 repo,
                 requested_sha=requested_sha,
                 branch=target_branch,
@@ -538,8 +575,9 @@ class MirrorCache:
                     worktree_path=wt_dir,
                     commit_sha=resolved_sha,
                     branch=target_branch,
-                    is_default_head=is_default_head,
+                    is_default_head=is_branch_head and target_branch == default_branch,
                     evicted_repo_ids=tuple(evicted),
+                    is_branch_head=is_branch_head,
                 )
         finally:
             self._unpin_repo(repo.id)

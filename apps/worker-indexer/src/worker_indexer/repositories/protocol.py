@@ -33,8 +33,8 @@ class WorkerIndexerRepository(Protocol):
         """Fetch a registered repository by primary key."""
         ...
 
-    async def get_latest_snapshot(self, repo_id: int) -> SnapshotRecord | None:
-        """Fetch the current is_latest=True snapshot for repo_id."""
+    async def get_latest_snapshot(self, repo_id: int, *, branch: str | None = None) -> SnapshotRecord | None:
+        """Fetch the current is_latest=True snapshot for (repo_id, branch), defaulting to repo.default_branch."""
         ...
 
     async def commit_snapshot(
@@ -43,15 +43,21 @@ class WorkerIndexerRepository(Protocol):
         *,
         update_latest: bool = True,
     ) -> SnapshotRecord:
-        """Atomically persist a snapshot and optionally promote it to is_latest=True under a per-repo lock."""
+        """Atomically persist a snapshot and optionally promote it to is_latest=True for (repo_id, branch)."""
         ...
 
     async def list_all_snapshot_object_keys(self) -> set[str]:
         """Return all zstd_object_key and gzip_object_key values currently referenced by snapshots."""
         ...
 
-    async def prune_old_snapshots(self, repo_id: int, *, max_snapshots: int) -> list[str]:
-        """Prune snapshots beyond max_snapshots (preserving is_latest=True), returning unreferenced S3 keys."""
+    async def prune_old_snapshots(
+        self,
+        repo_id: int,
+        *,
+        max_snapshots: int,
+        branch: str | None = None,
+    ) -> list[str]:
+        """Prune snapshots beyond max_snapshots per (repo_id, branch), protecting cross-branch shared object keys."""
         ...
 
     async def enqueue_job(
@@ -65,7 +71,7 @@ class WorkerIndexerRepository(Protocol):
         max_attempts: int = 3,
         run_after: datetime | None = None,
     ) -> IndexJobRecord:
-        """Enqueue or coalesce a queued build job for repo_id (at most one queued row per repo)."""
+        """Enqueue or coalesce a queued build job for (repo_id, branch)."""
         ...
 
     async def claim_next_job(self, worker_id: str, *, lease_seconds: int = 300) -> IndexJobRecord | None:
@@ -104,7 +110,7 @@ class WorkerIndexerRepository(Protocol):
         *,
         retry_delay_seconds: int = 30,
     ) -> bool:
-        """Record a fenced worker failure, requeuing with backoff, cancelling if superseded, or failing permanently."""
+        """Record a fenced worker failure, requeuing with backoff, cancelling if superseded on same branch, or failing permanently."""
         ...
 
     async def reclaim_expired_jobs(
@@ -126,10 +132,11 @@ class WorkerIndexerRepository(Protocol):
         *,
         next_poll_at: datetime,
         last_remote_sha: str | None = None,
+        branch_heads: dict[str, str] | None = None,
         failed: bool = False,
         polled_at: datetime | None = None,
     ) -> RepoRecord:
-        """Record a git ls-remote poll outcome, updating poll_failure_count and next_poll_at."""
+        """Record a git ls-remote poll outcome, updating branch_heads, poll_failure_count, and next_poll_at."""
         ...
 
     async def get_queue_stats(self) -> QueueStats:

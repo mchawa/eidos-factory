@@ -69,6 +69,7 @@ export interface AdminRepoItem {
   forge: RepoForge;
   slug: string;
   default_branch: string;
+  tracked_branches?: string[];
   clone_url: string | null;
   token_env: string | null;
   webhook_secret_env: string | null;
@@ -84,6 +85,7 @@ export interface AdminRepoItem {
   created_at: string;
   updated_at: string;
   latest_snapshot?: SnapshotRecord | null;
+  branch_snapshots?: SnapshotRecord[];
   snapshot_count?: number;
   active_job?: IndexJobRecord | null;
 }
@@ -164,6 +166,7 @@ export interface RepoCreateInput {
   forge: RepoForge;
   slug: string;
   default_branch?: string;
+  tracked_branches?: string[];
   clone_url?: string | null;
   token_env?: string | null;
   webhook_secret_env?: string | null;
@@ -178,6 +181,7 @@ export interface RepoCreateInput {
 export interface RepoUpdateInput {
   forge?: RepoForge;
   default_branch?: string;
+  tracked_branches?: string[];
   clone_url?: string | null;
   token_env?: string | null;
   webhook_secret_env?: string | null;

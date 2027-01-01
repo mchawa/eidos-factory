@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Eidos Factory API Index Service
-  version: "1.0.0"
+  version: "1.1.0"
   description: >
     Stateless multi-repository HTTP API for read-only Eidos SQLite index snapshot distribution
     (streaming and optional presigned S3/RustFS 302 redirects), warm Harrier ONNX embedding
@@ -33,6 +33,8 @@ components:
       description: GitLab webhook token verified in constant time against repository or global webhook token.
   headers:
     X-Eidos-Repo-Id:
+      schema: { type: string }
+    X-Eidos-Branch:
       schema: { type: string }
     X-Eidos-Commit-Sha:
       schema: { type: string }
@@ -103,19 +105,25 @@ components:
         build_duration_ms: { type: integer }
     ClientRepoSummary:
       type: object
-      required: [id, repo_id, forge, slug, default_branch, enabled, index_enabled, latest_snapshot]
+      required: [id, repo_id, forge, slug, default_branch, tracked_branches, enabled, index_enabled, latest_snapshot, branch_snapshots]
       properties:
         id: { type: integer }
         repo_id: { type: integer }
         forge: { type: string, enum: [github, gitlab, bare_git] }
         slug: { type: string }
         default_branch: { type: string }
+        tracked_branches:
+          type: array
+          items: { type: string }
         enabled: { type: boolean }
         index_enabled: { type: boolean }
         latest_snapshot:
           anyOf:
             - $ref: "#/components/schemas/SnapshotSummary"
             - type: "null"
+        branch_snapshots:
+          type: array
+          items: { $ref: "#/components/schemas/SnapshotSummary" }
     IndexJob:
       type: object
       required:
@@ -152,12 +160,15 @@ components:
         updated_at: { type: string, format: date-time }
     AdminRepo:
       type: object
-      required: [id, forge, slug, default_branch, enabled, index_enabled, poll_failure_count, created_at, updated_at]
+      required: [id, forge, slug, default_branch, tracked_branches, enabled, index_enabled, poll_failure_count, created_at, updated_at]
       properties:
         id: { type: integer }
         forge: { type: string, enum: [github, gitlab, bare_git] }
         slug: { type: string }
         default_branch: { type: string }
+        tracked_branches:
+          type: array
+          items: { type: string }
         clone_url: { type: [string, "null"] }
         token_env: { type: [string, "null"] }
         webhook_secret_env: { type: [string, "null"] }
@@ -176,6 +187,9 @@ components:
           anyOf:
             - $ref: "#/components/schemas/SnapshotSummary"
             - type: "null"
+        branch_snapshots:
+          type: array
+          items: { $ref: "#/components/schemas/SnapshotSummary" }
         snapshot_count: { type: integer }
         active_job:
           anyOf:
@@ -188,6 +202,10 @@ components:
         forge: { type: string, enum: [github, gitlab, bare_git] }
         slug: { type: string }
         default_branch: { type: string, default: main }
+        tracked_branches:
+          type: [array, "null"]
+          maxItems: 50
+          items: { type: string }
         clone_url: { type: [string, "null"] }
         token_env: { type: [string, "null"] }
         webhook_secret_env: { type: [string, "null"] }
@@ -346,6 +364,11 @@ paths:
           in: query
           required: false
           schema: { type: string, default: latest }
+        - name: branch
+          in: query
+          required: false
+          description: Optional tracked branch name; omitted or blank defaults to repo.default_branch.
+          schema: { type: string }
         - name: encoding
           in: query
           required: false
@@ -362,6 +385,7 @@ paths:
             Cache-Control: { schema: { type: string } }
             Content-Length: { schema: { type: string } }
             X-Eidos-Repo-Id: { $ref: "#/components/headers/X-Eidos-Repo-Id" }
+            X-Eidos-Branch: { $ref: "#/components/headers/X-Eidos-Branch" }
             X-Eidos-Commit-Sha: { $ref: "#/components/headers/X-Eidos-Commit-Sha" }
             X-Eidos-Snapshot-Sha256: { $ref: "#/components/headers/X-Eidos-Snapshot-Sha256" }
             X-Eidos-Snapshot-Wire-Sha256: { $ref: "#/components/headers/X-Eidos-Snapshot-Wire-Sha256" }
@@ -380,6 +404,7 @@ paths:
             ETag: { schema: { type: string } }
             Cache-Control: { schema: { type: string } }
             X-Eidos-Repo-Id: { $ref: "#/components/headers/X-Eidos-Repo-Id" }
+            X-Eidos-Branch: { $ref: "#/components/headers/X-Eidos-Branch" }
             X-Eidos-Commit-Sha: { $ref: "#/components/headers/X-Eidos-Commit-Sha" }
             X-Eidos-Snapshot-Sha256: { $ref: "#/components/headers/X-Eidos-Snapshot-Sha256" }
             X-Eidos-Snapshot-Wire-Sha256: { $ref: "#/components/headers/X-Eidos-Snapshot-Wire-Sha256" }
@@ -391,7 +416,7 @@ paths:
         "304":
           description: Snapshot unchanged (evaluated prior to 302 redirect generation)
         "400":
-          description: Invalid repo_id, sha, or encoding
+          description: Invalid repo_id, sha, branch, or encoding
         "401":
           description: Unauthorized
         "403":
@@ -430,14 +455,14 @@ paths:
           description: Embedding service timed out
   /webhooks/github:
     post:
-      summary: GitHub push webhook receiver verifying HMAC-SHA256 and coalescing default-branch rebuild jobs
+      summary: GitHub push webhook receiver verifying HMAC-SHA256 and coalescing tracked-branch rebuild jobs
       security:
         - githubSignature: []
       responses:
         "200":
-          description: Valid webhook ignored (non-push, tag, deletion, non-default branch, or unregistered/disabled repo)
+          description: Valid webhook ignored (non-push, tag, deletion, untracked branch, or unregistered/disabled repo)
         "202":
-          description: Default-branch push coalesced into PostgreSQL index_jobs
+          description: Tracked-branch push coalesced into PostgreSQL index_jobs per (repo_id, branch)
         "400":
           description: Malformed webhook payload
         "401":
@@ -450,14 +475,14 @@ paths:
           description: Webhook secret environment variable not configured
   /webhooks/gitlab:
     post:
-      summary: GitLab push webhook receiver verifying X-Gitlab-Token and coalescing default-branch rebuild jobs
+      summary: GitLab push webhook receiver verifying X-Gitlab-Token and coalescing tracked-branch rebuild jobs
       security:
         - gitlabToken: []
       responses:
         "200":
-          description: Valid webhook ignored (non-push, tag, deletion, non-default branch, or unregistered/disabled repo)
+          description: Valid webhook ignored (non-push, tag, deletion, untracked branch, or unregistered/disabled repo)
         "202":
-          description: Default-branch push coalesced into PostgreSQL index_jobs
+          description: Tracked-branch push coalesced into PostgreSQL index_jobs per (repo_id, branch)
         "400":
           description: Malformed webhook payload
         "401":

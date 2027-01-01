@@ -8,7 +8,7 @@ import math
 import os
 import re
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -280,10 +280,19 @@ def serialize_job(job: IndexJobRecord, *, repo_slug: str | None = None) -> dict[
     return payload
 
 
+def _sort_branch_snapshots(
+    branch_snapshots: Sequence[SnapshotRecord],
+    *,
+    default_branch: str,
+) -> list[SnapshotRecord]:
+    return sorted(branch_snapshots, key=lambda snap: (snap.branch != default_branch, snap.branch))
+
+
 def serialize_admin_repo(
     repo: RepoRecord,
     *,
     latest_snapshot: SnapshotRecord | None = None,
+    branch_snapshots: Sequence[SnapshotRecord] | None = None,
     snapshot_count: int | None = None,
     active_job: IndexJobRecord | None = None,
 ) -> dict[str, Any]:
@@ -293,6 +302,7 @@ def serialize_admin_repo(
         "forge": repo.forge,
         "slug": repo.slug,
         "default_branch": repo.default_branch,
+        "tracked_branches": list(repo.tracked_branches),
         "clone_url": repo.clone_url,
         "token_env": repo.token_env,
         "webhook_secret_env": repo.webhook_secret_env,
@@ -310,6 +320,15 @@ def serialize_admin_repo(
     }
     if latest_snapshot is not None or snapshot_count is not None or active_job is not None:
         payload["latest_snapshot"] = serialize_snapshot(latest_snapshot) if latest_snapshot is not None else None
+    if branch_snapshots is not None:
+        payload["branch_snapshots"] = [
+            serialize_snapshot(snap)
+            for snap in _sort_branch_snapshots(branch_snapshots, default_branch=repo.default_branch)
+        ]
+    elif latest_snapshot is not None:
+        payload["branch_snapshots"] = [serialize_snapshot(latest_snapshot)]
+    elif snapshot_count is not None:
+        payload["branch_snapshots"] = []
     if snapshot_count is not None:
         payload["snapshot_count"] = snapshot_count
     if active_job is not None or snapshot_count is not None:
@@ -317,17 +336,29 @@ def serialize_admin_repo(
     return payload
 
 
-def serialize_client_repo(repo: RepoRecord, *, latest_snapshot: SnapshotRecord | None) -> dict[str, Any]:
+def serialize_client_repo(
+    repo: RepoRecord,
+    *,
+    latest_snapshot: SnapshotRecord | None,
+    branch_snapshots: Sequence[SnapshotRecord] | None = None,
+) -> dict[str, Any]:
     """Serialize RepoRecord summary for client GET /v1/repos (omits internal env-var references)."""
+    resolved_branch_snaps = (
+        _sort_branch_snapshots(branch_snapshots, default_branch=repo.default_branch)
+        if branch_snapshots is not None
+        else ([latest_snapshot] if latest_snapshot is not None else [])
+    )
     return {
         "id": repo.id,
         "repo_id": repo.id,
         "forge": repo.forge,
         "slug": repo.slug,
         "default_branch": repo.default_branch,
+        "tracked_branches": list(repo.tracked_branches),
         "enabled": repo.enabled,
         "index_enabled": repo.index_enabled,
         "latest_snapshot": serialize_snapshot(latest_snapshot) if latest_snapshot is not None else None,
+        "branch_snapshots": [serialize_snapshot(snap) for snap in resolved_branch_snaps],
     }
 
 

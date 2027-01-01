@@ -63,6 +63,7 @@ from factory_core.db.types import (
     validate_server_settings_bounds,
     validate_token_policy,
 )
+from factory_core.security import validate_tracked_branches
 
 
 def _is_undefined_table_error(exc: ProgrammingError) -> bool:
@@ -91,6 +92,7 @@ def _row_to_repo_record_with_poll(row: Any) -> RepoRecord:
                 "poll_failure_count": row[4],
                 "next_poll_at": row[5],
                 "updated_at": row[6],
+                "branch_heads": row[7] if len(row) > 7 else {},
             }
         )
     return repo_to_record(repo_model, poll_state=poll_state)
@@ -214,6 +216,7 @@ class PostgresApiIndexRepository:
             repo_poll_state_table.c.poll_failure_count,
             repo_poll_state_table.c.next_poll_at,
             repo_poll_state_table.c.updated_at,
+            repo_poll_state_table.c.branch_heads,
         ).outerjoin(repo_poll_state_table, repo_poll_state_table.c.repo_id == col(Repo.id))
 
     async def create_repo(
@@ -222,6 +225,7 @@ class PostgresApiIndexRepository:
         forge: ForgeKind,
         slug: str,
         default_branch: str = "main",
+        tracked_branches: Sequence[str] | None = None,
         clone_url: str | None = None,
         token_env: str | None = None,
         webhook_secret_env: str | None = None,
@@ -233,6 +237,8 @@ class PostgresApiIndexRepository:
     ) -> RepoRecord:
         valid_forge = validate_forge(forge)
         norm_slug = normalize_repo_slug(slug)
+        norm_default = default_branch.strip() or "main"
+        norm_tracked = list(validate_tracked_branches(tracked_branches, default_branch=norm_default))
         validate_repo_bounds(
             history_depth=history_depth,
             max_snapshots=max_snapshots,
@@ -244,7 +250,8 @@ class PostgresApiIndexRepository:
                 row = Repo(
                     forge=valid_forge,
                     slug=norm_slug,
-                    default_branch=default_branch.strip() or "main",
+                    default_branch=norm_default,
+                    tracked_branches=norm_tracked,
                     clone_url=clone_url,
                     token_env=token_env,
                     webhook_secret_env=webhook_secret_env,
@@ -272,6 +279,13 @@ class PostgresApiIndexRepository:
         for item in items:
             valid_forge = validate_forge(item.forge)
             norm_slug = normalize_repo_slug(item.slug)
+            norm_default = item.default_branch.strip() or "main"
+            norm_tracked = list(
+                validate_tracked_branches(
+                    item.tracked_branches if item.tracked_branches else None,
+                    default_branch=norm_default,
+                )
+            )
             validate_repo_bounds(
                 history_depth=item.history_depth,
                 max_snapshots=item.max_snapshots,
@@ -280,7 +294,8 @@ class PostgresApiIndexRepository:
             deduped[(valid_forge, norm_slug)] = {
                 "forge": valid_forge,
                 "slug": norm_slug,
-                "default_branch": item.default_branch.strip() or "main",
+                "default_branch": norm_default,
+                "tracked_branches": norm_tracked,
                 "clone_url": item.clone_url,
                 "token_env": item.token_env,
                 "webhook_secret_env": item.webhook_secret_env,
@@ -303,6 +318,7 @@ class PostgresApiIndexRepository:
                     constraint="repos_forge_slug_key",
                     set_={
                         "default_branch": stmt.excluded.default_branch,
+                        "tracked_branches": stmt.excluded.tracked_branches,
                         "clone_url": stmt.excluded.clone_url,
                         "token_env": stmt.excluded.token_env,
                         "webhook_secret_env": stmt.excluded.webhook_secret_env,
@@ -411,6 +427,8 @@ class PostgresApiIndexRepository:
         repo_id: int,
         *,
         default_branch: str | None = None,
+        tracked_branches: Sequence[str] | None = None,
+        clear_tracked_branches: bool = False,
         clone_url: str | None = None,
         clear_clone_url: bool = False,
         token_env: str | None = None,
@@ -437,8 +455,19 @@ class PostgresApiIndexRepository:
             ).scalar_one_or_none()
             if row is None:
                 raise KeyError(f"Repository {repo_id} not found.")
+            old_default = row.default_branch
             if default_branch is not None:
                 row.default_branch = default_branch.strip() or "main"
+            if clear_tracked_branches:
+                row.tracked_branches = [row.default_branch]
+            elif tracked_branches is not None:
+                row.tracked_branches = list(
+                    validate_tracked_branches(tracked_branches, default_branch=row.default_branch)
+                )
+            elif default_branch is not None and (
+                not row.tracked_branches or list(row.tracked_branches) == [old_default]
+            ):
+                row.tracked_branches = [row.default_branch]
             if clear_clone_url:
                 row.clone_url = None
             elif clone_url is not None:
@@ -499,11 +528,24 @@ class PostgresApiIndexRepository:
             row = (await session.execute(stmt)).mappings().one_or_none()
             return snapshot_to_record(row) if row is not None else None
 
-    async def get_latest_snapshot(self, repo_id: int) -> SnapshotRecord | None:
-        stmt = select(snapshots_table).where(
-            snapshots_table.c.repo_id == repo_id,
-            snapshots_table.c.is_latest.is_(True),
-        )
+    async def get_latest_snapshot(self, repo_id: int, *, branch: str | None = None) -> SnapshotRecord | None:
+        clean_branch = branch.strip() if isinstance(branch, str) else ""
+        if clean_branch:
+            stmt = select(snapshots_table).where(
+                snapshots_table.c.repo_id == repo_id,
+                snapshots_table.c.branch == clean_branch,
+                snapshots_table.c.is_latest.is_(True),
+            )
+        else:
+            stmt = (
+                select(snapshots_table)
+                .join(Repo, col(Repo.id) == snapshots_table.c.repo_id)
+                .where(
+                    snapshots_table.c.repo_id == repo_id,
+                    snapshots_table.c.branch == col(Repo.default_branch),
+                    snapshots_table.c.is_latest.is_(True),
+                )
+            )
         async with self._open_session() as session:
             row = (await session.execute(stmt)).mappings().one_or_none()
             return snapshot_to_record(row) if row is not None else None
@@ -513,6 +555,7 @@ class PostgresApiIndexRepository:
         repo_id: int,
         commit_sha: str,
         *,
+        branch: str | None = None,
         schema_version: str | None = None,
         embedding_schema_version: str | None = None,
     ) -> SnapshotRecord | None:
@@ -521,6 +564,8 @@ class PostgresApiIndexRepository:
             snapshots_table.c.repo_id == repo_id,
             func.lower(snapshots_table.c.commit_sha) == clean_sha,
         )
+        if branch is not None and branch.strip():
+            stmt = stmt.where(snapshots_table.c.branch == branch.strip())
         if schema_version is not None:
             stmt = stmt.where(snapshots_table.c.schema_version == schema_version)
         if embedding_schema_version is not None:
@@ -542,7 +587,7 @@ class PostgresApiIndexRepository:
             return [snapshot_to_record(s) for s in rows]
 
     async def count_indexed_repos(self) -> int:
-        stmt = select(func.count(snapshots_table.c.id)).where(snapshots_table.c.is_latest.is_(True))
+        stmt = select(func.count(func.distinct(snapshots_table.c.repo_id))).where(snapshots_table.c.is_latest.is_(True))
         async with self._open_session() as session:
             return int((await session.execute(stmt)).scalar_one() or 0)
 
@@ -550,13 +595,37 @@ class PostgresApiIndexRepository:
         unique_ids = sorted(set(int(rid) for rid in repo_ids))
         if not unique_ids:
             return {}
-        stmt = select(snapshots_table).where(
-            snapshots_table.c.is_latest.is_(True),
-            snapshots_table.c.repo_id.in_(unique_ids),
+        stmt = (
+            select(snapshots_table)
+            .join(Repo, col(Repo.id) == snapshots_table.c.repo_id)
+            .where(
+                snapshots_table.c.is_latest.is_(True),
+                snapshots_table.c.repo_id.in_(unique_ids),
+                snapshots_table.c.branch == col(Repo.default_branch),
+            )
         )
         async with self._open_session() as session:
             rows = (await session.execute(stmt)).mappings().all()
             return {int(row["repo_id"]): snapshot_to_record(row) for row in rows}
+
+    async def get_branch_latest_snapshots_for_repos(self, repo_ids: Sequence[int]) -> dict[int, list[SnapshotRecord]]:
+        unique_ids = sorted(set(int(rid) for rid in repo_ids))
+        if not unique_ids:
+            return {}
+        stmt = (
+            select(snapshots_table)
+            .where(
+                snapshots_table.c.is_latest.is_(True),
+                snapshots_table.c.repo_id.in_(unique_ids),
+            )
+            .order_by(snapshots_table.c.repo_id.asc(), snapshots_table.c.branch.asc())
+        )
+        grouped: dict[int, list[SnapshotRecord]] = {rid: [] for rid in unique_ids}
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).mappings().all()
+            for row in rows:
+                grouped.setdefault(int(row["repo_id"]), []).append(snapshot_to_record(row))
+        return grouped
 
     async def count_snapshots_for_repos(self, repo_ids: Sequence[int]) -> dict[int, int]:
         unique_ids = sorted(set(int(rid) for rid in repo_ids))

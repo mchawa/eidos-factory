@@ -132,6 +132,7 @@ class InMemoryWorkerIndexerRepository:
         forge: ForgeKind,
         slug: str,
         default_branch: str = "main",
+        tracked_branches: tuple[str, ...] | list[str] | None = None,
         clone_url: str | None = None,
         token_env: str | None = None,
         webhook_secret_env: str | None = None,
@@ -141,8 +142,12 @@ class InMemoryWorkerIndexerRepository:
         max_snapshots: int | None = None,
         poll_interval_seconds: int | None = None,
     ) -> RepoRecord:
+        from factory_core.security import validate_tracked_branches
+
         valid_forge = validate_forge(forge)
         norm_slug = normalize_repo_slug(slug)
+        norm_default = default_branch.strip() or "main"
+        norm_tracked = validate_tracked_branches(tracked_branches, default_branch=norm_default)
         validate_repo_bounds(
             history_depth=history_depth,
             max_snapshots=max_snapshots,
@@ -157,7 +162,8 @@ class InMemoryWorkerIndexerRepository:
             id=self._repo_seq,
             forge=valid_forge,
             slug=norm_slug,
-            default_branch=default_branch.strip() or "main",
+            default_branch=norm_default,
+            tracked_branches=norm_tracked,
             clone_url=clone_url,
             token_env=token_env,
             webhook_secret_env=webhook_secret_env,
@@ -168,6 +174,7 @@ class InMemoryWorkerIndexerRepository:
             poll_interval_seconds=poll_interval_seconds,
             last_polled_at=None,
             last_remote_sha=None,
+            branch_heads={},
             poll_failure_count=0,
             next_poll_at=None,
             created_at=now,
@@ -196,6 +203,7 @@ class InMemoryWorkerIndexerRepository:
         *,
         next_poll_at: datetime,
         last_remote_sha: str | None = None,
+        branch_heads: dict[str, str] | None = None,
         failed: bool = False,
         polled_at: datetime | None = None,
     ) -> RepoRecord:
@@ -208,6 +216,7 @@ class InMemoryWorkerIndexerRepository:
             existing,
             last_polled_at=when,
             last_remote_sha=last_remote_sha if last_remote_sha is not None else existing.last_remote_sha,
+            branch_heads=dict(branch_heads) if branch_heads is not None else dict(existing.branch_heads),
             poll_failure_count=(existing.poll_failure_count + 1) if failed else 0,
             next_poll_at=next_at,
             updated_at=when,
@@ -231,13 +240,14 @@ class InMemoryWorkerIndexerRepository:
         built_at = ensure_utc(snapshot.built_at) or self._now()
         if update_latest:
             for sid, existing in list(self._snapshots.items()):
-                if existing.repo_id == snapshot.repo_id and existing.is_latest:
+                if existing.repo_id == snapshot.repo_id and existing.branch == snapshot.branch and existing.is_latest:
                     self._snapshots[sid] = replace(existing, is_latest=False)
 
         existing_match: SnapshotRecord | None = None
         for existing in self._snapshots.values():
             if (
                 existing.repo_id == snapshot.repo_id
+                and existing.branch == snapshot.branch
                 and existing.commit_sha == snapshot.commit_sha
                 and existing.schema_version == snapshot.schema_version
                 and existing.embedding_schema_version == snapshot.embedding_schema_version
@@ -295,9 +305,13 @@ class InMemoryWorkerIndexerRepository:
         self._snapshots[rec.id] = rec
         return rec
 
-    async def get_latest_snapshot(self, repo_id: int) -> SnapshotRecord | None:
+    async def get_latest_snapshot(self, repo_id: int, *, branch: str | None = None) -> SnapshotRecord | None:
+        target_branch = branch.strip() if isinstance(branch, str) and branch.strip() else None
+        if target_branch is None:
+            repo = self._repos.get(repo_id)
+            target_branch = repo.default_branch if repo is not None else "main"
         for snap in self._snapshots.values():
-            if snap.repo_id == repo_id and snap.is_latest:
+            if snap.repo_id == repo_id and snap.branch == target_branch and snap.is_latest:
                 return snap
         return None
 
@@ -316,13 +330,31 @@ class InMemoryWorkerIndexerRepository:
             keys.add(snap.gzip_object_key)
         return keys
 
-    async def prune_old_snapshots(self, repo_id: int, *, max_snapshots: int) -> list[str]:
+    async def prune_old_snapshots(
+        self,
+        repo_id: int,
+        *,
+        max_snapshots: int,
+        branch: str | None = None,
+    ) -> list[str]:
         if max_snapshots < 1:
             raise ValueError("max_snapshots must be >= 1.")
+        target_branch = branch.strip() if isinstance(branch, str) and branch.strip() else None
         rows = [s for s in self._snapshots.values() if s.repo_id == repo_id]
         rows.sort(key=lambda s: (s.is_latest, s.built_at, s.id), reverse=True)
-        keep = rows[:max_snapshots]
-        prune = rows[max_snapshots:]
+        by_branch: dict[str, list[SnapshotRecord]] = {}
+        for snap in rows:
+            by_branch.setdefault(snap.branch, []).append(snap)
+
+        keep: list[SnapshotRecord] = []
+        prune: list[SnapshotRecord] = []
+        for br_name, br_rows in by_branch.items():
+            if target_branch is None or br_name == target_branch:
+                keep.extend(br_rows[:max_snapshots])
+                prune.extend(br_rows[max_snapshots:])
+            else:
+                keep.extend(br_rows)
+
         if not prune:
             return []
         keep_keys = {k for s in keep for k in (s.zstd_object_key, s.gzip_object_key)}
@@ -340,9 +372,9 @@ class InMemoryWorkerIndexerRepository:
 
     # --- Index Jobs ---
 
-    def _find_queued_job_for_repo(self, repo_id: int) -> IndexJobRecord | None:
+    def _find_queued_job_for_repo(self, repo_id: int, branch: str) -> IndexJobRecord | None:
         for job in self._jobs.values():
-            if job.repo_id == repo_id and job.status == "queued":
+            if job.repo_id == repo_id and job.branch == branch and job.status == "queued":
                 return job
         return None
 
@@ -370,12 +402,11 @@ class InMemoryWorkerIndexerRepository:
         target_branch = (branch or repo.default_branch).strip() or repo.default_branch
         target_run_after = ensure_utc(run_after) or now
 
-        existing = self._find_queued_job_for_repo(repo_id)
+        existing = self._find_queued_job_for_repo(repo_id, target_branch)
         if existing is not None:
             updated = replace(
                 existing,
                 requested_sha=requested_sha,
-                branch=target_branch,
                 trigger_source=valid_source,
                 priority=min(existing.priority, priority),
                 attempts=0,
@@ -513,7 +544,7 @@ class InMemoryWorkerIndexerRepository:
                 updated_at=now,
             )
             return True
-        if self._find_queued_job_for_repo(job.repo_id) is not None:
+        if self._find_queued_job_for_repo(job.repo_id, job.branch) is not None:
             self._jobs[job_id] = replace(
                 job,
                 status="cancelled",
@@ -561,7 +592,7 @@ class InMemoryWorkerIndexerRepository:
                     lease_expires_at=None,
                     updated_at=now,
                 )
-            elif self._find_queued_job_for_repo(job.repo_id) is not None:
+            elif self._find_queued_job_for_repo(job.repo_id, job.branch) is not None:
                 self._jobs[job.id] = replace(
                     job,
                     status="cancelled",

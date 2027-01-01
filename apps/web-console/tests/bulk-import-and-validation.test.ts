@@ -17,7 +17,9 @@ import {
 } from "../app/lib/format";
 import {
   parseIntStrict,
+  parseTrackedBranchesInput,
   validateBranchName,
+  validateBranchPattern,
   validateEnvVarRef,
   validateHttpsCloneUrl,
   validatePublicApiUrl,
@@ -32,6 +34,7 @@ describe("Bulk JSON/YAML repository import parser", () => {
       expect(jsonRes.payload.repos).toHaveLength(2);
       expect(jsonRes.payload.trigger_rebuild).toBe(true);
       expect(jsonRes.payload.repos[0]?.slug).toBe("acme/payments");
+      expect(jsonRes.payload.repos[0]?.tracked_branches).toEqual(["main", "release/*"]);
       expect(jsonRes.payload.repos[1]?.history_depth).toBe(250);
     }
 
@@ -40,6 +43,7 @@ describe("Bulk JSON/YAML repository import parser", () => {
     if (yamlRes.ok) {
       expect(yamlRes.payload.repos).toHaveLength(2);
       expect(yamlRes.payload.trigger_rebuild).toBe(true);
+      expect(yamlRes.payload.repos[0]?.tracked_branches).toEqual(["main", "release/*"]);
       expect(yamlRes.payload.repos[1]?.forge).toBe("gitlab");
     }
 
@@ -48,6 +52,7 @@ describe("Bulk JSON/YAML repository import parser", () => {
       "# Team repositories",
       "- slug: 'acme/alpha' # inline comment",
       "  forge: github",
+      "  tracked_branches: [main, release/*]",
       '  clone_url: "https://github.com/acme/alpha.git"',
       "  enabled: true",
       "  history_depth: null",
@@ -59,6 +64,7 @@ describe("Bulk JSON/YAML repository import parser", () => {
     expect(seqRes.ok).toBe(true);
     if (seqRes.ok) {
       expect(seqRes.payload.repos).toHaveLength(2);
+      expect(seqRes.payload.repos[0]?.tracked_branches).toEqual(["main", "release/*"]);
       expect(seqRes.payload.repos[0]?.history_depth).toBeNull();
       expect(seqRes.payload.repos[1]?.forge).toBe("bare_git");
     }
@@ -97,6 +103,13 @@ describe("Bulk JSON/YAML repository import parser", () => {
     );
     expect(badEnv.ok).toBe(false);
 
+    const badPattern = parseBulkReposInput(
+      JSON.stringify([
+        { slug: "acme/api", forge: "github", tracked_branches: ["release/***"] },
+      ]),
+    );
+    expect(badPattern.ok).toBe(false);
+
     const tooMany = Array.from({ length: MAX_BULK_REPOS + 1 }, (_, idx) => ({
       slug: `acme/repo-${idx}`,
       forge: "github",
@@ -115,6 +128,17 @@ describe("Validation and formatting helpers", () => {
     expect(validateBranchName("main")).toEqual({ ok: true, value: "main" });
     expect(validateBranchName("-u=evil").ok).toBe(false);
     expect(validateBranchName("a..b").ok).toBe(false);
+
+    expect(validateBranchPattern("release/*")).toEqual({ ok: true, value: "release/*" });
+    expect(validateBranchPattern("release/**")).toEqual({ ok: true, value: "release/**" });
+    expect(validateBranchPattern("release/***").ok).toBe(false);
+    expect(validateBranchPattern("a..b").ok).toBe(false);
+    expect(validateBranchPattern("release/[12]").ok).toBe(false);
+    expect(parseTrackedBranchesInput("main, release/*, main", "main")).toEqual({
+      ok: true,
+      value: ["main", "release/*"],
+    });
+    expect(parseTrackedBranchesInput("", "trunk")).toEqual({ ok: true, value: ["trunk"] });
 
     expect(validateHttpsCloneUrl("https://github.com/acme/api.git").ok).toBe(true);
     expect(validateHttpsCloneUrl("file:///tmp/repo").ok).toBe(false);

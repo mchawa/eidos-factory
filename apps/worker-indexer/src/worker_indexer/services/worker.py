@@ -223,7 +223,11 @@ class IndexerWorker:
                 self.metrics.mirror_evictions.inc(float(len(published.evicted_mirror_repo_ids)))
 
             max_snapshots = repo.max_snapshots or (settings.default_max_snapshots if settings is not None else 5)
-            pruned_keys = await self.state_store.prune_old_snapshots(repo.id, max_snapshots=max_snapshots)
+            pruned_keys = await self.state_store.prune_old_snapshots(
+                repo.id,
+                max_snapshots=max_snapshots,
+                branch=job.branch,
+            )
             if pruned_keys:
                 await self._delete_pruned_keys(pruned_keys)
 

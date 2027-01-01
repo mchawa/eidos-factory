@@ -58,6 +58,7 @@ class ApiIndexRepository(Protocol):
         forge: ForgeKind,
         slug: str,
         default_branch: str = "main",
+        tracked_branches: Sequence[str] | None = None,
         clone_url: str | None = None,
         token_env: str | None = None,
         webhook_secret_env: str | None = None,
@@ -113,6 +114,8 @@ class ApiIndexRepository(Protocol):
         repo_id: int,
         *,
         default_branch: str | None = None,
+        tracked_branches: Sequence[str] | None = None,
+        clear_tracked_branches: bool = False,
         clone_url: str | None = None,
         clear_clone_url: bool = False,
         token_env: str | None = None,
@@ -140,8 +143,8 @@ class ApiIndexRepository(Protocol):
         """Fetch a snapshot by primary key."""
         ...
 
-    async def get_latest_snapshot(self, repo_id: int) -> SnapshotRecord | None:
-        """Fetch the current is_latest=True snapshot for repo_id."""
+    async def get_latest_snapshot(self, repo_id: int, *, branch: str | None = None) -> SnapshotRecord | None:
+        """Fetch the current is_latest=True snapshot for (repo_id, branch), defaulting to repo.default_branch."""
         ...
 
     async def get_snapshot_by_sha(
@@ -149,10 +152,11 @@ class ApiIndexRepository(Protocol):
         repo_id: int,
         commit_sha: str,
         *,
+        branch: str | None = None,
         schema_version: str | None = None,
         embedding_schema_version: str | None = None,
     ) -> SnapshotRecord | None:
-        """Fetch a snapshot for repo_id matching commit_sha."""
+        """Fetch a snapshot for repo_id matching commit_sha (optionally scoped to branch)."""
         ...
 
     async def list_snapshots(self, repo_id: int, *, limit: int = 50) -> list[SnapshotRecord]:
@@ -160,11 +164,15 @@ class ApiIndexRepository(Protocol):
         ...
 
     async def count_indexed_repos(self) -> int:
-        """Count repositories that currently have an is_latest=True snapshot."""
+        """Count distinct repositories that currently have at least one is_latest=True snapshot."""
         ...
 
     async def get_latest_snapshots_for_repos(self, repo_ids: Sequence[int]) -> dict[int, SnapshotRecord]:
-        """Batch-fetch is_latest=True snapshots for repo_ids in a single query."""
+        """Batch-fetch default-branch is_latest=True snapshots for repo_ids in a single query."""
+        ...
+
+    async def get_branch_latest_snapshots_for_repos(self, repo_ids: Sequence[int]) -> dict[int, list[SnapshotRecord]]:
+        """Batch-fetch all per-branch is_latest=True snapshots for repo_ids in a single query."""
         ...
 
     async def count_snapshots_for_repos(self, repo_ids: Sequence[int]) -> dict[int, int]:

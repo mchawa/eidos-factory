@@ -403,7 +403,7 @@ def test_postgres_api_index_repository_sql_paths() -> None:
         )
         enq = await repo_jb.enqueue_job(10, requested_sha="a" * 40)
         assert enq.id == 21
-        assert any("ON CONFLICT (repo_id)" in sql for sql in sess_jb.compiled_sql)
+        assert any("ON CONFLICT (repo_id, branch)" in sql for sql in sess_jb.compiled_sql)
         assert (await repo_jb.get_job(21)) is not None
         assert len(await repo_jb.list_jobs(repo_id=10, status="queued")) == 1
         with pytest.raises(KeyError):

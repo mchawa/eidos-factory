@@ -243,19 +243,19 @@ def test_mirror_lru_eviction_and_leader_elected_poller(tmp_path: Path) -> None:
         metrics = IndexerMetrics()
         active_calls = 0
         max_seen_concurrency = 0
-        orig_ls_remote = cache.ls_remote_head
+        orig_ls_remote_heads = cache.ls_remote_heads
 
-        def _instrumented_ls_remote(repo: RepoRecord, *, branch: str | None = None, timeout: int = 30) -> str | None:
+        def _instrumented_ls_remote_heads(repo: RepoRecord, *, timeout: int = 30) -> dict[str, str]:
             nonlocal active_calls, max_seen_concurrency
             active_calls += 1
             max_seen_concurrency = max(max_seen_concurrency, active_calls)
             try:
                 time.sleep(0.03)
-                return orig_ls_remote(repo, branch=branch, timeout=timeout)
+                return orig_ls_remote_heads(repo, timeout=timeout)
             finally:
                 active_calls -= 1
 
-        cache.ls_remote_head = _instrumented_ls_remote
+        cache.ls_remote_heads = _instrumented_ls_remote_heads
 
         poller = RepoPoller(
             state_store=state_store,
@@ -396,5 +396,94 @@ def test_mirror_cache_and_poller_edge_cases(tmp_path: Path) -> None:
         await asyncio.sleep(0.08)
         stop_event.set()
         await asyncio.wait_for(task, timeout=2.0)
+
+    asyncio.run(_run())
+
+
+def test_multibranch_poller_upgrade_fallback_and_mirror_branch_head(tmp_path: Path) -> None:
+    """RepoPoller discovers matching refs via ls-remote --heads, honors legacy last_remote_sha fallback, and MirrorCache tracks is_branch_head."""
+
+    async def _run() -> None:
+        origins_dir = tmp_path / "origins"
+        origin, main_shas = _create_bare_repo(origins_dir, "multi", payload_kb=4, commits=2)
+        work = origins_dir / "multi-src" if (origins_dir / "multi-src").exists() else origins_dir / "multi-work"
+
+        def _commit_branch(branch: str, filename: str) -> str:
+            _run_git(["checkout", "-B", branch], cwd=work)
+            (work / filename).write_text(f"{branch}\n", encoding="utf-8")
+            _run_git(["add", filename], cwd=work)
+            _run_git(["commit", "-m", f"update {branch}"], cwd=work)
+            sha = _run_git(["rev-parse", "HEAD"], cwd=work)
+            _run_git(["push", "origin", branch], cwd=work)
+            return sha
+
+        rel2_sha = _commit_branch("release/2.x", "rel2.txt")
+        _commit_branch("release/3.x/hotfix", "hotfix.txt")
+        _commit_branch("Release/2.x", "wrong_case.txt")
+        _commit_branch("feature/demo", "feat.txt")
+
+        now_holder = [datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC)]
+        state_store = _new_fake_store(clock=lambda: now_holder[0])
+        await state_store.update_server_settings(default_poll_interval_seconds=60)
+        repo = await state_store.create_repo(
+            forge="bare_git",
+            slug="org/multi",
+            default_branch="main",
+            tracked_branches=["main", "release/*"],
+            clone_url=str(origin),
+        )
+        # Simulate pre-upgrade poll state: last_remote_sha == main HEAD, empty branch_heads
+        await state_store.record_repo_poll_result(
+            repo.id,
+            next_poll_at=now_holder[0] - timedelta(seconds=1),
+            last_remote_sha=main_shas[-1],
+            branch_heads={},
+            failed=False,
+            polled_at=now_holder[0] - timedelta(seconds=61),
+        )
+
+        cache = MirrorCache(tmp_path / "work", allow_local_paths=True)
+        heads = cache.ls_remote_heads(repo)
+        assert heads["main"] == main_shas[-1]
+        assert heads["release/2.x"] == rel2_sha
+        assert "release/3.x/hotfix" in heads
+
+        poller = RepoPoller(
+            state_store=state_store,
+            mirror_cache=cache,
+            poll_concurrency=2,
+            jitter_fraction=0.0,
+            clock=lambda: now_holder[0],
+        )
+        res1 = await poller.poll_once()
+        assert res1.acquired_lock is True
+        assert repo.id in res1.enqueued_repo_ids
+
+        # Legacy last_remote_sha prevented re-enqueueing 'main'; ONLY 'release/2.x' was enqueued!
+        jobs_1 = await state_store.list_jobs(repo_id=repo.id)
+        assert [(j.branch, j.requested_sha) for j in jobs_1] == [("release/2.x", rel2_sha)]
+        polled_repo = await state_store.get_repo(repo.id)
+        assert polled_repo is not None
+        assert polled_repo.branch_heads == {"main": main_shas[-1], "release/2.x": rel2_sha}
+        assert polled_repo.last_remote_sha == main_shas[-1]
+
+        # Advance release/2.x only -> main stays untouched, release/2.x updates its queued job
+        rel2_sha_2 = _commit_branch("release/2.x", "rel2_v2.txt")
+        now_holder[0] += timedelta(seconds=61)
+        res2 = await poller.poll_once()
+        assert repo.id in res2.enqueued_repo_ids
+        jobs_2 = await state_store.list_jobs(repo_id=repo.id)
+        assert [(j.branch, j.requested_sha) for j in jobs_2] == [("release/2.x", rel2_sha_2)]
+
+        # MirrorCache acquire_worktree sets is_default_head=False, is_branch_head=True on release/2.x tip
+        with cache.acquire_worktree(repo, branch="release/2.x") as wt_rel:
+            assert wt_rel.branch == "release/2.x"
+            assert wt_rel.commit_sha == rel2_sha_2
+            assert wt_rel.is_default_head is False
+            assert wt_rel.is_branch_head is True
+        # Historical commit on release/2.x sets is_branch_head=False
+        with cache.acquire_worktree(repo, branch="release/2.x", requested_sha=main_shas[0]) as wt_old:
+            assert wt_old.is_default_head is False
+            assert wt_old.is_branch_head is False
 
     asyncio.run(_run())

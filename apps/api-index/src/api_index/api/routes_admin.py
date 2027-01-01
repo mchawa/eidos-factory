@@ -57,10 +57,16 @@ from factory_core.security import (
     default_clone_url_for_repo,
     validate_clone_url,
     validate_secret_env_ref,
+    validate_tracked_branches,
 )
 from factory_core.storage import S3SnapshotStore
 
 _LIST_FETCH_LIMIT = 10_000
+
+
+def _exact_tracked_branches(repo: RepoRecord) -> list[str]:
+    """Return exact (non-glob) branch names from repo.tracked_branches in declaration order."""
+    return [pat for pat in repo.tracked_branches if "*" not in pat and "?" not in pat]
 
 
 def _actor_for_request(request: Request, principal: AuthenticatedPrincipal) -> str:
@@ -75,6 +81,7 @@ def _repo_model_to_upsert_input(
     """Convert a validated RepoCreateRequest/RepoBulkItem into RepoUpsertInput with runtime SSRF & env-ref policy."""
     forge = cast(ForgeKind, model.forge)
     default_branch = model.default_branch or "main"
+    tracked_branches = validate_tracked_branches(model.tracked_branches, default_branch=default_branch)
 
     if model.clone_url is None or not model.clone_url.strip():
         if forge == "bare_git":
@@ -109,6 +116,7 @@ def _repo_model_to_upsert_input(
             forge=forge,
             slug=model.slug,
             default_branch=default_branch,
+            tracked_branches=tracked_branches,
             clone_url=clone_url,
             token_env=token_env,
             webhook_secret_env=webhook_secret_env,
@@ -140,7 +148,9 @@ async def _enrich_repo(
     *,
     active_jobs: Mapping[int, IndexJobRecord] | None = None,
 ) -> dict[str, Any]:
-    latest = await runtime.store.get_latest_snapshot(repo.id)
+    branch_snaps_map = await runtime.store.get_branch_latest_snapshots_for_repos([repo.id])
+    branch_snaps = branch_snaps_map.get(repo.id, [])
+    latest = next((s for s in branch_snaps if s.branch == repo.default_branch), None)
     counts = await runtime.store.count_snapshots_for_repos([repo.id])
     active_job: IndexJobRecord | None
     if active_jobs is not None:
@@ -153,6 +163,7 @@ async def _enrich_repo(
     return serialize_admin_repo(
         repo,
         latest_snapshot=latest,
+        branch_snapshots=branch_snaps,
         snapshot_count=counts.get(repo.id, 0),
         active_job=active_job,
     )
@@ -281,15 +292,19 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         page_repos = matched[offset : offset + limit]
         if page_repos:
             page_ids = [repo.id for repo in page_repos]
-            latest_by_repo, counts_by_repo, active_jobs = await asyncio.gather(
-                runtime.store.get_latest_snapshots_for_repos(page_ids),
+            branch_snaps_by_repo, counts_by_repo, active_jobs = await asyncio.gather(
+                runtime.store.get_branch_latest_snapshots_for_repos(page_ids),
                 runtime.store.count_snapshots_for_repos(page_ids),
                 _active_jobs_by_repo(runtime),
             )
             items = [
                 serialize_admin_repo(
                     repo,
-                    latest_snapshot=latest_by_repo.get(repo.id),
+                    latest_snapshot=next(
+                        (s for s in branch_snaps_by_repo.get(repo.id, ()) if s.branch == repo.default_branch),
+                        None,
+                    ),
+                    branch_snapshots=branch_snaps_by_repo.get(repo.id, ()),
                     snapshot_count=counts_by_repo.get(repo.id, 0),
                     active_job=active_jobs.get(repo.id),
                 )
@@ -325,6 +340,7 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 forge=item.forge,
                 slug=item.slug,
                 default_branch=item.default_branch,
+                tracked_branches=item.tracked_branches,
                 clone_url=item.clone_url,
                 token_env=item.token_env,
                 webhook_secret_env=item.webhook_secret_env,
@@ -338,12 +354,17 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             return error_response(str(exc), status_code=409)
 
         active_job: IndexJobRecord | None = None
+        enqueued_branches: list[str] = []
         if trigger_rebuild and repo.enabled and repo.index_enabled:
-            active_job = await runtime.store.enqueue_job(
-                repo.id,
-                branch=repo.default_branch,
-                trigger_source="admin",
-            )
+            for exact_branch in _exact_tracked_branches(repo):
+                job = await runtime.store.enqueue_job(
+                    repo.id,
+                    branch=exact_branch,
+                    trigger_source="admin",
+                )
+                enqueued_branches.append(exact_branch)
+                if active_job is None or exact_branch == repo.default_branch:
+                    active_job = job
 
         await runtime.store.append_audit_event(
             actor=actor,
@@ -354,12 +375,16 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 "forge": repo.forge,
                 "slug": repo.slug,
                 "default_branch": repo.default_branch,
+                "tracked_branches": list(repo.tracked_branches),
                 "trigger_rebuild": trigger_rebuild,
+                "enqueued_branches": enqueued_branches,
                 "job_id": active_job.id if active_job is not None else None,
             },
         )
         return orjson_response(
-            serialize_admin_repo(repo, latest_snapshot=None, snapshot_count=0, active_job=active_job),
+            serialize_admin_repo(
+                repo, latest_snapshot=None, branch_snapshots=[], snapshot_count=0, active_job=active_job
+            ),
             status_code=201,
         )
 
@@ -437,12 +462,15 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             should_trigger = bulk_req.trigger_rebuild or per_key_trigger.get((repo.forge, repo.slug), False)
             active_job: IndexJobRecord | None = None
             if should_trigger and repo.enabled and repo.index_enabled:
-                active_job = await runtime.store.enqueue_job(
-                    repo.id,
-                    branch=repo.default_branch,
-                    trigger_source="bulk",
-                )
-                jobs_enqueued += 1
+                for exact_branch in _exact_tracked_branches(repo):
+                    job = await runtime.store.enqueue_job(
+                        repo.id,
+                        branch=exact_branch,
+                        trigger_source="bulk",
+                    )
+                    jobs_enqueued += 1
+                    if active_job is None or exact_branch == repo.default_branch:
+                        active_job = job
             serialized_items.append(serialize_admin_repo(repo, active_job=active_job))
 
         await runtime.store.append_audit_event(
@@ -561,9 +589,22 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         except ValueError as exc:
             return error_response(str(exc), status_code=400)
 
+        tracked_branches_arg: list[str] | None = None
+        clear_tracked_branches = False
+        if "tracked_branches" in fields_set:
+            if not update_req.tracked_branches:
+                clear_tracked_branches = True
+            else:
+                effective_default = update_req.default_branch or existing.default_branch
+                tracked_branches_arg = list(
+                    validate_tracked_branches(update_req.tracked_branches, default_branch=effective_default)
+                )
+
         updated = await runtime.store.update_repo(
             parsed_repo_id,
             default_branch=update_req.default_branch,
+            tracked_branches=tracked_branches_arg,
+            clear_tracked_branches=clear_tracked_branches,
             clone_url=clone_url,
             clear_clone_url=clear_clone_url,
             token_env=token_env,

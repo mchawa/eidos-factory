@@ -3,11 +3,11 @@ type: design/screen
 id: SCR-REMOTE-INDEX
 title: "Overview, Repositories & Snapshots"
 status: active
-version: "1.0.0"
+version: "1.1.0"
 route: "/"
 states:
   - name: active
-    description: "Displays overview KPI cards (repos, snapshots, active jobs, tokens, storage and embed health), searchable/paginated 100+ repository table, Add/Edit/Delete repository sheets, Bulk JSON/YAML Import modal, Rebuild Now triggers, and copyable developer eidos/eidos.yaml snippets."
+    description: "Displays overview KPI cards (repos, snapshots, active jobs, tokens, storage and embed health), searchable/paginated 100+ repository table with per-branch snapshots, Add/Edit/Delete repository sheets supporting tracked_branches globs, Bulk JSON/YAML Import modal, default and per-branch Rebuild triggers, and copyable developer eidos/eidos.yaml snippets."
   - name: empty
     description: "Guides operators to register a first repository or bulk import a repository manifest."
   - name: degraded
@@ -19,5 +19,5 @@ Root operator dashboard (`/`) backed directly by `GET /v1/admin/overview`, `GET/
 
 ## Core Capabilities
 - **Platform Overview & Health**: Displays repository counts, total snapshots, queued/running/failed job counts, active tokens, and live PostgreSQL, RustFS/S3, and `svc-embed` status.
-- **100+ Repository Management & Bulk Import**: Supports search (`q`), forge/enabled filtering, pagination, single Add/Edit/Delete repository drawers (HTTPS-only `clone_url`, env-var secret refs only with control-plane denylist), and a **Bulk JSON/YAML Import** modal submitting up to 500 repos to `POST /v1/admin/repos/bulk` with optional `trigger_rebuild`.
-- **Rebuild Now & Developer Snippets**: Triggers coalesced index rebuilds per repository and renders copyable `eidos/eidos.yaml` (`context.index.remote_url`, `context.index.repo_id`, `context.semantic.remote_embed_url`, `context.semantic.remote_embed_docs: false`), `EIDOS_INDEX_REMOTE_TOKEN` placeholder commands, and GitHub/GitLab webhook setup snippets without exposing any real secrets.
+- **100+ Repository Management, Multi-Branch Tracking & Bulk Import**: Supports search (`q`), forge/enabled filtering, pagination, single Add/Edit/Delete repository drawers (HTTPS-only `clone_url`, `tracked_branches` exact names or glob patterns, env-var secret refs only with control-plane denylist), and a **Bulk JSON/YAML Import** modal submitting up to 500 repos (including optional `tracked_branches`) to `POST /v1/admin/repos/bulk` with optional `trigger_rebuild`.
+- **Per-Branch Snapshots, Rebuild Now & Developer Snippets**: Displays per-branch latest snapshots with independent per-branch rebuild triggers alongside default-branch `Rebuild Now`, and renders copyable `eidos/eidos.yaml` (`context.index.remote_url`, `context.index.repo_id`, `context.semantic.remote_embed_url`, `context.semantic.remote_embed_docs: false`), `EIDOS_INDEX_REMOTE_TOKEN` placeholder commands, and GitHub/GitLab webhook setup snippets without exposing any real secrets.

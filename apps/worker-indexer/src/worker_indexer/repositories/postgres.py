@@ -53,6 +53,7 @@ _REPO_WITH_POLL_COLS = (
     REPOS_TABLE.c.forge,
     REPOS_TABLE.c.slug,
     REPOS_TABLE.c.default_branch,
+    REPOS_TABLE.c.tracked_branches,
     REPOS_TABLE.c.clone_url,
     REPOS_TABLE.c.token_env,
     REPOS_TABLE.c.webhook_secret_env,
@@ -65,6 +66,7 @@ _REPO_WITH_POLL_COLS = (
     REPOS_TABLE.c.updated_at,
     col(RepoPollState.last_polled_at).label("last_polled_at"),
     col(RepoPollState.last_remote_sha).label("last_remote_sha"),
+    col(RepoPollState.branch_heads).label("branch_heads"),
     func.coalesce(col(RepoPollState.poll_failure_count), 0).label("poll_failure_count"),
     col(RepoPollState.next_poll_at).label("next_poll_at"),
 )
@@ -148,12 +150,14 @@ class PostgresWorkerIndexerRepository:
         *,
         next_poll_at: datetime,
         last_remote_sha: str | None = None,
+        branch_heads: dict[str, str] | None = None,
         failed: bool = False,
         polled_at: datetime | None = None,
     ) -> RepoRecord:
         """Atomically upsert worker-owned repo_poll_state without ever writing to api-index's repos table."""
         when = ensure_utc(polled_at) or _utc_now()
         next_at = ensure_utc(next_poll_at) or when
+        heads_payload = dict(branch_heads) if branch_heads is not None else None
         async with self._open_session() as session, session.begin():
             await session.execute(text("SELECT pg_advisory_xact_lock(:repo_id)"), {"repo_id": repo_id})
             repo_row = (
@@ -166,6 +170,7 @@ class PostgresWorkerIndexerRepository:
                 repo_id=repo_id,
                 last_polled_at=when,
                 last_remote_sha=last_remote_sha,
+                branch_heads=heads_payload if heads_payload is not None else {},
                 poll_failure_count=1 if failed else 0,
                 next_poll_at=next_at,
                 updated_at=when,
@@ -178,6 +183,9 @@ class PostgresWorkerIndexerRepository:
                         stmt.excluded.last_remote_sha
                         if last_remote_sha is not None
                         else col(RepoPollState.last_remote_sha)
+                    ),
+                    "branch_heads": (
+                        stmt.excluded.branch_heads if heads_payload is not None else col(RepoPollState.branch_heads)
                     ),
                     "poll_failure_count": (col(RepoPollState.poll_failure_count) + 1) if failed else 0,
                     "next_poll_at": stmt.excluded.next_poll_at,
@@ -208,7 +216,11 @@ class PostgresWorkerIndexerRepository:
         if update_latest:
             await session.execute(
                 update(Snapshot)
-                .where(col(Snapshot.repo_id) == snapshot.repo_id, col(Snapshot.is_latest).is_(True))
+                .where(
+                    col(Snapshot.repo_id) == snapshot.repo_id,
+                    col(Snapshot.branch) == snapshot.branch,
+                    col(Snapshot.is_latest).is_(True),
+                )
                 .values(is_latest=False)
             )
 
@@ -233,7 +245,6 @@ class PostgresWorkerIndexerRepository:
             build_duration_ms=snapshot.build_duration_ms,
         )
         set_cols: dict[str, Any] = {
-            "branch": stmt.excluded.branch,
             "uncompressed_sha256": stmt.excluded.uncompressed_sha256,
             "uncompressed_bytes": stmt.excluded.uncompressed_bytes,
             "zstd_object_key": stmt.excluded.zstd_object_key,
@@ -250,19 +261,32 @@ class PostgresWorkerIndexerRepository:
         if update_latest:
             set_cols["is_latest"] = True
         stmt = stmt.on_conflict_do_update(
-            constraint="snapshots_repo_commit_schema_key",
+            constraint="snapshots_repo_branch_commit_schema_key",
             set_=set_cols,
         ).returning(Snapshot)
         row = (await session.execute(stmt)).scalar_one()
         return snapshot_to_record(row)
 
-    async def get_latest_snapshot(self, repo_id: int) -> SnapshotRecord | None:
-        async with self._open_session() as session:
-            row = (
-                await session.execute(
-                    select(Snapshot).where(col(Snapshot.repo_id) == repo_id, col(Snapshot.is_latest).is_(True))
+    async def get_latest_snapshot(self, repo_id: int, *, branch: str | None = None) -> SnapshotRecord | None:
+        clean_branch = branch.strip() if isinstance(branch, str) else ""
+        if clean_branch:
+            stmt = select(Snapshot).where(
+                col(Snapshot.repo_id) == repo_id,
+                col(Snapshot.branch) == clean_branch,
+                col(Snapshot.is_latest).is_(True),
+            )
+        else:
+            stmt = (
+                select(Snapshot)
+                .join(REPOS_TABLE, REPOS_TABLE.c.id == col(Snapshot.repo_id))
+                .where(
+                    col(Snapshot.repo_id) == repo_id,
+                    col(Snapshot.branch) == REPOS_TABLE.c.default_branch,
+                    col(Snapshot.is_latest).is_(True),
                 )
-            ).scalar_one_or_none()
+            )
+        async with self._open_session() as session:
+            row = (await session.execute(stmt)).scalar_one_or_none()
             return snapshot_to_record(row) if row is not None else None
 
     async def commit_snapshot(
@@ -291,9 +315,16 @@ class PostgresWorkerIndexerRepository:
                     keys.add(gzip_key)
             return keys
 
-    async def prune_old_snapshots(self, repo_id: int, *, max_snapshots: int) -> list[str]:
+    async def prune_old_snapshots(
+        self,
+        repo_id: int,
+        *,
+        max_snapshots: int,
+        branch: str | None = None,
+    ) -> list[str]:
         if max_snapshots < 1:
             raise ValueError("max_snapshots must be >= 1.")
+        target_branch = branch.strip() if isinstance(branch, str) and branch.strip() else None
         async with self._open_session() as session, session.begin():
             await session.execute(text("SELECT pg_advisory_xact_lock(:repo_id)"), {"repo_id": repo_id})
             rows = (
@@ -307,8 +338,19 @@ class PostgresWorkerIndexerRepository:
                 .scalars()
                 .all()
             )
-            keep = rows[:max_snapshots]
-            prune = rows[max_snapshots:]
+            by_branch: dict[str, list[Snapshot]] = {}
+            for snap in rows:
+                by_branch.setdefault(snap.branch, []).append(snap)
+
+            keep: list[Snapshot] = []
+            prune: list[Snapshot] = []
+            for br_name, br_rows in by_branch.items():
+                if target_branch is None or br_name == target_branch:
+                    keep.extend(br_rows[:max_snapshots])
+                    prune.extend(br_rows[max_snapshots:])
+                else:
+                    keep.extend(br_rows)
+
             if not prune:
                 return []
             keep_keys = {k for s in keep for k in (s.zstd_object_key, s.gzip_object_key)}
@@ -567,7 +609,11 @@ class PostgresWorkerIndexerRepository:
             has_queued = (
                 await session.execute(
                     select(col(IndexJob.id))
-                    .where(col(IndexJob.repo_id) == repo_id, col(IndexJob.status) == "queued")
+                    .where(
+                        col(IndexJob.repo_id) == repo_id,
+                        col(IndexJob.branch) == job.branch,
+                        col(IndexJob.status) == "queued",
+                    )
                     .limit(1)
                 )
             ).scalar_one_or_none()
@@ -655,7 +701,11 @@ class PostgresWorkerIndexerRepository:
                     has_queued = (
                         await session.execute(
                             select(col(IndexJob.id))
-                            .where(col(IndexJob.repo_id) == repo_id, col(IndexJob.status) == "queued")
+                            .where(
+                                col(IndexJob.repo_id) == repo_id,
+                                col(IndexJob.branch) == job.branch,
+                                col(IndexJob.status) == "queued",
+                            )
                             .limit(1)
                         )
                     ).scalar_one_or_none()

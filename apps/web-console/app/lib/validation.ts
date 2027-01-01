@@ -149,6 +149,69 @@ export function validateBranchName(raw: string): { ok: true; value: string } | {
   return { ok: true, value: trimmed };
 }
 
+export const MAX_TRACKED_BRANCHES = 50;
+
+export function validateBranchPattern(
+  raw: string,
+): { ok: true; value: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 255) {
+    return { ok: false, error: "Branch pattern must be between 1 and 255 characters." };
+  }
+  if (
+    trimmed.startsWith("-") ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith(".") ||
+    trimmed.endsWith("/") ||
+    trimmed.endsWith(".") ||
+    trimmed.endsWith(".lock") ||
+    trimmed.includes("..") ||
+    trimmed.includes("@{") ||
+    trimmed.includes("//") ||
+    trimmed.includes("***") ||
+    /[\s~^:[\]\\\x00-\x1f\x7f]/.test(trimmed)
+  ) {
+    return { ok: false, error: `Invalid Git branch pattern '${trimmed}'.` };
+  }
+  return { ok: true, value: trimmed };
+}
+
+export function parseTrackedBranchesInput(
+  raw: string | null | undefined,
+  defaultBranch: string,
+): { ok: true; value: string[] } | { ok: false; error: string } {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) {
+    return { ok: true, value: [defaultBranch || "main"] };
+  }
+  const parts = trimmed
+    .split(/[,\n]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    const res = validateBranchPattern(part);
+    if (!res.ok) {
+      return res;
+    }
+    if (!seen.has(res.value)) {
+      seen.add(res.value);
+      deduped.push(res.value);
+    }
+  }
+  if (deduped.length === 0) {
+    return { ok: true, value: [defaultBranch || "main"] };
+  }
+  if (deduped.length > MAX_TRACKED_BRANCHES) {
+    return {
+      ok: false,
+      error: `tracked_branches supports at most ${MAX_TRACKED_BRANCHES} patterns per repository.`,
+    };
+  }
+  return { ok: true, value: deduped };
+}
+
 /**
  * Validates that a repository clone URL is a clean HTTPS URL with zero embedded credentials.
  * Rejects file://, http://, ssh://, git://, and local filesystem paths.

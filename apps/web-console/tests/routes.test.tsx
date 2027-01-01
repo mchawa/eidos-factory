@@ -391,6 +391,7 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
           slug: "acme/search",
           forge: "github",
           default_branch: "main",
+          tracked_branches: "main, release/*",
           clone_url: "https://github.com/acme/search.git",
           token_env: "GITHUB_TOKEN",
           enabled: "on",
@@ -399,7 +400,15 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
         }),
       ).toMatchObject({ ok: true, message: expect.stringContaining("acme/search") });
 
-      // Reject non-HTTPS clone_url and reserved control-plane env var refs with HTTP 400
+      // Reject non-HTTPS clone_url, invalid tracked_branches, and reserved control-plane env var refs with HTTP 400
+      const badBranchesRes = (await postForm(reposAction, "http://console.local/", {
+        intent: "save_repo",
+        slug: "acme/bad-br",
+        forge: "github",
+        tracked_branches: "main, release/***",
+      })) as Response;
+      expect(badBranchesRes.status).toBe(400);
+
       const badCloneRes = (await postForm(reposAction, "http://console.local/", {
         intent: "save_repo",
         slug: "acme/local",
@@ -434,13 +443,20 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
         }),
       ).toMatchObject({ ok: true, message: expect.stringContaining("2 created") });
 
-      // Rebuild Now posts to POST /v1/admin/repos/1/rebuild
+      // Rebuild Now posts to POST /v1/admin/repos/1/rebuild (default and explicit branch)
       expect(
         await postForm(reposAction, "http://console.local/", {
           intent: "rebuild_repo",
           repo_id: "1",
         }),
       ).toMatchObject({ ok: true, message: expect.stringContaining("job #99") });
+      expect(
+        await postForm(reposAction, "http://console.local/", {
+          intent: "rebuild_repo",
+          repo_id: "1",
+          branch: "release/2.x",
+        }),
+      ).toMatchObject({ ok: true, message: expect.stringContaining("release/2.x") });
 
       // Edit repo uses PATCH /v1/admin/repos/1
       expect(
@@ -802,5 +818,73 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
     render(<LoginStub initialEntries={["/login"]} />);
     expect(await screen.findByText(/Fail-Closed:/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Sign In/i })).toBeDisabled();
+  });
+
+  it("renders tracked_branches and per-branch snapshots with independent branch rebuild triggers", async () => {
+    const user = userEvent.setup();
+    const submitted: Array<Record<string, string>> = [];
+    const readForm = async (request: Request) => {
+      const fd = await request.formData();
+      const out: Record<string, string> = {};
+      for (const [k, v] of fd.entries()) out[k] = String(v);
+      return out;
+    };
+
+    const multiRepo: AdminRepoItem = {
+      ...SAMPLE_REPOS[0]!,
+      tracked_branches: ["main", "release/*"],
+      branch_snapshots: [
+        SAMPLE_REPOS[0]!.latest_snapshot!,
+        {
+          ...SAMPLE_REPOS[0]!.latest_snapshot!,
+          id: 12,
+          branch: "release/2.x",
+          commit_sha: "fedcba9876543210fedcba9876543210fedcba98",
+        },
+      ],
+    };
+
+    const MultiStub = createRoutesStub([
+      {
+        path: "/",
+        Component: ConsoleLayout,
+        HydrateFallback: () => null,
+        loader: () => ({ actor: "ops@acme", overview: SAMPLE_OVERVIEW }),
+        children: [
+          {
+            index: true,
+            Component: ReposOverviewPage,
+            loader: () => ({
+              repos: [multiRepo],
+              total: 1,
+              page: 1,
+              pageSize: 50,
+              filters: { q: "", forge: "", enabled: "" },
+              settings: SAMPLE_SETTINGS,
+              serverNowMs: Date.parse("2026-12-30T12:00:00Z"),
+            }),
+            action: async ({ request }) => {
+              submitted.push(await readForm(request));
+              return { ok: true, message: "Queued branch rebuild." };
+            },
+          },
+        ],
+      },
+    ]);
+
+    render(<MultiStub initialEntries={["/"]} />);
+    expect(await screen.findByText(/tracks: main, release\/\*/i)).toBeInTheDocument();
+    expect(screen.getByText("release/2.x")).toBeInTheDocument();
+    expect(screen.getByText("fedcba98")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Rebuild acme/payments branch release/2.x" }));
+    await waitFor(() => {
+      expect(
+        submitted.some(
+          (s) =>
+            s.intent === "rebuild_repo" && s.repo_id === "1" && s.branch === "release/2.x",
+        ),
+      ).toBe(true);
+    });
   });
 });

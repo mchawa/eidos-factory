@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from factory_core.db.types import POLLER_LEADER_LOCK_KEY, RepoRecord
+from factory_core.security import match_tracked_branches
 from worker_indexer.api.health import IndexerMetrics
 from worker_indexer.config.settings import DEFAULT_POLL_CONCURRENCY, DEFAULT_POLL_TICK_SECONDS
 from worker_indexer.repositories import WorkerIndexerRepository
@@ -38,7 +39,7 @@ class PollCycleResult:
 
 
 class RepoPoller:
-    """Leader-elected concurrent git ls-remote poller enqueuing coalesced jobs only when HEAD advances."""
+    """Leader-elected concurrent git ls-remote --heads poller enqueuing per-branch jobs when tracked refs advance."""
 
     def __init__(
         self,
@@ -109,14 +110,13 @@ class RepoPoller:
         async with semaphore:
             now = self._now()
             try:
-                remote_sha = await asyncio.to_thread(
-                    self.mirror_cache.ls_remote_head,
+                remote_heads = await asyncio.to_thread(
+                    self.mirror_cache.ls_remote_heads,
                     repo,
-                    branch=repo.default_branch,
                     timeout=self.ls_remote_timeout_seconds,
                 )
             except (MirrorCacheError, OSError) as exc:
-                _logger.warning("git ls-remote failed for repo %s (%s): %s", repo.id, repo.slug, exc)
+                _logger.warning("git ls-remote --heads failed for repo %s (%s): %s", repo.id, repo.slug, exc)
                 backoff_sec = self._compute_failure_backoff_seconds(effective_interval, repo.poll_failure_count)
                 await self.state_store.record_repo_poll_result(
                     repo.id,
@@ -128,10 +128,15 @@ class RepoPoller:
                     self.metrics.poller_checks.inc(outcome="failed")
                 return "failed", repo.id
 
-            if not remote_sha:
+            matched_heads = {
+                branch: sha.lower()
+                for branch, sha in remote_heads.items()
+                if match_tracked_branches(branch, repo.tracked_branches)
+            }
+            if not matched_heads:
                 _logger.warning(
-                    "Branch '%s' not found via git ls-remote for repo %s (%s)",
-                    repo.default_branch,
+                    "No remote branches matching %s found via git ls-remote --heads for repo %s (%s)",
+                    list(repo.tracked_branches),
                     repo.id,
                     repo.slug,
                 )
@@ -146,31 +151,38 @@ class RepoPoller:
                     self.metrics.poller_checks.inc(outcome="failed")
                 return "failed", repo.id
 
-            should_enqueue = False
-            if repo.last_remote_sha is not None:
-                should_enqueue = repo.last_remote_sha.lower() != remote_sha.lower()
-            else:
-                latest_snap = await self.state_store.get_latest_snapshot(repo.id)
-                should_enqueue = latest_snap is None or latest_snap.commit_sha.lower() != remote_sha.lower()
+            enqueued_any = False
+            for branch, remote_sha in sorted(matched_heads.items()):
+                prev_sha = repo.branch_heads.get(branch)
+                # Backward-compatible upgrade fallback: seed default_branch from legacy last_remote_sha.
+                if prev_sha is None and branch == repo.default_branch and repo.last_remote_sha is not None:
+                    prev_sha = repo.last_remote_sha
+                if prev_sha is not None:
+                    branch_changed = prev_sha.lower() != remote_sha.lower()
+                else:
+                    latest_snap = await self.state_store.get_latest_snapshot(repo.id, branch=branch)
+                    branch_changed = latest_snap is None or latest_snap.commit_sha.lower() != remote_sha.lower()
 
-            if should_enqueue:
-                await self.state_store.enqueue_job(
-                    repo.id,
-                    requested_sha=remote_sha,
-                    branch=repo.default_branch,
-                    trigger_source="poll",
-                )
+                if branch_changed:
+                    await self.state_store.enqueue_job(
+                        repo.id,
+                        requested_sha=remote_sha,
+                        branch=branch,
+                        trigger_source="poll",
+                    )
+                    enqueued_any = True
 
             next_delay = self._compute_jittered_interval(effective_interval)
             await self.state_store.record_repo_poll_result(
                 repo.id,
                 next_poll_at=now + timedelta(seconds=next_delay),
-                last_remote_sha=remote_sha,
+                last_remote_sha=matched_heads.get(repo.default_branch),
+                branch_heads=matched_heads,
                 failed=False,
                 polled_at=now,
             )
 
-            outcome = "enqueued" if should_enqueue else "unchanged"
+            outcome = "enqueued" if enqueued_any else "unchanged"
             if self.metrics is not None:
                 self.metrics.poller_checks.inc(outcome=outcome)
             return outcome, repo.id

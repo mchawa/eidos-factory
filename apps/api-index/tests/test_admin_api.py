@@ -210,7 +210,8 @@ def test_admin_role_guard_bulk_upsert_audit_and_token_reveal_once(tmp_path: Path
         # 5. Jobs list, detail, cancel, and retry
         jobs_resp = client.get(f"/v1/admin/jobs?repo_id={repo_id}&status=queued", headers=admin_headers)
         assert jobs_resp.status_code == 200
-        assert jobs_resp.json()["total"] == 1
+        assert jobs_resp.json()["total"] == 2
+        assert sorted(j["branch"] for j in jobs_resp.json()["items"]) == ["develop", "main"]
         job_id = jobs_resp.json()["items"][0]["id"]
         assert client.get(f"/v1/admin/jobs/{job_id}", headers=admin_headers).status_code == 200
 
@@ -644,9 +645,9 @@ def test_admin_overview_and_repos_avoid_n_plus_one_queries(tmp_path: Path) -> No
             self.batch_latest_calls = 0
             self.batch_counts_calls = 0
 
-        async def get_latest_snapshot(self, repo_id: int):  # type: ignore[override]
+        async def get_latest_snapshot(self, repo_id: int, *, branch: str | None = None):  # type: ignore[override]
             self.single_latest_calls += 1
-            return await super().get_latest_snapshot(repo_id)
+            return await super().get_latest_snapshot(repo_id, branch=branch)
 
         async def list_snapshots(self, repo_id: int, *, limit: int = 50):  # type: ignore[override]
             self.list_snapshots_calls += 1
@@ -656,9 +657,9 @@ def test_admin_overview_and_repos_avoid_n_plus_one_queries(tmp_path: Path) -> No
             self.count_indexed_calls += 1
             return await super().count_indexed_repos()
 
-        async def get_latest_snapshots_for_repos(self, repo_ids):  # type: ignore[override]
+        async def get_branch_latest_snapshots_for_repos(self, repo_ids):  # type: ignore[override]
             self.batch_latest_calls += 1
-            return await super().get_latest_snapshots_for_repos(repo_ids)
+            return await super().get_branch_latest_snapshots_for_repos(repo_ids)
 
         async def count_snapshots_for_repos(self, repo_ids):  # type: ignore[override]
             self.batch_counts_calls += 1
@@ -735,3 +736,94 @@ def test_admin_overview_and_repos_avoid_n_plus_one_queries(tmp_path: Path) -> No
     assert store.count_indexed_calls == 1
     assert store.batch_latest_calls == 1
     assert store.batch_counts_calls == 1
+
+
+def test_admin_tracked_branches_crud_exact_rebuild_and_distinct_count(tmp_path: Path) -> None:
+    """Admin CRUD persists tracked_branches, validates globs, enqueues exact branches on create, and counts distinct repos."""
+    import hashlib
+
+    from factory_core.db.types import SnapshotCreate
+
+    store = InMemoryApiIndexRepository()
+    fs_store = FilesystemSnapshotStore(tmp_path / "snaps")
+    app = build_api_index_app(store=store, snapshot_store=fs_store, bootstrap_admin_token="admin-tok")
+    headers = {"Authorization": "Bearer admin-tok", "X-Eidos-Actor": "ops-bob"}
+
+    with TestClient(app) as client:
+        # Reject invalid branch patterns with 400
+        for bad_patterns in (["release/***"], ["../evil"], ["a" * 256], [f"b/{i}" for i in range(51)]):
+            bad_resp = client.post(
+                "/v1/admin/repos",
+                json={"forge": "github", "slug": "acme/bad-br", "tracked_branches": bad_patterns},
+                headers=headers,
+            )
+            assert bad_resp.status_code == 400
+
+        # Create repo with exact branches + glob: trigger_rebuild enqueues exact branches only (not glob)
+        created = client.post(
+            "/v1/admin/repos",
+            json={
+                "forge": "github",
+                "slug": "acme/multi",
+                "default_branch": "main",
+                "tracked_branches": ["main", "release/2.x", "release/*"],
+                "trigger_rebuild": True,
+            },
+            headers=headers,
+        )
+        assert created.status_code == 201
+        repo_data = created.json()
+        repo_id = repo_data["id"]
+        assert repo_data["tracked_branches"] == ["main", "release/2.x", "release/*"]
+        jobs = asyncio.run(store.list_jobs(repo_id=repo_id))
+        assert sorted(j.branch for j in jobs) == ["main", "release/2.x"]
+
+        # Seed latest snapshots on BOTH main and release/2.x -> repos_indexed must still be 1!
+        digest = hashlib.sha256(b"x").hexdigest()
+        for br, sha in (("main", "1" * 40), ("release/2.x", "2" * 40)):
+            asyncio.run(
+                store.commit_snapshot(
+                    SnapshotCreate(
+                        repo_id=repo_id,
+                        commit_sha=sha,
+                        branch=br,
+                        schema_version="4",
+                        embedding_schema_version="",
+                        uncompressed_sha256=digest,
+                        uncompressed_bytes=1,
+                        zstd_object_key=f"k/{br}.zst",
+                        zstd_sha256=digest,
+                        zstd_bytes=1,
+                        gzip_object_key=f"k/{br}.gz",
+                        gzip_sha256=digest,
+                        gzip_bytes=1,
+                    ),
+                    update_latest=True,
+                )
+            )
+        ov = client.get("/v1/admin/overview", headers=headers)
+        assert ov.status_code == 200
+        assert ov.json()["repos_indexed"] == 1
+        assert ov.json()["snapshots_total"] == 2
+
+        detail = client.get(f"/v1/admin/repos/{repo_id}", headers=headers)
+        assert detail.status_code == 200
+        assert [s["branch"] for s in detail.json()["branch_snapshots"]] == ["main", "release/2.x"]
+
+        # PATCH with empty tracked_branches resets to [default_branch]
+        patched = client.patch(
+            f"/v1/admin/repos/{repo_id}",
+            json={"tracked_branches": []},
+            headers=headers,
+        )
+        assert patched.status_code == 200
+        assert patched.json()["tracked_branches"] == ["main"]
+
+        # PATCH default_branch when tracked_branches equals [old_default] keeps default tracking in sync
+        renamed = client.patch(
+            f"/v1/admin/repos/{repo_id}",
+            json={"default_branch": "trunk"},
+            headers=headers,
+        )
+        assert renamed.status_code == 200
+        assert renamed.json()["tracked_branches"] == ["trunk"]

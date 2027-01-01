@@ -119,6 +119,10 @@ class Repo(ApiIndexSQLModel, table=True):
     forge: str = Field(sa_column=Column(Text(), nullable=False))
     slug: str = Field(sa_column=Column(Text(), nullable=False))
     default_branch: str = Field(default="main", sa_column=Column(Text(), nullable=False, server_default=text("'main'")))
+    tracked_branches: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(JSONB(astext_type=Text()), nullable=False, server_default=text("'[]'::jsonb")),
+    )
     clone_url: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
     token_env: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
     webhook_secret_env: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
@@ -258,6 +262,7 @@ repo_poll_state_table = sa.table(
     sa.column("repo_id", BigInteger()),
     sa.column("last_polled_at", DateTime(timezone=True)),
     sa.column("last_remote_sha", Text()),
+    sa.column("branch_heads", JSONB(astext_type=Text())),
     sa.column("poll_failure_count", Integer()),
     sa.column("next_poll_at", DateTime(timezone=True)),
     sa.column("updated_at", DateTime(timezone=True)),

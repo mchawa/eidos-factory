@@ -36,3 +36,6 @@ Communicates directly with `CNT-API-INDEX` `/v1/admin/*` over server-side loader
 - `resolveApiIndexUrl`
 - `WebConsoleEnvConfig`
 - `parseBulkReposInput`
+- `MAX_TRACKED_BRANCHES`
+- `validateBranchPattern`
+- `parseTrackedBranchesInput`

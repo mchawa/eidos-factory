@@ -30,6 +30,7 @@ from api_index.api.schemas import (
 )
 from api_index.services.auth import AuthError
 from api_index.services.embed_proxy import EmbedProxyError
+from factory_core.security import validate_branch_name
 from factory_core.storage import ObjectNotFoundError, StorageError
 
 _SNAPSHOT_SHA_QUERY_RE = re.compile(r"\A(?:latest|[0-9a-fA-F]{7,64})\Z")
@@ -96,8 +97,18 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
             limit=limit,
             offset=offset,
         )
-        latest_by_repo = await runtime.store.get_latest_snapshots_for_repos([repo.id for repo in repos])
-        items = [serialize_client_repo(repo, latest_snapshot=latest_by_repo.get(repo.id)) for repo in repos]
+        branch_snaps_by_repo = await runtime.store.get_branch_latest_snapshots_for_repos([repo.id for repo in repos])
+        items = [
+            serialize_client_repo(
+                repo,
+                latest_snapshot=next(
+                    (s for s in branch_snaps_by_repo.get(repo.id, ()) if s.branch == repo.default_branch),
+                    None,
+                ),
+                branch_snapshots=branch_snaps_by_repo.get(repo.id, ()),
+            )
+            for repo in repos
+        ]
         return orjson_response({"items": items, "total": total, "limit": limit, "offset": offset})
 
     @router.get("/v1/repos/{repo_id}/index-snapshot")
@@ -132,6 +143,14 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
         if encoding_raw not in ("zstd", "gzip"):
             return error_response("Unsupported 'encoding'; expected 'zstd' or 'gzip'.", status_code=400)
 
+        raw_branch = str(request.query_params.get("branch") or "").strip()
+        explicit_branch: str | None = None
+        if raw_branch:
+            try:
+                explicit_branch = validate_branch_name(raw_branch)
+            except ValueError as exc:
+                return error_response(f"Invalid 'branch' query parameter: {exc}", status_code=400)
+
         repo = await runtime.store.get_repo(parsed_repo_id)
         if repo is None or not repo.enabled:
             runtime.metrics.snapshot_downloads.inc(encoding=encoding_raw, outcome="not_found")
@@ -139,9 +158,14 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
 
         is_latest_query = sha.lower() == "latest"
         if is_latest_query:
-            snapshot = await runtime.store.get_latest_snapshot(parsed_repo_id)
+            target_branch = explicit_branch or repo.default_branch
+            snapshot = await runtime.store.get_latest_snapshot(parsed_repo_id, branch=target_branch)
         else:
-            snapshot = await runtime.store.get_snapshot_by_sha(parsed_repo_id, sha.lower())
+            snapshot = await runtime.store.get_snapshot_by_sha(
+                parsed_repo_id,
+                sha.lower(),
+                branch=explicit_branch,
+            )
 
         if snapshot is None:
             runtime.metrics.snapshot_downloads.inc(encoding=encoding_raw, outcome="not_found")
@@ -161,6 +185,7 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
         common_headers = {
             "ETag": etag,
             "X-Eidos-Repo-Id": str(snapshot.repo_id),
+            "X-Eidos-Branch": snapshot.branch,
             "X-Eidos-Commit-Sha": snapshot.commit_sha,
             "X-Eidos-Snapshot-Sha256": snapshot.uncompressed_sha256,
             "X-Eidos-Snapshot-Wire-Sha256": wire_sha,
