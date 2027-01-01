@@ -276,6 +276,9 @@ def build_portal_csp(origin: str | None) -> str:
     )
 
 
+_SVG_PORTAL_CSP = "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'; frame-ancestors 'none'"
+
+
 def build_portal_headers(
     *,
     rel_path: str,
@@ -293,11 +296,18 @@ def build_portal_headers(
         # Safe without Access-Control-Allow-Credentials; needed for opaque-origin sandboxed ES module/fetch loads.
         "Access-Control-Allow-Origin": "*",
     }
-    if content_type.startswith("text/html"):
+    lower_ct = content_type.lower()
+    if lower_ct.startswith("text/html"):
         headers["Content-Security-Policy"] = build_portal_csp(origin)
         headers["X-Frame-Options"] = "DENY"
         headers["Cache-Control"] = "private, no-store"
         headers["Pragma"] = "no-cache"
+    elif lower_ct.startswith("image/svg+xml"):
+        headers["Content-Security-Policy"] = _SVG_PORTAL_CSP
+        headers["X-Frame-Options"] = "DENY"
+        headers["Cache-Control"] = (
+            "private, max-age=31536000, immutable" if is_immutable_portal_asset(rel_path) else "private, no-store"
+        )
     elif is_immutable_portal_asset(rel_path):
         headers["Cache-Control"] = "private, max-age=31536000, immutable"
     else:

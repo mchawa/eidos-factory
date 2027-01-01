@@ -207,6 +207,12 @@ export async function loader({ request, params }: LoaderFunctionArgs): Promise<R
     headers.set("X-Frame-Options", "DENY");
     headers.set("Cache-Control", "private, no-store");
     headers.set("Pragma", "no-cache");
+  } else if (contentType.startsWith("image/svg+xml")) {
+    headers.set(
+      "Content-Security-Policy",
+      "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'; frame-ancestors 'none'",
+    );
+    headers.set("X-Frame-Options", "DENY");
   }
 
   return new Response(request.method === "HEAD" ? null : upstream.body, {

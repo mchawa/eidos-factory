@@ -867,6 +867,16 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
             },
           });
         }
+        if (url.endsWith(`/v1/portal/${sampleTicket}/favicon.svg`)) {
+          return new Response("<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'></svg>", {
+            status: 200,
+            headers: {
+              "Content-Type": "image/svg+xml",
+              "Cache-Control": "private, no-store",
+              "Content-Security-Policy": "default-src *",
+            },
+          });
+        }
         return new Response("not found", { status: 404 });
       }),
     );
@@ -936,6 +946,24 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
       );
       expect(assetResp.status).toBe(200);
       expect(assetResp.headers.get("Cache-Control")).toBe("private, max-age=31536000, immutable");
+
+      // SVG responses enforce strict sandbox CSP (no allow-scripts or allow-same-origin) and X-Frame-Options: DENY
+      const svgResp = await portalProxyLoader(
+        makeArgs(
+          `http://console.test:3000/portal/${sampleTicket}/favicon.svg`,
+          { ticket: sampleTicket, "*": "favicon.svg" },
+          "/portal/:ticket/*",
+        ),
+      );
+      expect(svgResp.status).toBe(200);
+      expect(svgResp.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(svgResp.headers.get("X-Frame-Options")).toBe("DENY");
+      const svgCsp = svgResp.headers.get("Content-Security-Policy") ?? "";
+      expect(svgCsp).toBe(
+        "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'; frame-ancestors 'none'",
+      );
+      expect(svgCsp).not.toContain("allow-scripts");
+      expect(svgCsp).not.toContain("allow-same-origin");
 
       // Root redirect adds trailing slash; bad method, invalid ticket, and traversal are rejected
       const redirRoot = await portalProxyLoader(

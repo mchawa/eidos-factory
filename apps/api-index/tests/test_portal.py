@@ -203,6 +203,19 @@ def test_portal_auth_traversal_headers_tickets_and_isolation(tmp_path: Path) -> 
         assert spec_resp.headers["content-type"].startswith("application/json")
         assert spec_resp.headers["cache-control"] == "private, no-store"
 
+        svg_resp = client.get(f"/v1/repos/{repo_a_id}/portal/favicon.svg", headers=auth_a)
+        assert svg_resp.status_code == 200
+        assert svg_resp.headers["content-type"].startswith("image/svg+xml")
+        assert svg_resp.headers["x-content-type-options"] == "nosniff"
+        assert svg_resp.headers["x-frame-options"] == "DENY"
+        assert svg_resp.headers["cache-control"] == "private, no-store"
+        svg_csp = svg_resp.headers["content-security-policy"]
+        assert (
+            svg_csp == "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'; frame-ancestors 'none'"
+        )
+        assert "allow-scripts" not in svg_csp
+        assert "allow-same-origin" not in svg_csp
+
         # 5. Disallowed extension (.xhtml) rejected 404
         assert client.get(f"/v1/repos/{repo_a_id}/portal/evil.xhtml", headers=auth_a).status_code == 404
 
