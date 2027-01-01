@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
 from typing import Any
@@ -157,6 +157,10 @@ class InMemoryApiIndexRepository:
         history_depth: int | None = None,
         max_snapshots: int | None = None,
         poll_interval_seconds: int | None = None,
+        github_app_id: int | None = None,
+        github_app_installation_id: int | None = None,
+        github_app_private_key_env: str | None = None,
+        github_app_private_key_file: str | None = None,
     ) -> RepoRecord:
         from factory_core.security import validate_tracked_branches
 
@@ -195,6 +199,10 @@ class InMemoryApiIndexRepository:
             next_poll_at=None,
             created_at=now,
             updated_at=now,
+            github_app_id=github_app_id,
+            github_app_installation_id=github_app_installation_id,
+            github_app_private_key_env=github_app_private_key_env,
+            github_app_private_key_file=github_app_private_key_file,
         )
         self._repos[record.id] = record
         self._repos_by_key[key] = record.id
@@ -232,6 +240,10 @@ class InMemoryApiIndexRepository:
                 history_depth=item.history_depth,
                 max_snapshots=item.max_snapshots,
                 poll_interval_seconds=item.poll_interval_seconds,
+                github_app_id=item.github_app_id,
+                github_app_installation_id=item.github_app_installation_id,
+                github_app_private_key_env=item.github_app_private_key_env,
+                github_app_private_key_file=item.github_app_private_key_file,
             )
             return created, True
         existing = self._repos[existing_id]
@@ -253,6 +265,10 @@ class InMemoryApiIndexRepository:
             history_depth=item.history_depth,
             max_snapshots=item.max_snapshots,
             poll_interval_seconds=item.poll_interval_seconds,
+            github_app_id=item.github_app_id,
+            github_app_installation_id=item.github_app_installation_id,
+            github_app_private_key_env=item.github_app_private_key_env,
+            github_app_private_key_file=item.github_app_private_key_file,
             updated_at=self._now(),
         )
         self._repos[existing_id] = updated
@@ -348,6 +364,14 @@ class InMemoryApiIndexRepository:
         clear_max_snapshots: bool = False,
         poll_interval_seconds: int | None = None,
         clear_poll_interval_seconds: bool = False,
+        github_app_id: int | None = None,
+        clear_github_app_id: bool = False,
+        github_app_installation_id: int | None = None,
+        clear_github_app_installation_id: bool = False,
+        github_app_private_key_env: str | None = None,
+        clear_github_app_private_key_env: bool = False,
+        github_app_private_key_file: str | None = None,
+        clear_github_app_private_key_file: bool = False,
     ) -> RepoRecord:
         from factory_core.security import validate_tracked_branches
 
@@ -395,6 +419,38 @@ class InMemoryApiIndexRepository:
                 None
                 if clear_poll_interval_seconds
                 else (poll_interval_seconds if poll_interval_seconds is not None else existing.poll_interval_seconds)
+            ),
+            github_app_id=(
+                None
+                if clear_github_app_id
+                else (github_app_id if github_app_id is not None else existing.github_app_id)
+            ),
+            github_app_installation_id=(
+                None
+                if clear_github_app_installation_id
+                else (
+                    github_app_installation_id
+                    if github_app_installation_id is not None
+                    else existing.github_app_installation_id
+                )
+            ),
+            github_app_private_key_env=(
+                None
+                if clear_github_app_private_key_env
+                else (
+                    github_app_private_key_env
+                    if github_app_private_key_env is not None
+                    else existing.github_app_private_key_env
+                )
+            ),
+            github_app_private_key_file=(
+                None
+                if clear_github_app_private_key_file
+                else (
+                    github_app_private_key_file
+                    if github_app_private_key_file is not None
+                    else existing.github_app_private_key_file
+                )
             ),
             updated_at=self._now(),
         )
@@ -460,15 +516,31 @@ class InMemoryApiIndexRepository:
     async def get_snapshot(self, snapshot_id: int) -> SnapshotRecord | None:
         return self._snapshots.get(snapshot_id)
 
-    async def get_latest_snapshot(self, repo_id: int, *, branch: str | None = None) -> SnapshotRecord | None:
+    async def get_latest_snapshot(
+        self,
+        repo_id: int,
+        *,
+        branch: str | None = None,
+        schema_version: str | None = None,
+    ) -> SnapshotRecord | None:
         target_branch = branch.strip() if isinstance(branch, str) and branch.strip() else None
         if target_branch is None:
             repo = self._repos.get(repo_id)
             target_branch = repo.default_branch if repo is not None else "main"
-        for snap in self._snapshots.values():
-            if snap.repo_id == repo_id and snap.branch == target_branch and snap.is_latest:
-                return snap
-        return None
+        if schema_version is None:
+            for snap in self._snapshots.values():
+                if snap.repo_id == repo_id and snap.branch == target_branch and snap.is_latest:
+                    return snap
+            return None
+        matches = [
+            snap
+            for snap in self._snapshots.values()
+            if snap.repo_id == repo_id and snap.branch == target_branch and snap.schema_version == schema_version
+        ]
+        if not matches:
+            return None
+        matches.sort(key=lambda s: (s.is_latest, s.built_at, s.id), reverse=True)
+        return matches[0]
 
     async def get_snapshot_by_sha(
         self,
@@ -497,6 +569,7 @@ class InMemoryApiIndexRepository:
         matches.sort(
             key=lambda s: (
                 1 if (target_branch is None and default_branch is not None and s.branch == default_branch) else 0,
+                s.is_latest,
                 s.built_at,
                 s.id,
             ),
@@ -538,6 +611,46 @@ class InMemoryApiIndexRepository:
                 grouped.setdefault(snap.repo_id, []).append(snap)
         for items in grouped.values():
             items.sort(key=lambda s: s.branch)
+        return grouped
+
+    async def list_snapshots_for_repos(
+        self,
+        repo_ids: Sequence[int],
+        *,
+        max_per_repo: Mapping[int, int] | None = None,
+        default_limit: int = 5,
+        exclude_snapshot_ids: Collection[int] | None = None,
+    ) -> dict[int, list[SnapshotRecord]]:
+        unique_ids = sorted(set(int(rid) for rid in repo_ids))
+        if not unique_ids:
+            return {}
+        excluded = {int(sid) for sid in exclude_snapshot_ids} if exclude_snapshot_ids else set()
+        clamped_default = max(1, min(100, int(default_limit)))
+        grouped: dict[int, list[SnapshotRecord]] = {rid: [] for rid in unique_ids}
+        for snap in self._snapshots.values():
+            if snap.repo_id in grouped and snap.id not in excluded:
+                grouped[snap.repo_id].append(snap)
+        for rid in unique_ids:
+            limit = (
+                max(1, min(100, int(max_per_repo[rid])))
+                if max_per_repo is not None and rid in max_per_repo
+                else clamped_default
+            )
+            repo = self._repos.get(rid)
+            default_branch = repo.default_branch if repo is not None else None
+            ranked = sorted(
+                grouped[rid],
+                key=lambda s: (
+                    s.is_latest,
+                    1 if (default_branch is not None and s.branch == default_branch) else 0,
+                    s.built_at,
+                    s.id,
+                ),
+                reverse=True,
+            )
+            selected = ranked[:limit]
+            selected.sort(key=lambda s: (s.built_at, s.id), reverse=True)
+            grouped[rid] = selected
         return grouped
 
     async def count_snapshots_for_repos(self, repo_ids: Sequence[int]) -> dict[int, int]:

@@ -112,7 +112,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ReadyResponse"
         "503":
-          description: Not ready (embeddings enabled with zero warm workers ready)
+          description: Not ready (embeddings enabled with zero warm workers ready, awaiting model-manifest.json seed, or model integrity verification failed)
           content:
             application/json:
               schema:
@@ -168,7 +168,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "503":
-          description: Embeddings disabled, weights/runtime unavailable, worker error, or bounded pending queue overloaded
+          description: Embeddings disabled, awaiting model seed, model integrity verification failed, weights/runtime unavailable, worker error, or bounded pending queue overloaded
           headers:
             Retry-After:
               description: Present when rejected due to bounded pending queue overflow (value 1)

@@ -1,6 +1,6 @@
 # Overlay for external S3-compatible object storage (AWS S3, Google Cloud Storage, Cloudflare R2,
 # or an external RustFS cluster): removes the bundled RustFS StatefulSet/Service/NetworkPolicy,
-# updates S3 endpoint defaults, and grants api-index + migration outbound HTTPS (443) egress.
+# updates S3 endpoint defaults, and grants api-index, svc-embed, and migration outbound HTTPS (443) egress.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
@@ -30,6 +30,12 @@ patches:
       version: v1
       kind: NetworkPolicy
       name: api-index-egress
+    path: patch-networkpolicy-external-s3.yaml
+  - target:
+      group: networking.k8s.io
+      version: v1
+      kind: NetworkPolicy
+      name: svc-embed-egress
     path: patch-networkpolicy-external-s3.yaml
   - target:
       group: networking.k8s.io

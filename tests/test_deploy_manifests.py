@@ -84,11 +84,12 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert "COPY apps/api-index/scripts apps/api-index/scripts" in api_df
     assert "COPY apps/api-index/openapi.yaml apps/api-index/openapi.yaml" in api_df
 
-    # svc-embed Dockerfile: installs eidos-ai[semantic]==1.4.0 in /opt/eidos AFTER USER 1000:1000; copies openapi.yaml, ZERO alembic.
+    # svc-embed Dockerfile: installs eidos-ai[semantic]==1.4.0 in /opt/eidos AFTER USER 1000:1000; pre-creates /staging; copies openapi.yaml, ZERO alembic.
     embed_df = _strip_dockerfile_comments((REPO_ROOT / "apps/svc-embed/Dockerfile").read_text(encoding="utf-8"))
     embed_install = re.search(r'uv tool install\s+"?eidos-ai\[semantic\]==1\.4\.0"?', embed_df)
     assert embed_install is not None
     assert "/opt/eidos/bin" in embed_df
+    assert "/staging" in embed_df
     assert embed_df.index("USER 1000:1000") < embed_install.start()
     assert "COPY apps/svc-embed/openapi.yaml apps/svc-embed/openapi.yaml" in embed_df
     assert "alembic" not in embed_df.lower()
@@ -226,11 +227,12 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         "migrate-worker-indexer",
         "api-index",
         "svc-embed",
+        "model-seed",
         "worker-indexer",
         "web-console",
     }
     assert set(compose_apps["services"]) == expected_app_services
-    assert set(compose_apps["volumes"]) == {"embed_models"}
+    assert set(compose_apps["volumes"]) == {"embed_models", "embed_seed_staging"}
     assert compose_apps["networks"] == {"eidos-factory": {"name": "eidos-factory"}}
 
     # Zero cross-file depends_on: every depends_on target inside docker-compose.apps.yml must exist in apps.yml.
@@ -246,6 +248,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         "migrate-worker-indexer": "apps/worker-indexer/Dockerfile",
         "api-index": "apps/api-index/Dockerfile",
         "svc-embed": "apps/svc-embed/Dockerfile",
+        "model-seed": "apps/svc-embed/Dockerfile",
         "worker-indexer": "apps/worker-indexer/Dockerfile",
         "web-console": "apps/web-console/Dockerfile",
     }
@@ -276,6 +279,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert "http://svc-embed:8082" in api_svc["environment"]["EMBED_SERVICE_URL"]
     assert "35" in str(api_svc["environment"]["EMBED_PROXY_TIMEOUT_SECONDS"])
     assert "S3_FORCE_PATH_STYLE" in api_svc["environment"]
+    assert "ALLOWED_SECRET_FILE_DIRS" in api_svc["environment"]
     assert "GITHUB_TOKEN" not in api_svc["environment"] and "GITLAB_TOKEN" not in api_svc["environment"]
 
     embed_svc = compose_apps["services"]["svc-embed"]
@@ -283,7 +287,19 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert "DATABASE_URL" not in embed_svc["environment"]
     assert ":?" in embed_svc["environment"]["EMBED_INTERNAL_TOKEN"]
     assert "30" in str(embed_svc["environment"]["EMBED_REQUEST_TIMEOUT_SECONDS"])
+    assert "HF_HUB_OFFLINE" in embed_svc["environment"]
     assert any(":/models" in vol for vol in embed_svc["volumes"])
+
+    seed_svc = compose_apps["services"]["model-seed"]
+    assert seed_svc["profiles"] == ["model-seed"]
+    assert seed_svc["restart"] == "no"
+    assert seed_svc["entrypoint"] == ["python", "-m", "svc_embed.services.model_seed"]
+    assert seed_svc["command"] == []
+    assert "DATABASE_URL" not in seed_svc["environment"]
+    assert "ADMIN_API_TOKEN" not in seed_svc["environment"]
+    assert "EMBED_INTERNAL_TOKEN" not in seed_svc["environment"]
+    assert "embed_seed_staging:/staging" in seed_svc["volumes"]
+    assert not any(str(t).startswith("/staging") for t in seed_svc.get("tmpfs", []))
 
     indexer_svc = compose_apps["services"]["worker-indexer"]
     assert indexer_svc["command"][:3] == ["python", "-m", "worker_indexer"]
@@ -293,6 +309,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert ":?" in indexer_svc["environment"]["EMBED_INTERNAL_TOKEN"]
     assert "http://svc-embed:8082" in indexer_svc["environment"]["EMBED_SERVICE_URL"]
     assert "S3_FORCE_PATH_STYLE" in indexer_svc["environment"]
+    assert "ALLOWED_SECRET_FILE_DIRS" in indexer_svc["environment"]
     assert any(str(t).startswith("/work") for t in indexer_svc.get("tmpfs", []))
 
     web_svc = compose_apps["services"]["web-console"]
@@ -322,6 +339,8 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         "EMBED_INTERNAL_TOKEN=",
         "EMBED_PROXY_TIMEOUT_SECONDS=35",
         "EMBED_REQUEST_TIMEOUT_SECONDS=30",
+        "HF_HUB_OFFLINE=1",
+        "ALLOWED_SECRET_FILE_DIRS=",
         "CONSOLE_SESSION_SECRET=",
     ):
         assert required_var in env_apps_example
@@ -357,7 +376,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert "ADMIN_API_TOKEN" not in web_env_example
     assert "GITHUB_TOKEN" not in web_env_example and "GITLAB_TOKEN" not in web_env_example
 
-    # 5. Kubernetes base manifests: Kustomization, Deployments, HPA, PDB, StatefulSets, Job, SecurityContexts, Secrets.
+    # 5. Kubernetes base manifests: Kustomization, Deployments, HPA, PDB, StatefulSets, Jobs, SecurityContexts, Secrets.
     base_kustom = parsed["deploy/k8s/base/kustomization.yaml"][0]
     expected_base_resources = {
         "namespace.yaml",
@@ -365,6 +384,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         "postgres.yaml",
         "rustfs.yaml",
         "migrate-job.yaml",
+        "model-seed-job.yaml",
         "api-index.yaml",
         "svc-embed.yaml",
         "worker-indexer.yaml",
@@ -417,6 +437,36 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert mig_worker_spec["containers"][0]["image"].endswith("/worker-indexer:0.1")
     assert mig_worker_spec["containers"][0]["command"] == ["/app/apps/worker-indexer/scripts/migrate.sh"]
 
+    # Model-seed Job (one-shot Harrier ONNX seeder, zero DB/embed/admin secrets)
+    seed_job = parsed["deploy/k8s/base/model-seed-job.yaml"][0]
+    assert seed_job["kind"] == "Job"
+    assert seed_job["metadata"]["name"] == "eidos-factory-model-seed"
+    assert seed_job["spec"]["template"]["metadata"]["labels"] == {
+        "app": "model-seed",
+        "app.kubernetes.io/component": "model-seed",
+    }
+    seed_spec = seed_job["spec"]["template"]["spec"]
+    _assert_hardened_pod_spec(seed_spec, expected_uid=1000, label="model-seed")
+    seed_c = seed_spec["containers"][0]
+    assert seed_c["image"].endswith("/svc-embed:0.1")
+    assert seed_c["args"] == ["python", "-m", "svc_embed.services.model_seed"]
+    seed_env_names = {e["name"] for e in seed_c["env"]}
+    assert {"EMBED_MODEL_S3_PREFIX", "EIDOS_SEMANTIC_VARIANT", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"} <= (
+        seed_env_names
+    )
+    assert "DATABASE_URL" not in seed_env_names
+    assert "EMBED_INTERNAL_TOKEN" not in seed_env_names
+    assert "ADMIN_API_TOKEN" not in seed_env_names
+    seed_secret_names = {
+        e["valueFrom"]["secretKeyRef"]["name"]
+        for e in seed_c["env"]
+        if isinstance(e.get("valueFrom"), dict) and "secretKeyRef" in e["valueFrom"]
+    }
+    assert seed_secret_names == {"eidos-factory-storage-secrets"}
+    assert any(m["mountPath"] == "/staging" for m in seed_c["volumeMounts"])
+    seed_vols = {v["name"]: v for v in seed_spec["volumes"]}
+    assert seed_vols["staging"]["emptyDir"]["sizeLimit"] == "6Gi"
+
     # api-index: Deployment (replicas>=2, /healthz + /readyz, zero Forge PATs), HPA, PDB
     api_docs = {doc["kind"]: doc for doc in parsed["deploy/k8s/base/api-index.yaml"]}
     assert {"Service", "Deployment", "HorizontalPodAutoscaler", "PodDisruptionBudget"} == set(api_docs)
@@ -431,15 +481,27 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert api_c["readinessProbe"]["timeoutSeconds"] >= 5
     api_env_map = {e["name"]: e for e in api_c["env"]}
     api_env_names = set(api_env_map)
-    assert {"DATABASE_URL", "ADMIN_API_TOKEN", "EMBED_SERVICE_URL", "EMBED_INTERNAL_TOKEN"} <= api_env_names
+    assert {
+        "DATABASE_URL",
+        "ADMIN_API_TOKEN",
+        "EMBED_SERVICE_URL",
+        "EMBED_INTERNAL_TOKEN",
+        "ALLOWED_SECRET_FILE_DIRS",
+    } <= api_env_names
     assert "GITHUB_TOKEN" not in api_env_names and "GITLAB_TOKEN" not in api_env_names
     cm_data = parsed["deploy/k8s/base/configmap.yaml"][0]["data"]
+    assert cm_data["ALLOWED_SECRET_FILE_DIRS"] == "/var/run/secrets/eidos-factory/github-app"
+    assert cm_data["EMBED_MODEL_S3_PREFIX"]
+    assert api_env_map["ALLOWED_SECRET_FILE_DIRS"]["valueFrom"]["configMapKeyRef"] == {
+        "name": "eidos-factory-config",
+        "key": "ALLOWED_SECRET_FILE_DIRS",
+    }
     assert api_env_map["EMBED_PROXY_TIMEOUT_SECONDS"]["valueFrom"]["configMapKeyRef"]["key"] == (
         "EMBED_PROXY_TIMEOUT_SECONDS"
     )
     assert int(cm_data["EMBED_PROXY_TIMEOUT_SECONDS"]) > int(cm_data["EMBED_REQUEST_TIMEOUT_SECONDS"])
 
-    # svc-embed: Deployment (ZERO DATABASE_URL, /healthz + /readyz, /models cache), HPA, PDB
+    # svc-embed: Deployment (ZERO DATABASE_URL, HF_HUB_OFFLINE=1, /healthz + /readyz, /models cache), HPA, PDB
     embed_docs = {doc["kind"]: doc for doc in parsed["deploy/k8s/base/svc-embed.yaml"]}
     assert {"Service", "Deployment", "HorizontalPodAutoscaler", "PodDisruptionBudget"} == set(embed_docs)
     embed_pod = embed_docs["Deployment"]["spec"]["template"]["spec"]
@@ -450,9 +512,11 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert embed_c["livenessProbe"]["timeoutSeconds"] >= 5
     assert embed_c["readinessProbe"]["httpGet"]["path"] == "/readyz"
     assert embed_c["readinessProbe"]["timeoutSeconds"] >= 5
-    embed_env_names = {e["name"] for e in embed_c["env"]}
+    embed_env_map = {e["name"]: e for e in embed_c["env"]}
+    embed_env_names = set(embed_env_map)
     assert "DATABASE_URL" not in embed_env_names
     assert "EMBED_INTERNAL_TOKEN" in embed_env_names
+    assert embed_env_map["HF_HUB_OFFLINE"]["value"] == "1"
     embed_secret_names = {
         e["valueFrom"]["secretKeyRef"]["name"]
         for e in embed_c["env"]
@@ -460,8 +524,10 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     }
     assert "eidos-factory-db-secrets" not in embed_secret_names
     assert any(m["mountPath"] == "/models" for m in embed_c["volumeMounts"])
+    embed_vols = {v["name"]: v for v in embed_pod["volumes"]}
+    assert embed_vols["models"]["emptyDir"]["sizeLimit"] == "6Gi"
 
-    # worker-indexer: Deployment (/healthz + /readyz, /work mount), HPA, PDB
+    # worker-indexer: Deployment (/healthz + /readyz, /work mount, optional 0444/292 GitHub App Secret), HPA, PDB
     indexer_docs = {doc["kind"]: doc for doc in parsed["deploy/k8s/base/worker-indexer.yaml"]}
     assert {"Service", "Deployment", "HorizontalPodAutoscaler", "PodDisruptionBudget"} == set(indexer_docs)
     indexer_pod = indexer_docs["Deployment"]["spec"]["template"]["spec"]
@@ -473,6 +539,22 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert indexer_c["readinessProbe"]["httpGet"]["path"] == "/readyz"
     assert indexer_c["readinessProbe"]["timeoutSeconds"] >= 5
     assert any(m["mountPath"] == "/work" for m in indexer_c["volumeMounts"])
+    indexer_env_map = {e["name"]: e for e in indexer_c["env"]}
+    assert "ALLOWED_SECRET_FILE_DIRS" in indexer_env_map
+    assert indexer_env_map["ALLOWED_SECRET_FILE_DIRS"]["valueFrom"]["configMapKeyRef"] == {
+        "name": "eidos-factory-config",
+        "key": "ALLOWED_SECRET_FILE_DIRS",
+    }
+    gh_app_mount = next(
+        (m for m in indexer_c["volumeMounts"] if m["mountPath"] == "/var/run/secrets/eidos-factory/github-app"),
+        None,
+    )
+    assert gh_app_mount is not None and gh_app_mount.get("readOnly") is True
+    gh_app_vol = next((v for v in indexer_pod.get("volumes", []) if v["name"] == gh_app_mount["name"]), None)
+    assert gh_app_vol is not None
+    assert gh_app_vol["secret"]["secretName"] == "eidos-factory-github-app-secrets"
+    assert gh_app_vol["secret"]["defaultMode"] == 292
+    assert gh_app_vol["secret"]["optional"] is True
 
     # web-console: Deployment (ZERO DATABASE_URL, ZERO Forge/admin secrets), PDB
     web_docs = {doc["kind"]: doc for doc in parsed["deploy/k8s/base/web-console.yaml"]}
@@ -494,6 +576,22 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     }
     assert web_secret_names == {"eidos-factory-console-secrets"}
 
+    # eidos-factory-github-app-secrets must NEVER be mounted or referenced on api-index, svc-embed, or web-console.
+    for isolated_label, isolated_pod in (("api-index", api_pod), ("svc-embed", embed_pod), ("web-console", web_pod)):
+        vol_secret_names = {
+            vol["secret"]["secretName"]
+            for vol in isolated_pod.get("volumes", [])
+            if isinstance(vol.get("secret"), dict) and "secretName" in vol["secret"]
+        }
+        assert "eidos-factory-github-app-secrets" not in vol_secret_names, isolated_label
+        env_secret_names = {
+            e["valueFrom"]["secretKeyRef"]["name"]
+            for container in isolated_pod["containers"]
+            for e in container.get("env", [])
+            if isinstance(e.get("valueFrom"), dict) and "secretKeyRef" in e["valueFrom"]
+        }
+        assert "eidos-factory-github-app-secrets" not in env_secret_names, isolated_label
+
     # Partitioned Secrets example never leaks DB secrets into embed or console secrets.
     secrets_by_name = {doc["metadata"]["name"]: doc for doc in parsed["deploy/k8s/base/secret.example.yaml"]}
     assert {
@@ -502,6 +600,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         "eidos-factory-api-secrets",
         "eidos-factory-embed-secrets",
         "eidos-factory-indexer-secrets",
+        "eidos-factory-github-app-secrets",
         "eidos-factory-console-secrets",
     } <= set(secrets_by_name)
     assert "DATABASE_URL" not in secrets_by_name["eidos-factory-embed-secrets"]["stringData"]
@@ -516,6 +615,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         "api-index-egress",
         "svc-embed-ingress",
         "svc-embed-egress",
+        "model-seed-egress",
         "worker-indexer-ingress",
         "worker-indexer-egress",
         "web-console-ingress",
@@ -523,39 +623,48 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         "migration-egress",
     } == set(netpol_docs)
 
-    # Postgres 5432 reachable ONLY from api-index, worker-indexer, migration (blocks svc-embed and web-console).
+    # Postgres 5432 reachable ONLY from api-index, worker-indexer, migration (blocks svc-embed, model-seed, web-console).
     pg_in = netpol_docs["postgres-ingress"]["spec"]["ingress"][0]
     assert {p["port"] for p in pg_in["ports"]} == {5432}
     pg_from = {peer["podSelector"]["matchLabels"]["app.kubernetes.io/component"] for peer in pg_in["from"]}
     assert pg_from == {"api-index", "worker-indexer", "migration"}
 
-    # svc-embed 8082 reachable ONLY from api-index and worker-indexer; egress strictly blocks Postgres 5432.
+    # svc-embed 8082 reachable ONLY from api-index and worker-indexer; egress strictly air-gapped (DNS + RustFS 9000 only).
     embed_in = netpol_docs["svc-embed-ingress"]["spec"]["ingress"][0]
     assert {p["port"] for p in embed_in["ports"]} == {8082}
     embed_from = {peer["podSelector"]["matchLabels"]["app.kubernetes.io/component"] for peer in embed_in["from"]}
     assert embed_from == {"api-index", "worker-indexer"}
     embed_out_ports = {p["port"] for rule in netpol_docs["svc-embed-egress"]["spec"]["egress"] for p in rule["ports"]}
     assert 5432 not in embed_out_ports
-    assert embed_out_ports == {53, 5353, 9000, 443}
-    embed_ip_except = netpol_docs["svc-embed-egress"]["spec"]["egress"][-1]["to"][0]["ipBlock"]["except"]
+    assert 443 not in embed_out_ports
+    assert embed_out_ports == {53, 5353, 9000}
+
+    # model-seed Job: ingress blocked, egress allows DNS + RustFS 9000 + public HTTPS 443 (blocks Postgres 5432 & private CIDRs).
+    seed_np = netpol_docs["model-seed-egress"]["spec"]
+    assert seed_np["ingress"] == []
+    seed_out_ports = {p["port"] for rule in seed_np["egress"] for p in rule["ports"]}
+    assert 5432 not in seed_out_ports
+    assert seed_out_ports == {53, 5353, 9000, 443}
+    seed_ip_except = seed_np["egress"][-1]["to"][0]["ipBlock"]["except"]
     for cidr in ("10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16"):
-        assert cidr in embed_ip_except
+        assert cidr in seed_ip_except
 
     # web-console egress reaches ONLY DNS and api-index:8081.
     web_out = netpol_docs["web-console-egress"]["spec"]["egress"]
     assert {p["port"] for rule in web_out for p in rule["ports"]} == {53, 5353, 8081}
     assert web_out[1]["to"] == [{"podSelector": {"matchLabels": {"app.kubernetes.io/component": "api-index"}}}]
 
-    # rustfs 9000 reachable from api-index, worker-indexer, svc-embed, and migration.
+    # rustfs 9000 reachable from api-index, worker-indexer, svc-embed, model-seed, and migration.
     rustfs_in = netpol_docs["rustfs-ingress"]["spec"]["ingress"][0]
     assert {p["port"] for p in rustfs_in["ports"]} == {9000}
     rustfs_from = {peer["podSelector"]["matchLabels"]["app.kubernetes.io/component"] for peer in rustfs_in["from"]}
-    assert {"api-index", "worker-indexer", "svc-embed"} <= rustfs_from
+    assert {"api-index", "worker-indexer", "svc-embed", "model-seed", "migration"} == rustfs_from
 
     # Every egress policy allows CoreDNS (53 + 5353).
     for egress_name in (
         "api-index-egress",
         "svc-embed-egress",
+        "model-seed-egress",
         "worker-indexer-egress",
         "web-console-egress",
         "migration-egress",
@@ -566,7 +675,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
             peer["podSelector"]["matchLabels"].get("app.kubernetes.io/name") == "coredns" for peer in dns_rule["to"]
         ), egress_name
 
-    # 7. External S3 overlay deletes bundled rustfs and extends api-index + migration egress with HTTPS 443.
+    # 7. External S3 overlay deletes bundled rustfs and extends api-index + svc-embed + migration egress with HTTPS 443.
     ext_kustom = parsed["deploy/k8s/overlays/external-s3/kustomization.yaml"][0]
     assert ext_kustom["resources"] == ["../../base"]
     base_objects: set[tuple[str, str, str]] = set()
@@ -592,7 +701,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         ("apps/v1", "StatefulSet", "rustfs"),
         ("networking.k8s.io/v1", "NetworkPolicy", "rustfs-ingress"),
     } == deleted_objects
-    assert patched_netpols == {"api-index-egress", "migration-egress"}
+    assert patched_netpols == {"api-index-egress", "svc-embed-egress", "migration-egress"}
 
     ext_cm = parsed["deploy/k8s/overlays/external-s3/patch-configmap-external-s3.yaml"][0]
     assert ext_cm["data"]["S3_ENDPOINT_URL"].startswith("https://")
@@ -604,6 +713,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert isinstance(raw_ext_np_patch, list) and len(raw_ext_np_patch) == 1
     ext_np_op = cast(dict[str, Any], raw_ext_np_patch[0])
     assert ext_np_op["op"] == "add"
+    assert ext_np_op["path"] == "/spec/egress/-"
     ext_np_val = cast(dict[str, Any], ext_np_op["value"])
     assert ext_np_val["ports"] == [{"protocol": "TCP", "port": 443}]
     assert "169.254.0.0/16" in ext_np_val["to"][0]["ipBlock"]["except"]

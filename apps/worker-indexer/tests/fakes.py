@@ -142,6 +142,10 @@ class InMemoryWorkerIndexerRepository:
         history_depth: int | None = None,
         max_snapshots: int | None = None,
         poll_interval_seconds: int | None = None,
+        github_app_id: int | None = None,
+        github_app_installation_id: int | None = None,
+        github_app_private_key_env: str | None = None,
+        github_app_private_key_file: str | None = None,
     ) -> RepoRecord:
         from factory_core.security import validate_tracked_branches
 
@@ -180,6 +184,10 @@ class InMemoryWorkerIndexerRepository:
             next_poll_at=None,
             created_at=now,
             updated_at=now,
+            github_app_id=github_app_id,
+            github_app_installation_id=github_app_installation_id,
+            github_app_private_key_env=github_app_private_key_env,
+            github_app_private_key_file=github_app_private_key_file,
         )
         self._repos[rec.id] = rec
         self._repos_by_key[key] = rec.id

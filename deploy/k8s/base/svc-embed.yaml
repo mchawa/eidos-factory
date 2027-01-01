@@ -113,6 +113,8 @@ spec:
                   key: EMBED_REQUEST_TIMEOUT_SECONDS
             - name: EIDOS_SEMANTIC_MODEL_DIR
               value: /models
+            - name: HF_HUB_OFFLINE
+              value: "1"
             - name: EIDOS_SEMANTIC_VARIANT
               valueFrom:
                 configMapKeyRef:
@@ -177,7 +179,7 @@ spec:
       volumes:
         - name: models
           emptyDir:
-            sizeLimit: 4Gi
+            sizeLimit: 6Gi
         - name: tmp
           emptyDir:
             sizeLimit: 256Mi

@@ -38,6 +38,7 @@ Implements the layered stateless `api-index` FastAPI + Pydantic v2 + `orjson` ap
 - `RepoBulkItem`
 - `RepoBulkRequest`
 - `RepoUpdateRequest`
+- `RetainedSnapshotSummary`
 - `RebuildRequest`
 - `CancelJobRequest`
 - `TokenCreateRequest`

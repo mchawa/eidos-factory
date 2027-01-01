@@ -203,6 +203,10 @@ class RepoRecord:
     next_poll_at: datetime | None = None
     created_at: datetime = field(default_factory=_utc_now)
     updated_at: datetime = field(default_factory=_utc_now)
+    github_app_id: int | None = None
+    github_app_installation_id: int | None = None
+    github_app_private_key_env: str | None = None
+    github_app_private_key_file: str | None = None
 
     def __post_init__(self) -> None:
         if not self.tracked_branches:
@@ -225,6 +229,10 @@ class RepoUpsertInput:
     history_depth: int | None = None
     max_snapshots: int | None = None
     poll_interval_seconds: int | None = None
+    github_app_id: int | None = None
+    github_app_installation_id: int | None = None
+    github_app_private_key_env: str | None = None
+    github_app_private_key_file: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -437,6 +445,14 @@ def _repo_model_to_record(model: Any, *, poll_state: RepoPollStateRecord | None 
         next_poll_at=next_poll_at,
         created_at=ensure_utc(_field(model, "created_at")) or _utc_now(),
         updated_at=ensure_utc(_field(model, "updated_at")) or _utc_now(),
+        github_app_id=(int(_field(model, "github_app_id")) if _field(model, "github_app_id") is not None else None),
+        github_app_installation_id=(
+            int(_field(model, "github_app_installation_id"))
+            if _field(model, "github_app_installation_id") is not None
+            else None
+        ),
+        github_app_private_key_env=_field(model, "github_app_private_key_env"),
+        github_app_private_key_file=_field(model, "github_app_private_key_file"),
     )
 
 

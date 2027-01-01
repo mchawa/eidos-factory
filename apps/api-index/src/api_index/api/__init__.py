@@ -24,6 +24,7 @@ from api_index.api.schemas import (
     RepoBulkRequest,
     RepoCreateRequest,
     RepoUpdateRequest,
+    RetainedSnapshotSummary,
     SettingsUpdateRequest,
     TokenCreateRequest,
 )
@@ -42,6 +43,7 @@ __all__ = [
     "RepoBulkRequest",
     "RepoCreateRequest",
     "RepoUpdateRequest",
+    "RetainedSnapshotSummary",
     "SettingsUpdateRequest",
     "TokenCreateRequest",
     "build_admin_router",

@@ -389,6 +389,7 @@ def build_worker_runtime(
         config.work_dir,
         max_mirror_disk_mb=config.max_mirror_disk_mb,
         allowed_secret_envs=config.allowed_secret_envs,
+        allowed_secret_file_dirs=config.allowed_secret_file_dirs,
         host_env=host_env,
         allow_local_paths=allow_local_paths,
     )
@@ -442,6 +443,7 @@ def build_worker_runtime(
             yield
         finally:
             await worker.stop()
+            mirror_cache.close()
 
     app = build_indexer_health_app(
         state_store=state_store,
@@ -478,6 +480,7 @@ def serve_worker_indexer(*, host: str = "127.0.0.1", port: int = 8083) -> None:
             yield
         finally:
             await worker.stop()
+            worker.builder.mirror_cache.close()
             await snapshot_store.aclose()
             await engine.dispose()
 

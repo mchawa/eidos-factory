@@ -65,7 +65,7 @@ export function parseIntStrict(
     }
     parsed = Number(trimmed);
   }
-  if (!Number.isInteger(parsed)) {
+  if (!Number.isSafeInteger(parsed)) {
     return null;
   }
   if (min !== undefined && parsed < min) {
@@ -293,6 +293,25 @@ export function validatePublicApiUrl(
   return { ok: true, value: trimmed.replace(/\/+$/, "") };
 }
 
+const PEM_MARKERS = [
+  "-----begin",
+  "-----end",
+  "private key",
+  "rsa private",
+  "ec private",
+  "openssh private",
+  "proc-type:",
+  "dek-info:",
+] as const;
+
+/**
+ * Returns true if value appears to contain raw PEM headers or private key material.
+ */
+export function containsPemMaterial(raw: string): boolean {
+  const lowered = raw.toLowerCase();
+  return PEM_MARKERS.some((marker) => lowered.includes(marker));
+}
+
 /**
  * Validates that a credential reference is an uppercase environment variable name (never a raw secret)
  * and is not on the control-plane secret denylist.
@@ -304,6 +323,12 @@ export function validateEnvVarRef(
   const trimmed = (raw ?? "").trim();
   if (!trimmed) {
     return { ok: true, value: null };
+  }
+  if (containsPemMaterial(trimmed)) {
+    return {
+      ok: false,
+      error: `${label} must not contain raw private key or PEM material.`,
+    };
   }
   if (!ENV_VAR_NAME_RE.test(trimmed)) {
     return {
@@ -319,6 +344,46 @@ export function validateEnvVarRef(
       ok: false,
       error: `${label} '${trimmed}' is reserved by the control plane and cannot be referenced by repositories.`,
     };
+  }
+  return { ok: true, value: trimmed };
+}
+
+/**
+ * Validates a mounted GitHub App private key file path reference against raw PEM material,
+ * relative paths, traversal segments, URLs, and control characters.
+ */
+export function validateSecretFileRef(
+  raw: string | null | undefined,
+  label: string,
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  if (raw === null || raw === undefined) {
+    return { ok: true, value: null };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true, value: null };
+  }
+  if (raw !== trimmed) {
+    return { ok: false, error: `${label} must not have leading or trailing whitespace.` };
+  }
+  if (containsPemMaterial(trimmed)) {
+    return { ok: false, error: `${label} must not contain raw private key or PEM material.` };
+  }
+  if (/[\s\x00-\x1f\x7f\\]/.test(trimmed)) {
+    return { ok: false, error: `${label} must not contain whitespace, control characters, or backslashes.` };
+  }
+  if (trimmed.includes("://")) {
+    return { ok: false, error: `${label} must be an absolute filesystem path, not a URL.` };
+  }
+  if (trimmed.startsWith("-") || !trimmed.startsWith("/")) {
+    return { ok: false, error: `${label} must be an absolute path inside an allowed secrets directory.` };
+  }
+  if (trimmed.endsWith("/")) {
+    return { ok: false, error: `${label} must reference a regular file, not a directory.` };
+  }
+  const segments = trimmed.split("/");
+  if (segments.includes("..") || segments[segments.length - 1] === "" || segments[segments.length - 1] === ".") {
+    return { ok: false, error: `${label} must not contain '..' traversal segments or end with '.'.` };
   }
   return { ok: true, value: trimmed };
 }

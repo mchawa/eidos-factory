@@ -8,7 +8,7 @@ from collections.abc import Mapping
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from factory_core.security import parse_allowed_secret_envs
+from factory_core.security import parse_allowed_secret_envs, parse_allowed_secret_file_dirs
 
 DEFAULT_MAX_BODY_BYTES = 256 * 1024
 DEFAULT_MAX_WEBHOOK_BYTES = 1024 * 1024
@@ -52,6 +52,7 @@ class ApiIndexSettings(BaseModel):
     embed_proxy_timeout_seconds: float = Field(default=DEFAULT_EMBED_PROXY_TIMEOUT_SECONDS, ge=1.0)
     embed_health_timeout_seconds: float = Field(default=DEFAULT_EMBED_HEALTH_TIMEOUT_SECONDS, ge=0.5)
     allowed_secret_envs: frozenset[str] | None = None
+    allowed_secret_file_dirs: tuple[str, ...] | None = None
     allow_private_clone_hosts: bool = False
     allow_loopback_clone_hosts: bool = False
     readyz_probe_timeout_seconds: float = Field(default=DEFAULT_READYZ_PROBE_TIMEOUT_SECONDS, ge=0.1)
@@ -115,6 +116,7 @@ def load_api_index_settings_from_env(env: Mapping[str, str] | None = None) -> Ap
             minimum=0.5,
         ),
         allowed_secret_envs=parse_allowed_secret_envs(source.get("ALLOWED_SECRET_ENVS")),
+        allowed_secret_file_dirs=parse_allowed_secret_file_dirs(source.get("ALLOWED_SECRET_FILE_DIRS")),
         allow_private_clone_hosts=parse_bool_env(source.get("API_INDEX_ALLOW_PRIVATE_CLONE_HOSTS"), default=False),
         allow_loopback_clone_hosts=parse_bool_env(source.get("API_INDEX_ALLOW_LOOPBACK_CLONE_HOSTS"), default=False),
         readyz_probe_timeout_seconds=parse_positive_float_env(

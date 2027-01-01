@@ -18,6 +18,7 @@ DEFAULT_MAX_EMBED_BATCH_SIZE = 16
 DEFAULT_MAX_EMBED_TEXT_CHARS = 16_384
 DEFAULT_STARTUP_TIMEOUT_SECONDS = 120.0
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 30.0
+DEFAULT_MODEL_SYNC_RETRY_SECONDS = 5.0
 DEFAULT_MAX_EMBED_BODY_BYTES = 256 * 1024  # 256 KiB
 DEFAULT_MODEL_DIR = "/models"
 DEFAULT_SEMANTIC_VARIANT = "quantized"
@@ -36,6 +37,7 @@ class SvcEmbedSettings(BaseModel):
     max_queue_depth: int = Field(default=DEFAULT_MAX_QUEUE_DEPTH, ge=0)
     startup_timeout_seconds: float = Field(default=DEFAULT_STARTUP_TIMEOUT_SECONDS, gt=0)
     request_timeout_seconds: float = Field(default=DEFAULT_REQUEST_TIMEOUT_SECONDS, gt=0)
+    model_sync_retry_seconds: float = Field(default=DEFAULT_MODEL_SYNC_RETRY_SECONDS, gt=0)
     model_dir: Path | None = Path(DEFAULT_MODEL_DIR)
     variant: str | None = DEFAULT_SEMANTIC_VARIANT
     eidos_binary: str = DEFAULT_EIDOS_BINARY
@@ -45,7 +47,7 @@ class SvcEmbedSettings(BaseModel):
     max_text_chars: int = Field(default=DEFAULT_MAX_EMBED_TEXT_CHARS, ge=1)
     max_body_bytes: int = Field(default=DEFAULT_MAX_EMBED_BODY_BYTES, ge=1)
 
-    @field_validator("startup_timeout_seconds", "request_timeout_seconds")
+    @field_validator("startup_timeout_seconds", "request_timeout_seconds", "model_sync_retry_seconds")
     @classmethod
     def _validate_finite_positive_timeout(cls, value: float) -> float:
         if not math.isfinite(value) or value <= 0:
@@ -110,6 +112,11 @@ def load_svc_embed_settings(env: Mapping[str, str] | None = None) -> SvcEmbedSet
         default=DEFAULT_REQUEST_TIMEOUT_SECONDS,
         name="EMBED_REQUEST_TIMEOUT_SECONDS",
     )
+    model_sync_retry = _parse_float_env(
+        source.get("EMBED_MODEL_SYNC_RETRY_SECONDS"),
+        default=DEFAULT_MODEL_SYNC_RETRY_SECONDS,
+        name="EMBED_MODEL_SYNC_RETRY_SECONDS",
+    )
     raw_model_dir = source.get("EIDOS_SEMANTIC_MODEL_DIR")
     model_dir_str = raw_model_dir.strip() if raw_model_dir is not None else DEFAULT_MODEL_DIR
     model_dir = Path(model_dir_str) if model_dir_str else None
@@ -126,6 +133,7 @@ def load_svc_embed_settings(env: Mapping[str, str] | None = None) -> SvcEmbedSet
         max_queue_depth=max_queue_depth,
         startup_timeout_seconds=startup_timeout,
         request_timeout_seconds=request_timeout,
+        model_sync_retry_seconds=model_sync_retry,
         model_dir=model_dir,
         variant=variant,
         eidos_binary=eidos_binary,
@@ -143,6 +151,7 @@ __all__ = [
     "DEFAULT_MAX_EMBED_TEXT_CHARS",
     "DEFAULT_MAX_QUEUE_DEPTH",
     "DEFAULT_MODEL_DIR",
+    "DEFAULT_MODEL_SYNC_RETRY_SECONDS",
     "DEFAULT_REQUEST_TIMEOUT_SECONDS",
     "DEFAULT_SEMANTIC_VARIANT",
     "DEFAULT_STARTUP_TIMEOUT_SECONDS",

@@ -313,6 +313,10 @@ def serialize_admin_repo(
         "clone_url": repo.clone_url,
         "token_env": repo.token_env,
         "webhook_secret_env": repo.webhook_secret_env,
+        "github_app_id": repo.github_app_id,
+        "github_app_installation_id": repo.github_app_installation_id,
+        "github_app_private_key_env": repo.github_app_private_key_env,
+        "github_app_private_key_file": repo.github_app_private_key_file,
         "enabled": repo.enabled,
         "index_enabled": repo.index_enabled,
         "history_depth": repo.history_depth,
@@ -351,11 +355,23 @@ def serialize_admin_repo(
     return payload
 
 
+def serialize_retained_snapshot(snapshot: SnapshotRecord) -> dict[str, Any]:
+    """Serialize compact SnapshotRecord summary for closest merge-base client resolution."""
+    return {
+        "commit_sha": snapshot.commit_sha,
+        "schema_version": snapshot.schema_version,
+        "embedding_schema_version": snapshot.embedding_schema_version,
+        "has_embeddings": snapshot.has_embeddings,
+        "built_at": format_iso(snapshot.built_at),
+    }
+
+
 def serialize_client_repo(
     repo: RepoRecord,
     *,
     latest_snapshot: SnapshotRecord | None,
     branch_snapshots: Sequence[SnapshotRecord] | None = None,
+    available_snapshots: Sequence[SnapshotRecord] | None = None,
 ) -> dict[str, Any]:
     """Serialize RepoRecord summary for client GET /v1/repos (omits internal env-var references)."""
     resolved_branch_snaps = (
@@ -363,7 +379,7 @@ def serialize_client_repo(
         if branch_snapshots is not None
         else ([latest_snapshot] if latest_snapshot is not None else [])
     )
-    return {
+    payload: dict[str, Any] = {
         "id": repo.id,
         "repo_id": repo.id,
         "forge": repo.forge,
@@ -375,6 +391,9 @@ def serialize_client_repo(
         "latest_snapshot": serialize_snapshot(latest_snapshot) if latest_snapshot is not None else None,
         "branch_snapshots": [serialize_snapshot(snap) for snap in resolved_branch_snaps],
     }
+    if available_snapshots is not None:
+        payload["available_snapshots"] = [serialize_retained_snapshot(snap) for snap in available_snapshots]
+    return payload
 
 
 def serialize_token(token: ApiTokenRecord) -> dict[str, Any]:
@@ -462,6 +481,7 @@ class ApiIndexRuntime:
     metrics_registry: MetricsRegistry
     metrics: ApiIndexMetrics
     allowed_secret_envs: frozenset[str] | None = None
+    allowed_secret_file_dirs: tuple[str, ...] | None = None
     host_env: Mapping[str, str] | None = None
     allow_private_clone_hosts: bool = False
     allow_loopback_clone_hosts: bool = False
@@ -557,6 +577,7 @@ def build_api_index_runtime_from_env(env: Mapping[str, str] | None = None) -> Ap
         metrics_registry=registry,
         metrics=metrics,
         allowed_secret_envs=settings.allowed_secret_envs,
+        allowed_secret_file_dirs=settings.allowed_secret_file_dirs,
         host_env=source,
         allow_private_clone_hosts=settings.allow_private_clone_hosts,
         allow_loopback_clone_hosts=settings.allow_loopback_clone_hosts,
@@ -582,6 +603,7 @@ def build_api_index_app(
     embed_proxy: EmbedProxyClient | None = None,
     metrics_registry: MetricsRegistry | None = None,
     allowed_secret_envs: frozenset[str] | None = None,
+    allowed_secret_file_dirs: tuple[str, ...] | None = None,
     host_env: Mapping[str, str] | None = None,
     bootstrap_admin_token: str | None = None,
     allow_private_clone_hosts: bool = False,
@@ -614,6 +636,7 @@ def build_api_index_app(
             metrics_registry=resolved_registry,
             metrics=create_api_index_metrics(resolved_registry),
             allowed_secret_envs=allowed_secret_envs,
+            allowed_secret_file_dirs=allowed_secret_file_dirs,
             host_env=host_env,
             allow_private_clone_hosts=allow_private_clone_hosts,
             allow_loopback_clone_hosts=allow_loopback_clone_hosts,
@@ -777,6 +800,7 @@ __all__ = [
     "serialize_audit_event",
     "serialize_client_repo",
     "serialize_job",
+    "serialize_retained_snapshot",
     "serialize_settings",
     "serialize_snapshot",
     "serialize_token",

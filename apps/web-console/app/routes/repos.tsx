@@ -269,12 +269,17 @@ export async function action({ request }: Route.ActionArgs) {
         return Response.json({ error: cloneUrlRes.error }, { status: 400 });
       }
 
-      const tokenEnvRes = validateEnvVarRef(
-        String(formData.get("token_env") ?? ""),
-        "token_env",
-      );
-      if (!tokenEnvRes.ok) {
-        return Response.json({ error: tokenEnvRes.error }, { status: 400 });
+      const hasTokenEnvField = formData.has("token_env");
+      let tokenEnvValue: string | null = null;
+      if (!isEdit || hasTokenEnvField) {
+        const tokenEnvRes = validateEnvVarRef(
+          String(formData.get("token_env") ?? ""),
+          "token_env",
+        );
+        if (!tokenEnvRes.ok) {
+          return Response.json({ error: tokenEnvRes.error }, { status: 400 });
+        }
+        tokenEnvValue = tokenEnvRes.value;
       }
 
       const webhookEnvRes = validateEnvVarRef(
@@ -331,7 +336,7 @@ export async function action({ request }: Route.ActionArgs) {
           default_branch: branchRes.value,
           ...(trackedRaw !== null ? { tracked_branches: trackedRes.value } : {}),
           clone_url: cloneUrlRes.value,
-          token_env: tokenEnvRes.value,
+          ...(hasTokenEnvField ? { token_env: tokenEnvValue } : {}),
           webhook_secret_env: webhookEnvRes.value,
           enabled,
           index_enabled: indexEnabled,
@@ -357,7 +362,7 @@ export async function action({ request }: Route.ActionArgs) {
         default_branch: branchRes.value,
         tracked_branches: trackedRes.value,
         clone_url: cloneUrlRes.value,
-        token_env: tokenEnvRes.value,
+        token_env: tokenEnvValue,
         webhook_secret_env: webhookEnvRes.value,
         enabled,
         index_enabled: indexEnabled,
@@ -439,14 +444,17 @@ function RepoEditorSheet({
   const isSingleDefaultTracked =
     initialTrackedList.length === 1 && initialTrackedList[0] === initialDefaultBranch;
 
+  const isGitHubAppRepo = Boolean(repo && repo.github_app_id != null);
+  const initialTokenEnv = repo ? (repo.token_env ?? "") : "GITHUB_TOKEN";
   const [forge, setForge] = useState<RepoForge>(repo?.forge ?? "github");
   const [defaultBranch, setDefaultBranch] = useState(initialDefaultBranch);
   const [trackedBranches, setTrackedBranches] = useState(initialTrackedList.join(", "));
   const [trackedEdited, setTrackedEdited] = useState(false);
-  const [tokenEnv, setTokenEnv] = useState(repo ? (repo.token_env ?? "") : "GITHUB_TOKEN");
+  const [tokenEnv, setTokenEnv] = useState(initialTokenEnv);
   const [webhookSecretEnv, setWebhookSecretEnv] = useState(
     repo ? (repo.webhook_secret_env ?? "") : "GITHUB_WEBHOOK_SECRET",
   );
+  const tokenEnvChanged = tokenEnv.trim() !== initialTokenEnv.trim();
 
   const busy = fetcher.state !== "idle";
 
@@ -474,6 +482,29 @@ function RepoEditorSheet({
           {fetcher.data?.error && (
             <Alert variant="danger" role="alert">
               <AlertDescription>{fetcher.data.error}</AlertDescription>
+            </Alert>
+          )}
+          {isGitHubAppRepo && repo && (
+            <Alert id="repo-github-app-notice" variant="info" role="status">
+              <Shield aria-hidden="true" />
+              <AlertDescription>
+                <span>
+                  Authenticated via{" "}
+                  <strong className="mono font-semibold">
+                    GitHub App #{repo.github_app_id}
+                    {repo.github_app_installation_id != null
+                      ? ` (inst #${repo.github_app_installation_id})`
+                      : ""}
+                  </strong>
+                  {repo.github_app_private_key_env
+                    ? ` (key env: ${repo.github_app_private_key_env})`
+                    : repo.github_app_private_key_file
+                      ? ` (key file: ${repo.github_app_private_key_file})`
+                      : ""}
+                  . Manage GitHub App settings via Bulk Import or the Admin API;{" "}
+                  <code className="mono">token_env</code> is omitted unless explicitly changed.
+                </span>
+              </AlertDescription>
             </Alert>
           )}
           <fetcher.Form method="post" action="/?index" className="flex flex-col gap-4">
@@ -592,14 +623,14 @@ function RepoEditorSheet({
                   <FieldLabel htmlFor="repo-token-env">Git Token Env Var</FieldLabel>
                   <Input
                     id="repo-token-env"
-                    name="token_env"
+                    name={!isEdit || tokenEnvChanged ? "token_env" : undefined}
                     className="font-mono text-xs"
                     autoCorrect="off"
                     autoCapitalize="none"
                     spellCheck={false}
                     value={tokenEnv}
                     onChange={(e) => setTokenEnv(e.target.value)}
-                    placeholder="GITHUB_TOKEN"
+                    placeholder={isGitHubAppRepo ? "Managed by GitHub App" : "GITHUB_TOKEN"}
                   />
                 </Field>
                 <Field>
@@ -760,8 +791,8 @@ function BulkImportSheet({
           </SheetTitle>
           <SheetDescription>
             Upsert up to {MAX_BULK_REPOS} repositories in one atomic{" "}
-            <code className="mono">POST /v1/admin/repos/bulk</code> request. HTTPS clone URLs and
-            env-var references only.
+            <code className="mono">POST /v1/admin/repos/bulk</code> request. HTTPS clone URLs,
+            env-var references, and allowed GitHub App secret-file references only.
           </SheetDescription>
         </SheetHeader>
         <SheetBody>
@@ -1300,7 +1331,33 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-col gap-0.5 font-mono text-[11.5px] text-ink-secondary">
-                          <span>token: {repo.token_env ?? "—"}</span>
+                          {repo.github_app_id != null ? (
+                            <>
+                              <Badge variant="info" className="w-fit font-mono text-[11px]">
+                                GitHub App #{repo.github_app_id}
+                                {repo.github_app_installation_id != null
+                                  ? ` (inst #${repo.github_app_installation_id})`
+                                  : ""}
+                              </Badge>
+                              {(repo.github_app_private_key_env ||
+                                repo.github_app_private_key_file) && (
+                                <span
+                                  className="max-w-[240px] truncate text-[11px] text-muted-foreground"
+                                  title={
+                                    repo.github_app_private_key_env ??
+                                    repo.github_app_private_key_file ??
+                                    undefined
+                                  }
+                                >
+                                  {repo.github_app_private_key_env
+                                    ? `key env: ${repo.github_app_private_key_env}`
+                                    : `key file: ${repo.github_app_private_key_file}`}
+                                </span>
+                              )}
+                            </>
+                          ) : (
+                            <span>token: {repo.token_env ?? "—"}</span>
+                          )}
                           <span>webhook: {repo.webhook_secret_env ?? "—"}</span>
                         </div>
                       </TableCell>

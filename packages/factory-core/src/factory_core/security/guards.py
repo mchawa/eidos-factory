@@ -64,6 +64,22 @@ _SLUG_SEGMENT_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,127}\Z")
 _FORBIDDEN_BRANCH_CHARS = frozenset({"~", "^", ":", "?", "*", "[", "]", "\\"})
 _FORBIDDEN_BRANCH_PATTERN_CHARS = frozenset({"~", "^", ":", "[", "]", "\\"})
 MAX_TRACKED_BRANCHES = 50
+_PEM_MARKERS: tuple[str, ...] = (
+    "-----begin",
+    "-----end",
+    "private key",
+    "rsa private",
+    "ec private",
+    "openssh private",
+    "proc-type:",
+    "dek-info:",
+)
+
+
+def contains_pem_material(value: str) -> bool:
+    """Return True if value appears to contain raw PEM headers or private key material."""
+    lowered = value.lower()
+    return any(marker in lowered for marker in _PEM_MARKERS)
 
 
 def _parse_ip_including_non_canonical(hostname: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -289,6 +305,8 @@ def validate_secret_env_ref(
     cleaned = value.strip()
     if not cleaned:
         return None
+    if contains_pem_material(cleaned):
+        raise ValueError(f"'{label}' must not contain raw private key or PEM material.")
     if not _ENV_VAR_NAME_RE.fullmatch(cleaned):
         raise ValueError(
             f"'{label}' must be an uppercase POSIX environment variable name (e.g. GITHUB_TOKEN), not a raw secret."
@@ -545,6 +563,21 @@ def redact_secret(text: str, secret: str) -> str:
     return out
 
 
+_JWT_LIKE_RE = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*)?")
+_GITHUB_TOKEN_RE = re.compile(r"gh[spou]_[A-Za-z0-9_]+")
+
+
+def redact_secrets(text: str, secrets_to_scrub: Collection[str]) -> str:
+    """Scrub multiple secret values (longest-first) plus JWT-like and GitHub token patterns from logs or errors."""
+    out = text
+    unique = sorted({item for item in secrets_to_scrub if item}, key=len, reverse=True)
+    for secret in unique:
+        out = redact_secret(out, secret)
+    out = _JWT_LIKE_RE.sub("[REDACTED]", out)
+    out = _GITHUB_TOKEN_RE.sub("[REDACTED]", out)
+    return out
+
+
 def resolve_secret_env(
     env_var_name: str,
     *,
@@ -570,11 +603,13 @@ __all__ = [
     "FORBIDDEN_SECRET_ENV_NAMES",
     "FORBIDDEN_SECRET_ENV_PREFIXES",
     "MAX_TRACKED_BRANCHES",
+    "contains_pem_material",
     "default_clone_url_for_repo",
     "match_branch_pattern",
     "match_tracked_branches",
     "parse_allowed_secret_envs",
     "redact_secret",
+    "redact_secrets",
     "resolve_secret_env",
     "validate_branch_name",
     "validate_branch_pattern",

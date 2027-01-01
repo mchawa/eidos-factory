@@ -36,13 +36,17 @@ technical:
     - id: INV-API-EMBED-PROXY-AUTH-RATELIMIT
       rule: "POST /v1/embed on api-index must authenticate DB/admin Bearer tokens, enforce per-token rate limits (429 + Retry-After) and 256 KiB payload caps (413), forward requests to internal svc-embed using EMBED_INTERNAL_TOKEN without leaking client tokens, and propagate 503/504 gracefully."
       test_binding: "apps/api-index/tests/test_embed_proxy.py::test_embed_proxy_auth_rate_limit_and_internal_token_forwarding"
+    - id: INV-EMBED-MODEL-SEED-INTEGRITY
+      rule: "model_seed must idempotently populate EMBED_MODEL_S3_PREFIX using atomic payload-first, model-manifest.json-last ordering (never publishing a manifest on partial upload), and sync_model_cache_from_store must validate manifest path safety, symlinks, presence, sizes, and SHA-256 checksums via temp-file replacement—failing closed without warming workers or passing /readyz on corrupted, partial, or (under HF_HUB_OFFLINE=1) unmanifested uploads."
+      test_binding: "apps/svc-embed/tests/test_model_seed.py::test_model_seed_atomic_idempotent_and_integrity_verification"
 ---
 # Capability: DB-Free Warm Harrier ONNX Embedding Pool
 
 ## Job To Be Done (JTBD)
-Serve low-latency Harrier ONNX embeddings to both external [`PER-DEVELOPER-CLIENT`](../../../personas/developer-client.md) callers (proxied and rate-limited via `CNT-API-INDEX` `POST /v1/embed`) and internal `CNT-WORKER-INDEXER` batch indexing jobs through horizontally autoscaled, 100% DB-free `CNT-SVC-EMBED` pods running a warm pool of `K` isolated `/opt/eidos` stdio workers with optional RustFS/S3 model-cache startup sync.
+Serve low-latency Harrier ONNX embeddings to both external [`PER-DEVELOPER-CLIENT`](../../../personas/developer-client.md) callers (proxied and rate-limited via `CNT-API-INDEX` `POST /v1/embed`) and internal `CNT-WORKER-INDEXER` batch indexing jobs through horizontally autoscaled, 100% DB-free `CNT-SVC-EMBED` pods running a warm pool of `K` isolated `/opt/eidos` stdio workers with manifest-verified air-gapped RustFS/S3 model-cache startup sync seeded once via `python -m svc_embed.services.model_seed`.
 
 ## Active Invariants
 - `INV-EMBED-SVC-DB-FREE-AND-AUTH`
 - `INV-EMBED-POOL-ISOLATED-RECOVERY`
 - `INV-API-EMBED-PROXY-AUTH-RATELIMIT`
+- `INV-EMBED-MODEL-SEED-INTEGRITY`

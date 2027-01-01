@@ -67,8 +67,10 @@ def test_api_index_alembic_migrations_offline_sql_and_model_parity(
     assert _ENV_PY.is_file()
     assert _MAKO.is_file()
     assert _INIT_REVISION.is_file()
-    rev_0002 = _MIGRATIONS_DIR / "versions" / "0002_add_repo_tracked_branches.py"
+    rev_0002 = _MIGRATIONS_DIR / "versions" / "0002_add_github_app_auth.py"
+    rev_0003 = _MIGRATIONS_DIR / "versions" / "0003_add_repo_tracked_branches.py"
     assert rev_0002.is_file()
+    assert rev_0003.is_file()
     assert not (_ALEMBIC_DIR / "env.py").exists()
     assert not (_ALEMBIC_DIR / "script.py.mako").exists()
     assert not (_ALEMBIC_DIR / "versions").exists()
@@ -82,9 +84,15 @@ def test_api_index_alembic_migrations_offline_sql_and_model_parity(
     assert "op.drop_index(" in rev_text
     assert "op.drop_table(" in rev_text
     rev_0002_text = rev_0002.read_text(encoding="utf-8")
-    assert "tracked_branches" in rev_0002_text
+    assert "github_app_id" in rev_0002_text
     assert "op.add_column(" in rev_0002_text
     assert "op.drop_column(" in rev_0002_text
+    rev_0003_text = rev_0003.read_text(encoding="utf-8")
+    assert "tracked_branches" in rev_0003_text
+    assert 'revision: str = "0003"' in rev_0003_text
+    assert 'down_revision: str | Sequence[str] | None = "0002"' in rev_0003_text
+    assert "op.add_column(" in rev_0003_text
+    assert "op.drop_column(" in rev_0003_text
 
     env_text = _ENV_PY.read_text(encoding="utf-8")
     assert "exclude_tables=" in env_text
@@ -146,8 +154,29 @@ def test_api_index_alembic_migrations_offline_sql_and_model_parity(
     for table in _EXPECTED_TABLES:
         assert f"CREATE TABLE {table}" in up_out
 
-    # 7. Offline downgrade SQL (`0002:base`) drops tracked_branches, all 3 indexes, and 5 tables cleanly
-    run_downgrade("0002:base", sql=True)
+    # 7. Offline upgrade includes revision 0002 GitHub App columns & checks plus revision 0003 tracked_branches;
+    #    downgrades 0003:0002 and 0002:0001 drop them cleanly.
+    assert "ADD COLUMN github_app_id" in up_out
+    assert "ADD COLUMN github_app_installation_id" in up_out
+    assert "ADD COLUMN github_app_private_key_env" in up_out
+    assert "ADD COLUMN github_app_private_key_file" in up_out
+    assert "repos_github_app_config_check" in up_out
+    assert "btrim(github_app_private_key_env)" in up_out
+    assert "btrim(github_app_private_key_file)" in up_out
+    assert "ADD COLUMN tracked_branches JSONB" in up_out
+
+    run_downgrade("0003:0002", sql=True)
+    down_0003 = capsys.readouterr().out
+    assert "DROP COLUMN tracked_branches" in down_0003
+
+    run_downgrade("0002:0001", sql=True)
+    down_0002 = capsys.readouterr().out
+    assert "DROP CONSTRAINT repos_github_app_config_check" in down_0002
+    assert "DROP COLUMN github_app_private_key_file" in down_0002
+    assert "DROP COLUMN github_app_id" in down_0002
+
+    # 8. Offline downgrade SQL (`0003:base`) drops tracked_branches, GitHub App columns, all 3 indexes, and 5 tables cleanly
+    run_downgrade("0003:base", sql=True)
     down_out = capsys.readouterr().out
     assert "DROP COLUMN tracked_branches" in down_out
     for idx_name in _EXPECTED_INDEXES:
@@ -155,13 +184,13 @@ def test_api_index_alembic_migrations_offline_sql_and_model_parity(
     for table in _EXPECTED_TABLES:
         assert f"DROP TABLE {table}" in down_out
 
-    # 8. Missing DATABASE_URL fails closed cleanly; API_INDEX_ALEMBIC_INI override respected
+    # 9. Missing DATABASE_URL fails closed cleanly; API_INDEX_ALEMBIC_INI override respected
     monkeypatch.delenv("DATABASE_URL", raising=False)
     assert migrate_main([]) == 1
     monkeypatch.setenv("API_INDEX_ALEMBIC_INI", str(_ALEMBIC_INI))
     assert resolve_alembic_ini_path() == _ALEMBIC_INI
 
-    # 9. Executable POSIX helper scripts under apps/api-index/scripts/
+    # 10. Executable POSIX helper scripts under apps/api-index/scripts/
     for script_path in (_MIGRATE_SH, _MAKEMIGRATIONS_SH):
         assert script_path.is_file(), f"Missing script: {script_path}"
         assert (script_path.stat().st_mode & 0o111) != 0, f"Script not executable: {script_path}"
@@ -201,7 +230,7 @@ def test_live_postgres_api_index_migrations_and_isolated_repo_lifecycle(monkeypa
         try:
             async with engine.connect() as conn:
                 ver = (await conn.execute(text("SELECT version_num FROM alembic_version_api_index"))).scalar_one()
-                assert ver == "0002"
+                assert ver == "0003"
 
                 def _check_zero_drift(sync_conn: Connection) -> list[object]:
                     from factory_core.db.alembic_helpers import _make_include_object
@@ -227,6 +256,55 @@ def test_live_postgres_api_index_migrations_and_isolated_repo_lifecycle(monkeypa
             created = await repo.create_repo(forge="github", slug="isolated/demo-app")
             fetched = await repo.get_repo(created.id)
             assert fetched is not None and fetched.slug == "isolated/demo-app"
+
+            # Valid GitHub App create (env & file), switch, clear, and live PG CheckViolation rejections
+            app_env_repo = await repo.create_repo(
+                forge="github",
+                slug="isolated/gh-app-env",
+                github_app_id=101,
+                github_app_installation_id=202,
+                github_app_private_key_env="GH_APP_KEY",
+            )
+            assert app_env_repo.github_app_id == 101 and app_env_repo.github_app_private_key_env == "GH_APP_KEY"
+
+            app_file_repo = await repo.update_repo(
+                app_env_repo.id,
+                clear_github_app_private_key_env=True,
+                github_app_private_key_file="/var/run/secrets/eidos-factory/github-app/private-key.pem",
+            )
+            assert app_file_repo.github_app_private_key_env is None
+            assert app_file_repo.github_app_private_key_file == (
+                "/var/run/secrets/eidos-factory/github-app/private-key.pem"
+            )
+
+            # Live PostgreSQL CheckViolation rejections (blank whitespace ref, dual PAT+App, non-github forge)
+            with pytest.raises(ValueError, match="check constraint"):
+                await repo.create_repo(
+                    forge="github",
+                    slug="isolated/blank-env",
+                    github_app_id=101,
+                    github_app_installation_id=202,
+                    github_app_private_key_env="   ",
+                )
+            with pytest.raises(ValueError, match="check constraint"):
+                await repo.create_repo(
+                    forge="github",
+                    slug="isolated/dual-pat-app",
+                    token_env="GITHUB_TOKEN",
+                    github_app_id=101,
+                    github_app_installation_id=202,
+                    github_app_private_key_env="GH_APP_KEY",
+                )
+            with pytest.raises(ValueError, match="check constraint"):
+                await repo.create_repo(
+                    forge="gitlab",
+                    slug="isolated/gl-app",
+                    github_app_id=101,
+                    github_app_installation_id=202,
+                    github_app_private_key_env="GH_APP_KEY",
+                )
+
+            assert await repo.delete_repo(app_env_repo.id) is True
             assert await repo.delete_repo(created.id) is True
         finally:
             await engine.dispose()

@@ -1,0 +1,126 @@
+# One-shot idempotent Harrier ONNX model seeding Job (CPU/ONNX-only).
+# Downloads pinned weights via /opt/eidos (`eidos index semantic setup`), writes a SHA-256 manifest LAST
+# (atomic payload-first ordering), and exits 0 so `svc-embed` pods can run fully air-gapped (HF_HUB_OFFLINE=1)
+# by syncing verified weights from RustFS/S3 over internal LAN.
+# Carries `app.kubernetes.io/component: model-seed` for least-privilege NetworkPolicy matching.
+# ZERO DATABASE_URL, ZERO EMBED_INTERNAL_TOKEN, ZERO ADMIN_API_TOKEN.
+#
+# For fully offline clusters with no outbound HTTPS egress on the seed Job, swap the `staging` emptyDir
+# for a pre-populated read-only PVC and pass:
+#   args: ["python", "-m", "svc_embed.services.model_seed", "--local-dir", "/staging"]
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: eidos-factory-model-seed
+  labels:
+    app: model-seed
+    app.kubernetes.io/component: model-seed
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: model-seed
+        app.kubernetes.io/component: model-seed
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: model-seed
+          image: ghcr.io/mchawa/eidos-factory/svc-embed:0.1
+          args:
+            - python
+            - -m
+            - svc_embed.services.model_seed
+          env:
+            - name: EMBED_MODEL_S3_PREFIX
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: EMBED_MODEL_S3_PREFIX
+            - name: EIDOS_SEMANTIC_VARIANT
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: EIDOS_SEMANTIC_VARIANT
+            - name: EMBED_SEED_STAGING_DIR
+              value: /staging
+            - name: STORAGE_BACKEND
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: STORAGE_BACKEND
+            - name: S3_ENDPOINT_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: S3_ENDPOINT_URL
+            - name: S3_BUCKET
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: S3_BUCKET
+            - name: S3_REGION
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: S3_REGION
+            - name: S3_FORCE_PATH_STYLE
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: S3_FORCE_PATH_STYLE
+            - name: S3_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-storage-secrets
+                  key: S3_ACCESS_KEY_ID
+            - name: S3_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-storage-secrets
+                  key: S3_SECRET_ACCESS_KEY
+            - name: LOG_LEVEL
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: LOG_LEVEL
+            - name: TMPDIR
+              value: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "1"
+              memory: 2Gi
+          volumeMounts:
+            - name: staging
+              mountPath: /staging
+            - name: tmp
+              mountPath: /tmp
+            - name: home
+              mountPath: /home/factory
+      volumes:
+        - name: staging
+          emptyDir:
+            sizeLimit: 6Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: home
+          emptyDir:
+            sizeLimit: 128Mi

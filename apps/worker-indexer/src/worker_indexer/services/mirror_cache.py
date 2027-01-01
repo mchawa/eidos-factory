@@ -19,14 +19,19 @@ from pathlib import Path
 
 from factory_core.db.types import RepoRecord
 from factory_core.security import (
+    GitHubAppAuthConfig,
     default_clone_url_for_repo,
+    github_api_base_url,
     redact_secret,
+    redact_secrets,
     resolve_secret_env,
     validate_branch_name,
     validate_clone_url,
+    validate_github_app_config,
     validate_secret_env_ref,
 )
 from worker_indexer.config.settings import DEFAULT_MAX_MIRROR_DISK_MB
+from worker_indexer.services.github_app import GitHubAppAuthError, GitHubAppTokenManager
 
 _logger = logging.getLogger(__name__)
 
@@ -164,6 +169,8 @@ class MirrorCache:
         git_binary: str = "git",
         git_timeout_seconds: int = DEFAULT_GIT_TIMEOUT_SECONDS,
         allowed_secret_envs: Collection[str] | None = None,
+        allowed_secret_file_dirs: Sequence[str | Path] | None = None,
+        github_app_token_manager: GitHubAppTokenManager | None = None,
         host_env: Mapping[str, str] | None = None,
         allow_local_paths: bool = False,
         allow_private_host: bool = False,
@@ -194,15 +201,35 @@ class MirrorCache:
             if allowed_secret_envs is not None
             else None
         )
+        self.allowed_secret_file_dirs: tuple[str, ...] | None = (
+            tuple(str(d) for d in allowed_secret_file_dirs) if allowed_secret_file_dirs is not None else None
+        )
         self._host_env = host_env
         self.allow_local_paths = bool(allow_local_paths)
         self.allow_private_host = bool(allow_private_host)
         self.allow_loopback = bool(allow_loopback)
+        self._owns_token_manager = github_app_token_manager is None
+        self.github_app_token_manager = (
+            github_app_token_manager
+            if github_app_token_manager is not None
+            else GitHubAppTokenManager(
+                allowed_secret_envs=self.allowed_secret_envs,
+                allowed_secret_file_dirs=self.allowed_secret_file_dirs,
+                host_env=host_env,
+                allow_private_host=self.allow_private_host,
+                allow_loopback=self.allow_loopback,
+            )
+        )
 
         self._lock = threading.Lock()
         self._lru: OrderedDict[int, Path] = OrderedDict()
         self._in_use: dict[int, int] = {}
         self._scan_existing_mirrors()
+
+    def close(self) -> None:
+        """Close the owned GitHubAppTokenManager HTTP pool if constructed internally."""
+        if self._owns_token_manager:
+            self.github_app_token_manager.close()
 
     def _scan_existing_mirrors(self) -> None:
         """Populate LRU order from existing mirrors on disk ordered oldest-mtime first."""
@@ -290,6 +317,76 @@ class MirrorCache:
                 )
         return evicted
 
+    @staticmethod
+    def _is_git_auth_failure(detail: str) -> bool:
+        """Return True if git stderr/stdout indicates an expired, revoked, or rejected credential."""
+        lowered = detail.lower()
+        return any(
+            marker in lowered
+            for marker in (
+                "authentication failed",
+                "invalid credentials",
+                "bad credentials",
+                "could not read username",
+                "could not read password",
+                "terminal prompts disabled",
+                "returned error: 401",
+                "returned error: 403",
+                "http 401",
+                "http 403",
+            )
+        )
+
+    def _resolve_repo_credentials(
+        self,
+        repo: RepoRecord,
+        *,
+        remote_fetch: bool,
+        is_local_source: bool,
+    ) -> tuple[str, GitHubAppAuthConfig | None, str | None, bool]:
+        """Resolve PAT or GitHub App installation token for remote git operations."""
+        if not remote_fetch or is_local_source:
+            return "", None, None, False
+
+        has_github_app = any(
+            value is not None
+            for value in (
+                repo.github_app_id,
+                repo.github_app_installation_id,
+                repo.github_app_private_key_env,
+                repo.github_app_private_key_file,
+            )
+        )
+        if has_github_app:
+            try:
+                app_config = validate_github_app_config(
+                    forge=repo.forge,
+                    token_env=repo.token_env,
+                    app_id=repo.github_app_id,
+                    installation_id=repo.github_app_installation_id,
+                    private_key_env=repo.github_app_private_key_env,
+                    private_key_file=repo.github_app_private_key_file,
+                    allowed_envs=self.allowed_secret_envs,
+                    allowed_secret_file_dirs=self.allowed_secret_file_dirs,
+                )
+                assert app_config is not None
+                api_base = github_api_base_url(
+                    repo.clone_url,
+                    allow_private_host=self.allow_private_host,
+                    allow_loopback=self.allow_loopback,
+                )
+                token, from_cache = self.github_app_token_manager.get_installation_token(
+                    app_config,
+                    api_base_url=api_base,
+                )
+                return token, app_config, api_base, from_cache
+            except (ValueError, GitHubAppAuthError) as exc:
+                raise MirrorCacheError(
+                    f"GitHub App credential resolution failed for repo {repo.id} ({repo.slug}): {exc}"
+                ) from exc
+
+        return self._resolve_repo_token(repo), None, None, False
+
     def _resolve_repo_token(self, repo: RepoRecord) -> str:
         """Validate token_env against built-in denylist + ALLOWED_SECRET_ENVS and return secret value."""
         raw_ref = (repo.token_env or "").strip()
@@ -311,18 +408,17 @@ class MirrorCache:
         except (ValueError, KeyError) as exc:
             raise MirrorCacheError(f"Credential resolution failed for repo {repo.id} ({repo.slug}): {exc}") from exc
 
-    def run_git(
+    def _exec_git_once(
         self,
         args: Sequence[str],
         *,
         repo: RepoRecord,
+        secret: str,
         cwd: Path | None = None,
         timeout: int | None = None,
         remote_fetch: bool = False,
         is_local_source: bool = False,
-    ) -> str:
-        """Execute git with hardened flags, validated ephemeral 0o700 GIT_ASKPASS, and secret redaction."""
-        secret = self._resolve_repo_token(repo)
+    ) -> tuple[int, str, str]:
         git_flags = list(HARDENED_GIT_FLAGS)
         if remote_fetch and not is_local_source:
             git_flags.extend(["-c", "protocol.file.allow=never"])
@@ -363,13 +459,9 @@ class MirrorCache:
                 timeout=effective_timeout,
                 check=False,
             )
-            if proc.returncode != 0:
-                raw_detail = (proc.stderr or proc.stdout).strip()
-                detail = redact_secret(raw_detail, secret)[:400]
-                raise MirrorCacheError(f"git {' '.join(args[:3])} failed (exit {proc.returncode}): {detail}")
-            return proc.stdout.strip()
-        except subprocess.TimeoutExpired as exc:
-            raise MirrorCacheError(f"git {' '.join(args[:3])} timed out after {effective_timeout}s.") from exc
+            return proc.returncode, proc.stdout, proc.stderr
+        except subprocess.TimeoutExpired:
+            raise MirrorCacheError(f"git {' '.join(args[:3])} timed out after {effective_timeout}s.") from None
         except OSError as exc:
             safe_msg = redact_secret(str(exc), secret)
             raise MirrorCacheError(f"git execution error: {safe_msg}") from exc
@@ -377,6 +469,60 @@ class MirrorCache:
             if askpass_tmp is not None:
                 with contextlib.suppress(OSError):
                     askpass_tmp.cleanup()
+
+    def run_git(
+        self,
+        args: Sequence[str],
+        *,
+        repo: RepoRecord,
+        cwd: Path | None = None,
+        timeout: int | None = None,
+        remote_fetch: bool = False,
+        is_local_source: bool = False,
+    ) -> str:
+        """Execute git with hardened flags, validated ephemeral 0o700 GIT_ASKPASS, and secret redaction."""
+        for attempt in range(2):
+            secret, app_config, api_base, from_cache = self._resolve_repo_credentials(
+                repo,
+                remote_fetch=remote_fetch,
+                is_local_source=is_local_source,
+            )
+            returncode, stdout_text, stderr_text = self._exec_git_once(
+                args,
+                repo=repo,
+                secret=secret,
+                cwd=cwd,
+                timeout=timeout,
+                remote_fetch=remote_fetch,
+                is_local_source=is_local_source,
+            )
+            if returncode == 0:
+                return stdout_text.strip()
+
+            raw_detail = (stderr_text or stdout_text).strip()
+            if (
+                app_config is not None
+                and api_base is not None
+                and self._is_git_auth_failure(raw_detail)
+                and from_cache
+                and attempt == 0
+            ):
+                self.github_app_token_manager.invalidate(
+                    app_config,
+                    api_base_url=api_base,
+                    expected_token=secret,
+                )
+                _logger.info(
+                    "Cached GitHub App token rejected for repo %s (%s); refreshing and retrying once.",
+                    repo.id,
+                    repo.slug,
+                )
+                continue
+
+            detail = redact_secrets(raw_detail, [secret] if secret else ())[:400]
+            raise MirrorCacheError(f"git {' '.join(args[:3])} failed (exit {returncode}): {detail}")
+
+        raise MirrorCacheError(f"git {' '.join(args[:3])} failed after credential refresh retry.")
 
     def ls_remote_heads(
         self,
