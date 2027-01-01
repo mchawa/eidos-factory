@@ -1,0 +1,554 @@
+"""Pure-stdlib RS256 GitHub App JWT signer and thread-safe installation token cache."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import logging
+import math
+import secrets
+import threading
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import httpx
+import orjson
+
+from factory_core.security import (
+    MIN_RSA_KEY_BITS,
+    GitHubAppAuthConfig,
+    contains_pem_material,
+    redact_secrets,
+    resolve_pem_secret_env,
+    resolve_secret_file,
+)
+
+_logger = logging.getLogger(__name__)
+
+DEFAULT_GITHUB_API_BASE_URL = "https://api.github.com"
+DEFAULT_GITHUB_API_VERSION = "2022-11-28"
+DEFAULT_GITHUB_API_TIMEOUT_SECONDS = 15.0
+DEFAULT_REFRESH_SKEW_SECONDS = 300
+DEFAULT_JWT_IAT_SKEW_SECONDS = 60
+DEFAULT_JWT_TTL_SECONDS = 480
+MAX_JWT_LIFETIME_SECONDS = 600
+
+# RFC 8017 §9.2 Note 1 DigestInfo DER prefix for SHA-256 (19 bytes).
+_SHA256_DIGEST_INFO_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
+# OID 1.2.840.113549.1.1.1 (rsaEncryption).
+_RSA_ENCRYPTION_OID_BYTES = bytes.fromhex("2a864886f70d010101")
+
+_PKCS1_HEADER = "-----BEGIN RSA PRIVATE KEY-----"
+_PKCS1_FOOTER = "-----END RSA PRIVATE KEY-----"
+_PKCS8_HEADER = "-----BEGIN PRIVATE KEY-----"
+_PKCS8_FOOTER = "-----END PRIVATE KEY-----"
+_ENCRYPTED_MARKERS = ("ENCRYPTED PRIVATE KEY", "PROC-TYPE: 4,ENCRYPTED", "DEK-INFO:")
+
+_CacheKey = tuple[str, int, int, str, str]
+
+
+class GitHubAppAuthError(RuntimeError):
+    """Raised when GitHub App PEM parsing, JWT signing, or installation token exchange fails."""
+
+
+@dataclass(frozen=True, slots=True)
+class RSAPrivateKey:
+    """Validated RSA private key parameters parsed strictly from PKCS#1 or PKCS#8 DER."""
+
+    n: int
+    e: int
+    d: int
+
+    def __repr__(self) -> str:
+        return f"RSAPrivateKey(bits={self.n.bit_length()})"
+
+
+@dataclass(frozen=True, slots=True)
+class CachedInstallationToken:
+    """In-memory cached GitHub App installation access token with UTC expiry."""
+
+    token: str
+    expires_at: datetime
+
+    def __repr__(self) -> str:
+        return f"CachedInstallationToken(expires_at={self.expires_at.isoformat()!r})"
+
+
+def _read_der_tlv(data: bytes, offset: int) -> tuple[int, bytes, int]:
+    """Read one strict canonical ASN.1 DER tag-length-value element."""
+    if offset >= len(data):
+        raise GitHubAppAuthError("Malformed RSA private key DER: unexpected end of input.")
+    tag = data[offset]
+    offset += 1
+    if offset >= len(data):
+        raise GitHubAppAuthError("Malformed RSA private key DER: truncated length.")
+    first_len = data[offset]
+    offset += 1
+    if first_len < 0x80:
+        length = first_len
+    elif first_len == 0x80:
+        raise GitHubAppAuthError("Malformed RSA private key DER: indefinite length is forbidden.")
+    else:
+        num_len_bytes = first_len & 0x7F
+        if num_len_bytes > 4 or offset + num_len_bytes > len(data):
+            raise GitHubAppAuthError("Malformed RSA private key DER: invalid length field.")
+        len_bytes = data[offset : offset + num_len_bytes]
+        if len_bytes[0] == 0:
+            raise GitHubAppAuthError("Malformed RSA private key DER: non-canonical length encoding.")
+        length = int.from_bytes(len_bytes, "big")
+        if length < 0x80:
+            raise GitHubAppAuthError("Malformed RSA private key DER: non-minimal long length.")
+        offset += num_len_bytes
+    end = offset + length
+    if end > len(data):
+        raise GitHubAppAuthError("Malformed RSA private key DER: element exceeds buffer bounds.")
+    return tag, data[offset:end], end
+
+
+def _parse_der_integer(value: bytes) -> int:
+    """Parse a strict canonical non-negative ASN.1 DER INTEGER."""
+    if not value:
+        raise GitHubAppAuthError("Malformed RSA private key DER: empty integer.")
+    if value[0] & 0x80:
+        raise GitHubAppAuthError("Malformed RSA private key DER: negative integer is forbidden.")
+    if len(value) > 1 and value[0] == 0x00 and (value[1] & 0x80) == 0:
+        raise GitHubAppAuthError("Malformed RSA private key DER: non-canonical integer padding.")
+    return int.from_bytes(value, "big")
+
+
+def _parse_pkcs1_rsa_private_key(der: bytes) -> RSAPrivateKey:
+    """Parse and mathematically validate an unencrypted PKCS#1 RSAPrivateKey DER structure."""
+    tag, seq_body, end = _read_der_tlv(der, 0)
+    if tag != 0x30 or end != len(der):
+        raise GitHubAppAuthError("Malformed PKCS#1 RSA private key: expected single SEQUENCE with no trailing data.")
+
+    pos = 0
+    ints: list[int] = []
+    for _ in range(9):
+        item_tag, item_val, pos = _read_der_tlv(seq_body, pos)
+        if item_tag != 0x02:
+            raise GitHubAppAuthError("Malformed PKCS#1 RSA private key: expected INTEGER fields.")
+        ints.append(_parse_der_integer(item_val))
+    if pos != len(seq_body):
+        raise GitHubAppAuthError("Malformed PKCS#1 RSA private key: unexpected trailing fields.")
+
+    version, n, e, d, p, q, _dp, _dq, _qinv = ints
+    if version != 0:
+        raise GitHubAppAuthError("Unsupported PKCS#1 RSA private key version; only two-prime RSA keys are supported.")
+    if n.bit_length() < MIN_RSA_KEY_BITS:
+        raise GitHubAppAuthError(f"RSA private key must be at least {MIN_RSA_KEY_BITS} bits.")
+    if e < 3 or (e & 1) == 0 or e >= n:
+        raise GitHubAppAuthError("Invalid RSA public exponent in private key.")
+    if d <= 1 or d >= n:
+        raise GitHubAppAuthError("Invalid RSA private exponent in private key.")
+    if p <= 1 or q <= 1 or p * q != n:
+        raise GitHubAppAuthError("RSA private key primes do not match modulus.")
+    # OpenSSL 3 / FIPS 186-4 compute d modulo Carmichael's lambda(n) = lcm(p - 1, q - 1), not always Euler's (p-1)(q-1).
+    carmichael = math.lcm(p - 1, q - 1)
+    if (e * d) % carmichael != 1:
+        raise GitHubAppAuthError("RSA private key exponents fail consistency verification.")
+    return RSAPrivateKey(n=n, e=e, d=d)
+
+
+def _parse_pkcs8_rsa_private_key(der: bytes) -> RSAPrivateKey:
+    """Parse an unencrypted PKCS#8 PrivateKeyInfo DER structure containing an RSA key."""
+    tag, seq_body, end = _read_der_tlv(der, 0)
+    if tag != 0x30 or end != len(der):
+        raise GitHubAppAuthError("Malformed PKCS#8 private key: expected single SEQUENCE with no trailing data.")
+
+    pos = 0
+    ver_tag, ver_val, pos = _read_der_tlv(seq_body, pos)
+    if ver_tag != 0x02 or _parse_der_integer(ver_val) != 0:
+        raise GitHubAppAuthError("Unsupported PKCS#8 private key version.")
+
+    alg_tag, alg_body, pos = _read_der_tlv(seq_body, pos)
+    if alg_tag != 0x30:
+        raise GitHubAppAuthError("Malformed PKCS#8 private key: expected AlgorithmIdentifier SEQUENCE.")
+    alg_pos = 0
+    oid_tag, oid_val, alg_pos = _read_der_tlv(alg_body, alg_pos)
+    if oid_tag != 0x06 or oid_val != _RSA_ENCRYPTION_OID_BYTES:
+        raise GitHubAppAuthError("Unsupported PKCS#8 private key algorithm; only RSA keys are supported.")
+    if alg_pos < len(alg_body):
+        param_tag, param_val, alg_pos = _read_der_tlv(alg_body, alg_pos)
+        if param_tag != 0x05 or param_val != b"" or alg_pos != len(alg_body):
+            raise GitHubAppAuthError("Malformed PKCS#8 RSA AlgorithmIdentifier parameters.")
+
+    key_tag, key_val, pos = _read_der_tlv(seq_body, pos)
+    if key_tag != 0x04 or pos != len(seq_body):
+        raise GitHubAppAuthError("Malformed PKCS#8 private key: expected single privateKey OCTET STRING.")
+    return _parse_pkcs1_rsa_private_key(key_val)
+
+
+def parse_rsa_private_key_pem(pem_text: str) -> RSAPrivateKey:
+    """Decode and validate an unencrypted PKCS#1 or PKCS#8 RSA private key from PEM text."""
+    if not isinstance(pem_text, str) or not pem_text.strip():
+        raise GitHubAppAuthError("GitHub App private key PEM is empty.")
+    if "\x00" in pem_text:
+        raise GitHubAppAuthError("GitHub App private key PEM contains forbidden null bytes.")
+
+    normalized = pem_text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    upper = normalized.upper()
+    if any(marker in upper for marker in _ENCRYPTED_MARKERS):
+        raise GitHubAppAuthError("Encrypted GitHub App private keys are not supported; provide an unencrypted PEM.")
+
+    lines = [line.strip() for line in normalized.splitlines() if line.strip()]
+    if len(lines) < 3:
+        raise GitHubAppAuthError("Malformed GitHub App private key PEM.")
+
+    if lines[0] == _PKCS1_HEADER and lines[-1] == _PKCS1_FOOTER:
+        kind = "pkcs1"
+    elif lines[0] == _PKCS8_HEADER and lines[-1] == _PKCS8_FOOTER:
+        kind = "pkcs8"
+    else:
+        raise GitHubAppAuthError("Unsupported PEM format; expected PKCS#1 RSA or PKCS#8 PRIVATE KEY.")
+
+    b64_payload = "".join(lines[1:-1])
+    if "-----" in b64_payload or not b64_payload:
+        raise GitHubAppAuthError("Malformed GitHub App private key PEM body.")
+    try:
+        der = base64.b64decode(b64_payload, validate=True)
+    except (ValueError, TypeError):
+        raise GitHubAppAuthError("Malformed base64 encoding in GitHub App private key PEM.") from None
+
+    return _parse_pkcs1_rsa_private_key(der) if kind == "pkcs1" else _parse_pkcs8_rsa_private_key(der)
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _rsa_pkcs1_v15_sha256_sign(key: RSAPrivateKey, message: bytes) -> bytes:
+    """Sign message using RSASSA-PKCS1-v1_5 with SHA-256, Chaum blinding, and fault self-check."""
+    digest = hashlib.sha256(message).digest()
+    digest_info = _SHA256_DIGEST_INFO_PREFIX + digest
+    modulus_bytes = (key.n.bit_length() + 7) // 8
+    ps_len = modulus_bytes - len(digest_info) - 3
+    if ps_len < 8:
+        raise GitHubAppAuthError("RSA modulus is too small for SHA-256 PKCS#1 v1.5 padding.")
+    em = b"\x00\x01" + (b"\xff" * ps_len) + b"\x00" + digest_info
+    m = int.from_bytes(em, "big")
+
+    while True:
+        r = secrets.randbelow(key.n - 2) + 2
+        if math.gcd(r, key.n) == 1:
+            break
+    blinded = (m * pow(r, key.e, key.n)) % key.n
+    sig_blinded = pow(blinded, key.d, key.n)
+    sig_int = (sig_blinded * pow(r, -1, key.n)) % key.n
+    if pow(sig_int, key.e, key.n) != m:
+        raise GitHubAppAuthError("Generated RS256 signature failed public-exponent verification.")
+    return sig_int.to_bytes(modulus_bytes, "big")
+
+
+def sign_rs256_jwt(
+    app_id: int,
+    private_key_pem: str,
+    *,
+    now: datetime | None = None,
+    iat_skew_seconds: int = DEFAULT_JWT_IAT_SKEW_SECONDS,
+    ttl_seconds: int = DEFAULT_JWT_TTL_SECONDS,
+) -> str:
+    """Mint a short-lived RS256 GitHub App JWT with strict iat/exp bounds (<= 600s total lifetime)."""
+    if isinstance(app_id, bool) or not isinstance(app_id, int) or app_id < 1:
+        raise GitHubAppAuthError("'app_id' must be a positive integer.")
+    if iat_skew_seconds < 0:
+        raise GitHubAppAuthError("'iat_skew_seconds' must be >= 0.")
+    if ttl_seconds < 1:
+        raise GitHubAppAuthError("'ttl_seconds' must be >= 1.")
+    if iat_skew_seconds + ttl_seconds > MAX_JWT_LIFETIME_SECONDS:
+        raise GitHubAppAuthError(
+            f"GitHub App JWT lifetime (iat_skew + ttl) must not exceed {MAX_JWT_LIFETIME_SECONDS} seconds."
+        )
+
+    key = parse_rsa_private_key_pem(private_key_pem)
+    current = (
+        (now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC))
+        if now is not None
+        else datetime.now(UTC)
+    )
+    now_ts = int(current.timestamp())
+    header = {"alg": "RS256", "typ": "JWT"}
+    payload = {
+        "iat": now_ts - int(iat_skew_seconds),
+        "exp": now_ts + int(ttl_seconds),
+        "iss": str(app_id),
+    }
+    encoded_header = _b64url_encode(orjson.dumps(header, option=orjson.OPT_SORT_KEYS))
+    encoded_payload = _b64url_encode(orjson.dumps(payload, option=orjson.OPT_SORT_KEYS))
+    signing_input = f"{encoded_header}.{encoded_payload}".encode("ascii")
+    signature = _rsa_pkcs1_v15_sha256_sign(key, signing_input)
+    return f"{encoded_header}.{encoded_payload}.{_b64url_encode(signature)}"
+
+
+def _normalize_api_base_url(api_base_url: str) -> str:
+    cleaned = api_base_url.strip().rstrip("/")
+    if not cleaned.startswith(("https://", "http://")):
+        raise GitHubAppAuthError(f"Unsupported GitHub API base URL scheme: {cleaned!r}")
+    if "?" in cleaned or "#" in cleaned or "@" in cleaned:
+        raise GitHubAppAuthError("GitHub API base URL must not contain userinfo, query parameters, or fragments.")
+    return cleaned
+
+
+def _parse_github_expiry(raw: object) -> datetime:
+    if not isinstance(raw, str) or not raw.strip():
+        raise GitHubAppAuthError("GitHub installation token response is missing 'expires_at'.")
+    try:
+        parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        raise GitHubAppAuthError("GitHub installation token response contains invalid 'expires_at'.") from None
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+class GitHubAppTokenManager:
+    """Thread-safe per-installation in-memory cache and auto-rotator for GitHub App access tokens."""
+
+    def __init__(
+        self,
+        *,
+        http_client: httpx.Client | None = None,
+        timeout_seconds: float = DEFAULT_GITHUB_API_TIMEOUT_SECONDS,
+        refresh_skew_seconds: int = DEFAULT_REFRESH_SKEW_SECONDS,
+        allowed_secret_envs: Collection[str] | None = None,
+        allowed_secret_file_dirs: Sequence[str | Path] | None = None,
+        host_env: Mapping[str, str] | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        if timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be > 0.")
+        if refresh_skew_seconds < 0:
+            raise ValueError("refresh_skew_seconds must be >= 0.")
+
+        self._owns_client = http_client is None
+        self._client = (
+            http_client if http_client is not None else httpx.Client(timeout=timeout_seconds, follow_redirects=False)
+        )
+        self.timeout_seconds = float(timeout_seconds)
+        self.refresh_skew_seconds = int(refresh_skew_seconds)
+        self.allowed_secret_envs = (
+            frozenset(name.strip().upper() for name in allowed_secret_envs if name.strip())
+            if allowed_secret_envs is not None
+            else None
+        )
+        self.allowed_secret_file_dirs = (
+            tuple(str(d) for d in allowed_secret_file_dirs) if allowed_secret_file_dirs is not None else None
+        )
+        self._host_env = host_env
+        self._clock = clock or (lambda: datetime.now(UTC))
+
+        self._map_lock = threading.Lock()
+        self._key_locks: dict[_CacheKey, threading.Lock] = {}
+        self._cache: dict[_CacheKey, CachedInstallationToken] = {}
+
+    def close(self) -> None:
+        """Close the owned synchronous httpx.Client."""
+        if self._owns_client:
+            self._client.close()
+
+    def _now(self) -> datetime:
+        now = self._clock()
+        return now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
+
+    def _cache_key(self, config: GitHubAppAuthConfig, api_base_url: str) -> _CacheKey:
+        return (
+            _normalize_api_base_url(api_base_url),
+            config.app_id,
+            config.installation_id,
+            config.key_source_kind,
+            config.key_ref,
+        )
+
+    def _lock_for(self, key: _CacheKey) -> threading.Lock:
+        with self._map_lock:
+            lock = self._key_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._key_locks[key] = lock
+            return lock
+
+    def _is_fresh(self, entry: CachedInstallationToken, now: datetime) -> bool:
+        return now + timedelta(seconds=self.refresh_skew_seconds) < entry.expires_at
+
+    def _load_pem(self, config: GitHubAppAuthConfig) -> str:
+        try:
+            if config.private_key_env is not None:
+                return resolve_pem_secret_env(
+                    config.private_key_env,
+                    host_env=self._host_env,
+                    allowed_envs=self.allowed_secret_envs,
+                )
+            assert config.private_key_file is not None
+            return resolve_secret_file(
+                config.private_key_file,
+                allowed_dirs=self.allowed_secret_file_dirs,
+            )
+        except (ValueError, KeyError, OSError) as exc:
+            raise GitHubAppAuthError(
+                f"Failed to load GitHub App private key for app_id={config.app_id} "
+                f"installation_id={config.installation_id}: {exc}"
+            ) from None
+
+    def _exchange_installation_token(
+        self,
+        config: GitHubAppAuthConfig,
+        *,
+        api_base_url: str,
+        now: datetime,
+    ) -> CachedInstallationToken:
+        pem_text = self._load_pem(config)
+        secrets_to_scrub: list[str] = [pem_text]
+        app_jwt = ""
+        minted_token = ""
+        try:
+            app_jwt = sign_rs256_jwt(config.app_id, pem_text, now=now)
+            secrets_to_scrub.append(app_jwt)
+
+            url = f"{api_base_url}/app/installations/{config.installation_id}/access_tokens"
+            headers = {
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {app_jwt}",
+                "X-GitHub-Api-Version": DEFAULT_GITHUB_API_VERSION,
+                "User-Agent": "eidos-factory-worker-indexer",
+            }
+            resp = self._client.post(
+                url,
+                headers=headers,
+                timeout=self.timeout_seconds,
+                follow_redirects=False,
+            )
+
+            if 300 <= resp.status_code < 400:
+                raise GitHubAppAuthError(
+                    f"GitHub App token exchange refused redirect (HTTP {resp.status_code}) "
+                    f"for app_id={config.app_id} installation_id={config.installation_id}."
+                )
+            if resp.status_code not in (200, 201):
+                detail = ""
+                try:
+                    err_body = orjson.loads(resp.content)
+                    if isinstance(err_body, Mapping) and isinstance(err_body.get("message"), str):
+                        detail = err_body["message"].strip()
+                except (orjson.JSONDecodeError, ValueError):
+                    detail = resp.text.strip()
+                safe_detail = redact_secrets(detail, secrets_to_scrub)[:200]
+                if contains_pem_material(safe_detail):
+                    safe_detail = "[REDACTED]"
+                suffix = f": {safe_detail}" if safe_detail else ""
+                raise GitHubAppAuthError(
+                    f"GitHub App token exchange failed (HTTP {resp.status_code}) "
+                    f"for app_id={config.app_id} installation_id={config.installation_id}{suffix}"
+                )
+
+            try:
+                body = orjson.loads(resp.content)
+            except (orjson.JSONDecodeError, ValueError):
+                raise GitHubAppAuthError(
+                    f"GitHub App token exchange returned invalid JSON "
+                    f"for app_id={config.app_id} installation_id={config.installation_id}."
+                ) from None
+            if not isinstance(body, Mapping):
+                raise GitHubAppAuthError(
+                    f"GitHub App token exchange returned non-object payload "
+                    f"for app_id={config.app_id} installation_id={config.installation_id}."
+                )
+
+            raw_token = body.get("token")
+            if not isinstance(raw_token, str) or not raw_token.strip():
+                raise GitHubAppAuthError(
+                    f"GitHub App token exchange returned empty token "
+                    f"for app_id={config.app_id} installation_id={config.installation_id}."
+                )
+            minted_token = raw_token.strip()
+            secrets_to_scrub.append(minted_token)
+            if any(ch in minted_token for ch in ("\r", "\n", "\x00")):
+                raise GitHubAppAuthError(
+                    f"GitHub App token exchange returned token with forbidden control characters "
+                    f"for app_id={config.app_id} installation_id={config.installation_id}."
+                )
+
+            expires_at = _parse_github_expiry(body.get("expires_at"))
+            if expires_at <= now:
+                raise GitHubAppAuthError(
+                    f"GitHub App installation token is already expired "
+                    f"for app_id={config.app_id} installation_id={config.installation_id}."
+                )
+
+            _logger.debug(
+                "Minted GitHub App installation token app_id=%d installation_id=%d key_source=%s expires_at=%s",
+                config.app_id,
+                config.installation_id,
+                config.key_source_kind,
+                expires_at.isoformat(),
+            )
+            return CachedInstallationToken(token=minted_token, expires_at=expires_at)
+        except GitHubAppAuthError as exc:
+            raise GitHubAppAuthError(redact_secrets(str(exc), secrets_to_scrub)) from None
+        except httpx.HTTPError as exc:
+            safe_msg = redact_secrets(str(exc), secrets_to_scrub)[:200]
+            raise GitHubAppAuthError(
+                f"GitHub App token exchange HTTP error for app_id={config.app_id} "
+                f"installation_id={config.installation_id}: {safe_msg}"
+            ) from None
+
+    def get_installation_token(
+        self,
+        config: GitHubAppAuthConfig,
+        *,
+        api_base_url: str = DEFAULT_GITHUB_API_BASE_URL,
+    ) -> tuple[str, bool]:
+        """Return ``(installation_token, from_cache)``, proactively refreshing before expiry."""
+        key = self._cache_key(config, api_base_url)
+        norm_base = key[0]
+        now = self._now()
+
+        with self._map_lock:
+            cached = self._cache.get(key)
+        if cached is not None and self._is_fresh(cached, now):
+            return cached.token, True
+
+        key_lock = self._lock_for(key)
+        with key_lock:
+            now = self._now()
+            with self._map_lock:
+                cached = self._cache.get(key)
+            if cached is not None and self._is_fresh(cached, now):
+                return cached.token, True
+
+            fresh = self._exchange_installation_token(config, api_base_url=norm_base, now=now)
+            with self._map_lock:
+                self._cache[key] = fresh
+            return fresh.token, False
+
+    def invalidate(
+        self,
+        config: GitHubAppAuthConfig,
+        *,
+        api_base_url: str = DEFAULT_GITHUB_API_BASE_URL,
+        expected_token: str | None = None,
+    ) -> None:
+        """Evict a cached installation token (race-safe when expected_token is provided)."""
+        key = self._cache_key(config, api_base_url)
+        with self._map_lock:
+            current = self._cache.get(key)
+            if current is None:
+                return
+            if expected_token is None or current.token == expected_token:
+                self._cache.pop(key, None)
+
+
+__all__ = [
+    "DEFAULT_GITHUB_API_BASE_URL",
+    "DEFAULT_GITHUB_API_TIMEOUT_SECONDS",
+    "DEFAULT_GITHUB_API_VERSION",
+    "DEFAULT_JWT_IAT_SKEW_SECONDS",
+    "DEFAULT_JWT_TTL_SECONDS",
+    "DEFAULT_REFRESH_SKEW_SECONDS",
+    "MAX_JWT_LIFETIME_SECONDS",
+    "CachedInstallationToken",
+    "GitHubAppAuthError",
+    "GitHubAppTokenManager",
+    "RSAPrivateKey",
+    "parse_rsa_private_key_pem",
+    "sign_rs256_jwt",
+]

@@ -350,6 +350,10 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
             "next_poll_at": None,
             "created_at": now,
             "updated_at": now,
+            "github_app_id": None,
+            "github_app_installation_id": None,
+            "github_app_private_key_env": None,
+            "github_app_private_key_file": None,
         }
         poll_row = RepoPollState(
             repo_id=1,

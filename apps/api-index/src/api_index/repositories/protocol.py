@@ -66,6 +66,10 @@ class ApiIndexRepository(Protocol):
         history_depth: int | None = None,
         max_snapshots: int | None = None,
         poll_interval_seconds: int | None = None,
+        github_app_id: int | None = None,
+        github_app_installation_id: int | None = None,
+        github_app_private_key_env: str | None = None,
+        github_app_private_key_file: str | None = None,
     ) -> RepoRecord:
         """Register a new repository, raising ValueError if (forge, slug) already exists."""
         ...
@@ -127,6 +131,14 @@ class ApiIndexRepository(Protocol):
         clear_max_snapshots: bool = False,
         poll_interval_seconds: int | None = None,
         clear_poll_interval_seconds: bool = False,
+        github_app_id: int | None = None,
+        clear_github_app_id: bool = False,
+        github_app_installation_id: int | None = None,
+        clear_github_app_installation_id: bool = False,
+        github_app_private_key_env: str | None = None,
+        clear_github_app_private_key_env: bool = False,
+        github_app_private_key_file: str | None = None,
+        clear_github_app_private_key_file: bool = False,
     ) -> RepoRecord:
         """Update repository attributes by ID, raising KeyError if not found."""
         ...

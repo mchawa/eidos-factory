@@ -296,6 +296,10 @@ def serialize_admin_repo(
         "clone_url": repo.clone_url,
         "token_env": repo.token_env,
         "webhook_secret_env": repo.webhook_secret_env,
+        "github_app_id": repo.github_app_id,
+        "github_app_installation_id": repo.github_app_installation_id,
+        "github_app_private_key_env": repo.github_app_private_key_env,
+        "github_app_private_key_file": repo.github_app_private_key_file,
         "enabled": repo.enabled,
         "index_enabled": repo.index_enabled,
         "history_depth": repo.history_depth,
@@ -416,6 +420,7 @@ class ApiIndexRuntime:
     metrics_registry: MetricsRegistry
     metrics: ApiIndexMetrics
     allowed_secret_envs: frozenset[str] | None = None
+    allowed_secret_file_dirs: tuple[str, ...] | None = None
     host_env: Mapping[str, str] | None = None
     allow_private_clone_hosts: bool = False
     allow_loopback_clone_hosts: bool = False
@@ -511,6 +516,7 @@ def build_api_index_runtime_from_env(env: Mapping[str, str] | None = None) -> Ap
         metrics_registry=registry,
         metrics=metrics,
         allowed_secret_envs=settings.allowed_secret_envs,
+        allowed_secret_file_dirs=settings.allowed_secret_file_dirs,
         host_env=source,
         allow_private_clone_hosts=settings.allow_private_clone_hosts,
         allow_loopback_clone_hosts=settings.allow_loopback_clone_hosts,
@@ -536,6 +542,7 @@ def build_api_index_app(
     embed_proxy: EmbedProxyClient | None = None,
     metrics_registry: MetricsRegistry | None = None,
     allowed_secret_envs: frozenset[str] | None = None,
+    allowed_secret_file_dirs: tuple[str, ...] | None = None,
     host_env: Mapping[str, str] | None = None,
     bootstrap_admin_token: str | None = None,
     allow_private_clone_hosts: bool = False,
@@ -568,6 +575,7 @@ def build_api_index_app(
             metrics_registry=resolved_registry,
             metrics=create_api_index_metrics(resolved_registry),
             allowed_secret_envs=allowed_secret_envs,
+            allowed_secret_file_dirs=allowed_secret_file_dirs,
             host_env=host_env,
             allow_private_clone_hosts=allow_private_clone_hosts,
             allow_loopback_clone_hosts=allow_loopback_clone_hosts,

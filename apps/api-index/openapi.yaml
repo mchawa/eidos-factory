@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Eidos Factory API Index Service
-  version: "1.0.0"
+  version: "1.1.0"
   description: >
     Stateless multi-repository HTTP API for read-only Eidos SQLite index snapshot distribution
     (streaming and optional presigned S3/RustFS 302 redirects), warm Harrier ONNX embedding
@@ -161,6 +161,10 @@ components:
         clone_url: { type: [string, "null"] }
         token_env: { type: [string, "null"] }
         webhook_secret_env: { type: [string, "null"] }
+        github_app_id: { type: [integer, "null"], minimum: 1 }
+        github_app_installation_id: { type: [integer, "null"], minimum: 1 }
+        github_app_private_key_env: { type: [string, "null"] }
+        github_app_private_key_file: { type: [string, "null"] }
         enabled: { type: boolean }
         index_enabled: { type: boolean }
         history_depth: { type: [integer, "null"] }
@@ -191,12 +195,33 @@ components:
         clone_url: { type: [string, "null"] }
         token_env: { type: [string, "null"] }
         webhook_secret_env: { type: [string, "null"] }
+        github_app_id: { type: [integer, "null"], minimum: 1 }
+        github_app_installation_id: { type: [integer, "null"], minimum: 1 }
+        github_app_private_key_env: { type: [string, "null"] }
+        github_app_private_key_file: { type: [string, "null"] }
         enabled: { type: boolean, default: true }
         index_enabled: { type: boolean, default: true }
         history_depth: { type: [integer, "null"], minimum: 1, maximum: 100000 }
         max_snapshots: { type: [integer, "null"], minimum: 1, maximum: 100 }
         poll_interval_seconds: { type: [integer, "null"], minimum: 0, maximum: 86400 }
         trigger_rebuild: { type: boolean, default: false }
+    RepoUpdateRequest:
+      type: object
+      properties:
+        forge: { type: [string, "null"], enum: [github, gitlab, bare_git, null] }
+        default_branch: { type: [string, "null"] }
+        clone_url: { type: [string, "null"] }
+        token_env: { type: [string, "null"] }
+        webhook_secret_env: { type: [string, "null"] }
+        github_app_id: { type: [integer, "null"], minimum: 1 }
+        github_app_installation_id: { type: [integer, "null"], minimum: 1 }
+        github_app_private_key_env: { type: [string, "null"] }
+        github_app_private_key_file: { type: [string, "null"] }
+        enabled: { type: [boolean, "null"] }
+        index_enabled: { type: [boolean, "null"] }
+        history_depth: { type: [integer, "null"], minimum: 1, maximum: 100000 }
+        max_snapshots: { type: [integer, "null"], minimum: 1, maximum: 100 }
+        poll_interval_seconds: { type: [integer, "null"], minimum: 0, maximum: 86400 }
     ApiToken:
       type: object
       required: [id, name, token_prefix, role, scope_mode, repo_ids, created_by, created_at]
@@ -585,7 +610,7 @@ paths:
         "404":
           description: Repository not found
     patch:
-      summary: Update repository configuration (HTTPS-only clone_url, env-var refs only)
+      summary: Update repository configuration (HTTPS-only clone_url, env-var or secret-file refs only)
       security:
         - adminBearer: []
       parameters:
@@ -593,9 +618,17 @@ paths:
           in: path
           required: true
           schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RepoUpdateRequest" }
       responses:
         "200":
           description: Updated repository detail
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminRepo" }
         "400":
           description: Validation error
         "401":

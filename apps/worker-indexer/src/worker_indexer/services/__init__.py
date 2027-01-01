@@ -13,6 +13,21 @@ from worker_indexer.services.builder import (
     SnapshotBuildError,
     export_clean_sqlite_backup,
 )
+from worker_indexer.services.github_app import (
+    DEFAULT_GITHUB_API_BASE_URL,
+    DEFAULT_GITHUB_API_TIMEOUT_SECONDS,
+    DEFAULT_GITHUB_API_VERSION,
+    DEFAULT_JWT_IAT_SKEW_SECONDS,
+    DEFAULT_JWT_TTL_SECONDS,
+    DEFAULT_REFRESH_SKEW_SECONDS,
+    MAX_JWT_LIFETIME_SECONDS,
+    CachedInstallationToken,
+    GitHubAppAuthError,
+    GitHubAppTokenManager,
+    RSAPrivateKey,
+    parse_rsa_private_key_pem,
+    sign_rs256_jwt,
+)
 from worker_indexer.services.mirror_cache import (
     HARDENED_GIT_FLAGS,
     CheckedOutWorktree,
@@ -33,9 +48,19 @@ from worker_indexer.services.worker import (
 )
 
 __all__ = [
+    "DEFAULT_GITHUB_API_BASE_URL",
+    "DEFAULT_GITHUB_API_TIMEOUT_SECONDS",
+    "DEFAULT_GITHUB_API_VERSION",
+    "DEFAULT_JWT_IAT_SKEW_SECONDS",
+    "DEFAULT_JWT_TTL_SECONDS",
+    "DEFAULT_REFRESH_SKEW_SECONDS",
     "HARDENED_GIT_FLAGS",
+    "MAX_JWT_LIFETIME_SECONDS",
     "BuildArtifacts",
+    "CachedInstallationToken",
     "CheckedOutWorktree",
+    "GitHubAppAuthError",
+    "GitHubAppTokenManager",
     "IncrementalSnapshotBuilder",
     "IndexerError",
     "IndexerWorker",
@@ -48,13 +73,16 @@ __all__ = [
     "OrphanGarbageCollector",
     "PollCycleResult",
     "PublishedSnapshotResult",
+    "RSAPrivateKey",
     "RepoPoller",
     "SeedOutcome",
     "SnapshotBuildError",
     "build_worker_runtime",
     "export_clean_sqlite_backup",
     "minimal_subprocess_env",
+    "parse_rsa_private_key_pem",
     "resolve_repo_clone_source",
     "serve_worker_indexer",
+    "sign_rs256_jwt",
     "validate_commit_sha",
 ]

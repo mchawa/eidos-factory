@@ -194,6 +194,10 @@ REPOS_TABLE = sa.table(
     sa.column("poll_interval_seconds"),
     sa.column("created_at"),
     sa.column("updated_at"),
+    sa.column("github_app_id"),
+    sa.column("github_app_installation_id"),
+    sa.column("github_app_private_key_env"),
+    sa.column("github_app_private_key_file"),
 )
 
 SERVER_SETTINGS_TABLE = sa.table(

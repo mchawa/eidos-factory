@@ -156,6 +156,10 @@ class InMemoryApiIndexRepository:
         history_depth: int | None = None,
         max_snapshots: int | None = None,
         poll_interval_seconds: int | None = None,
+        github_app_id: int | None = None,
+        github_app_installation_id: int | None = None,
+        github_app_private_key_env: str | None = None,
+        github_app_private_key_file: str | None = None,
     ) -> RepoRecord:
         valid_forge = validate_forge(forge)
         norm_slug = normalize_repo_slug(slug)
@@ -188,6 +192,10 @@ class InMemoryApiIndexRepository:
             next_poll_at=None,
             created_at=now,
             updated_at=now,
+            github_app_id=github_app_id,
+            github_app_installation_id=github_app_installation_id,
+            github_app_private_key_env=github_app_private_key_env,
+            github_app_private_key_file=github_app_private_key_file,
         )
         self._repos[record.id] = record
         self._repos_by_key[key] = record.id
@@ -216,6 +224,10 @@ class InMemoryApiIndexRepository:
                 history_depth=item.history_depth,
                 max_snapshots=item.max_snapshots,
                 poll_interval_seconds=item.poll_interval_seconds,
+                github_app_id=item.github_app_id,
+                github_app_installation_id=item.github_app_installation_id,
+                github_app_private_key_env=item.github_app_private_key_env,
+                github_app_private_key_file=item.github_app_private_key_file,
             )
             return created, True
         existing = self._repos[existing_id]
@@ -230,6 +242,10 @@ class InMemoryApiIndexRepository:
             history_depth=item.history_depth,
             max_snapshots=item.max_snapshots,
             poll_interval_seconds=item.poll_interval_seconds,
+            github_app_id=item.github_app_id,
+            github_app_installation_id=item.github_app_installation_id,
+            github_app_private_key_env=item.github_app_private_key_env,
+            github_app_private_key_file=item.github_app_private_key_file,
             updated_at=self._now(),
         )
         self._repos[existing_id] = updated
@@ -323,6 +339,14 @@ class InMemoryApiIndexRepository:
         clear_max_snapshots: bool = False,
         poll_interval_seconds: int | None = None,
         clear_poll_interval_seconds: bool = False,
+        github_app_id: int | None = None,
+        clear_github_app_id: bool = False,
+        github_app_installation_id: int | None = None,
+        clear_github_app_installation_id: bool = False,
+        github_app_private_key_env: str | None = None,
+        clear_github_app_private_key_env: bool = False,
+        github_app_private_key_file: str | None = None,
+        clear_github_app_private_key_file: bool = False,
     ) -> RepoRecord:
         existing = self._repos.get(repo_id)
         if existing is None:
@@ -358,6 +382,38 @@ class InMemoryApiIndexRepository:
                 None
                 if clear_poll_interval_seconds
                 else (poll_interval_seconds if poll_interval_seconds is not None else existing.poll_interval_seconds)
+            ),
+            github_app_id=(
+                None
+                if clear_github_app_id
+                else (github_app_id if github_app_id is not None else existing.github_app_id)
+            ),
+            github_app_installation_id=(
+                None
+                if clear_github_app_installation_id
+                else (
+                    github_app_installation_id
+                    if github_app_installation_id is not None
+                    else existing.github_app_installation_id
+                )
+            ),
+            github_app_private_key_env=(
+                None
+                if clear_github_app_private_key_env
+                else (
+                    github_app_private_key_env
+                    if github_app_private_key_env is not None
+                    else existing.github_app_private_key_env
+                )
+            ),
+            github_app_private_key_file=(
+                None
+                if clear_github_app_private_key_file
+                else (
+                    github_app_private_key_file
+                    if github_app_private_key_file is not None
+                    else existing.github_app_private_key_file
+                )
             ),
             updated_at=self._now(),
         )

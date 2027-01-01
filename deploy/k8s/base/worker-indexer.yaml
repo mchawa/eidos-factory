@@ -134,6 +134,11 @@ spec:
                 configMapKeyRef:
                   name: eidos-factory-config
                   key: ALLOWED_SECRET_ENVS
+            - name: ALLOWED_SECRET_FILE_DIRS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: ALLOWED_SECRET_FILE_DIRS
             - name: INDEXER_WORK_DIR
               value: /work
             - name: INDEXER_MAX_CONCURRENCY
@@ -197,6 +202,9 @@ spec:
               mountPath: /tmp
             - name: home
               mountPath: /home/factory
+            - name: github-app-key
+              mountPath: /var/run/secrets/eidos-factory/github-app
+              readOnly: true
       volumes:
         - name: work
           emptyDir:
@@ -207,6 +215,11 @@ spec:
         - name: home
           emptyDir:
             sizeLimit: 128Mi
+        - name: github-app-key
+          secret:
+            secretName: eidos-factory-github-app-secrets
+            defaultMode: 0440
+            optional: true
 ---
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler

@@ -21,7 +21,7 @@ from pydantic import (
 )
 
 from factory_core.db.types import VALID_TOKEN_ROLES, VALID_TOKEN_SCOPE_MODES, validate_forge
-from factory_core.security import validate_branch_name, validate_repo_slug
+from factory_core.security import contains_pem_material, validate_branch_name, validate_repo_slug
 
 MAX_EMBED_TEXTS = 16
 MAX_EMBED_TEXT_CHARS = 16_384
@@ -107,6 +107,10 @@ class RepoCreateRequest(BaseModel):
     clone_url: StrictStr | None = None
     token_env: StrictStr | None = None
     webhook_secret_env: StrictStr | None = None
+    github_app_id: StrictInt | None = Field(default=None, ge=1)
+    github_app_installation_id: StrictInt | None = Field(default=None, ge=1)
+    github_app_private_key_env: StrictStr | None = None
+    github_app_private_key_file: StrictStr | None = None
     enabled: StrictBool = True
     index_enabled: StrictBool = True
     history_depth: StrictInt | None = Field(default=None, ge=1, le=100_000)
@@ -130,6 +134,13 @@ class RepoCreateRequest(BaseModel):
         if value is None or not value.strip():
             return "main"
         return validate_branch_name(value)
+
+    @field_validator("token_env", "webhook_secret_env", "github_app_private_key_env", "github_app_private_key_file")
+    @classmethod
+    def _reject_raw_pem(cls, value: str | None) -> str | None:
+        if value is not None and contains_pem_material(value):
+            raise ValueError("Credential references must not contain raw private key or PEM material.")
+        return value
 
 
 class RepoBulkItem(RepoCreateRequest):
@@ -155,6 +166,10 @@ class RepoUpdateRequest(BaseModel):
     clone_url: StrictStr | None = None
     token_env: StrictStr | None = None
     webhook_secret_env: StrictStr | None = None
+    github_app_id: StrictInt | None = Field(default=None, ge=1)
+    github_app_installation_id: StrictInt | None = Field(default=None, ge=1)
+    github_app_private_key_env: StrictStr | None = None
+    github_app_private_key_file: StrictStr | None = None
     enabled: StrictBool | None = None
     index_enabled: StrictBool | None = None
     history_depth: StrictInt | None = Field(default=None, ge=1, le=100_000)
@@ -174,6 +189,13 @@ class RepoUpdateRequest(BaseModel):
         if value is None:
             return None
         return validate_branch_name(value)
+
+    @field_validator("token_env", "webhook_secret_env", "github_app_private_key_env", "github_app_private_key_file")
+    @classmethod
+    def _reject_raw_pem(cls, value: str | None) -> str | None:
+        if value is not None and contains_pem_material(value):
+            raise ValueError("Credential references must not contain raw private key or PEM material.")
+        return value
 
 
 class RebuildRequest(BaseModel):

@@ -24,9 +24,10 @@ Singleton row enforced by `id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1)`. Sto
 
 ### 2. `repos`
 
-Registered repositories (`id BIGSERIAL PK`, `forge IN ('github','gitlab','bare_git')`, lowercase `slug`, `default_branch`, `clone_url`, `token_env`, `webhook_secret_env`, `enabled`, `index_enabled`, optional per-repo `history_depth` / `max_snapshots` / `poll_interval_seconds`, `created_at`, `updated_at`). Poll-state columns live in `worker-indexer`'s `repo_poll_state` table so `worker-indexer` never writes to `repos`.
+Registered repositories (`id BIGSERIAL PK`, `forge IN ('github','gitlab','bare_git')`, lowercase `slug`, `default_branch`, `clone_url`, `token_env`, `webhook_secret_env`, optional `github_app_id`, `github_app_installation_id`, `github_app_private_key_env`, `github_app_private_key_file`, `enabled`, `index_enabled`, optional per-repo `history_depth` / `max_snapshots` / `poll_interval_seconds`, `created_at`, `updated_at`). Poll-state columns live in `worker-indexer`'s `repo_poll_state` table so `worker-indexer` never writes to `repos`.
 
 - `UNIQUE (forge, slug)`
+- `repos_github_app_config_check` enforces that either all four `github_app_*` columns are `NULL` or `forge = 'github'`, `token_env IS NULL`, both IDs are `>= 1`, and strictly one of `github_app_private_key_env` or `github_app_private_key_file` is set.
 
 ### 3. `api_tokens` & 4. `api_token_repos`
 

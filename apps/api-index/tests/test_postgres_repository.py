@@ -246,8 +246,13 @@ def test_postgres_api_index_repository_sql_paths() -> None:
             history_depth=100,
             max_snapshots=3,
             poll_interval_seconds=60,
+            github_app_id=101,
+            github_app_installation_id=202,
+            github_app_private_key_env="GH_APP_KEY",
+            github_app_private_key_file="/var/run/secrets/eidos-factory/github-app/private-key.pem",
         )
         assert upd_r.default_branch == "dev"
+        assert upd_r.github_app_id == 101
         clr_r = await repo_rd.update_repo(
             10,
             clear_clone_url=True,
@@ -256,8 +261,12 @@ def test_postgres_api_index_repository_sql_paths() -> None:
             clear_history_depth=True,
             clear_max_snapshots=True,
             clear_poll_interval_seconds=True,
+            clear_github_app_id=True,
+            clear_github_app_installation_id=True,
+            clear_github_app_private_key_env=True,
+            clear_github_app_private_key_file=True,
         )
-        assert clr_r.clone_url is None and clr_r.history_depth is None
+        assert clr_r.clone_url is None and clr_r.history_depth is None and clr_r.github_app_id is None
         with pytest.raises(KeyError):
             await repo_rd.update_repo(999, enabled=True)
         assert await repo_rd.delete_repo(999) is False

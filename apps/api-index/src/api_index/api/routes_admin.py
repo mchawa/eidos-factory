@@ -56,6 +56,7 @@ from factory_core.db.types import (
 from factory_core.security import (
     default_clone_url_for_repo,
     validate_clone_url,
+    validate_github_app_config,
     validate_secret_env_ref,
 )
 from factory_core.storage import S3SnapshotStore
@@ -99,6 +100,16 @@ def _repo_model_to_upsert_input(
         label="webhook_secret_env",
         allowed_envs=runtime.allowed_secret_envs,
     )
+    github_app_cfg = validate_github_app_config(
+        forge=forge,
+        token_env=token_env,
+        app_id=model.github_app_id,
+        installation_id=model.github_app_installation_id,
+        private_key_env=model.github_app_private_key_env,
+        private_key_file=model.github_app_private_key_file,
+        allowed_envs=runtime.allowed_secret_envs,
+        allowed_secret_file_dirs=runtime.allowed_secret_file_dirs,
+    )
     validate_repo_bounds(
         history_depth=model.history_depth,
         max_snapshots=model.max_snapshots,
@@ -117,6 +128,10 @@ def _repo_model_to_upsert_input(
             history_depth=model.history_depth,
             max_snapshots=model.max_snapshots,
             poll_interval_seconds=model.poll_interval_seconds,
+            github_app_id=github_app_cfg.app_id if github_app_cfg is not None else None,
+            github_app_installation_id=github_app_cfg.installation_id if github_app_cfg is not None else None,
+            github_app_private_key_env=github_app_cfg.private_key_env if github_app_cfg is not None else None,
+            github_app_private_key_file=github_app_cfg.private_key_file if github_app_cfg is not None else None,
         ),
         model.trigger_rebuild,
     )
@@ -333,6 +348,10 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 history_depth=item.history_depth,
                 max_snapshots=item.max_snapshots,
                 poll_interval_seconds=item.poll_interval_seconds,
+                github_app_id=item.github_app_id,
+                github_app_installation_id=item.github_app_installation_id,
+                github_app_private_key_env=item.github_app_private_key_env,
+                github_app_private_key_file=item.github_app_private_key_file,
             )
         except ValueError as exc:
             return error_response(str(exc), status_code=409)
@@ -345,6 +364,7 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 trigger_source="admin",
             )
 
+        auth_mode = "github_app" if repo.github_app_id is not None else ("pat" if repo.token_env else "none")
         await runtime.store.append_audit_event(
             actor=actor,
             action="repo.create",
@@ -354,6 +374,7 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 "forge": repo.forge,
                 "slug": repo.slug,
                 "default_branch": repo.default_branch,
+                "auth_mode": auth_mode,
                 "trigger_rebuild": trigger_rebuild,
                 "job_id": active_job.id if active_job is not None else None,
             },
@@ -558,6 +579,92 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                         label="webhook_secret_env",
                         allowed_envs=runtime.allowed_secret_envs,
                     )
+
+            github_app_id = update_req.github_app_id
+            clear_github_app_id = "github_app_id" in fields_set and update_req.github_app_id is None
+            github_app_installation_id = update_req.github_app_installation_id
+            clear_github_app_installation_id = (
+                "github_app_installation_id" in fields_set and update_req.github_app_installation_id is None
+            )
+
+            github_app_private_key_env: str | None = None
+            clear_github_app_private_key_env = False
+            if "github_app_private_key_env" in fields_set:
+                if update_req.github_app_private_key_env is None or not update_req.github_app_private_key_env.strip():
+                    clear_github_app_private_key_env = True
+                else:
+                    github_app_private_key_env = update_req.github_app_private_key_env
+
+            github_app_private_key_file: str | None = None
+            clear_github_app_private_key_file = False
+            if "github_app_private_key_file" in fields_set:
+                if update_req.github_app_private_key_file is None or not update_req.github_app_private_key_file.strip():
+                    clear_github_app_private_key_file = True
+                else:
+                    github_app_private_key_file = update_req.github_app_private_key_file
+
+            auth_fields_touched = bool(
+                fields_set
+                & {
+                    "forge",
+                    "token_env",
+                    "github_app_id",
+                    "github_app_installation_id",
+                    "github_app_private_key_env",
+                    "github_app_private_key_file",
+                }
+            )
+            if auth_fields_touched:
+                effective_token_env = (
+                    None if clear_token_env else (token_env if token_env is not None else existing.token_env)
+                )
+                effective_app_id = (
+                    None
+                    if clear_github_app_id
+                    else (github_app_id if github_app_id is not None else existing.github_app_id)
+                )
+                effective_install_id = (
+                    None
+                    if clear_github_app_installation_id
+                    else (
+                        github_app_installation_id
+                        if github_app_installation_id is not None
+                        else existing.github_app_installation_id
+                    )
+                )
+                effective_key_env = (
+                    None
+                    if clear_github_app_private_key_env
+                    else (
+                        github_app_private_key_env
+                        if github_app_private_key_env is not None
+                        else existing.github_app_private_key_env
+                    )
+                )
+                effective_key_file = (
+                    None
+                    if clear_github_app_private_key_file
+                    else (
+                        github_app_private_key_file
+                        if github_app_private_key_file is not None
+                        else existing.github_app_private_key_file
+                    )
+                )
+                validated_app_cfg = validate_github_app_config(
+                    forge=existing.forge,
+                    token_env=effective_token_env,
+                    app_id=effective_app_id,
+                    installation_id=effective_install_id,
+                    private_key_env=effective_key_env,
+                    private_key_file=effective_key_file,
+                    allowed_envs=runtime.allowed_secret_envs,
+                    allowed_secret_file_dirs=runtime.allowed_secret_file_dirs,
+                )
+                if validated_app_cfg is not None:
+                    if github_app_private_key_env is not None:
+                        github_app_private_key_env = validated_app_cfg.private_key_env
+                    if github_app_private_key_file is not None:
+                        github_app_private_key_file = validated_app_cfg.private_key_file
         except ValueError as exc:
             return error_response(str(exc), status_code=400)
 
@@ -580,6 +687,14 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             clear_poll_interval_seconds=(
                 "poll_interval_seconds" in fields_set and update_req.poll_interval_seconds is None
             ),
+            github_app_id=github_app_id,
+            clear_github_app_id=clear_github_app_id,
+            github_app_installation_id=github_app_installation_id,
+            clear_github_app_installation_id=clear_github_app_installation_id,
+            github_app_private_key_env=github_app_private_key_env,
+            clear_github_app_private_key_env=clear_github_app_private_key_env,
+            github_app_private_key_file=github_app_private_key_file,
+            clear_github_app_private_key_file=clear_github_app_private_key_file,
         )
         await runtime.store.append_audit_event(
             actor=actor,

@@ -230,6 +230,10 @@ class PostgresApiIndexRepository:
         history_depth: int | None = None,
         max_snapshots: int | None = None,
         poll_interval_seconds: int | None = None,
+        github_app_id: int | None = None,
+        github_app_installation_id: int | None = None,
+        github_app_private_key_env: str | None = None,
+        github_app_private_key_file: str | None = None,
     ) -> RepoRecord:
         valid_forge = validate_forge(forge)
         norm_slug = normalize_repo_slug(slug)
@@ -248,6 +252,10 @@ class PostgresApiIndexRepository:
                     clone_url=clone_url,
                     token_env=token_env,
                     webhook_secret_env=webhook_secret_env,
+                    github_app_id=github_app_id,
+                    github_app_installation_id=github_app_installation_id,
+                    github_app_private_key_env=github_app_private_key_env,
+                    github_app_private_key_file=github_app_private_key_file,
                     enabled=enabled,
                     index_enabled=index_enabled,
                     history_depth=history_depth,
@@ -284,6 +292,10 @@ class PostgresApiIndexRepository:
                 "clone_url": item.clone_url,
                 "token_env": item.token_env,
                 "webhook_secret_env": item.webhook_secret_env,
+                "github_app_id": item.github_app_id,
+                "github_app_installation_id": item.github_app_installation_id,
+                "github_app_private_key_env": item.github_app_private_key_env,
+                "github_app_private_key_file": item.github_app_private_key_file,
                 "enabled": item.enabled,
                 "index_enabled": item.index_enabled,
                 "history_depth": item.history_depth,
@@ -306,6 +318,10 @@ class PostgresApiIndexRepository:
                         "clone_url": stmt.excluded.clone_url,
                         "token_env": stmt.excluded.token_env,
                         "webhook_secret_env": stmt.excluded.webhook_secret_env,
+                        "github_app_id": stmt.excluded.github_app_id,
+                        "github_app_installation_id": stmt.excluded.github_app_installation_id,
+                        "github_app_private_key_env": stmt.excluded.github_app_private_key_env,
+                        "github_app_private_key_file": stmt.excluded.github_app_private_key_file,
                         "enabled": stmt.excluded.enabled,
                         "index_enabled": stmt.excluded.index_enabled,
                         "history_depth": stmt.excluded.history_depth,
@@ -425,6 +441,14 @@ class PostgresApiIndexRepository:
         clear_max_snapshots: bool = False,
         poll_interval_seconds: int | None = None,
         clear_poll_interval_seconds: bool = False,
+        github_app_id: int | None = None,
+        clear_github_app_id: bool = False,
+        github_app_installation_id: int | None = None,
+        clear_github_app_installation_id: bool = False,
+        github_app_private_key_env: str | None = None,
+        clear_github_app_private_key_env: bool = False,
+        github_app_private_key_file: str | None = None,
+        clear_github_app_private_key_file: bool = False,
     ) -> RepoRecord:
         validate_repo_bounds(
             history_depth=None if clear_history_depth else history_depth,
@@ -451,6 +475,22 @@ class PostgresApiIndexRepository:
                 row.webhook_secret_env = None
             elif webhook_secret_env is not None:
                 row.webhook_secret_env = webhook_secret_env
+            if clear_github_app_id:
+                row.github_app_id = None
+            elif github_app_id is not None:
+                row.github_app_id = github_app_id
+            if clear_github_app_installation_id:
+                row.github_app_installation_id = None
+            elif github_app_installation_id is not None:
+                row.github_app_installation_id = github_app_installation_id
+            if clear_github_app_private_key_env:
+                row.github_app_private_key_env = None
+            elif github_app_private_key_env is not None:
+                row.github_app_private_key_env = github_app_private_key_env
+            if clear_github_app_private_key_file:
+                row.github_app_private_key_file = None
+            elif github_app_private_key_file is not None:
+                row.github_app_private_key_file = github_app_private_key_file
             if enabled is not None:
                 row.enabled = enabled
             if index_enabled is not None:

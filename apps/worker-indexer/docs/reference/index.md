@@ -12,7 +12,8 @@
 | `scripts/` | `CMP-WORKER-INDEXER-DB` | Executable POSIX helpers `migrate.sh` (bounded retry loop running `python -m worker_indexer.db.migrate`) and `makemigrations.sh` (`alembic revision --autogenerate`) |
 | `src/worker_indexer/repositories/protocol.py` | `CMP-INDEXER-DAEMON` | `WorkerIndexerRepository` protocol scoping worker-indexer persistence operations |
 | `src/worker_indexer/repositories/postgres.py` | `CMP-INDEXER-DAEMON` | `PostgresWorkerIndexerRepository` built on `worker_indexer.db.models` + `factory_core.db.engine` (`FOR UPDATE SKIP LOCKED`, `repo_poll_state` upsert, fenced commits, leader lock) |
-| `src/worker_indexer/services/mirror_cache.py` | `CMP-INDEXER-PIPELINE` | `MirrorCache`, hardened Git flags, validated ephemeral `0o700` `GIT_ASKPASS`, LRU mirror eviction, and ephemeral detached worktree checkout |
+| `src/worker_indexer/services/github_app.py` | `CMP-INDEXER-PIPELINE` | Pure-stdlib RS256 GitHub App JWT signer (`parse_rsa_private_key_pem`, `sign_rs256_jwt`) and thread-safe `GitHubAppTokenManager` with proactive refresh and redaction |
+| `src/worker_indexer/services/mirror_cache.py` | `CMP-INDEXER-PIPELINE` | `MirrorCache`, hardened Git flags, validated ephemeral `0o700` `GIT_ASKPASS`, GitHub App installation token auth + PAT fallback, LRU mirror eviction, and ephemeral detached worktree checkout |
 | `src/worker_indexer/services/builder.py` | `CMP-INDEXER-PIPELINE` | `IncrementalSnapshotBuilder` (prior-snapshot seeding, `eidos index sync`, fail-open remote semantic sync, SQLite `backup()`, `.zst`/`.gz` upload) and `OrphanGarbageCollector` |
 | `src/worker_indexer/services/poller.py` | `CMP-INDEXER-DAEMON` | `RepoPoller`, leader-elected bounded-parallel `git ls-remote` poller with jitter and exponential failure backoff |
 | `src/worker_indexer/services/worker.py` | `CMP-INDEXER-DAEMON` | `IndexerWorker`, `build_worker_runtime`, `serve_worker_indexer`, concurrency slots, lease heartbeats, fencing, crash recovery, and retention pruning |
@@ -27,7 +28,8 @@
 | `STORAGE_BACKEND` | `s3` / `filesystem` | Snapshot object storage backend (`S3_*` or `SNAPSHOT_LOCAL_DIR`) |
 | `EMBED_SERVICE_URL` | *(unset)* | Internal `svc-embed` base URL (e.g. `http://svc-embed:8082`) |
 | `EMBED_INTERNAL_TOKEN` | *(unset)* | Shared Bearer token passed to `eidos index semantic sync` via `EIDOS_INDEX_REMOTE_TOKEN` |
-| `ALLOWED_SECRET_ENVS` | *(unset)* | Optional comma-separated allowlist of permitted repository `token_env` names |
+| `ALLOWED_SECRET_ENVS` | *(unset)* | Optional comma-separated allowlist of permitted repository `token_env` and `github_app_private_key_env` names |
+| `ALLOWED_SECRET_FILE_DIRS` | `/var/run/secrets,/run/secrets,/etc/eidos-factory/secrets` | Optional comma-separated allowlist of absolute secret mount dirs for `github_app_private_key_file` |
 | `INDEXER_WORK_DIR` | `/work` | Ephemeral workspace holding `mirrors/`, `worktrees/`, and `tmp/` |
 | `INDEXER_MAX_CONCURRENCY` | `2` | Maximum concurrent job slots per worker replica |
 | `INDEXER_MAX_MIRROR_DISK_MB` | `4096` | LRU disk budget for cached bare mirrors (`mirrors/repo-{repo_id}.git`) |

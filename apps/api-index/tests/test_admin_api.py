@@ -735,3 +735,208 @@ def test_admin_overview_and_repos_avoid_n_plus_one_queries(tmp_path: Path) -> No
     assert store.count_indexed_calls == 1
     assert store.batch_latest_calls == 1
     assert store.batch_counts_calls == 1
+
+
+def test_admin_github_app_repo_validation_switching_and_client_isolation(tmp_path: Path) -> None:
+    """Verify GitHub App repo create/bulk/patch/switch validation, raw PEM rejection, path traversal blocking, and client omission."""
+    store = InMemoryApiIndexRepository()
+    fs_store = FilesystemSnapshotStore(tmp_path / "snaps")
+    app = build_api_index_app(
+        store=store,
+        snapshot_store=fs_store,
+        bootstrap_admin_token="admin-tok",
+        allowed_secret_envs=frozenset({"GITHUB_TOKEN", "GH_APP_PRIVATE_KEY"}),
+        allowed_secret_file_dirs=("/var/run/secrets/eidos-factory/github-app",),
+    )
+    admin_headers = {"Authorization": "Bearer admin-tok"}
+    dashes = "-" * 5
+    raw_pem = f"{dashes}BEGIN RSA PRIVATE KEY{dashes}\nMIIBFAKE\n{dashes}END RSA PRIVATE KEY{dashes}"
+
+    with TestClient(app) as client:
+        # Mint a read token to verify GET /v1/repos omits GitHub App metadata
+        tok_resp = client.post(
+            "/v1/admin/tokens",
+            json={"name": "reader", "role": "read", "scope_mode": "all_repos"},
+            headers=admin_headers,
+        )
+        assert tok_resp.status_code == 201
+        read_headers = {"Authorization": f"Bearer {tok_resp.json()['plaintext_token']}"}
+
+        # Invalid GitHub App payloads rejected with 400
+        invalid_payloads = [
+            # Raw PEM inside credential reference fields
+            {"forge": "github", "slug": "acme/pem-tok", "token_env": raw_pem},
+            {
+                "forge": "github",
+                "slug": "acme/pem-env",
+                "github_app_id": 10,
+                "github_app_installation_id": 20,
+                "github_app_private_key_env": raw_pem,
+            },
+            {
+                "forge": "github",
+                "slug": "acme/pem-file",
+                "github_app_id": 10,
+                "github_app_installation_id": 20,
+                "github_app_private_key_file": raw_pem,
+            },
+            # Path traversal and disallowed mount root
+            {
+                "forge": "github",
+                "slug": "acme/trav",
+                "github_app_id": 10,
+                "github_app_installation_id": 20,
+                "github_app_private_key_file": "/var/run/secrets/eidos-factory/github-app/../../etc/passwd",
+            },
+            {
+                "forge": "github",
+                "slug": "acme/bad-dir",
+                "github_app_id": 10,
+                "github_app_installation_id": 20,
+                "github_app_private_key_file": "/etc/secret.pem",
+            },
+            # Non-github forge
+            {
+                "forge": "gitlab",
+                "slug": "acme/gl-app",
+                "github_app_id": 10,
+                "github_app_installation_id": 20,
+                "github_app_private_key_env": "GH_APP_PRIVATE_KEY",
+            },
+            # Dual PAT + GitHub App
+            {
+                "forge": "github",
+                "slug": "acme/dual",
+                "token_env": "GITHUB_TOKEN",
+                "github_app_id": 10,
+                "github_app_installation_id": 20,
+                "github_app_private_key_env": "GH_APP_PRIVATE_KEY",
+            },
+            # Both env + file or missing key ref
+            {
+                "forge": "github",
+                "slug": "acme/both",
+                "github_app_id": 10,
+                "github_app_installation_id": 20,
+                "github_app_private_key_env": "GH_APP_PRIVATE_KEY",
+                "github_app_private_key_file": "/var/run/secrets/eidos-factory/github-app/private-key.pem",
+            },
+            {"forge": "github", "slug": "acme/no-key", "github_app_id": 10, "github_app_installation_id": 20},
+            # Disallowed env var not in ALLOWED_SECRET_ENVS
+            {
+                "forge": "github",
+                "slug": "acme/unlisted-key",
+                "github_app_id": 10,
+                "github_app_installation_id": 20,
+                "github_app_private_key_env": "OTHER_KEY_ENV",
+            },
+            # Invalid non-positive / boolean app_id
+            {
+                "forge": "github",
+                "slug": "acme/zero-id",
+                "github_app_id": 0,
+                "github_app_installation_id": 20,
+                "github_app_private_key_env": "GH_APP_PRIVATE_KEY",
+            },
+        ]
+        for bad in invalid_payloads:
+            resp = client.post("/v1/admin/repos", json=bad, headers=admin_headers)
+            assert resp.status_code == 400, f"Expected 400 for {bad}, got {resp.status_code}: {resp.text}"
+
+        # Valid GitHub App create with mounted secret file
+        create_resp = client.post(
+            "/v1/admin/repos",
+            json={
+                "forge": "github",
+                "slug": "acme/app-repo",
+                "github_app_id": 101,
+                "github_app_installation_id": 202,
+                "github_app_private_key_file": "/var/run/secrets/eidos-factory/github-app/private-key.pem",
+            },
+            headers=admin_headers,
+        )
+        assert create_resp.status_code == 201
+        created = create_resp.json()
+        repo_id = created["id"]
+        assert created["github_app_id"] == 101
+        assert created["github_app_installation_id"] == 202
+        assert created["github_app_private_key_file"] == "/var/run/secrets/eidos-factory/github-app/private-key.pem"
+        assert created["github_app_private_key_env"] is None
+
+        # Client GET /v1/repos omits all internal GitHub App credential refs
+        client_repos = client.get("/v1/repos", headers=read_headers)
+        assert client_repos.status_code == 200
+        item = client_repos.json()["items"][0]
+        for forbidden_key in (
+            "token_env",
+            "webhook_secret_env",
+            "github_app_id",
+            "github_app_installation_id",
+            "github_app_private_key_env",
+            "github_app_private_key_file",
+        ):
+            assert forbidden_key not in item
+
+        # PATCH adding token_env without clearing GitHub App fails with 400
+        bad_patch = client.patch(
+            f"/v1/admin/repos/{repo_id}",
+            json={"token_env": "GITHUB_TOKEN"},
+            headers=admin_headers,
+        )
+        assert bad_patch.status_code == 400
+
+        # PATCH switching file -> env atomically succeeds
+        switch_env = client.patch(
+            f"/v1/admin/repos/{repo_id}",
+            json={
+                "github_app_private_key_file": None,
+                "github_app_private_key_env": "GH_APP_PRIVATE_KEY",
+            },
+            headers=admin_headers,
+        )
+        assert switch_env.status_code == 200
+        assert switch_env.json()["github_app_private_key_file"] is None
+        assert switch_env.json()["github_app_private_key_env"] == "GH_APP_PRIVATE_KEY"
+
+        # PATCH switching GitHub App -> PAT atomically succeeds
+        switch_pat = client.patch(
+            f"/v1/admin/repos/{repo_id}",
+            json={
+                "github_app_id": None,
+                "github_app_installation_id": None,
+                "github_app_private_key_env": None,
+                "token_env": "GITHUB_TOKEN",
+            },
+            headers=admin_headers,
+        )
+        assert switch_pat.status_code == 200
+        assert switch_pat.json()["github_app_id"] is None
+        assert switch_pat.json()["token_env"] == "GITHUB_TOKEN"
+
+        # Audit trail records auth_mode="github_app" and never leaks raw PEMs
+        audit_resp = client.get("/v1/admin/audit", headers=admin_headers)
+        assert audit_resp.status_code == 200
+        assert any(
+            ev["action"] == "repo.create" and ev["details"].get("auth_mode") == "github_app"
+            for ev in audit_resp.json()["items"]
+        )
+        assert "BEGIN RSA PRIVATE KEY" not in audit_resp.text
+
+        # Bulk upsert supports GitHub App repos
+        bulk_resp = client.post(
+            "/v1/admin/repos/bulk",
+            json={
+                "repos": [
+                    {
+                        "forge": "github",
+                        "slug": "acme/bulk-app",
+                        "github_app_id": 101,
+                        "github_app_installation_id": 202,
+                        "github_app_private_key_env": "GH_APP_PRIVATE_KEY",
+                    }
+                ]
+            },
+            headers=admin_headers,
+        )
+        assert bulk_resp.status_code == 200
+        assert bulk_resp.json()["items"][0]["github_app_id"] == 101

@@ -23,12 +23,14 @@ Every boundary in `eidos-factory` follows fail-closed least-privilege defaults v
 ## 4. SSRF & Secret-Env Reference Hardening
 
 - HTTP admin APIs reject `file://` URLs and local filesystem paths (`allow_local_paths=False`), enforce `https://`, and block cloud metadata hosts, AWS IMDSv2 IPv6 (`fd00:ec2::/64`), `0.0.0.0/8`, CGNAT (`100.64.0.0/10`), deprecated site-local IPv6 (`fec0::/10`), mixed Teredo IPv6 addresses, link-local, loopback, and private/cluster-internal hosts.
-- Repositories never store raw Forge tokens or webhook secrets in PostgreSQL — only env-var names (`token_env`, `webhook_secret_env`).
+- Repositories never store raw Forge tokens, webhook secrets, or GitHub App PEM private keys in PostgreSQL — only env-var names (`token_env`, `webhook_secret_env`, `github_app_private_key_env`) or mounted secret-file paths (`github_app_private_key_file`). Raw PEM headers/material are rejected at both the schema and validator layers.
 - `validate_secret_env_ref` enforces a hard built-in denylist (`DATABASE_URL`, `ADMIN_API_TOKEN`, `EMBED_INTERNAL_TOKEN`, `CONSOLE_SESSION_SECRET`, `S3_*`, `RUSTFS_*`, `POSTGRES_*`, `EIDOS_*`, `INDEXER_*`, `KUBERNETES_*`, `LD_*`, `PYTHON*`, `UV_*`, `PATH`, etc.) plus an optional strict operator allowlist (`ALLOWED_SECRET_ENVS`).
+- `validate_secret_file_ref` / `resolve_secret_file` restrict `github_app_private_key_file` to regular, non-world-writable UTF-8 files (`<= 64 KiB`) inside `ALLOWED_SECRET_FILE_DIRS` (default `/var/run/secrets,/run/secrets,/etc/eidos-factory/secrets`), rejecting `..` traversal and symlink escapes while permitting kubelet atomic-rotation `..data` symlinks within the allowed mount root.
+- `worker-indexer` signs short-lived (`<= 600s`) RS256 GitHub App JWTs in pure Python (unencrypted PKCS#1/PKCS#8 RSA `>= 2048`-bit keys with Chaum blinding and fault self-check), caches installation tokens per `(api_base_url, app_id, installation_id, key_source_kind, key_ref)` with proactive refresh before expiry and race-safe invalidation on auth errors, refuses HTTP redirects on token exchange, passes tokens strictly via ephemeral `0o700` `GIT_ASKPASS` (`x-access-token`), and redacts PEMs, JWTs, and installation tokens from all errors and logs.
 
 ## 5. Container & Kubernetes Network Isolation
 
-- **Secrets partitioning**: `eidos-factory-db-secrets` is never mounted into `svc-embed` or `web-console`; `eidos-factory-indexer-secrets` (Forge clone PATs) is mounted strictly into `worker-indexer`.
+- **Secrets partitioning**: `eidos-factory-db-secrets` is never mounted into `svc-embed` or `web-console`; `eidos-factory-indexer-secrets` (Forge clone PATs) and optional `eidos-factory-github-app-secrets` (read-only PEM volume, `defaultMode: 0440`) are mounted strictly into `worker-indexer`.
 - **NetworkPolicies**:
   - `postgres` (`5432`) accepts connections **only** from `api-index`, `worker-indexer`, and `migration`.
   - `svc-embed` (`8082`) accepts connections **only** from `api-index` and `worker-indexer`, and its egress policy blocks TCP `5432` and all private/CGNAT/metadata CIDRs.
