@@ -827,3 +827,115 @@ def test_admin_tracked_branches_crud_exact_rebuild_and_distinct_count(tmp_path: 
         )
         assert renamed.status_code == 200
         assert renamed.json()["tracked_branches"] == ["trunk"]
+
+        # PATCH with invalid tracked_branches returns 400 (never 500)
+        for bad_patch_branches in (["release/***"], ["café"], ["a/.hidden"], ["a.lock/b"], ["bad]name"]):
+            bad_patch = client.patch(
+                f"/v1/admin/repos/{repo_id}",
+                json={"tracked_branches": bad_patch_branches},
+                headers=headers,
+            )
+            assert bad_patch.status_code == 400
+
+        # PATCH tracked_branches with custom patterns, then bulk_upsert omitting tracked_branches preserves them!
+        custom_patch = client.patch(
+            f"/v1/admin/repos/{repo_id}",
+            json={"tracked_branches": ["trunk", "release/*"]},
+            headers=headers,
+        )
+        assert custom_patch.status_code == 200
+        bulk_preserve = client.post(
+            "/v1/admin/repos/bulk",
+            json={
+                "repos": [
+                    {"forge": "github", "slug": "acme/multi", "default_branch": "trunk"},
+                ],
+                "trigger_rebuild": False,
+            },
+            headers=headers,
+        )
+        assert bulk_preserve.status_code == 200
+        assert bulk_preserve.json()["items"][0]["tracked_branches"] == ["trunk", "release/*"]
+
+        # Bulk upsert with explicit tracked_branches: [] resets to [default_branch]
+        bulk_reset = client.post(
+            "/v1/admin/repos/bulk",
+            json={
+                "repos": [
+                    {
+                        "forge": "github",
+                        "slug": "acme/multi",
+                        "default_branch": "trunk",
+                        "tracked_branches": [],
+                    },
+                ],
+                "trigger_rebuild": False,
+            },
+            headers=headers,
+        )
+        assert bulk_reset.status_code == 200
+        assert bulk_reset.json()["items"][0]["tracked_branches"] == ["trunk"]
+
+        # Bulk upsert updating default_branch on single-default repo auto-syncs tracked_branches when omitted
+        bulk_autosync = client.post(
+            "/v1/admin/repos/bulk",
+            json={
+                "repos": [
+                    {"forge": "github", "slug": "acme/multi", "default_branch": "main"},
+                ],
+                "trigger_rebuild": False,
+            },
+            headers=headers,
+        )
+        assert bulk_autosync.status_code == 200
+        assert bulk_autosync.json()["items"][0]["tracked_branches"] == ["main"]
+
+        # Glob-only tracked_branches matching default_branch (e.g. ["**"]) enqueues default_branch on trigger_rebuild=True
+        glob_all = client.post(
+            "/v1/admin/repos",
+            json={
+                "forge": "github",
+                "slug": "acme/glob-all",
+                "default_branch": "main",
+                "tracked_branches": ["**"],
+                "trigger_rebuild": True,
+            },
+            headers=headers,
+        )
+        assert glob_all.status_code == 201
+        glob_all_data = glob_all.json()
+        assert glob_all_data["active_job"] is not None
+        assert glob_all_data["active_job"]["branch"] == "main"
+        assert [j["branch"] for j in glob_all_data["active_jobs"]] == ["main"]
+
+        # Glob-only tracked_branches NOT matching default_branch (e.g. ["release/*"]) enqueues zero initial jobs
+        glob_rel = client.post(
+            "/v1/admin/repos",
+            json={
+                "forge": "github",
+                "slug": "acme/glob-rel",
+                "default_branch": "main",
+                "tracked_branches": ["release/*"],
+                "trigger_rebuild": True,
+            },
+            headers=headers,
+        )
+        assert glob_rel.status_code == 201
+        assert glob_rel.json()["active_job"] is None
+        assert glob_rel.json()["active_jobs"] == []
+
+        # Concurrent multi-branch queued jobs are ALL surfaced in active_jobs on GET /v1/admin/repos & /v1/admin/repos/{id}
+        r1 = client.post(f"/v1/admin/repos/{repo_id}/rebuild", json={"branch": "main"}, headers=headers)
+        r2 = client.post(f"/v1/admin/repos/{repo_id}/rebuild", json={"branch": "release/2.x"}, headers=headers)
+        assert r1.status_code == 202 and r2.status_code == 202
+
+        detail_active = client.get(f"/v1/admin/repos/{repo_id}", headers=headers)
+        assert detail_active.status_code == 200
+        active_branches = sorted(j["branch"] for j in detail_active.json()["active_jobs"])
+        assert active_branches == ["main", "release/2.x"]
+        assert detail_active.json()["active_job"] is not None
+
+        list_active = client.get("/v1/admin/repos?q=acme/multi", headers=headers)
+        assert list_active.status_code == 200
+        listed_multi = next(item for item in list_active.json()["items"] if item["id"] == repo_id)
+        assert sorted(j["branch"] for j in listed_multi["active_jobs"]) == ["main", "release/2.x"]

@@ -295,8 +295,15 @@ def serialize_admin_repo(
     branch_snapshots: Sequence[SnapshotRecord] | None = None,
     snapshot_count: int | None = None,
     active_job: IndexJobRecord | None = None,
+    active_jobs: Sequence[IndexJobRecord] | None = None,
 ) -> dict[str, Any]:
     """Serialize RepoRecord for /v1/admin/repos endpoints (env-var refs only; zero raw secrets)."""
+    resolved_active_jobs = (
+        list(active_jobs) if active_jobs is not None else ([active_job] if active_job is not None else [])
+    )
+    resolved_active_job = (
+        active_job if active_job is not None else (resolved_active_jobs[0] if resolved_active_jobs else None)
+    )
     payload: dict[str, Any] = {
         "id": repo.id,
         "forge": repo.forge,
@@ -318,7 +325,12 @@ def serialize_admin_repo(
         "created_at": format_iso(repo.created_at),
         "updated_at": format_iso(repo.updated_at),
     }
-    if latest_snapshot is not None or snapshot_count is not None or active_job is not None:
+    if (
+        latest_snapshot is not None
+        or snapshot_count is not None
+        or resolved_active_job is not None
+        or active_jobs is not None
+    ):
         payload["latest_snapshot"] = serialize_snapshot(latest_snapshot) if latest_snapshot is not None else None
     if branch_snapshots is not None:
         payload["branch_snapshots"] = [
@@ -331,8 +343,11 @@ def serialize_admin_repo(
         payload["branch_snapshots"] = []
     if snapshot_count is not None:
         payload["snapshot_count"] = snapshot_count
-    if active_job is not None or snapshot_count is not None:
-        payload["active_job"] = serialize_job(active_job, repo_slug=repo.slug) if active_job is not None else None
+    if resolved_active_job is not None or active_jobs is not None or snapshot_count is not None:
+        payload["active_job"] = (
+            serialize_job(resolved_active_job, repo_slug=repo.slug) if resolved_active_job is not None else None
+        )
+        payload["active_jobs"] = [serialize_job(job, repo_slug=repo.slug) for job in resolved_active_jobs]
     return payload
 
 

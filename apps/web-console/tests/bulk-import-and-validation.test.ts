@@ -68,6 +68,47 @@ describe("Bulk JSON/YAML repository import parser", () => {
       expect(seqRes.payload.repos[0]?.history_depth).toBeNull();
       expect(seqRes.payload.repos[1]?.forge).toBe("bare_git");
     }
+
+    // Standard multi-line YAML block lists (both 2-space indented and same-indent) + explicit empty tracked_branches: []
+    const blockListYaml = [
+      "trigger_rebuild: false",
+      "repos:",
+      "  - slug: acme/indented",
+      "    forge: github",
+      "    tracked_branches:",
+      "      - main",
+      "      - 'release/*'",
+      '      - "hotfix/**" # trailing comment',
+      "  - slug: acme/same-indent",
+      "    forge: gitlab",
+      "    tracked_branches:",
+      "    - trunk",
+      "    - release/v2",
+      "  - slug: acme/explicit-reset",
+      "    forge: github",
+      "    tracked_branches: []",
+      "  - slug: acme/preserve-omitted",
+      "    forge: github",
+    ].join("\n");
+    const blockRes = parseBulkReposInput(blockListYaml);
+    expect(blockRes.ok).toBe(true);
+    if (blockRes.ok) {
+      expect(blockRes.payload.trigger_rebuild).toBe(false);
+      expect(blockRes.payload.repos).toHaveLength(4);
+      expect(blockRes.payload.repos[0]?.tracked_branches).toEqual(["main", "release/*", "hotfix/**"]);
+      expect(blockRes.payload.repos[1]?.tracked_branches).toEqual(["trunk", "release/v2"]);
+      expect(blockRes.payload.repos[2]?.tracked_branches).toEqual([]);
+      expect(blockRes.payload.repos[3]?.tracked_branches).toBeUndefined();
+    }
+
+    // JSON explicit tracked_branches: [] is preserved (to allow reset-to-default on bulk upsert)
+    const jsonEmptyBranches = parseBulkReposInput(
+      JSON.stringify([{ slug: "acme/reset-me", forge: "github", tracked_branches: [] }]),
+    );
+    expect(jsonEmptyBranches.ok).toBe(true);
+    if (jsonEmptyBranches.ok) {
+      expect(jsonEmptyBranches.payload.repos[0]?.tracked_branches).toEqual([]);
+    }
   });
 
   it("rejects duplicate repos, oversized batches, non-HTTPS clone URLs, and denylisted env refs", () => {
@@ -128,12 +169,24 @@ describe("Validation and formatting helpers", () => {
     expect(validateBranchName("main")).toEqual({ ok: true, value: "main" });
     expect(validateBranchName("-u=evil").ok).toBe(false);
     expect(validateBranchName("a..b").ok).toBe(false);
+    expect(validateBranchName(".hidden").ok).toBe(false);
+    expect(validateBranchName("bad.").ok).toBe(false);
+    expect(validateBranchName("a/.hidden").ok).toBe(false);
+    expect(validateBranchName("a.lock/b").ok).toBe(false);
+    expect(validateBranchName("bad@{1}").ok).toBe(false);
+    expect(validateBranchName("bad]name").ok).toBe(false);
+    expect(validateBranchName("café").ok).toBe(false);
+    expect(validateBranchName("feat/🚀").ok).toBe(false);
 
     expect(validateBranchPattern("release/*")).toEqual({ ok: true, value: "release/*" });
     expect(validateBranchPattern("release/**")).toEqual({ ok: true, value: "release/**" });
     expect(validateBranchPattern("release/***").ok).toBe(false);
     expect(validateBranchPattern("a..b").ok).toBe(false);
+    expect(validateBranchPattern("a/.hidden").ok).toBe(false);
+    expect(validateBranchPattern("a.lock/b").ok).toBe(false);
     expect(validateBranchPattern("release/[12]").ok).toBe(false);
+    expect(validateBranchPattern("release/bad]1").ok).toBe(false);
+    expect(validateBranchPattern("release/café").ok).toBe(false);
     expect(parseTrackedBranchesInput("main, release/*, main", "main")).toEqual({
       ok: true,
       value: ["main", "release/*"],

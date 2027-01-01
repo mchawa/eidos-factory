@@ -7,7 +7,7 @@ from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from typing import Any, cast
 
-from sqlalchemy import delete, desc, func, or_, select, text, update
+from sqlalchemy import case, delete, desc, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError, ProgrammingError, SQLAlchemyError
@@ -92,7 +92,6 @@ def _row_to_repo_record_with_poll(row: Any) -> RepoRecord:
                 "poll_failure_count": row[4],
                 "next_poll_at": row[5],
                 "updated_at": row[6],
-                "branch_heads": row[7] if len(row) > 7 else {},
             }
         )
     return repo_to_record(repo_model, poll_state=poll_state)
@@ -216,7 +215,6 @@ class PostgresApiIndexRepository:
             repo_poll_state_table.c.poll_failure_count,
             repo_poll_state_table.c.next_poll_at,
             repo_poll_state_table.c.updated_at,
-            repo_poll_state_table.c.branch_heads,
         ).outerjoin(repo_poll_state_table, repo_poll_state_table.c.repo_id == col(Repo.id))
 
     async def create_repo(
@@ -274,15 +272,16 @@ class PostgresApiIndexRepository:
         return results[0]
 
     async def bulk_upsert_repos(self, items: Sequence[RepoUpsertInput]) -> list[tuple[RepoRecord, bool]]:
-        deduped: dict[tuple[str, str], dict[str, Any]] = {}
+        deduped: dict[tuple[str, str], tuple[dict[str, Any], bool]] = {}
         now = _utc_now()
         for item in items:
             valid_forge = validate_forge(item.forge)
             norm_slug = normalize_repo_slug(item.slug)
             norm_default = item.default_branch.strip() or "main"
+            preserve_tracked = item.tracked_branches is None
             norm_tracked = list(
                 validate_tracked_branches(
-                    item.tracked_branches if item.tracked_branches else None,
+                    item.tracked_branches,
                     default_branch=norm_default,
                 )
             )
@@ -291,34 +290,51 @@ class PostgresApiIndexRepository:
                 max_snapshots=item.max_snapshots,
                 poll_interval_seconds=item.poll_interval_seconds,
             )
-            deduped[(valid_forge, norm_slug)] = {
-                "forge": valid_forge,
-                "slug": norm_slug,
-                "default_branch": norm_default,
-                "tracked_branches": norm_tracked,
-                "clone_url": item.clone_url,
-                "token_env": item.token_env,
-                "webhook_secret_env": item.webhook_secret_env,
-                "enabled": item.enabled,
-                "index_enabled": item.index_enabled,
-                "history_depth": item.history_depth,
-                "max_snapshots": item.max_snapshots,
-                "poll_interval_seconds": item.poll_interval_seconds,
-                "created_at": now,
-                "updated_at": now,
-            }
+            deduped[(valid_forge, norm_slug)] = (
+                {
+                    "forge": valid_forge,
+                    "slug": norm_slug,
+                    "default_branch": norm_default,
+                    "tracked_branches": norm_tracked,
+                    "clone_url": item.clone_url,
+                    "token_env": item.token_env,
+                    "webhook_secret_env": item.webhook_secret_env,
+                    "enabled": item.enabled,
+                    "index_enabled": item.index_enabled,
+                    "history_depth": item.history_depth,
+                    "max_snapshots": item.max_snapshots,
+                    "poll_interval_seconds": item.poll_interval_seconds,
+                    "created_at": now,
+                    "updated_at": now,
+                },
+                preserve_tracked,
+            )
         if not deduped:
             return []
 
         results: list[tuple[RepoRecord, bool]] = []
         async with self._open_session() as session, session.begin():
-            for payload in deduped.values():
+            for payload, preserve_tracked in deduped.values():
                 stmt = pg_insert(Repo).values(**payload)
+                tracked_update_expr: Any = (
+                    case(
+                        (
+                            or_(
+                                col(Repo.tracked_branches) == text("'[]'::jsonb"),
+                                col(Repo.tracked_branches) == func.jsonb_build_array(col(Repo.default_branch)),
+                            ),
+                            stmt.excluded.tracked_branches,
+                        ),
+                        else_=col(Repo.tracked_branches),
+                    )
+                    if preserve_tracked
+                    else stmt.excluded.tracked_branches
+                )
                 stmt = stmt.on_conflict_do_update(
                     constraint="repos_forge_slug_key",
                     set_={
                         "default_branch": stmt.excluded.default_branch,
-                        "tracked_branches": stmt.excluded.tracked_branches,
+                        "tracked_branches": tracked_update_expr,
                         "clone_url": stmt.excluded.clone_url,
                         "token_env": stmt.excluded.token_env,
                         "webhook_secret_env": stmt.excluded.webhook_secret_env,
@@ -560,17 +576,26 @@ class PostgresApiIndexRepository:
         embedding_schema_version: str | None = None,
     ) -> SnapshotRecord | None:
         clean_sha = commit_sha.strip().lower()
+        clean_branch = branch.strip() if isinstance(branch, str) and branch.strip() else None
         stmt = select(snapshots_table).where(
             snapshots_table.c.repo_id == repo_id,
             func.lower(snapshots_table.c.commit_sha) == clean_sha,
         )
-        if branch is not None and branch.strip():
-            stmt = stmt.where(snapshots_table.c.branch == branch.strip())
+        if clean_branch is not None:
+            stmt = stmt.where(snapshots_table.c.branch == clean_branch)
         if schema_version is not None:
             stmt = stmt.where(snapshots_table.c.schema_version == schema_version)
         if embedding_schema_version is not None:
             stmt = stmt.where(snapshots_table.c.embedding_schema_version == embedding_schema_version)
-        stmt = stmt.order_by(desc(snapshots_table.c.built_at), desc(snapshots_table.c.id)).limit(1)
+        if clean_branch is None:
+            stmt = stmt.outerjoin(Repo, col(Repo.id) == snapshots_table.c.repo_id).order_by(
+                case((snapshots_table.c.branch == col(Repo.default_branch), 1), else_=0).desc(),
+                desc(snapshots_table.c.built_at),
+                desc(snapshots_table.c.id),
+            )
+        else:
+            stmt = stmt.order_by(desc(snapshots_table.c.built_at), desc(snapshots_table.c.id))
+        stmt = stmt.limit(1)
         async with self._open_session() as session:
             row = (await session.execute(stmt)).mappings().one_or_none()
             return snapshot_to_record(row) if row is not None else None
@@ -695,6 +720,30 @@ class PostgresApiIndexRepository:
         async with self._open_session() as session:
             rows = (await session.execute(stmt)).mappings().all()
             return [job_to_record(j) for j in rows]
+
+    async def get_active_jobs_for_repos(self, repo_ids: Sequence[int]) -> dict[int, list[IndexJobRecord]]:
+        unique_ids = sorted(set(int(rid) for rid in repo_ids))
+        if not unique_ids:
+            return {}
+        stmt = (
+            select(index_jobs_table)
+            .where(
+                index_jobs_table.c.repo_id.in_(unique_ids),
+                index_jobs_table.c.status.in_(("running", "queued")),
+            )
+            .order_by(
+                index_jobs_table.c.repo_id.asc(),
+                case((index_jobs_table.c.status == "running", 0), else_=1).asc(),
+                index_jobs_table.c.priority.asc(),
+                index_jobs_table.c.id.asc(),
+            )
+        )
+        grouped: dict[int, list[IndexJobRecord]] = {rid: [] for rid in unique_ids}
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).mappings().all()
+            for row in rows:
+                grouped.setdefault(int(row["repo_id"]), []).append(job_to_record(row))
+        return grouped
 
     async def retry_job(self, job_id: int) -> IndexJobRecord:
         job = await self.get_job(job_id)

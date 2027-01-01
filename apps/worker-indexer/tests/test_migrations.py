@@ -339,7 +339,123 @@ def test_live_postgres_worker_indexer_independent_migrations(monkeypatch: pytest
 
                 diffs = await conn.run_sync(_check_drift)
                 assert diffs == [], f"Unexpected Alembic autogenerate drift against live PG 18: {diffs}"
+
+            # Populated multi-branch 0002 -> 0001 -> 0002 roundtrip:
+            # Seed duplicate commit SHAs across branches, multiple is_latest=TRUE rows per repo,
+            # multiple queued jobs per repo across branches, a succeeded job referencing a deduplicated snapshot,
+            # and populated repo_poll_state.branch_heads, then verify downgrade 0001 deduplicates cleanly!
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text("TRUNCATE TABLE repo_poll_state, index_jobs, snapshots RESTART IDENTITY CASCADE")
+                )
+                shared_sha = "a" * 40
+                rel_only_sha = "b" * 40
+                s_main_id = (
+                    await conn.execute(
+                        text(
+                            "INSERT INTO snapshots "
+                            "(repo_id, commit_sha, branch, schema_version, embedding_schema_version, "
+                            " uncompressed_sha256, uncompressed_bytes, zstd_object_key, zstd_sha256, zstd_bytes, "
+                            " gzip_object_key, gzip_sha256, gzip_bytes, has_embeddings, is_latest, built_at, build_duration_ms) "
+                            "VALUES "
+                            "(42, :sha, 'main', '4', '', :h, 10, 'k/a.zst', :h, 5, 'k/a.gz', :h, 6, FALSE, TRUE, NOW() - INTERVAL '5 minutes', 10) "
+                            "RETURNING id"
+                        ),
+                        {"sha": shared_sha, "h": "1" * 64},
+                    )
+                ).scalar_one()
+                await conn.execute(
+                    text(
+                        "INSERT INTO snapshots "
+                        "(repo_id, commit_sha, branch, schema_version, embedding_schema_version, "
+                        " uncompressed_sha256, uncompressed_bytes, zstd_object_key, zstd_sha256, zstd_bytes, "
+                        " gzip_object_key, gzip_sha256, gzip_bytes, has_embeddings, is_latest, built_at, build_duration_ms) "
+                        "VALUES "
+                        "(42, :sha, 'release/2.x', '4', '', :h, 10, 'k/a.zst', :h, 5, 'k/a.gz', :h, 6, FALSE, FALSE, NOW() - INTERVAL '1 minute', 10), "
+                        "(42, :rel_sha, 'release/2.x', '4', '', :h2, 12, 'k/b.zst', :h2, 6, 'k/b.gz', :h2, 7, FALSE, TRUE, NOW(), 12)"
+                    ),
+                    {"sha": shared_sha, "rel_sha": rel_only_sha, "h": "1" * 64, "h2": "2" * 64},
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO index_jobs (repo_id, branch, trigger_source, status, priority, snapshot_id) "
+                        "VALUES "
+                        "(42, 'main', 'poll', 'queued', 100, NULL), "
+                        "(42, 'release/2.x', 'webhook', 'queued', 50, NULL), "
+                        "(42, 'main', 'poll', 'succeeded', 100, :snap_id)"
+                    ),
+                    {"snap_id": int(s_main_id)},
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO repo_poll_state (repo_id, last_remote_sha, branch_heads, poll_failure_count) "
+                        "VALUES (42, :sha, CAST(:heads AS jsonb), 0)"
+                    ),
+                    {"sha": shared_sha, "heads": f'{{"main": "{shared_sha}", "release/2.x": "{rel_only_sha}"}}'},
+                )
         finally:
             await engine.dispose()
 
     asyncio.run(_verify())
+
+    # Downgrade populated DB from 0002 -> 0001 and verify deduplication & 0001 schema invariants
+    run_downgrade("0001", database_url=_TEST_DB_URL)
+
+    async def _verify_0001() -> None:
+        engine = create_async_db_engine(_TEST_DB_URL)
+        try:
+            async with engine.connect() as conn:
+                ver = (await conn.execute(text("SELECT version_num FROM alembic_version_worker_indexer"))).scalar_one()
+                assert ver == "0001"
+                queued_cnt = (
+                    await conn.execute(text("SELECT COUNT(*) FROM index_jobs WHERE repo_id = 42 AND status = 'queued'"))
+                ).scalar_one()
+                cancelled_cnt = (
+                    await conn.execute(
+                        text("SELECT COUNT(*) FROM index_jobs WHERE repo_id = 42 AND status = 'cancelled'")
+                    )
+                ).scalar_one()
+                latest_cnt = (
+                    await conn.execute(text("SELECT COUNT(*) FROM snapshots WHERE repo_id = 42 AND is_latest = TRUE"))
+                ).scalar_one()
+                dup_cnt = (
+                    await conn.execute(
+                        text("SELECT COUNT(*) FROM snapshots WHERE repo_id = 42 AND commit_sha = :sha"),
+                        {"sha": "a" * 40},
+                    )
+                ).scalar_one()
+                assert int(queued_cnt) == 1
+                assert int(cancelled_cnt) == 1
+                assert int(latest_cnt) == 1
+                assert int(dup_cnt) == 1
+                has_branch_heads = (
+                    await conn.execute(
+                        text(
+                            "SELECT COUNT(*) FROM information_schema.columns "
+                            "WHERE table_name = 'repo_poll_state' AND column_name = 'branch_heads'"
+                        )
+                    )
+                ).scalar_one()
+                assert int(has_branch_heads) == 0
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_verify_0001())
+
+    # Re-upgrade 0001 -> 0002 and verify clean head with zero drift
+    run_upgrade("head", database_url=_TEST_DB_URL)
+
+    async def _verify_reupgraded() -> None:
+        engine = create_async_db_engine(_TEST_DB_URL)
+        try:
+            async with engine.connect() as conn:
+                ver = (await conn.execute(text("SELECT version_num FROM alembic_version_worker_indexer"))).scalar_one()
+                assert ver == "0002"
+                heads_val = (
+                    await conn.execute(text("SELECT branch_heads FROM repo_poll_state WHERE repo_id = 42"))
+                ).scalar_one()
+                assert heads_val == {}
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_verify_reupgraded())

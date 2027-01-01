@@ -206,9 +206,10 @@ class InMemoryApiIndexRepository:
         valid_forge = validate_forge(item.forge)
         norm_slug = normalize_repo_slug(item.slug)
         norm_default = item.default_branch.strip() or "main"
-        norm_tracked = validate_tracked_branches(
-            item.tracked_branches if item.tracked_branches else None,
-            default_branch=norm_default,
+        explicit_tracked = (
+            validate_tracked_branches(item.tracked_branches, default_branch=norm_default)
+            if item.tracked_branches is not None
+            else None
         )
         validate_repo_bounds(
             history_depth=item.history_depth,
@@ -222,7 +223,7 @@ class InMemoryApiIndexRepository:
                 forge=valid_forge,
                 slug=norm_slug,
                 default_branch=norm_default,
-                tracked_branches=norm_tracked,
+                tracked_branches=explicit_tracked if explicit_tracked is not None else (norm_default,),
                 clone_url=item.clone_url,
                 token_env=item.token_env,
                 webhook_secret_env=item.webhook_secret_env,
@@ -234,10 +235,16 @@ class InMemoryApiIndexRepository:
             )
             return created, True
         existing = self._repos[existing_id]
+        if explicit_tracked is not None:
+            next_tracked = explicit_tracked
+        elif not existing.tracked_branches or existing.tracked_branches == (existing.default_branch,):
+            next_tracked = (norm_default,)
+        else:
+            next_tracked = existing.tracked_branches
         updated = replace(
             existing,
             default_branch=norm_default,
-            tracked_branches=norm_tracked,
+            tracked_branches=next_tracked,
             clone_url=item.clone_url,
             token_env=item.token_env,
             webhook_secret_env=item.webhook_secret_env,
@@ -485,7 +492,16 @@ class InMemoryApiIndexRepository:
         ]
         if not matches:
             return None
-        matches.sort(key=lambda s: (s.built_at, s.id), reverse=True)
+        repo = self._repos.get(repo_id)
+        default_branch = repo.default_branch if repo is not None else None
+        matches.sort(
+            key=lambda s: (
+                1 if (target_branch is None and default_branch is not None and s.branch == default_branch) else 0,
+                s.built_at,
+                s.id,
+            ),
+            reverse=True,
+        )
         return matches[0]
 
     async def list_snapshots(self, repo_id: int, *, limit: int = 50) -> list[SnapshotRecord]:
@@ -621,6 +637,19 @@ class InMemoryApiIndexRepository:
             j for j in rows if (repo_id is None or j.repo_id == repo_id) and (status is None or j.status == status)
         ]
         return filtered[offset : offset + limit]
+
+    async def get_active_jobs_for_repos(self, repo_ids: Sequence[int]) -> dict[int, list[IndexJobRecord]]:
+        unique_ids = sorted(set(int(rid) for rid in repo_ids))
+        if not unique_ids:
+            return {}
+        target_ids = set(unique_ids)
+        grouped: dict[int, list[IndexJobRecord]] = {rid: [] for rid in unique_ids}
+        for job in self._jobs.values():
+            if job.repo_id in target_ids and job.status in ("running", "queued"):
+                grouped.setdefault(job.repo_id, []).append(job)
+        for jobs in grouped.values():
+            jobs.sort(key=lambda j: (0 if j.status == "running" else 1, j.priority, j.id))
+        return grouped
 
     async def retry_job(self, job_id: int) -> IndexJobRecord:
         job = self._jobs.get(job_id)

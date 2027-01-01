@@ -11,9 +11,15 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from factory_core.db.types import POLLER_LEADER_LOCK_KEY, RepoRecord
-from factory_core.security import match_tracked_branches
+from factory_core.security import match_tracked_branches, validate_branch_name
+from factory_core.storage import SnapshotStore, StorageError
 from worker_indexer.api.health import IndexerMetrics
-from worker_indexer.config.settings import DEFAULT_POLL_CONCURRENCY, DEFAULT_POLL_TICK_SECONDS
+from worker_indexer.config.settings import (
+    DEFAULT_MAX_MATCHED_BRANCHES_PER_REPO,
+    DEFAULT_POLL_CONCURRENCY,
+    DEFAULT_POLL_TICK_SECONDS,
+    MAX_MATCHED_BRANCHES_PER_REPO_LIMIT,
+)
 from worker_indexer.repositories import WorkerIndexerRepository
 from worker_indexer.services.mirror_cache import MirrorCache, MirrorCacheError
 
@@ -46,8 +52,10 @@ class RepoPoller:
         *,
         state_store: WorkerIndexerRepository,
         mirror_cache: MirrorCache,
+        snapshot_store: SnapshotStore | None = None,
         metrics: IndexerMetrics | None = None,
         poll_concurrency: int = DEFAULT_POLL_CONCURRENCY,
+        max_matched_branches_per_repo: int = DEFAULT_MAX_MATCHED_BRANCHES_PER_REPO,
         batch_limit: int = DEFAULT_POLL_BATCH_LIMIT,
         ls_remote_timeout_seconds: int = DEFAULT_LS_REMOTE_TIMEOUT_SECONDS,
         base_failure_backoff_seconds: int = DEFAULT_BASE_FAILURE_BACKOFF_SECONDS,
@@ -59,6 +67,10 @@ class RepoPoller:
     ) -> None:
         if poll_concurrency < 1:
             raise ValueError("poll_concurrency must be >= 1.")
+        if not (1 <= max_matched_branches_per_repo <= MAX_MATCHED_BRANCHES_PER_REPO_LIMIT):
+            raise ValueError(
+                f"max_matched_branches_per_repo must be between 1 and {MAX_MATCHED_BRANCHES_PER_REPO_LIMIT}."
+            )
         if batch_limit < 1:
             raise ValueError("batch_limit must be >= 1.")
         if ls_remote_timeout_seconds < 1:
@@ -68,8 +80,10 @@ class RepoPoller:
 
         self.state_store = state_store
         self.mirror_cache = mirror_cache
+        self.snapshot_store = snapshot_store
         self.metrics = metrics
         self.poll_concurrency = int(poll_concurrency)
+        self.max_matched_branches_per_repo = int(max_matched_branches_per_repo)
         self.batch_limit = int(batch_limit)
         self.ls_remote_timeout_seconds = int(ls_remote_timeout_seconds)
         self.base_failure_backoff_seconds = int(base_failure_backoff_seconds)
@@ -93,6 +107,18 @@ class RepoPoller:
         raw_delay = min(self.max_failure_backoff_seconds, base * (2**exponent))
         jitter = self._rng.uniform(0.0, raw_delay * self.jitter_fraction) if self.jitter_fraction > 0 else 0.0
         return min(float(self.max_failure_backoff_seconds), float(raw_delay) + jitter)
+
+    async def _prune_stale_branches(self, repo_id: int, stale_branches: list[str]) -> None:
+        if not stale_branches:
+            return
+        async with self.state_store.repo_lock(repo_id) as lock_acquired:
+            pruned_keys = await self.state_store.prune_branch_snapshots(repo_id, branches=stale_branches)
+            if pruned_keys and lock_acquired and self.snapshot_store is not None:
+                for key in pruned_keys:
+                    try:
+                        await self.snapshot_store.delete_object(key)
+                    except (StorageError, OSError) as exc:
+                        _logger.warning("Failed to delete pruned branch snapshot object '%s': %s", key, exc)
 
     async def _poll_single_repo(
         self,
@@ -128,12 +154,17 @@ class RepoPoller:
                     self.metrics.poller_checks.inc(outcome="failed")
                 return "failed", repo.id
 
-            matched_heads = {
-                branch: sha.lower()
-                for branch, sha in remote_heads.items()
-                if match_tracked_branches(branch, repo.tracked_branches)
-            }
-            if not matched_heads:
+            all_matching_heads: dict[str, str] = {}
+            for raw_branch, sha in remote_heads.items():
+                try:
+                    branch = validate_branch_name(raw_branch)
+                except ValueError:
+                    continue
+                if match_tracked_branches(branch, repo.tracked_branches):
+                    all_matching_heads[branch] = sha.lower()
+
+            has_glob = any("*" in pat or "?" in pat for pat in repo.tracked_branches)
+            if not all_matching_heads and not has_glob:
                 _logger.warning(
                     "No remote branches matching %s found via git ls-remote --heads for repo %s (%s)",
                     list(repo.tracked_branches),
@@ -151,16 +182,64 @@ class RepoPoller:
                     self.metrics.poller_checks.inc(outcome="failed")
                 return "failed", repo.id
 
+            latest_by_branch = await self.state_store.get_branch_latest_snapshots_for_repo(repo.id)
+            stale_branches = sorted(br for br in latest_by_branch if br not in all_matching_heads)
+            if stale_branches:
+                await self._prune_stale_branches(repo.id, stale_branches)
+
+            if not all_matching_heads:
+                next_delay = self._compute_jittered_interval(effective_interval)
+                await self.state_store.record_repo_poll_result(
+                    repo.id,
+                    next_poll_at=now + timedelta(seconds=next_delay),
+                    last_remote_sha=None,
+                    clear_last_remote_sha=True,
+                    branch_heads={},
+                    failed=False,
+                    polled_at=now,
+                )
+                if self.metrics is not None:
+                    self.metrics.poller_checks.inc(outcome="unchanged")
+                return "unchanged", repo.id
+
+            if len(all_matching_heads) > self.max_matched_branches_per_repo:
+                ordered_branches = sorted(
+                    all_matching_heads.keys(),
+                    key=lambda name: (name != repo.default_branch, name),
+                )
+                kept_branches = ordered_branches[: self.max_matched_branches_per_repo]
+                dropped_count = len(ordered_branches) - len(kept_branches)
+                matched_heads = {name: all_matching_heads[name] for name in kept_branches}
+                _logger.warning(
+                    "Repo %s (%s) matched %d branches for patterns %s; capping to %d (dropped %d)",
+                    repo.id,
+                    repo.slug,
+                    len(all_matching_heads),
+                    list(repo.tracked_branches),
+                    self.max_matched_branches_per_repo,
+                    dropped_count,
+                )
+                if self.metrics is not None:
+                    self.metrics.poller_branches_capped.inc(float(dropped_count))
+            else:
+                matched_heads = all_matching_heads
+
             enqueued_any = False
             for branch, remote_sha in sorted(matched_heads.items()):
                 prev_sha = repo.branch_heads.get(branch)
-                # Backward-compatible upgrade fallback: seed default_branch from legacy last_remote_sha.
-                if prev_sha is None and branch == repo.default_branch and repo.last_remote_sha is not None:
+                # Backward-compatible upgrade fallback: seed default_branch from legacy last_remote_sha
+                # ONLY when branch_heads has never been populated yet.
+                if (
+                    prev_sha is None
+                    and not repo.branch_heads
+                    and branch == repo.default_branch
+                    and repo.last_remote_sha is not None
+                ):
                     prev_sha = repo.last_remote_sha
                 if prev_sha is not None:
                     branch_changed = prev_sha.lower() != remote_sha.lower()
                 else:
-                    latest_snap = await self.state_store.get_latest_snapshot(repo.id, branch=branch)
+                    latest_snap = latest_by_branch.get(branch)
                     branch_changed = latest_snap is None or latest_snap.commit_sha.lower() != remote_sha.lower()
 
                 if branch_changed:
@@ -173,10 +252,12 @@ class RepoPoller:
                     enqueued_any = True
 
             next_delay = self._compute_jittered_interval(effective_interval)
+            default_sha = matched_heads.get(repo.default_branch)
             await self.state_store.record_repo_poll_result(
                 repo.id,
                 next_poll_at=now + timedelta(seconds=next_delay),
-                last_remote_sha=matched_heads.get(repo.default_branch),
+                last_remote_sha=default_sha,
+                clear_last_remote_sha=default_sha is None,
                 branch_heads=matched_heads,
                 failed=False,
                 polled_at=now,
@@ -266,6 +347,7 @@ __all__ = [
     "DEFAULT_BASE_FAILURE_BACKOFF_SECONDS",
     "DEFAULT_LS_REMOTE_TIMEOUT_SECONDS",
     "DEFAULT_MAX_FAILURE_BACKOFF_SECONDS",
+    "DEFAULT_MAX_MATCHED_BRANCHES_PER_REPO",
     "DEFAULT_POLL_BATCH_LIMIT",
     "DEFAULT_POLL_CONCURRENCY",
     "DEFAULT_POLL_JITTER_FRACTION",

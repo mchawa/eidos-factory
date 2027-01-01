@@ -141,14 +141,17 @@ function parseYamlScalar(rawValue: string): unknown {
   return value;
 }
 
-function parseKeyValueLine(text: string, lineNo: number): { key: string; value: unknown } {
+function parseKeyValueLine(
+  text: string,
+  lineNo: number,
+): { key: string; value: unknown; isEmptyValue: boolean } {
   const match = /^([A-Za-z_][A-Za-z0-9_-]*)\s*:(?:\s+(.*))?$/.exec(text);
   if (!match) {
     throw new Error(`Line ${lineNo}: expected 'key: value' mapping entry.`);
   }
   const key = match[1] ?? "";
   const rawVal = match[2] ?? "";
-  return { key, value: parseYamlScalar(rawVal) };
+  return { key, value: parseYamlScalar(rawVal), isEmptyValue: rawVal.trim() === "" };
 }
 
 function parseYamlReposDocument(text: string): { repos: unknown[]; trigger_rebuild?: unknown } {
@@ -157,6 +160,8 @@ function parseYamlReposDocument(text: string): { repos: unknown[]; trigger_rebui
   let triggerRebuild: unknown;
   let current: Record<string, unknown> | null = null;
   let currentItemIndent = -1;
+  let activeListKey: string | null = null;
+  let activeListKeyIndent = -1;
   let seenReposKey = false;
 
   for (let idx = 0; idx < rawLines.length; idx += 1) {
@@ -170,6 +175,8 @@ function parseYamlReposDocument(text: string): { repos: unknown[]; trigger_rebui
     const indent = stripped.length - stripped.trimStart().length;
 
     if (indent === 0 && !trimmed.startsWith("-")) {
+      activeListKey = null;
+      activeListKeyIndent = -1;
       if (current) {
         repos.push(current);
         current = null;
@@ -197,6 +204,27 @@ function parseYamlReposDocument(text: string): { repos: unknown[]; trigger_rebui
     }
 
     if (trimmed.startsWith("- ") || trimmed === "-") {
+      if (
+        current &&
+        activeListKey !== null &&
+        indent >= activeListKeyIndent &&
+        indent > currentItemIndent
+      ) {
+        const itemRaw = trimmed.slice(1).trim();
+        if (!itemRaw) {
+          throw new Error(`Line ${lineNo}: expected a list value after '-' for '${activeListKey}'.`);
+        }
+        const existingVal = current[activeListKey];
+        const targetList = Array.isArray(existingVal) ? existingVal : [];
+        if (!Array.isArray(existingVal)) {
+          current[activeListKey] = targetList;
+        }
+        targetList.push(parseYamlScalar(itemRaw));
+        continue;
+      }
+
+      activeListKey = null;
+      activeListKeyIndent = -1;
       if (current) {
         repos.push(current);
       }
@@ -216,12 +244,22 @@ function parseYamlReposDocument(text: string): { repos: unknown[]; trigger_rebui
       }
       const kv = parseKeyValueLine(rest, lineNo);
       current = { [kv.key]: kv.value };
+      if (kv.isEmptyValue) {
+        activeListKey = kv.key;
+        activeListKeyIndent = indent + 2;
+      }
       continue;
     }
 
     if (current && indent > currentItemIndent) {
+      activeListKey = null;
+      activeListKeyIndent = -1;
       const kv = parseKeyValueLine(trimmed, lineNo);
       current[kv.key] = kv.value;
+      if (kv.isEmptyValue) {
+        activeListKey = kv.key;
+        activeListKeyIndent = indent;
+      }
       continue;
     }
 
@@ -359,9 +397,7 @@ function validateRepoEntry(entry: unknown, index: number): { ok: true; repo: Rep
         error: `${prefix} (${slugRes.value}): 'tracked_branches' supports at most ${MAX_TRACKED_BRANCHES} patterns.`,
       };
     }
-    if (deduped.length > 0) {
-      trackedBranches = deduped;
-    }
+    trackedBranches = deduped;
   }
 
   return {
@@ -370,7 +406,7 @@ function validateRepoEntry(entry: unknown, index: number): { ok: true; repo: Rep
       slug: slugRes.value,
       forge,
       default_branch: branchRes.value,
-      ...(trackedBranches ? { tracked_branches: trackedBranches } : {}),
+      ...(trackedBranches !== undefined ? { tracked_branches: trackedBranches } : {}),
       clone_url: cloneUrlRes.value,
       token_env: tokenEnvRes.value,
       webhook_secret_env: webhookEnvRes.value,

@@ -73,7 +73,7 @@ import {
 } from "~/lib/bulk-import";
 import { formatBytes, formatNumber, formatRelativeAge, shortHash } from "~/lib/format";
 import { requireAdminSession } from "~/lib/session.server";
-import type { AdminRepoItem, RepoForge, ServerSettingsRecord } from "~/lib/types";
+import type { AdminRepoItem, IndexJobRecord, RepoForge, ServerSettingsRecord } from "~/lib/types";
 import {
   parseIntStrict,
   parseTrackedBranchesInput,
@@ -216,7 +216,15 @@ export async function action({ request }: Route.ActionArgs) {
         return Response.json({ error: "Invalid repo_id." }, { status: 400 });
       }
       const sha = String(formData.get("sha") ?? "").trim() || undefined;
-      const branch = String(formData.get("branch") ?? "").trim() || undefined;
+      const rawBranch = String(formData.get("branch") ?? "").trim();
+      let branch: string | undefined;
+      if (rawBranch) {
+        const branchRes = validateBranchName(rawBranch);
+        if (!branchRes.ok) {
+          return Response.json({ error: branchRes.error }, { status: 400 });
+        }
+        branch = branchRes.value;
+      }
       const res = await client.rebuildRepo(repoId, {
         ...(sha ? { sha } : {}),
         ...(branch ? { branch } : {}),
@@ -423,7 +431,18 @@ function RepoEditorSheet({
 }) {
   const fetcher = useFetcher<ReposActionResult>();
   const isEdit = repo !== null;
+  const initialDefaultBranch = repo?.default_branch ?? "main";
+  const initialTrackedList =
+    repo?.tracked_branches && repo.tracked_branches.length > 0
+      ? repo.tracked_branches
+      : [initialDefaultBranch];
+  const isSingleDefaultTracked =
+    initialTrackedList.length === 1 && initialTrackedList[0] === initialDefaultBranch;
+
   const [forge, setForge] = useState<RepoForge>(repo?.forge ?? "github");
+  const [defaultBranch, setDefaultBranch] = useState(initialDefaultBranch);
+  const [trackedBranches, setTrackedBranches] = useState(initialTrackedList.join(", "));
+  const [trackedEdited, setTrackedEdited] = useState(false);
   const [tokenEnv, setTokenEnv] = useState(repo ? (repo.token_env ?? "") : "GITHUB_TOKEN");
   const [webhookSecretEnv, setWebhookSecretEnv] = useState(
     repo ? (repo.webhook_secret_env ?? "") : "GITHUB_WEBHOOK_SECRET",
@@ -513,7 +532,14 @@ function RepoEditorSheet({
                     autoCorrect="off"
                     autoCapitalize="none"
                     spellCheck={false}
-                    defaultValue={repo?.default_branch ?? "main"}
+                    value={defaultBranch}
+                    onChange={(e) => {
+                      const nextDefault = e.target.value;
+                      setDefaultBranch(nextDefault);
+                      if (!trackedEdited && isSingleDefaultTracked) {
+                        setTrackedBranches(nextDefault.trim() || "main");
+                      }
+                    }}
                   />
                 </Field>
               </div>
@@ -528,12 +554,11 @@ function RepoEditorSheet({
                   autoCorrect="off"
                   autoCapitalize="none"
                   spellCheck={false}
-                  defaultValue={
-                    (repo?.tracked_branches && repo.tracked_branches.length > 0
-                      ? repo.tracked_branches
-                      : [repo?.default_branch ?? "main"]
-                    ).join(", ")
-                  }
+                  value={trackedBranches}
+                  onChange={(e) => {
+                    setTrackedEdited(true);
+                    setTrackedBranches(e.target.value);
+                  }}
                   placeholder="main, release/*"
                 />
                 <FieldDescription>
@@ -1185,7 +1210,20 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
               <TableBody>
                 {repos.map((repo) => {
                   const snap = repo.latest_snapshot ?? null;
-                  const activeJob = repo.active_job ?? null;
+                  const activeJobs =
+                    repo.active_jobs && repo.active_jobs.length > 0
+                      ? repo.active_jobs
+                      : repo.active_job
+                        ? [repo.active_job]
+                        : [];
+                  const activeJobByBranch = new Map<string, IndexJobRecord>();
+                  for (const job of activeJobs) {
+                    const jobBranch = job.branch || repo.default_branch;
+                    const existing = activeJobByBranch.get(jobBranch);
+                    if (!existing || (job.status === "running" && existing.status !== "running")) {
+                      activeJobByBranch.set(jobBranch, job);
+                    }
+                  }
                   const branchSnaps =
                     repo.branch_snapshots && repo.branch_snapshots.length > 0
                       ? repo.branch_snapshots
@@ -1203,13 +1241,16 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                     String(rebuildFetcher.formData?.get("repo_id") ?? "") === String(repo.id)
                       ? String(rebuildFetcher.formData?.get("branch") ?? "")
                       : null;
+                  const defaultActiveJob = activeJobByBranch.get(repo.default_branch) ?? null;
                   const isRebuildingDefault =
                     (rebuildingBranch !== null &&
                       (rebuildingBranch === "" || rebuildingBranch === repo.default_branch)) ||
-                    (activeJob?.branch === repo.default_branch &&
-                      (activeJob?.status === "running" || activeJob?.status === "queued")) ||
-                    (!activeJob?.branch &&
-                      (activeJob?.status === "running" || activeJob?.status === "queued"));
+                    (defaultActiveJob !== null &&
+                      (defaultActiveJob.status === "running" ||
+                        defaultActiveJob.status === "queued"));
+                  const extraActiveJobs = activeJobs.filter(
+                    (job) => !branchSnaps.some((s) => s.branch === (job.branch || repo.default_branch)),
+                  );
 
                   const effDepth =
                     repo.history_depth ?? effectiveSettings?.default_history_depth ?? 500;
@@ -1275,21 +1316,33 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                                   {repo.snapshot_count} snap{repo.snapshot_count === 1 ? "" : "s"}
                                 </Badge>
                               )}
-                              {activeJob && (
-                                <StatusBadge
-                                  value={activeJob.status}
-                                  label={
-                                    activeJob.status === "running"
-                                      ? "building"
-                                      : activeJob.status
-                                  }
-                                />
-                              )}
+                              {activeJobs.map((job) => {
+                                const jobBranch = job.branch ?? "";
+                                const showBranchInLabel =
+                                  Boolean(jobBranch) &&
+                                  (activeJobs.length > 1 || jobBranch !== repo.default_branch);
+                                const baseLabel =
+                                  job.status === "running" ? "building" : job.status;
+                                return (
+                                  <StatusBadge
+                                    key={job.id}
+                                    value={job.status}
+                                    label={
+                                      showBranchInLabel ? `${baseLabel} ${jobBranch}` : baseLabel
+                                    }
+                                  />
+                                );
+                              })}
                             </div>
                           ) : (
-                            branchSnaps.map((brSnap) => {
+                            branchSnaps.map((brSnap, idx) => {
                               const isDefaultRow = brSnap.branch === repo.default_branch;
-                              const isRebuildingThisBranch = rebuildingBranch === brSnap.branch;
+                              const branchActiveJob = activeJobByBranch.get(brSnap.branch) ?? null;
+                              const isRebuildingThisBranch =
+                                rebuildingBranch === brSnap.branch ||
+                                (branchActiveJob !== null &&
+                                  (branchActiveJob.status === "running" ||
+                                    branchActiveJob.status === "queued"));
                               return (
                                 <div key={`${repo.id}:${brSnap.branch}`} className="flex flex-col gap-0.5">
                                   <div className="flex flex-wrap items-center gap-1.5">
@@ -1304,7 +1357,7 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                                     >
                                       {shortHash(brSnap.commit_sha, 8)}
                                     </code>
-                                    {isDefaultRow && typeof repo.snapshot_count === "number" && (
+                                    {idx === 0 && typeof repo.snapshot_count === "number" && (
                                       <Badge variant="neutral">
                                         {repo.snapshot_count} snap{repo.snapshot_count === 1 ? "" : "s"}
                                       </Badge>
@@ -1315,13 +1368,13 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                                         embeddings
                                       </Badge>
                                     )}
-                                    {activeJob && activeJob.branch === brSnap.branch && (
+                                    {branchActiveJob && (
                                       <StatusBadge
-                                        value={activeJob.status}
+                                        value={branchActiveJob.status}
                                         label={
-                                          activeJob.status === "running"
+                                          branchActiveJob.status === "running"
                                             ? "building"
-                                            : activeJob.status
+                                            : branchActiveJob.status
                                         }
                                       />
                                     )}
@@ -1367,27 +1420,34 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                               );
                             })
                           )}
-                          {branchSnaps.length > 0 &&
-                            activeJob &&
-                            !branchSnaps.some((s) => s.branch === activeJob.branch) && (
-                              <StatusBadge
-                                value={activeJob.status}
-                                label={
-                                  activeJob.status === "running"
-                                    ? `building ${activeJob.branch ?? ""}`.trim()
-                                    : activeJob.status
-                                }
-                              />
-                            )}
-                          {activeJob?.error_message && (
-                            <span
-                              className="inline-flex items-center gap-1 text-[11.5px] font-medium text-destructive"
-                              role="alert"
-                            >
-                              <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />
-                              {activeJob.error_message}
-                            </span>
+                          {branchSnaps.length > 0 && extraActiveJobs.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {extraActiveJobs.map((job) => {
+                                const jobBranch = job.branch || repo.default_branch;
+                                const baseLabel =
+                                  job.status === "running" ? "building" : job.status;
+                                return (
+                                  <StatusBadge
+                                    key={job.id}
+                                    value={job.status}
+                                    label={`${baseLabel} ${jobBranch}`}
+                                  />
+                                );
+                              })}
+                            </div>
                           )}
+                          {activeJobs
+                            .filter((job) => Boolean(job.error_message))
+                            .map((job) => (
+                              <span
+                                key={`err-${job.id}`}
+                                className="inline-flex items-center gap-1 text-[11.5px] font-medium text-destructive"
+                                role="alert"
+                              >
+                                <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />
+                                {job.error_message}
+                              </span>
+                            ))}
                         </div>
                       </TableCell>
                       <TableCell>
@@ -1604,6 +1664,7 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
 
       {repoDialog !== null && (
         <RepoEditorSheet
+          key={repoDialog === "new" ? "new" : repoDialog.id}
           repo={repoDialog === "new" ? null : repoDialog}
           onSuccess={(message) => setBanner({ kind: "success", text: message })}
           onClose={() => setRepoDialog(null)}

@@ -190,11 +190,28 @@ def test_postgres_api_index_repository_sql_paths() -> None:
         finally:
             _RecordingSession.flush = orig_flush  # type: ignore[method-assign]
 
-        repo_bulk, sess_bulk = _make_repo([_FakeResult(one=(r_model, True))])
+        from api_index.db.models import repo_poll_state_table
+
+        assert "branch_heads" not in repo_poll_state_table.c
+
+        repo_bulk, sess_bulk = _make_repo(
+            [
+                _FakeResult(one=(r_model, True)),
+                _FakeResult(one=(r_model, False)),
+            ]
+        )
         assert await repo_bulk.bulk_upsert_repos([]) == []
         upserted_item, was_created = await repo_bulk.upsert_repo(RepoUpsertInput(forge="github", slug="acme/api"))
         assert was_created is True and upserted_item.id == 10
         assert any("ON CONFLICT ON CONSTRAINT repos_forge_slug_key DO UPDATE" in sql for sql in sess_bulk.compiled_sql)
+        # Omitted tracked_branches preserves existing patterns on conflict (auto-syncing single-default repos)
+        assert any("CASE WHEN" in sql and "repos.tracked_branches" in sql for sql in sess_bulk.compiled_sql)
+
+        upserted_explicit, was_created_2 = await repo_bulk.upsert_repo(
+            RepoUpsertInput(forge="github", slug="acme/api", tracked_branches=("main", "release/*"))
+        )
+        assert was_created_2 is False and upserted_explicit.id == 10
+        assert "CASE WHEN" not in sess_bulk.compiled_sql[-1]
 
         joined_row = (r_model, 10, now, "a" * 40, 1, now + timedelta(minutes=5), now)
         undef_tbl = ProgrammingError("SELECT", {}, Exception("relation repo_poll_state does not exist"))
@@ -238,6 +255,7 @@ def test_postgres_api_index_repository_sql_paths() -> None:
         upd_r = await repo_rd.update_repo(
             10,
             default_branch="dev",
+            tracked_branches=["dev", "release/*"],
             clone_url="https://github.com/acme/api.git",
             token_env="GITHUB_TOKEN",
             webhook_secret_env="GITHUB_WEBHOOK_SECRET",
@@ -248,6 +266,7 @@ def test_postgres_api_index_repository_sql_paths() -> None:
             poll_interval_seconds=60,
         )
         assert upd_r.default_branch == "dev"
+        assert upd_r.tracked_branches == ("dev", "release/*")
         clr_r = await repo_rd.update_repo(
             10,
             clear_clone_url=True,
@@ -267,6 +286,7 @@ def test_postgres_api_index_repository_sql_paths() -> None:
         assert delete_sql[0].startswith("SELECT pg_advisory_xact_lock(")
         assert "DELETE FROM repos" in delete_sql[1]
         assert sess_rd.rollbacks == 3
+        assert all("branch_heads" not in sql for sql in sess_rd.compiled_sql)
 
         # SQLSTATE 42P01 is accepted; non-42P01 SQLSTATEs (42703/42883/3F000) and non-relation messages MUST NOT be swallowed
         assert _is_undefined_table_error(
@@ -305,7 +325,7 @@ def test_postgres_api_index_repository_sql_paths() -> None:
         with pytest.raises(ProgrammingError):
             await repo_perm.delete_repo(10)
 
-        # 4. Snapshots read + batch helpers (Core mappings rows)
+        # 4. Snapshots read + branch-scoped + pinned-SHA default_branch tie-break + batch helpers
         snap_row: dict[str, Any] = {
             "id": 5,
             "repo_id": 10,
@@ -327,30 +347,47 @@ def test_postgres_api_index_repository_sql_paths() -> None:
             "built_at": now,
             "build_duration_ms": 10,
         }
-        repo_sn, _ = _make_repo(
+        snap_rel_row = {**snap_row, "id": 6, "branch": "release/2.x"}
+        repo_sn, sess_sn = _make_repo(
             [
-                _FakeResult(mappings_rows=[snap_row]),
-                _FakeResult(mappings_rows=[snap_row]),
-                _FakeResult(mappings_rows=[snap_row]),
-                _FakeResult(mappings_rows=[snap_row]),
-                _FakeResult(scalar=1),
-                _FakeResult(mappings_rows=[snap_row]),
-                _FakeResult(rows=[(10, 2)]),
+                _FakeResult(mappings_rows=[snap_row]),  # get_snapshot
+                _FakeResult(mappings_rows=[snap_row]),  # get_latest_snapshot (default)
+                _FakeResult(mappings_rows=[snap_rel_row]),  # get_latest_snapshot (explicit branch)
+                _FakeResult(
+                    mappings_rows=[snap_row]
+                ),  # get_snapshot_by_sha (omitted branch -> default_branch tie-break)
+                _FakeResult(mappings_rows=[snap_rel_row]),  # get_snapshot_by_sha (explicit branch)
+                _FakeResult(mappings_rows=[snap_row]),  # list_snapshots
+                _FakeResult(scalar=1),  # count_indexed_repos
+                _FakeResult(mappings_rows=[snap_row]),  # get_latest_snapshots_for_repos
+                _FakeResult(mappings_rows=[snap_row, snap_rel_row]),  # get_branch_latest_snapshots_for_repos
+                _FakeResult(rows=[(10, 2)]),  # count_snapshots_for_repos
             ]
         )
         assert (await repo_sn.get_snapshot(5)) is not None
         assert (await repo_sn.get_latest_snapshot(10)) is not None
+        rel_latest = await repo_sn.get_latest_snapshot(10, branch="release/2.x")
+        assert rel_latest is not None and rel_latest.branch == "release/2.x"
+        assert "snapshots.branch =" in sess_sn.compiled_sql[2]
         assert (
             await repo_sn.get_snapshot_by_sha(10, "a" * 40, schema_version="4", embedding_schema_version="harrier-v1")
         ) is not None
+        assert "LEFT OUTER JOIN repos" in sess_sn.compiled_sql[3]
+        assert "CASE WHEN (snapshots.branch = repos.default_branch)" in sess_sn.compiled_sql[3]
+        pinned_rel = await repo_sn.get_snapshot_by_sha(10, "a" * 40, branch="release/2.x")
+        assert pinned_rel is not None and pinned_rel.branch == "release/2.x"
+        assert "snapshots.branch =" in sess_sn.compiled_sql[4]
         assert len(await repo_sn.list_snapshots(10)) == 1
         assert await repo_sn.count_indexed_repos() == 1
         assert await repo_sn.get_latest_snapshots_for_repos([]) == {}
         assert (await repo_sn.get_latest_snapshots_for_repos([10]))[10].id == 5
+        assert await repo_sn.get_branch_latest_snapshots_for_repos([]) == {}
+        branch_map = await repo_sn.get_branch_latest_snapshots_for_repos([10])
+        assert [s.branch for s in branch_map[10]] == ["main", "release/2.x"]
         assert await repo_sn.count_snapshots_for_repos([]) == {}
         assert await repo_sn.count_snapshots_for_repos([10, 11]) == {10: 2, 11: 0}
 
-        # 5. Jobs: enqueue (pure-SQL enqueue_index_job_in_session), get, list, retry, cancel, get_queue_stats
+        # 5. Jobs: enqueue (pure-SQL enqueue_index_job_in_session), get, list, get_active_jobs_for_repos, retry, cancel, get_queue_stats
         j_queued_row: dict[str, Any] = {
             "id": 21,
             "repo_id": 10,
@@ -371,6 +408,7 @@ def test_postgres_api_index_repository_sql_paths() -> None:
             "created_at": now,
             "updated_at": now,
         }
+        j_running_rel = {**j_queued_row, "id": 23, "branch": "release/2.x", "status": "running", "worker_id": "w-1"}
         j_failed_row = {**j_queued_row, "id": 22, "status": "failed", "attempts": 3}
         j_cancelled_row = {**j_queued_row, "status": "cancelled", "error_message": "stop", "finished_at": now}
         repo_jb, sess_jb = _make_repo(
@@ -380,6 +418,7 @@ def test_postgres_api_index_repository_sql_paths() -> None:
                 _FakeResult(mappings_rows=[j_queued_row]),  # ON CONFLICT RETURNING
                 _FakeResult(mappings_rows=[j_queued_row]),  # get_job
                 _FakeResult(mappings_rows=[j_queued_row]),  # list_jobs
+                _FakeResult(mappings_rows=[j_running_rel, j_queued_row]),  # get_active_jobs_for_repos
                 _FakeResult(one_or_none=None),  # retry missing
                 _FakeResult(mappings_rows=[j_queued_row]),  # retry conflict
                 _FakeResult(mappings_rows=[j_failed_row]),  # retry ok -> get_job
@@ -406,6 +445,10 @@ def test_postgres_api_index_repository_sql_paths() -> None:
         assert any("ON CONFLICT (repo_id, branch)" in sql for sql in sess_jb.compiled_sql)
         assert (await repo_jb.get_job(21)) is not None
         assert len(await repo_jb.list_jobs(repo_id=10, status="queued")) == 1
+        assert await repo_jb.get_active_jobs_for_repos([]) == {}
+        active_by_repo = await repo_jb.get_active_jobs_for_repos([10])
+        assert [j.id for j in active_by_repo[10]] == [23, 21]
+        assert "index_jobs.repo_id IN" in sess_jb.compiled_sql[5]
         with pytest.raises(KeyError):
             await repo_jb.retry_job(999)
         with pytest.raises(JobStateConflictError):
@@ -503,7 +546,7 @@ _TEST_DB_URL = os.environ.get("EIDOS_FACTORY_TEST_DATABASE_URL", "").strip()
     reason="Set EIDOS_FACTORY_TEST_DATABASE_URL to run live PostgreSQL 18 integration tests.",
 )
 def test_live_postgres_api_index_repository_roundtrip() -> None:
-    """Exercise PostgresApiIndexRepository end-to-end against live PostgreSQL 18."""
+    """Exercise PostgresApiIndexRepository end-to-end against live PostgreSQL 18 including multi-branch queries."""
     assert _TEST_DB_URL
     run_upgrade("head", database_url=_TEST_DB_URL)
     run_downgrade("base", database_url=_TEST_DB_URL)
@@ -521,12 +564,75 @@ def test_live_postgres_api_index_repository_roundtrip() -> None:
             settings = await repo.update_server_settings(default_history_depth=600)
             assert settings.default_history_depth == 600
 
-            items = [RepoUpsertInput(forge="github", slug=f"api-live/r-{i:03d}") for i in range(10)]
+            items = [
+                RepoUpsertInput(
+                    forge="github",
+                    slug=f"api-live/r-{i:03d}",
+                    tracked_branches=("main", "release/*") if i == 0 else None,
+                )
+                for i in range(10)
+            ]
             upserted = await repo.bulk_upsert_repos(items)
             assert len(upserted) == 10 and all(is_new for _, is_new in upserted)
             assert await repo.count_repos() == 10
 
             r0 = upserted[0][0]
+            r1 = upserted[1][0]
+            assert r0.tracked_branches == ("main", "release/*")
+            assert r1.tracked_branches == ("main",)
+
+            # Omitting tracked_branches on bulk_upsert preserves custom patterns AND auto-syncs single-default repos!
+            updated_batch = await repo.bulk_upsert_repos(
+                [
+                    RepoUpsertInput(forge="github", slug=r0.slug, default_branch="main"),
+                    RepoUpsertInput(forge="github", slug=r1.slug, default_branch="trunk"),
+                ]
+            )
+            assert updated_batch[0][0].tracked_branches == ("main", "release/*")
+            assert updated_batch[1][0].tracked_branches == ("trunk",)
+
+            # Explicit tracked_branches in update_repo and bulk_upsert overwrites as expected
+            patched_r0 = await repo.update_repo(r0.id, tracked_branches=["main", "release/*", "hotfix/*"])
+            assert patched_r0.tracked_branches == ("main", "release/*", "hotfix/*")
+
+            # Verify worker-table read paths (branch snapshots, pinned-SHA tie-break, batched active_jobs) if migrated
+            async with engine.begin() as conn:
+                has_snapshots = (await conn.execute(text("SELECT to_regclass('public.snapshots')"))).scalar()
+                has_jobs = (await conn.execute(text("SELECT to_regclass('public.index_jobs')"))).scalar()
+                if has_snapshots and has_jobs:
+                    await conn.execute(text("TRUNCATE TABLE index_jobs, snapshots RESTART IDENTITY CASCADE"))
+                    shared_sha = "c" * 40
+                    # Insert main built EARLIER and release/2.x built LATER on the SAME commit SHA!
+                    await conn.execute(
+                        text(
+                            "INSERT INTO snapshots "
+                            "(repo_id, commit_sha, branch, schema_version, embedding_schema_version, "
+                            " uncompressed_sha256, uncompressed_bytes, zstd_object_key, zstd_sha256, zstd_bytes, "
+                            " gzip_object_key, gzip_sha256, gzip_bytes, has_embeddings, is_latest, built_at, build_duration_ms) "
+                            "VALUES "
+                            "(:rid, :sha, 'main', '4', '', :h, 10, 'k/shared.zst', :h, 5, 'k/shared.gz', :h, 6, FALSE, TRUE, NOW() - INTERVAL '10 minutes', 10), "
+                            "(:rid, :sha, 'release/2.x', '4', '', :h, 10, 'k/shared.zst', :h, 5, 'k/shared.gz', :h, 6, FALSE, TRUE, NOW(), 10)"
+                        ),
+                        {"rid": r0.id, "sha": shared_sha, "h": "1" * 64},
+                    )
+
+            if has_snapshots and has_jobs:
+                branch_snaps = await repo.get_branch_latest_snapshots_for_repos([r0.id])
+                assert sorted(s.branch for s in branch_snaps[r0.id]) == ["main", "release/2.x"]
+                assert await repo.count_indexed_repos() == 1
+                # Pinned SHA with omitted branch MUST prefer repo.default_branch ('main') even though release/2.x was built later!
+                tie_broken = await repo.get_snapshot_by_sha(r0.id, "c" * 40)
+                assert tie_broken is not None and tie_broken.branch == "main"
+                explicit_rel = await repo.get_snapshot_by_sha(r0.id, "c" * 40, branch="release/2.x")
+                assert explicit_rel is not None and explicit_rel.branch == "release/2.x"
+
+                j_main = await repo.enqueue_job(r0.id, branch="main", trigger_source="admin")
+                j_rel = await repo.enqueue_job(r0.id, branch="release/2.x", trigger_source="admin")
+                assert j_main.id != j_rel.id
+                active_map = await repo.get_active_jobs_for_repos([r0.id, r1.id])
+                assert sorted(j.branch for j in active_map[r0.id]) == ["main", "release/2.x"]
+                assert r1.id not in active_map
+
             plain, pref, thash = generate_api_token("read")
             tok = await repo.create_api_token(
                 name="live-reader",

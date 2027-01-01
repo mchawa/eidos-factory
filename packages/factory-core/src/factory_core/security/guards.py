@@ -61,7 +61,7 @@ FORBIDDEN_SECRET_ENV_PREFIXES: tuple[str, ...] = (
 
 _ENV_VAR_NAME_RE = re.compile(r"\A[A-Z][A-Z0-9_]{0,127}\Z")
 _SLUG_SEGMENT_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,127}\Z")
-_FORBIDDEN_BRANCH_CHARS = frozenset({"~", "^", ":", "?", "*", "[", "\\"})
+_FORBIDDEN_BRANCH_CHARS = frozenset({"~", "^", ":", "?", "*", "[", "]", "\\"})
 _FORBIDDEN_BRANCH_PATTERN_CHARS = frozenset({"~", "^", ":", "[", "]", "\\"})
 MAX_TRACKED_BRANCHES = 50
 
@@ -302,8 +302,15 @@ def validate_secret_env_ref(
     return cleaned
 
 
+def _validate_branch_segments(cleaned: str, *, label: str, original: str) -> None:
+    """Validate every '/'-separated Git ref path segment (no empty, leading '.', or '.lock' segments)."""
+    for seg in cleaned.split("/"):
+        if not seg or seg.startswith(".") or seg.endswith(".lock"):
+            raise ValueError(f"Invalid Git {label}: {original!r}")
+
+
 def validate_branch_name(branch: str) -> str:
-    """Validate a Git branch name against option injection, traversal, and illegal Git ref characters."""
+    """Validate a Git branch name against option injection, traversal, non-ASCII, and illegal Git ref characters."""
     if not isinstance(branch, str):
         raise ValueError("Branch name must be a string.")
     cleaned = branch.strip()
@@ -313,13 +320,14 @@ def validate_branch_name(branch: str) -> str:
         raise ValueError(f"Invalid Git branch name: {branch!r}")
     if ".." in cleaned or "@{" in cleaned or "//" in cleaned:
         raise ValueError(f"Invalid Git branch name: {branch!r}")
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _FORBIDDEN_BRANCH_CHARS for ch in cleaned):
+    if any(not (0x21 <= ord(ch) <= 0x7E) or ch in _FORBIDDEN_BRANCH_CHARS for ch in cleaned):
         raise ValueError(f"Invalid characters in Git branch name: {branch!r}")
+    _validate_branch_segments(cleaned, label="branch name", original=branch)
     return cleaned
 
 
 def validate_branch_pattern(pattern: str) -> str:
-    """Validate a Git branch name or glob pattern (supports *, **, ?; rejects traversal and illegal ref chars)."""
+    """Validate a Git branch name or glob pattern (supports *, **, ?; rejects non-ASCII, traversal, and illegal ref chars)."""
     if not isinstance(pattern, str):
         raise ValueError("Branch pattern must be a string.")
     cleaned = pattern.strip()
@@ -329,10 +337,9 @@ def validate_branch_pattern(pattern: str) -> str:
         raise ValueError(f"Invalid Git branch pattern: {pattern!r}")
     if ".." in cleaned or "@{" in cleaned or "//" in cleaned or "***" in cleaned:
         raise ValueError(f"Invalid Git branch pattern: {pattern!r}")
-    if any(
-        ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _FORBIDDEN_BRANCH_PATTERN_CHARS for ch in cleaned
-    ):
+    if any(not (0x21 <= ord(ch) <= 0x7E) or ch in _FORBIDDEN_BRANCH_PATTERN_CHARS for ch in cleaned):
         raise ValueError(f"Invalid characters in Git branch pattern: {pattern!r}")
+    _validate_branch_segments(cleaned, label="branch pattern", original=pattern)
     return cleaned
 
 
@@ -366,92 +373,105 @@ def validate_tracked_branches(
     return tuple(deduped)
 
 
-def _match_segment(text: str, pattern: str) -> bool:
-    """Linear-time wildcard matcher within a single path segment (* = 0+ chars, ? = 1 char)."""
-    ti = 0
-    pi = 0
-    star_pi = -1
-    star_ti = 0
-    t_len = len(text)
-    p_len = len(pattern)
-    while ti < t_len:
-        if pi < p_len and (pattern[pi] == "?" or pattern[pi] == text[ti]):
-            ti += 1
-            pi += 1
-        elif pi < p_len and pattern[pi] == "*":
-            star_pi = pi
-            star_ti = ti
-            pi += 1
-        elif star_pi != -1:
-            pi = star_pi + 1
-            star_ti += 1
-            ti = star_ti
-        else:
-            return False
-    while pi < p_len and pattern[pi] == "*":
-        pi += 1
-    return pi == p_len
+def _match_glob_nfa(branch: str, pattern: str) -> bool:
+    """Polynomial-time O(|B|*|P|) Thompson NFA handling segment '**' (leading/middle/trailing) and inline '**'."""
+    collapsed: list[str] = []
+    for seg in pattern.split("/"):
+        if seg == "**" and collapsed and collapsed[-1] == "**":
+            continue
+        collapsed.append(seg)
+    if collapsed == ["**"]:
+        return True
 
+    # Forward-only epsilon adjacency list and character transitions: (kind, literal_char, target_state).
+    eps: list[list[int]] = [[]]
+    trans: list[list[tuple[str, str, int]]] = [[]]
 
-def _match_glob_chars(branch: str, pattern: str) -> bool:
-    """Polynomial-time O(|B|*|P|) NFA matcher for patterns with inline '**' inside a segment."""
-    tokens: list[tuple[str, str]] = []
-    idx = 0
-    p_len = len(pattern)
-    while idx < p_len:
-        if pattern[idx : idx + 2] == "**":
-            if not tokens or tokens[-1][0] != "**":
-                tokens.append(("**", ""))
-            idx += 2
-        elif pattern[idx] == "*":
-            if not tokens or tokens[-1][0] not in ("*", "**"):
-                tokens.append(("*", ""))
-            idx += 1
-        elif pattern[idx] == "?":
-            tokens.append(("?", ""))
-            idx += 1
-        else:
-            tokens.append(("lit", pattern[idx]))
-            idx += 1
+    def _new_state() -> int:
+        eps.append([])
+        trans.append([])
+        return len(eps) - 1
 
-    m = len(tokens)
-    states: set[int] = {0}
-    idx_s = 0
-    while idx_s in states and idx_s < m and tokens[idx_s][0] in ("*", "**"):
-        states.add(idx_s + 1)
-        idx_s += 1
+    cur = 0
+    num_segs = len(collapsed)
+    for seg_idx, seg in enumerate(collapsed):
+        is_last = seg_idx == num_segs - 1
+        if seg == "**" and not is_last:
+            # Leading '**/' or middle '/**/' matches zero segments (bypass) OR 1+ prefix chars + '/'.
+            loop_s = _new_state()
+            after_s = _new_state()
+            eps[cur].append(loop_s)
+            eps[cur].append(after_s)
+            trans[loop_s].append(("any", "", loop_s))
+            trans[loop_s].append(("lit", "/", after_s))
+            cur = after_s
+            continue
+        if seg == "**":
+            # Trailing '/**' (after the preceding segment's literal '/') requires at least one character.
+            end_s = _new_state()
+            trans[cur].append(("any", "", end_s))
+            trans[end_s].append(("any", "", end_s))
+            cur = end_s
+            continue
 
+        idx = 0
+        seg_len = len(seg)
+        while idx < seg_len:
+            if seg[idx : idx + 2] == "**":
+                edge = ("any", "", cur)
+                if edge not in trans[cur]:
+                    trans[cur].append(edge)
+                idx += 2
+            elif seg[idx] == "*":
+                edge = ("non_slash", "", cur)
+                if ("any", "", cur) not in trans[cur] and edge not in trans[cur]:
+                    trans[cur].append(edge)
+                idx += 1
+            elif seg[idx] == "?":
+                nxt = _new_state()
+                trans[cur].append(("non_slash", "", nxt))
+                cur = nxt
+                idx += 1
+            else:
+                nxt = _new_state()
+                trans[cur].append(("lit", seg[idx], nxt))
+                cur = nxt
+                idx += 1
+
+        if not is_last:
+            nxt = _new_state()
+            trans[cur].append(("lit", "/", nxt))
+            cur = nxt
+
+    accept = cur
+
+    def _closure(seed: set[int]) -> set[int]:
+        out = set(seed)
+        stack = list(seed)
+        while stack:
+            state = stack.pop()
+            for target in eps[state]:
+                if target not in out:
+                    out.add(target)
+                    stack.append(target)
+        return out
+
+    states = _closure({0})
     for ch in branch:
         next_states: set[int] = set()
-        for pos in states:
-            if pos >= m:
-                continue
-            kind, val = tokens[pos]
-            if kind == "**":
-                next_states.add(pos)
-                next_states.add(pos + 1)
-            elif kind == "*":
-                if ch != "/":
-                    next_states.add(pos)
-                    next_states.add(pos + 1)
-            elif kind == "?":
-                if ch != "/":
-                    next_states.add(pos + 1)
-            elif ch == val:
-                next_states.add(pos + 1)
-
+        for state in states:
+            for kind, val, target in trans[state]:
+                if kind == "any":
+                    next_states.add(target)
+                elif kind == "non_slash":
+                    if ch != "/":
+                        next_states.add(target)
+                elif ch == val:
+                    next_states.add(target)
         if not next_states:
             return False
-        expanded = set(next_states)
-        changed = True
-        while changed:
-            changed = False
-            for pos in tuple(expanded):
-                if pos < m and tokens[pos][0] in ("*", "**") and (pos + 1) not in expanded:
-                    expanded.add(pos + 1)
-                    changed = True
-        states = expanded
-    return m in states
+        states = _closure(next_states)
+    return accept in states
 
 
 def match_branch_pattern(branch: str, pattern: str) -> bool:
@@ -467,45 +487,7 @@ def match_branch_pattern(branch: str, pattern: str) -> bool:
         return False
     if "*" not in pattern and "?" not in pattern:
         return branch == pattern
-
-    b_segs = branch.split("/")
-    p_segs = pattern.split("/")
-    if any("**" in seg and seg != "**" for seg in p_segs):
-        return _match_glob_chars(branch, pattern)
-
-    m = len(p_segs)
-    trailing_globstar_requires_one = m > 1 and p_segs[-1] == "**"
-
-    def _expand(raw_states: set[int]) -> set[int]:
-        expanded = set(raw_states)
-        changed = True
-        while changed:
-            changed = False
-            for pos in tuple(expanded):
-                if pos < m and p_segs[pos] == "**":
-                    if pos == m - 1 and trailing_globstar_requires_one:
-                        continue
-                    if (pos + 1) not in expanded:
-                        expanded.add(pos + 1)
-                        changed = True
-        return expanded
-
-    states = _expand({0})
-    for b_seg in b_segs:
-        next_states: set[int] = set()
-        for pos in states:
-            if pos >= m:
-                continue
-            p_seg = p_segs[pos]
-            if p_seg == "**":
-                next_states.add(pos)
-                next_states.add(pos + 1)
-            elif _match_segment(b_seg, p_seg):
-                next_states.add(pos + 1)
-        if not next_states:
-            return False
-        states = _expand(next_states)
-    return m in states
+    return _match_glob_nfa(branch, pattern)
 
 
 def match_tracked_branches(branch: str, patterns: Collection[str]) -> bool:

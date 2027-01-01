@@ -401,8 +401,8 @@ class MirrorCache:
         heads: dict[str, str] = {}
         prefix = "refs/heads/"
         for line in output.splitlines():
-            parts = line.split()
-            if len(parts) < 2 or not parts[1].startswith(prefix):
+            parts = line.split("\t", 1)
+            if len(parts) != 2 or not parts[1].startswith(prefix):
                 continue
             sha = parts[0].strip().lower()
             if not _COMMIT_SHA_RE.fullmatch(sha):
@@ -443,9 +443,9 @@ class MirrorCache:
             is_local_source=is_local_source,
         )
         for line in output.splitlines():
-            parts = line.split()
-            if len(parts) >= 2 and parts[1] == expected_ref and _COMMIT_SHA_RE.fullmatch(parts[0]):
-                return parts[0].lower()
+            parts = line.split("\t", 1)
+            if len(parts) == 2 and parts[1] == expected_ref and _COMMIT_SHA_RE.fullmatch(parts[0].strip()):
+                return parts[0].strip().lower()
         return None
 
     def sync_mirror(
@@ -480,9 +480,12 @@ class MirrorCache:
         else:
             self.run_git(["remote", "set-url", "--", "origin", source], cwd=mirror, repo=repo)
 
-        refspec = f"+refs/heads/{target_branch}:refs/heads/{target_branch}"
+        # Fetch directly from source into a single flat scratch ref so Git never opportunistically writes
+        # hierarchical refs/remotes/origin/* tracking refs (avoiding D/F conflicts like 'release' -> 'release/2.x').
+        scratch_ref = "refs/eidos/target"
+        refspec = f"+refs/heads/{target_branch}:{scratch_ref}"
         self.run_git(
-            ["fetch", "--depth", str(history_depth), "--no-tags", "origin", refspec],
+            ["fetch", "--depth", str(history_depth), "--no-tags", "--", source, refspec],
             cwd=mirror,
             repo=repo,
             remote_fetch=True,
@@ -495,7 +498,7 @@ class MirrorCache:
                 resolved = self.run_git(["rev-parse", "--verify", f"{safe_req}^{{commit}}"], cwd=mirror, repo=repo)
             except MirrorCacheError:
                 self.run_git(
-                    ["fetch", "--depth", "1", "--no-tags", "origin", safe_req],
+                    ["fetch", "--depth", "1", "--no-tags", "--", source, safe_req],
                     cwd=mirror,
                     repo=repo,
                     remote_fetch=True,
@@ -505,13 +508,13 @@ class MirrorCache:
             resolved_sha = validate_commit_sha(resolved)
             try:
                 branch_head = validate_commit_sha(
-                    self.run_git(["rev-parse", "--verify", f"refs/heads/{target_branch}"], cwd=mirror, repo=repo)
+                    self.run_git(["rev-parse", "--verify", scratch_ref], cwd=mirror, repo=repo)
                 )
                 is_branch_head = resolved_sha == branch_head
             except MirrorCacheError:
                 is_branch_head = False
         else:
-            resolved = self.run_git(["rev-parse", "--verify", f"refs/heads/{target_branch}"], cwd=mirror, repo=repo)
+            resolved = self.run_git(["rev-parse", "--verify", scratch_ref], cwd=mirror, repo=repo)
             resolved_sha = validate_commit_sha(resolved)
             is_branch_head = True
 

@@ -216,7 +216,7 @@ class RepoUpsertInput:
     forge: ForgeKind
     slug: str
     default_branch: str = "main"
-    tracked_branches: tuple[str, ...] = ()
+    tracked_branches: tuple[str, ...] | None = None
     clone_url: str | None = None
     token_env: str | None = None
     webhook_secret_env: str | None = None

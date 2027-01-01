@@ -21,6 +21,8 @@ DEFAULT_ORPHAN_GC_INTERVAL_SECONDS = 3600
 MIN_ORPHAN_GC_AGE_SECONDS = 3600
 DEFAULT_POLL_CONCURRENCY = 8
 DEFAULT_POLL_TICK_SECONDS = 15.0
+DEFAULT_MAX_MATCHED_BRANCHES_PER_REPO = 50
+MAX_MATCHED_BRANCHES_PER_REPO_LIMIT = 500
 DEFAULT_CLAIM_POLL_SECONDS = 1.0
 DEFAULT_RECLAIM_INTERVAL_SECONDS = 30.0
 DEFAULT_BUILD_TIMEOUT_SECONDS = 600
@@ -34,7 +36,14 @@ def _parse_bool(raw: str | None, *, default: bool) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
-def _parse_int(raw: str | None, *, default: int, minimum: int, name: str) -> int:
+def _parse_int(
+    raw: str | None,
+    *,
+    default: int,
+    minimum: int,
+    name: str,
+    maximum: int | None = None,
+) -> int:
     if raw is None or not raw.strip():
         return default
     try:
@@ -43,6 +52,8 @@ def _parse_int(raw: str | None, *, default: int, minimum: int, name: str) -> int
         raise ValueError(f"Environment variable {name} must be an integer, got {raw!r}.") from exc
     if value < minimum:
         raise ValueError(f"Environment variable {name} must be >= {minimum}, got {value}.")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"Environment variable {name} must be <= {maximum}, got {value}.")
     return value
 
 
@@ -81,6 +92,11 @@ class IndexerWorkerConfig(BaseModel):
     poller_enabled: bool = True
     poll_concurrency: int = Field(default=DEFAULT_POLL_CONCURRENCY, ge=1)
     poll_tick_seconds: float = Field(default=DEFAULT_POLL_TICK_SECONDS, ge=0.1)
+    max_matched_branches_per_repo: int = Field(
+        default=DEFAULT_MAX_MATCHED_BRANCHES_PER_REPO,
+        ge=1,
+        le=MAX_MATCHED_BRANCHES_PER_REPO_LIMIT,
+    )
     claim_poll_seconds: float = Field(default=DEFAULT_CLAIM_POLL_SECONDS, ge=0.05)
     reclaim_interval_seconds: float = Field(default=DEFAULT_RECLAIM_INTERVAL_SECONDS, ge=0.1)
     build_timeout_seconds: int = Field(default=DEFAULT_BUILD_TIMEOUT_SECONDS, ge=10)
@@ -158,6 +174,13 @@ def load_worker_config_from_env(env: Mapping[str, str] | None = None) -> Indexer
             minimum=0.1,
             name="INDEXER_POLL_TICK_SECONDS",
         ),
+        max_matched_branches_per_repo=_parse_int(
+            source.get("INDEXER_MAX_MATCHED_BRANCHES_PER_REPO"),
+            default=DEFAULT_MAX_MATCHED_BRANCHES_PER_REPO,
+            minimum=1,
+            maximum=MAX_MATCHED_BRANCHES_PER_REPO_LIMIT,
+            name="INDEXER_MAX_MATCHED_BRANCHES_PER_REPO",
+        ),
         claim_poll_seconds=_parse_float(
             source.get("INDEXER_CLAIM_POLL_SECONDS"),
             default=DEFAULT_CLAIM_POLL_SECONDS,
@@ -202,12 +225,14 @@ __all__ = [
     "DEFAULT_INDEXER_WORK_DIR",
     "DEFAULT_LEASE_SECONDS",
     "DEFAULT_MAX_CONCURRENCY",
+    "DEFAULT_MAX_MATCHED_BRANCHES_PER_REPO",
     "DEFAULT_MAX_MIRROR_DISK_MB",
     "DEFAULT_MAX_RETRY_BACKOFF_SECONDS",
     "DEFAULT_ORPHAN_GC_INTERVAL_SECONDS",
     "DEFAULT_POLL_CONCURRENCY",
     "DEFAULT_POLL_TICK_SECONDS",
     "DEFAULT_RECLAIM_INTERVAL_SECONDS",
+    "MAX_MATCHED_BRANCHES_PER_REPO_LIMIT",
     "MIN_ORPHAN_GC_AGE_SECONDS",
     "IndexerWorkerConfig",
     "default_worker_id",

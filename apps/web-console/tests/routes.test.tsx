@@ -887,4 +887,138 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
       ).toBe(true);
     });
   });
+
+  it("surfaces multi-branch active_jobs, disables active branch rebuilds, shows snap count on non-default row, auto-syncs single-branch editor, and validates rebuild branch", async () => {
+    const user = userEvent.setup();
+
+    // 1. Server action rejects invalid / non-ASCII branch on rebuild_repo with 400 before calling API
+    await withAdminCookie(async (cookie) => {
+      const badRebuildFd = new FormData();
+      badRebuildFd.set("intent", "rebuild_repo");
+      badRebuildFd.set("repo_id", "1");
+      badRebuildFd.set("branch", "café");
+      const badRebuildRes = (await reposAction({
+        request: new Request("http://console.local/", {
+          method: "POST",
+          headers: { Cookie: cookie },
+          body: badRebuildFd,
+        }),
+        params: {},
+        context: {},
+      } as never)) as Response;
+      expect(badRebuildRes.status).toBe(400);
+    });
+
+    // 2. UI renders all active_jobs badges (running + queued with branch names), disables only active branch buttons,
+    //    renders N snaps on idx === 0 even when default_branch has no snapshot, and auto-syncs RepoEditorSheet default_branch
+    const activeRelJob: IndexJobRecord = {
+      ...SAMPLE_REPOS[1]!.active_job!,
+      id: 71,
+      repo_id: 1,
+      repo_slug: "acme/payments",
+      branch: "release/2.x",
+      status: "running",
+    };
+    const queuedHotfixJob: IndexJobRecord = {
+      ...activeRelJob,
+      id: 72,
+      branch: "hotfix/1",
+      status: "queued",
+      worker_id: null,
+      started_at: null,
+    };
+    const nonDefaultSnapRepo: AdminRepoItem = {
+      ...SAMPLE_REPOS[0]!,
+      default_branch: "main",
+      tracked_branches: ["main"],
+      snapshot_count: 3,
+      latest_snapshot: null,
+      branch_snapshots: [
+        {
+          ...SAMPLE_REPOS[0]!.latest_snapshot!,
+          id: 21,
+          branch: "release/2.x",
+          commit_sha: "1111222233334444555566667777888899990000",
+        },
+        {
+          ...SAMPLE_REPOS[0]!.latest_snapshot!,
+          id: 22,
+          branch: "release/3.x",
+          commit_sha: "aaaabbbbccccddddeeeeffff0000111122223333",
+        },
+      ],
+      active_job: activeRelJob,
+      active_jobs: [activeRelJob, queuedHotfixJob],
+    };
+
+    const submitted: Array<Record<string, string>> = [];
+    const ActiveStub = createRoutesStub([
+      {
+        path: "/",
+        Component: ConsoleLayout,
+        HydrateFallback: () => null,
+        loader: () => ({ actor: "ops@acme", overview: SAMPLE_OVERVIEW }),
+        children: [
+          {
+            index: true,
+            Component: ReposOverviewPage,
+            loader: () => ({
+              repos: [nonDefaultSnapRepo],
+              total: 1,
+              page: 1,
+              pageSize: 50,
+              filters: { q: "", forge: "", enabled: "" },
+              settings: SAMPLE_SETTINGS,
+              serverNowMs: Date.parse("2026-12-30T12:00:00Z"),
+            }),
+            action: async ({ request }) => {
+              const fd = await request.formData();
+              const fields: Record<string, string> = {};
+              for (const [k, v] of fd.entries()) fields[k] = String(v);
+              submitted.push(fields);
+              return { ok: true, message: "Saved." };
+            },
+          },
+        ],
+      },
+    ]);
+
+    render(<ActiveStub initialEntries={["/"]} />);
+    expect(await screen.findByText("3 snaps")).toBeInTheDocument();
+    expect(screen.getByText("building")).toBeInTheDocument();
+    expect(screen.getByText("queued hotfix/1")).toBeInTheDocument();
+
+    // release/2.x has an active running job -> its per-branch rebuild button MUST be disabled
+    expect(
+      screen.getByRole("button", { name: "Rebuild acme/payments branch release/2.x" }),
+    ).toBeDisabled();
+    // release/3.x has NO active job -> its per-branch rebuild button MUST remain enabled!
+    expect(
+      screen.getByRole("button", { name: "Rebuild acme/payments branch release/3.x" }),
+    ).toBeEnabled();
+
+    // Edit single-branch repo: changing Default Branch from main -> trunk auto-syncs Tracked Branches!
+    await user.click(screen.getByRole("button", { name: "Edit repository acme/payments" }));
+    const editDialog = await screen.findByRole("dialog");
+    const defaultBranchInput = within(editDialog).getByLabelText("Default Branch");
+    const trackedBranchesInput = within(editDialog).getByLabelText(
+      "Tracked Branches & Glob Patterns",
+    );
+    expect(trackedBranchesInput).toHaveValue("main");
+    await user.clear(defaultBranchInput);
+    await user.type(defaultBranchInput, "trunk");
+    expect(trackedBranchesInput).toHaveValue("trunk");
+    await user.click(within(editDialog).getByRole("button", { name: "Save Repository" }));
+    await waitFor(() => {
+      expect(
+        submitted.some(
+          (s) =>
+            s.intent === "save_repo" &&
+            s.default_branch === "trunk" &&
+            s.tracked_branches === "trunk",
+        ),
+      ).toBe(true);
+    });
+  });
 });
+

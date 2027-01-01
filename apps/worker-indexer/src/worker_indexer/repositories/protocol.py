@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from typing import Protocol
@@ -37,6 +38,10 @@ class WorkerIndexerRepository(Protocol):
         """Fetch the current is_latest=True snapshot for (repo_id, branch), defaulting to repo.default_branch."""
         ...
 
+    async def get_branch_latest_snapshots_for_repo(self, repo_id: int) -> dict[str, SnapshotRecord]:
+        """Batch-fetch all is_latest=True snapshots for repo_id keyed by branch name."""
+        ...
+
     async def commit_snapshot(
         self,
         snapshot: SnapshotCreate,
@@ -58,6 +63,15 @@ class WorkerIndexerRepository(Protocol):
         branch: str | None = None,
     ) -> list[str]:
         """Prune snapshots beyond max_snapshots per (repo_id, branch), protecting cross-branch shared object keys."""
+        ...
+
+    async def prune_branch_snapshots(
+        self,
+        repo_id: int,
+        *,
+        branches: Sequence[str],
+    ) -> list[str]:
+        """Prune snapshots for deleted or untracked branches of repo_id, returning unreferenced object keys safe to delete."""
         ...
 
     async def enqueue_job(
@@ -132,6 +146,7 @@ class WorkerIndexerRepository(Protocol):
         *,
         next_poll_at: datetime,
         last_remote_sha: str | None = None,
+        clear_last_remote_sha: bool = False,
         branch_heads: dict[str, str] | None = None,
         failed: bool = False,
         polled_at: datetime | None = None,
@@ -145,6 +160,10 @@ class WorkerIndexerRepository(Protocol):
 
     def leader_lock(self, lock_key: int = POLLER_LEADER_LOCK_KEY) -> AbstractAsyncContextManager[bool]:
         """Non-blocking session-level leader advisory lock context manager for polling and orphan GC."""
+        ...
+
+    def repo_lock(self, repo_id: int) -> AbstractAsyncContextManager[bool]:
+        """Non-blocking session-level per-repo advisory lock coordinating snapshot pruning with claim_next_job."""
         ...
 
 

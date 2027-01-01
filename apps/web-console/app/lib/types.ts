@@ -88,6 +88,7 @@ export interface AdminRepoItem {
   branch_snapshots?: SnapshotRecord[];
   snapshot_count?: number;
   active_job?: IndexJobRecord | null;
+  active_jobs?: IndexJobRecord[];
 }
 
 export interface ApiTokenRecord {

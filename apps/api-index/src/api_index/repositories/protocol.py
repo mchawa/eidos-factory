@@ -209,6 +209,10 @@ class ApiIndexRepository(Protocol):
         """List index jobs ordered newest-first with optional filtering."""
         ...
 
+    async def get_active_jobs_for_repos(self, repo_ids: Sequence[int]) -> dict[int, list[IndexJobRecord]]:
+        """Batch-fetch active (running/queued) jobs for repo_ids ordered running-first, then priority/id ASC."""
+        ...
+
     async def retry_job(self, job_id: int) -> IndexJobRecord:
         """Retry a failed or cancelled job by coalescing a fresh queued job."""
         ...

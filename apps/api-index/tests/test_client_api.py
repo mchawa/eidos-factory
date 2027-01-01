@@ -561,8 +561,12 @@ def test_multibranch_snapshot_lookup_and_default_fallback(tmp_path: Path) -> Non
             == 200
         )
 
-        # Invalid branch param rejected with 400
-        assert client.get(f"/v1/repos/{both_id}/index-snapshot?branch=bad..name", headers=headers).status_code == 400
+        # Invalid / non-ASCII branch params rejected with 400 (never 500 UnicodeEncodeError in X-Eidos-Branch)
+        for bad_branch in ("bad..name", "caf%C3%A9", "a/.hidden", "a.lock/b", "bad]name"):
+            assert (
+                client.get(f"/v1/repos/{both_id}/index-snapshot?branch={bad_branch}", headers=headers).status_code
+                == 400
+            )
 
         # Pinned SHA scoped to wrong branch returns 404; right branch returns 200
         assert (
@@ -579,3 +583,60 @@ def test_multibranch_snapshot_lookup_and_default_fallback(tmp_path: Path) -> Non
             ).status_code
             == 200
         )
+
+        # Pinned SHA with omitted branch prefers repo.default_branch on tie even when another branch was built later!
+        shared_sha = "c" * 40
+        for branch_name, payload in (("main", b"SHARED_MAIN_ZST"), ("release/2.x", b"SHARED_REL_ZST")):
+            uncomp_sha = hashlib.sha256(payload).hexdigest()
+            zkey = snapshot_object_key(
+                repo_id=both_id,
+                commit_sha=shared_sha,
+                schema_version="4",
+                embedding_schema_version="",
+                uncompressed_sha256=uncomp_sha,
+                encoding="zstd",
+            )
+            gkey = snapshot_object_key(
+                repo_id=both_id,
+                commit_sha=shared_sha,
+                schema_version="4",
+                embedding_schema_version="",
+                uncompressed_sha256=uncomp_sha,
+                encoding="gzip",
+            )
+            asyncio.run(fs_store.put_object_bytes(zkey, payload))
+            asyncio.run(fs_store.put_object_bytes(gkey, payload))
+            asyncio.run(
+                store.commit_snapshot(
+                    SnapshotCreate(
+                        repo_id=both_id,
+                        commit_sha=shared_sha,
+                        branch=branch_name,
+                        schema_version="4",
+                        embedding_schema_version="",
+                        uncompressed_sha256=uncomp_sha,
+                        uncompressed_bytes=len(payload),
+                        zstd_object_key=zkey,
+                        zstd_sha256=uncomp_sha,
+                        zstd_bytes=len(payload),
+                        gzip_object_key=gkey,
+                        gzip_sha256=uncomp_sha,
+                        gzip_bytes=len(payload),
+                    ),
+                    update_latest=False,
+                )
+            )
+
+        pinned_default = client.get(f"/v1/repos/{both_id}/index-snapshot?sha={shared_sha}", headers=headers)
+        assert pinned_default.status_code == 200
+        assert pinned_default.headers["x-eidos-branch"] == "main"
+        assert pinned_default.content == b"SHARED_MAIN_ZST"
+
+        # Explicit ?branch=release/2.x still selects the release snapshot for the shared SHA
+        pinned_rel = client.get(
+            f"/v1/repos/{both_id}/index-snapshot?sha={shared_sha}&branch=release/2.x",
+            headers=headers,
+        )
+        assert pinned_rel.status_code == 200
+        assert pinned_rel.headers["x-eidos-branch"] == "release/2.x"
+        assert pinned_rel.content == b"SHARED_REL_ZST"

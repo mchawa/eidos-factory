@@ -262,7 +262,6 @@ repo_poll_state_table = sa.table(
     sa.column("repo_id", BigInteger()),
     sa.column("last_polled_at", DateTime(timezone=True)),
     sa.column("last_remote_sha", Text()),
-    sa.column("branch_heads", JSONB(astext_type=Text())),
     sa.column("poll_failure_count", Integer()),
     sa.column("next_poll_at", DateTime(timezone=True)),
     sa.column("updated_at", DateTime(timezone=True)),

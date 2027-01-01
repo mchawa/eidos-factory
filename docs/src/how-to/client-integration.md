@@ -27,13 +27,14 @@ All client endpoints authenticate with `Authorization: Bearer <token>` (DB-manag
 
 ### Discover Authorized Repositories — `GET /v1/repos`
 
-Returns only the repositories the Bearer token is authorized to access (`all_repos` or `selected_repos` join), including each repository's latest snapshot summary (`commit_sha`, `schema_version`, `embedding_schema_version`, `has_embeddings`, `built_at`, `uncompressed_bytes`, `zstd_bytes`, `gzip_bytes`).
+Returns only the repositories the Bearer token is authorized to access (`all_repos` or `selected_repos` join), including each repository's `tracked_branches`, default-branch `latest_snapshot`, and per-branch `branch_snapshots` (`branch`, `commit_sha`, `schema_version`, `embedding_schema_version`, `has_embeddings`, `built_at`, `uncompressed_bytes`, `zstd_bytes`, `gzip_bytes`).
 
 ### Pull Immutable SQLite Snapshot — `GET /v1/repos/{repo_id}/index-snapshot`
 
 Query parameters:
 
 - `sha`: `latest` (default) or a pinned Git commit hex SHA.
+- `branch`: optional tracked branch name (printable ASCII Git ref). When `sha=latest`, omitting `branch` defaults strictly to `repo.default_branch`. When `sha=<commit>`, omitting `branch` matches across branches preferring `repo.default_branch` on ties, then newest `built_at`.
 - `encoding`: `zstd` (default) or `gzip`.
 
 Conditional caching & redirect semantics:
@@ -42,12 +43,13 @@ Conditional caching & redirect semantics:
 2. **Direct Stream (`200 OK`)**: Default mode when `presigned_redirect_enabled=false`. Streams compressed `.zst`/`.gz` bytes directly from `SnapshotStore` with `Content-Length`, `ETag`, and `Cache-Control: no-cache` (for `sha=latest`) or `Cache-Control: public, max-age=31536000, immutable` (for pinned SHAs).
 3. **Presigned S3 Redirect (`302 Found`)**: When `presigned_redirect_enabled=true` on S3/RustFS backends, `api-index` returns `302 Found` with `Location` signed against `S3_PUBLIC_ENDPOINT_URL` (or `S3_ENDPOINT_URL`), `Cache-Control: private, no-store`, `ETag`, and all `X-Eidos-*` headers below. Clients follow the `302` **without forwarding `Authorization`** to S3/RustFS.
 
-Response headers emitted on **both `200` and `302`**:
+Response headers emitted on **`200`, `302`, and `304`**:
 
 | Header | Meaning |
 | :--- | :--- |
 | `ETag` | Quoted uncompressed SQLite SHA-256 digest (`"<64-hex>"`) |
 | `X-Eidos-Repo-Id` | Numeric repository ID |
+| `X-Eidos-Branch` | Indexed Git branch name |
 | `X-Eidos-Commit-Sha` | Indexed Git commit SHA |
 | `X-Eidos-Snapshot-Sha256` | Uncompressed `index.db` SHA-256 hex digest (verify after decompression!) |
 | `X-Eidos-Snapshot-Wire-Sha256` | Compressed `.zst`/`.gz` wire SHA-256 hex digest (verify during download!) |

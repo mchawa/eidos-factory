@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -47,6 +47,13 @@ from worker_indexer.db.models import (
 )
 
 _MAX_CLAIM_SCAN_ITERATIONS = 32
+_REPO_PRUNE_LOCK_OFFSET = -1_000_000_000
+
+
+def _repo_prune_lock_key(repo_id: int) -> int:
+    """Return a negative 64-bit advisory lock key distinct from positive repo_id and POLLER_LEADER_LOCK_KEY."""
+    return _REPO_PRUNE_LOCK_OFFSET - int(repo_id)
+
 
 _REPO_WITH_POLL_COLS = (
     REPOS_TABLE.c.id,
@@ -150,6 +157,7 @@ class PostgresWorkerIndexerRepository:
         *,
         next_poll_at: datetime,
         last_remote_sha: str | None = None,
+        clear_last_remote_sha: bool = False,
         branch_heads: dict[str, str] | None = None,
         failed: bool = False,
         polled_at: datetime | None = None,
@@ -158,6 +166,7 @@ class PostgresWorkerIndexerRepository:
         when = ensure_utc(polled_at) or _utc_now()
         next_at = ensure_utc(next_poll_at) or when
         heads_payload = dict(branch_heads) if branch_heads is not None else None
+        insert_last_sha = None if clear_last_remote_sha else last_remote_sha
         async with self._open_session() as session, session.begin():
             await session.execute(text("SELECT pg_advisory_xact_lock(:repo_id)"), {"repo_id": repo_id})
             repo_row = (
@@ -169,21 +178,24 @@ class PostgresWorkerIndexerRepository:
             stmt = pg_insert(RepoPollState).values(
                 repo_id=repo_id,
                 last_polled_at=when,
-                last_remote_sha=last_remote_sha,
+                last_remote_sha=insert_last_sha,
                 branch_heads=heads_payload if heads_payload is not None else {},
                 poll_failure_count=1 if failed else 0,
                 next_poll_at=next_at,
                 updated_at=when,
             )
+            last_sha_update: Any = (
+                None
+                if clear_last_remote_sha
+                else (
+                    stmt.excluded.last_remote_sha if last_remote_sha is not None else col(RepoPollState.last_remote_sha)
+                )
+            )
             stmt = stmt.on_conflict_do_update(
                 index_elements=[col(RepoPollState.repo_id)],
                 set_={
                     "last_polled_at": stmt.excluded.last_polled_at,
-                    "last_remote_sha": (
-                        stmt.excluded.last_remote_sha
-                        if last_remote_sha is not None
-                        else col(RepoPollState.last_remote_sha)
-                    ),
+                    "last_remote_sha": last_sha_update,
                     "branch_heads": (
                         stmt.excluded.branch_heads if heads_payload is not None else col(RepoPollState.branch_heads)
                     ),
@@ -289,6 +301,16 @@ class PostgresWorkerIndexerRepository:
             row = (await session.execute(stmt)).scalar_one_or_none()
             return snapshot_to_record(row) if row is not None else None
 
+    async def get_branch_latest_snapshots_for_repo(self, repo_id: int) -> dict[str, SnapshotRecord]:
+        stmt = (
+            select(Snapshot)
+            .where(col(Snapshot.repo_id) == repo_id, col(Snapshot.is_latest).is_(True))
+            .order_by(col(Snapshot.branch).asc())
+        )
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+            return {snap.branch: snapshot_to_record(snap) for snap in rows}
+
     async def commit_snapshot(
         self,
         snapshot: SnapshotCreate,
@@ -356,6 +378,61 @@ class PostgresWorkerIndexerRepository:
             keep_keys = {k for s in keep for k in (s.zstd_object_key, s.gzip_object_key)}
             prune_ids = [s.id for s in prune if s.id is not None]
             await session.execute(delete(Snapshot).where(col(Snapshot.id).in_(prune_ids)))
+
+            # Defer immediate S3 object deletion to OrphanGarbageCollector if another worker already started
+            # a running job for repo_id (which may concurrently upload/reference the same commit-SHA object key).
+            has_running = (
+                await session.execute(
+                    select(col(IndexJob.id))
+                    .where(col(IndexJob.repo_id) == repo_id, col(IndexJob.status) == "running")
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if has_running is not None:
+                return []
+
+            pruned_keys: set[str] = set()
+            for snap in prune:
+                for key in (snap.zstd_object_key, snap.gzip_object_key):
+                    if key not in keep_keys:
+                        pruned_keys.add(key)
+            return sorted(pruned_keys)
+
+    async def prune_branch_snapshots(
+        self,
+        repo_id: int,
+        *,
+        branches: Sequence[str],
+    ) -> list[str]:
+        target_branches = sorted({b.strip() for b in branches if isinstance(b, str) and b.strip()})
+        if not target_branches:
+            return []
+        async with self._open_session() as session, session.begin():
+            await session.execute(text("SELECT pg_advisory_xact_lock(:repo_id)"), {"repo_id": repo_id})
+            active_rows = (
+                await session.execute(
+                    select(col(IndexJob.branch), col(IndexJob.status)).where(
+                        col(IndexJob.repo_id) == repo_id,
+                        col(IndexJob.status).in_(("queued", "running")),
+                    )
+                )
+            ).all()
+            active_branches = {str(br) for br, _st in active_rows}
+            has_running = any(str(st) == "running" for _br, st in active_rows)
+            prunable_set = {b for b in target_branches if b not in active_branches}
+            if not prunable_set:
+                return []
+
+            rows = (await session.execute(select(Snapshot).where(col(Snapshot.repo_id) == repo_id))).scalars().all()
+            prune = [s for s in rows if s.branch in prunable_set]
+            if not prune:
+                return []
+            keep = [s for s in rows if s.branch not in prunable_set]
+            keep_keys = {k for s in keep for k in (s.zstd_object_key, s.gzip_object_key)}
+            prune_ids = [s.id for s in prune if s.id is not None]
+            await session.execute(delete(Snapshot).where(col(Snapshot.id).in_(prune_ids)))
+            if has_running:
+                return []
             pruned_keys: set[str] = set()
             for snap in prune:
                 for key in (snap.zstd_object_key, snap.gzip_object_key):
@@ -402,7 +479,7 @@ class PostgresWorkerIndexerRepository:
             raise ValueError("lease_seconds must be >= 1.")
 
         running_alias = aliased(IndexJob, name="running_jobs")
-        skipped_ids: list[int] = []
+        skipped_repo_ids: list[int] = []
 
         async with self._open_session() as session, session.begin():
             for _ in range(_MAX_CLAIM_SCAN_ITERATIONS):
@@ -425,8 +502,8 @@ class PostgresWorkerIndexerRepository:
                             .with_for_update(skip_locked=True)
                             .limit(1)
                         )
-                        if skipped_ids:
-                            cand_stmt = cand_stmt.where(col(IndexJob.id).notin_(skipped_ids))
+                        if skipped_repo_ids:
+                            cand_stmt = cand_stmt.where(col(IndexJob.repo_id).notin_(skipped_repo_ids))
 
                         cand = (await session.execute(cand_stmt)).one_or_none()
                         if cand is None:
@@ -436,13 +513,16 @@ class PostgresWorkerIndexerRepository:
                         locked = bool(
                             (
                                 await session.execute(
-                                    text("SELECT pg_try_advisory_xact_lock(:repo_id)"),
-                                    {"repo_id": repo_id},
+                                    text(
+                                        "SELECT CASE WHEN pg_try_advisory_xact_lock(:prune_lock_key) "
+                                        "THEN pg_try_advisory_xact_lock(:repo_id) ELSE false END"
+                                    ),
+                                    {"prune_lock_key": _repo_prune_lock_key(repo_id), "repo_id": repo_id},
                                 )
                             ).scalar()
                         )
                         if not locked:
-                            skipped_ids.append(job_id)
+                            skipped_repo_ids.append(repo_id)
                             raise _SkipCandidateError
 
                         lease_interval = literal(timedelta(seconds=lease_seconds), type_=Interval())
@@ -470,7 +550,7 @@ class PostgresWorkerIndexerRepository:
                         )
                         claimed = (await session.execute(upd_stmt)).scalar_one_or_none()
                         if claimed is None:
-                            skipped_ids.append(job_id)
+                            skipped_repo_ids.append(repo_id)
                             raise _SkipCandidateError
                         return job_to_record(claimed)
                 except _SkipCandidateError:
@@ -537,6 +617,10 @@ class PostgresWorkerIndexerRepository:
             ).scalar_one_or_none()
             if fenced_job is None:
                 return None
+            if snapshot.branch != fenced_job.branch:
+                raise ValueError(
+                    f"Snapshot branch {snapshot.branch!r} does not match job branch {fenced_job.branch!r}."
+                )
 
             repo_exists = (
                 await session.execute(select(REPOS_TABLE.c.id).where(REPOS_TABLE.c.id == int(job_repo_id)))
@@ -816,6 +900,10 @@ class PostgresWorkerIndexerRepository:
                             raise
 
         return _ctx()
+
+    def repo_lock(self, repo_id: int) -> AbstractAsyncContextManager[bool]:
+        """Non-blocking session-level per-repo advisory lock coordinating snapshot pruning with claim_next_job."""
+        return self.leader_lock(_repo_prune_lock_key(repo_id))
 
 
 __all__ = ["PostgresWorkerIndexerRepository"]

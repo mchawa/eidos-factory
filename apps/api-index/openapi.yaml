@@ -195,6 +195,9 @@ components:
           anyOf:
             - $ref: "#/components/schemas/IndexJob"
             - type: "null"
+        active_jobs:
+          type: array
+          items: { $ref: "#/components/schemas/IndexJob" }
     RepoCreateRequest:
       type: object
       required: [forge, slug]
@@ -215,6 +218,29 @@ components:
         max_snapshots: { type: [integer, "null"], minimum: 1, maximum: 100 }
         poll_interval_seconds: { type: [integer, "null"], minimum: 0, maximum: 86400 }
         trigger_rebuild: { type: boolean, default: false }
+    RepoUpdateRequest:
+      type: object
+      properties:
+        forge: { type: [string, "null"], enum: [github, gitlab, bare_git, null] }
+        default_branch: { type: [string, "null"] }
+        tracked_branches:
+          type: [array, "null"]
+          maxItems: 50
+          items: { type: string }
+        clone_url: { type: [string, "null"] }
+        token_env: { type: [string, "null"] }
+        webhook_secret_env: { type: [string, "null"] }
+        enabled: { type: [boolean, "null"] }
+        index_enabled: { type: [boolean, "null"] }
+        history_depth: { type: [integer, "null"], minimum: 1, maximum: 100000 }
+        max_snapshots: { type: [integer, "null"], minimum: 1, maximum: 100 }
+        poll_interval_seconds: { type: [integer, "null"], minimum: 0, maximum: 86400 }
+    RebuildRequest:
+      type: object
+      properties:
+        sha: { type: [string, "null"] }
+        branch: { type: [string, "null"] }
+        priority: { type: [integer, "null"], minimum: 0, maximum: 1000 }
     ApiToken:
       type: object
       required: [id, name, token_prefix, role, scope_mode, repo_ids, created_by, created_at]
@@ -367,7 +393,10 @@ paths:
         - name: branch
           in: query
           required: false
-          description: Optional tracked branch name; omitted or blank defaults to repo.default_branch.
+          description: >
+            Optional tracked branch name. When sha=latest, omitted or blank defaults strictly to
+            repo.default_branch. When sha=<commit>, omitted or blank matches across branches
+            preferring repo.default_branch on ties, then newest built_at.
           schema: { type: string }
         - name: encoding
           in: query
@@ -618,9 +647,17 @@ paths:
           in: path
           required: true
           schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RepoUpdateRequest" }
       responses:
         "200":
           description: Updated repository detail
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminRepo" }
         "400":
           description: Validation error
         "401":
@@ -659,6 +696,11 @@ paths:
           in: path
           required: true
           schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RebuildRequest" }
       responses:
         "202":
           description: Rebuild job queued or coalesced
