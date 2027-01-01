@@ -357,6 +357,8 @@ describe("Validation and formatting helpers", () => {
     expect(validateEnvVarRef("raw-secret-value", "token_env").ok).toBe(false);
     expect(validateEnvVarRef("DATABASE_URL", "token_env").ok).toBe(false);
     expect(validateEnvVarRef("ADMIN_API_TOKEN", "webhook_secret_env").ok).toBe(false);
+    expect(validateEnvVarRef("PORTAL_SIGNING_SECRET", "webhook_secret_env").ok).toBe(false);
+    expect(validateEnvVarRef("PORTAL_TICKET_TTL_SECONDS", "token_env").ok).toBe(false);
     expect(validateEnvVarRef("S3_ACCESS_KEY_ID", "token_env").ok).toBe(false);
     expect(validateEnvVarRef("KUBERNETES_SERVICE_HOST", "token_env").ok).toBe(false);
 

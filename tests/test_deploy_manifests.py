@@ -279,12 +279,15 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert "http://svc-embed:8082" in api_svc["environment"]["EMBED_SERVICE_URL"]
     assert "35" in str(api_svc["environment"]["EMBED_PROXY_TIMEOUT_SECONDS"])
     assert "S3_FORCE_PATH_STYLE" in api_svc["environment"]
+    assert "PORTAL_SIGNING_SECRET" in api_svc["environment"]
+    assert "3600" in str(api_svc["environment"]["PORTAL_TICKET_TTL_SECONDS"])
     assert "ALLOWED_SECRET_FILE_DIRS" in api_svc["environment"]
     assert "GITHUB_TOKEN" not in api_svc["environment"] and "GITLAB_TOKEN" not in api_svc["environment"]
 
     embed_svc = compose_apps["services"]["svc-embed"]
     assert embed_svc["command"][:3] == ["python", "-m", "svc_embed"]
     assert "DATABASE_URL" not in embed_svc["environment"]
+    assert "PORTAL_SIGNING_SECRET" not in embed_svc["environment"]
     assert ":?" in embed_svc["environment"]["EMBED_INTERNAL_TOKEN"]
     assert "30" in str(embed_svc["environment"]["EMBED_REQUEST_TIMEOUT_SECONDS"])
     assert "HF_HUB_OFFLINE" in embed_svc["environment"]
@@ -309,15 +312,19 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert ":?" in indexer_svc["environment"]["EMBED_INTERNAL_TOKEN"]
     assert "http://svc-embed:8082" in indexer_svc["environment"]["EMBED_SERVICE_URL"]
     assert "S3_FORCE_PATH_STYLE" in indexer_svc["environment"]
+    assert "120" in str(indexer_svc["environment"]["INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS"])
+    assert "PORTAL_SIGNING_SECRET" not in indexer_svc["environment"]
     assert "ALLOWED_SECRET_FILE_DIRS" in indexer_svc["environment"]
     assert any(str(t).startswith("/work") for t in indexer_svc.get("tmpfs", []))
 
     web_svc = compose_apps["services"]["web-console"]
     assert "DATABASE_URL" not in web_svc["environment"]
     assert "ADMIN_API_TOKEN" not in web_svc["environment"]
+    assert "PORTAL_SIGNING_SECRET" not in web_svc["environment"]
     assert "GITHUB_TOKEN" not in web_svc["environment"] and "GITLAB_TOKEN" not in web_svc["environment"]
     assert web_svc["environment"]["API_INDEX_URL"] == "http://api-index:8081"
     assert ":?" in web_svc["environment"]["CONSOLE_SESSION_SECRET"]
+    assert "CONSOLE_PUBLIC_ORIGIN" in web_svc["environment"]
 
     env_infra_example = (REPO_ROOT / "deploy/compose/.env.infra.example").read_text(encoding="utf-8")
     for required_var in (
@@ -336,12 +343,16 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         "S3_SECRET_ACCESS_KEY=",
         "S3_FORCE_PATH_STYLE=true",
         "ADMIN_API_TOKEN=",
+        "PORTAL_SIGNING_SECRET=",
+        "PORTAL_TICKET_TTL_SECONDS=3600",
         "EMBED_INTERNAL_TOKEN=",
         "EMBED_PROXY_TIMEOUT_SECONDS=35",
         "EMBED_REQUEST_TIMEOUT_SECONDS=30",
+        "INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS=120",
         "HF_HUB_OFFLINE=1",
         "ALLOWED_SECRET_FILE_DIRS=",
         "CONSOLE_SESSION_SECRET=",
+        "CONSOLE_PUBLIC_ORIGIN=",
     ):
         assert required_var in env_apps_example
 
@@ -357,23 +368,39 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
             keys.add(line.split("=", 1)[0].strip())
         return keys
 
+    api_env_text = (REPO_ROOT / "apps/api-index/config/.env.example").read_text(encoding="utf-8")
+    assert "HKDF" not in api_env_text and "HMAC-SHA256" in api_env_text
     api_env_example = _parse_env_keys("apps/api-index/config/.env.example")
-    assert {"DATABASE_URL", "ADMIN_API_TOKEN", "EMBED_INTERNAL_TOKEN", "EMBED_PROXY_TIMEOUT_SECONDS"} <= api_env_example
+    assert {
+        "DATABASE_URL",
+        "ADMIN_API_TOKEN",
+        "EMBED_INTERNAL_TOKEN",
+        "EMBED_PROXY_TIMEOUT_SECONDS",
+        "PORTAL_TICKET_TTL_SECONDS",
+    } <= api_env_example
     assert "GITHUB_TOKEN" not in api_env_example and "GITLAB_TOKEN" not in api_env_example
 
     embed_env_example = _parse_env_keys("apps/svc-embed/config/.env.example")
     assert {"EMBED_INTERNAL_TOKEN", "EMBED_REQUEST_TIMEOUT_SECONDS"} <= embed_env_example
     assert "DATABASE_URL" not in embed_env_example
     assert "ADMIN_API_TOKEN" not in embed_env_example
+    assert "PORTAL_SIGNING_SECRET" not in embed_env_example
     assert "GITHUB_TOKEN" not in embed_env_example and "GITLAB_TOKEN" not in embed_env_example
 
     indexer_env_example = _parse_env_keys("apps/worker-indexer/config/.env.example")
-    assert {"DATABASE_URL", "EMBED_INTERNAL_TOKEN", "INDEXER_MAX_CONCURRENCY"} <= indexer_env_example
+    assert {
+        "DATABASE_URL",
+        "EMBED_INTERNAL_TOKEN",
+        "INDEXER_MAX_CONCURRENCY",
+        "INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS",
+    } <= indexer_env_example
+    assert "PORTAL_SIGNING_SECRET" not in indexer_env_example
 
     web_env_example = _parse_env_keys("apps/web-console/config/.env.example")
     assert {"API_INDEX_URL", "CONSOLE_SESSION_SECRET", "CONSOLE_COOKIE_SECURE", "PORT"} <= web_env_example
     assert "DATABASE_URL" not in web_env_example
     assert "ADMIN_API_TOKEN" not in web_env_example
+    assert "PORTAL_SIGNING_SECRET" not in web_env_example
     assert "GITHUB_TOKEN" not in web_env_example and "GITLAB_TOKEN" not in web_env_example
 
     # 5. Kubernetes base manifests: Kustomization, Deployments, HPA, PDB, StatefulSets, Jobs, SecurityContexts, Secrets.
@@ -486,10 +513,24 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         "ADMIN_API_TOKEN",
         "EMBED_SERVICE_URL",
         "EMBED_INTERNAL_TOKEN",
+        "PORTAL_SIGNING_SECRET",
+        "PORTAL_TICKET_TTL_SECONDS",
         "ALLOWED_SECRET_FILE_DIRS",
     } <= api_env_names
     assert "GITHUB_TOKEN" not in api_env_names and "GITLAB_TOKEN" not in api_env_names
+    assert api_env_map["PORTAL_SIGNING_SECRET"]["valueFrom"]["secretKeyRef"] == {
+        "name": "eidos-factory-api-secrets",
+        "key": "PORTAL_SIGNING_SECRET",
+        "optional": True,
+    }
+    assert api_env_map["PORTAL_TICKET_TTL_SECONDS"]["valueFrom"]["configMapKeyRef"] == {
+        "name": "eidos-factory-config",
+        "key": "PORTAL_TICKET_TTL_SECONDS",
+    }
     cm_data = parsed["deploy/k8s/base/configmap.yaml"][0]["data"]
+    assert cm_data["PORTAL_TICKET_TTL_SECONDS"] == "3600"
+    assert cm_data["INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS"] == "120"
+    assert "CONSOLE_PUBLIC_ORIGIN" in cm_data
     assert cm_data["ALLOWED_SECRET_FILE_DIRS"] == "/var/run/secrets/eidos-factory/github-app"
     assert cm_data["EMBED_MODEL_S3_PREFIX"]
     assert api_env_map["ALLOWED_SECRET_FILE_DIRS"]["valueFrom"]["configMapKeyRef"] == {
@@ -501,7 +542,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     )
     assert int(cm_data["EMBED_PROXY_TIMEOUT_SECONDS"]) > int(cm_data["EMBED_REQUEST_TIMEOUT_SECONDS"])
 
-    # svc-embed: Deployment (ZERO DATABASE_URL, HF_HUB_OFFLINE=1, /healthz + /readyz, /models cache), HPA, PDB
+    # svc-embed: Deployment (ZERO DATABASE_URL, ZERO PORTAL_SIGNING_SECRET, HF_HUB_OFFLINE=1, /healthz + /readyz, /models cache), HPA, PDB
     embed_docs = {doc["kind"]: doc for doc in parsed["deploy/k8s/base/svc-embed.yaml"]}
     assert {"Service", "Deployment", "HorizontalPodAutoscaler", "PodDisruptionBudget"} == set(embed_docs)
     embed_pod = embed_docs["Deployment"]["spec"]["template"]["spec"]
@@ -515,6 +556,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     embed_env_map = {e["name"]: e for e in embed_c["env"]}
     embed_env_names = set(embed_env_map)
     assert "DATABASE_URL" not in embed_env_names
+    assert "PORTAL_SIGNING_SECRET" not in embed_env_names
     assert "EMBED_INTERNAL_TOKEN" in embed_env_names
     assert embed_env_map["HF_HUB_OFFLINE"]["value"] == "1"
     embed_secret_names = {
@@ -523,11 +565,12 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         if isinstance(e.get("valueFrom"), dict) and "secretKeyRef" in e["valueFrom"]
     }
     assert "eidos-factory-db-secrets" not in embed_secret_names
+    assert "eidos-factory-api-secrets" not in embed_secret_names
     assert any(m["mountPath"] == "/models" for m in embed_c["volumeMounts"])
     embed_vols = {v["name"]: v for v in embed_pod["volumes"]}
     assert embed_vols["models"]["emptyDir"]["sizeLimit"] == "6Gi"
 
-    # worker-indexer: Deployment (/healthz + /readyz, /work mount, optional 0444/292 GitHub App Secret), HPA, PDB
+    # worker-indexer: Deployment (/healthz + /readyz, /work mount, ZERO PORTAL_SIGNING_SECRET, optional 0444/292 GitHub App Secret), HPA, PDB
     indexer_docs = {doc["kind"]: doc for doc in parsed["deploy/k8s/base/worker-indexer.yaml"]}
     assert {"Service", "Deployment", "HorizontalPodAutoscaler", "PodDisruptionBudget"} == set(indexer_docs)
     indexer_pod = indexer_docs["Deployment"]["spec"]["template"]["spec"]
@@ -538,8 +581,19 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert indexer_c["livenessProbe"]["timeoutSeconds"] >= 5
     assert indexer_c["readinessProbe"]["httpGet"]["path"] == "/readyz"
     assert indexer_c["readinessProbe"]["timeoutSeconds"] >= 5
-    assert any(m["mountPath"] == "/work" for m in indexer_c["volumeMounts"])
     indexer_env_map = {e["name"]: e for e in indexer_c["env"]}
+    assert "PORTAL_SIGNING_SECRET" not in indexer_env_map
+    assert indexer_env_map["INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS"]["valueFrom"]["configMapKeyRef"] == {
+        "name": "eidos-factory-config",
+        "key": "INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS",
+    }
+    indexer_secret_names = {
+        e["valueFrom"]["secretKeyRef"]["name"]
+        for e in indexer_c["env"]
+        if isinstance(e.get("valueFrom"), dict) and "secretKeyRef" in e["valueFrom"]
+    }
+    assert "eidos-factory-api-secrets" not in indexer_secret_names
+    assert any(m["mountPath"] == "/work" for m in indexer_c["volumeMounts"])
     assert "ALLOWED_SECRET_FILE_DIRS" in indexer_env_map
     assert indexer_env_map["ALLOWED_SECRET_FILE_DIRS"]["valueFrom"]["configMapKeyRef"] == {
         "name": "eidos-factory-config",
@@ -556,7 +610,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert gh_app_vol["secret"]["defaultMode"] == 292
     assert gh_app_vol["secret"]["optional"] is True
 
-    # web-console: Deployment (ZERO DATABASE_URL, ZERO Forge/admin secrets), PDB
+    # web-console: Deployment (ZERO DATABASE_URL, ZERO Forge/admin/portal secrets), PDB
     web_docs = {doc["kind"]: doc for doc in parsed["deploy/k8s/base/web-console.yaml"]}
     assert {"Service", "Deployment", "PodDisruptionBudget"} == set(web_docs)
     web_pod = web_docs["Deployment"]["spec"]["template"]["spec"]
@@ -565,9 +619,10 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert web_c["livenessProbe"]["timeoutSeconds"] >= 5
     assert web_c["readinessProbe"]["timeoutSeconds"] >= 5
     web_env_names = {e["name"] for e in web_c["env"]}
-    assert {"API_INDEX_URL", "CONSOLE_SESSION_SECRET"} <= web_env_names
+    assert {"API_INDEX_URL", "CONSOLE_SESSION_SECRET", "CONSOLE_PUBLIC_ORIGIN"} <= web_env_names
     assert "DATABASE_URL" not in web_env_names
     assert "ADMIN_API_TOKEN" not in web_env_names
+    assert "PORTAL_SIGNING_SECRET" not in web_env_names
     assert "GITHUB_TOKEN" not in web_env_names and "GITLAB_TOKEN" not in web_env_names
     web_secret_names = {
         e["valueFrom"]["secretKeyRef"]["name"]
@@ -592,7 +647,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         }
         assert "eidos-factory-github-app-secrets" not in env_secret_names, isolated_label
 
-    # Partitioned Secrets example never leaks DB secrets into embed or console secrets.
+    # Partitioned Secrets example never leaks DB secrets into embed/console or PORTAL_SIGNING_SECRET outside api-secrets.
     secrets_by_name = {doc["metadata"]["name"]: doc for doc in parsed["deploy/k8s/base/secret.example.yaml"]}
     assert {
         "eidos-factory-db-secrets",
@@ -605,6 +660,15 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     } <= set(secrets_by_name)
     assert "DATABASE_URL" not in secrets_by_name["eidos-factory-embed-secrets"]["stringData"]
     assert "DATABASE_URL" not in secrets_by_name["eidos-factory-console-secrets"]["stringData"]
+    assert "PORTAL_SIGNING_SECRET" in secrets_by_name["eidos-factory-api-secrets"]["stringData"]
+    for other_secret_name in (
+        "eidos-factory-db-secrets",
+        "eidos-factory-storage-secrets",
+        "eidos-factory-embed-secrets",
+        "eidos-factory-indexer-secrets",
+        "eidos-factory-console-secrets",
+    ):
+        assert "PORTAL_SIGNING_SECRET" not in secrets_by_name[other_secret_name]["stringData"], other_secret_name
 
     # 6. Least-privilege NetworkPolicies
     netpol_docs = {doc["metadata"]["name"]: doc for doc in parsed["deploy/k8s/base/networkpolicy.yaml"]}

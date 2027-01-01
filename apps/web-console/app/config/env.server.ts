@@ -16,6 +16,7 @@ export interface WebConsoleEnvConfig {
   apiIndexUrl: string;
   sessionSecret: string;
   cookieSecure: boolean;
+  publicOrigin: string | null;
   port: number;
 }
 
@@ -79,6 +80,123 @@ export function isCookieSecure(env: NodeJS.ProcessEnv = process.env): boolean {
 }
 
 /**
+ * Resolve and validate optional `CONSOLE_PUBLIC_ORIGIN` (bare `http://` or `https://` origin)
+ * used to emit browser-matching CSP origins behind TLS-terminating reverse proxies.
+ */
+export function resolveConsolePublicOrigin(
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const raw = (env.CONSOLE_PUBLIC_ORIGIN ?? "").trim();
+  if (!raw) {
+    return null;
+  }
+  if (/[\s\x00-\x1f\x7f]/.test(raw)) {
+    throw new SessionConfigError(
+      "CONSOLE_PUBLIC_ORIGIN must not contain whitespace or control characters.",
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new SessionConfigError(
+      `CONSOLE_PUBLIC_ORIGIN must be a valid http:// or https:// origin (got '${raw}').`,
+    );
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new SessionConfigError(
+      `CONSOLE_PUBLIC_ORIGIN must use http:// or https:// scheme (got '${parsed.protocol}').`,
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new SessionConfigError(
+      "CONSOLE_PUBLIC_ORIGIN must not embed username or password credentials.",
+    );
+  }
+  if (parsed.pathname !== "/" || parsed.search || parsed.hash) {
+    throw new SessionConfigError(
+      `CONSOLE_PUBLIC_ORIGIN must be a bare origin without path, query, or fragment (got '${raw}').`,
+    );
+  }
+  return parsed.origin;
+}
+
+const SAFE_PORTAL_ORIGIN_RE = /^https?:\/\/[A-Za-z0-9.[\]:-]{1,255}$/;
+const SAFE_PORTAL_HOST_RE = /^[A-Za-z0-9.[\]:-]{1,255}$/;
+
+/**
+ * Derive a strictly validated browser-facing origin for Portal CSP directives.
+ * Prefers `CONSOLE_PUBLIC_ORIGIN` when set; otherwise upgrades `http:` to `https:` behind
+ * TLS-terminating proxies (`CONSOLE_COOKIE_SECURE=true` or `X-Forwarded-Proto: https`)
+ * using a strictly validated `X-Forwarded-Host`, `Host`, or request URL host.
+ */
+export function resolvePortalProxyOrigin(
+  request: Request,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const configuredRaw = (env.CONSOLE_PUBLIC_ORIGIN ?? "").trim();
+  if (configuredRaw) {
+    try {
+      const configured = resolveConsolePublicOrigin(env);
+      return configured && SAFE_PORTAL_ORIGIN_RE.test(configured) ? configured : null;
+    } catch {
+      return null;
+    }
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(request.url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+
+  const fwdProto = (request.headers.get("x-forwarded-proto") ?? "")
+    .split(",")[0]
+    ?.trim()
+    .toLowerCase();
+  const scheme =
+    fwdProto === "https" || isCookieSecure(env) ? "https:" : parsed.protocol;
+
+  const rawFwdHost = request.headers.get("x-forwarded-host");
+  const fwdHost = rawFwdHost ? (rawFwdHost.split(",")[0]?.trim() ?? "") : "";
+  const hostHeader = (request.headers.get("host") ?? "").trim();
+
+  let chosenHost: string;
+  if (rawFwdHost !== null && rawFwdHost.trim() !== "") {
+    chosenHost = fwdHost;
+  } else if (hostHeader) {
+    chosenHost = hostHeader;
+  } else {
+    chosenHost = parsed.host;
+  }
+
+  if (!chosenHost || !SAFE_PORTAL_HOST_RE.test(chosenHost)) {
+    return null;
+  }
+
+  try {
+    const candidate = new URL(`${scheme}//${chosenHost}`);
+    if (
+      (candidate.protocol !== "http:" && candidate.protocol !== "https:") ||
+      candidate.username ||
+      candidate.password ||
+      candidate.pathname !== "/" ||
+      candidate.search ||
+      candidate.hash
+    ) {
+      return null;
+    }
+    return SAFE_PORTAL_ORIGIN_RE.test(candidate.origin) ? candidate.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Resolve and validate the HTTP listen port (1..65535, default 3000).
  */
 export function resolvePort(env: NodeJS.ProcessEnv = process.env): number {
@@ -91,7 +209,7 @@ export function resolvePort(env: NodeJS.ProcessEnv = process.env): number {
 
 /**
  * Load and validate the complete typed server environment configuration for `apps/web-console`.
- * Fails closed when `CONSOLE_SESSION_SECRET`, `API_INDEX_URL`, or `PORT` is misconfigured.
+ * Fails closed when `CONSOLE_SESSION_SECRET`, `API_INDEX_URL`, `CONSOLE_PUBLIC_ORIGIN`, or `PORT` is misconfigured.
  */
 export function loadWebConsoleEnvConfig(
   env: NodeJS.ProcessEnv = process.env,
@@ -100,6 +218,7 @@ export function loadWebConsoleEnvConfig(
     apiIndexUrl: resolveApiIndexUrl(undefined, env),
     sessionSecret: assertSessionSecretConfigured(env),
     cookieSecure: isCookieSecure(env),
+    publicOrigin: resolveConsolePublicOrigin(env),
     port: resolvePort(env),
   };
 }

@@ -49,6 +49,8 @@
 | `ALLOWED_SECRET_FILE_DIRS` | `/var/run/secrets/eidos-factory,/run/secrets/eidos-factory,/etc/eidos-factory/secrets` | Optional comma-separated allowlist of absolute secret mount directories accepted for repo `github_app_private_key_file` |
 | `GITHUB_WEBHOOK_SECRET` | `""` | Default GitHub HMAC-SHA256 webhook secret (referenced via repo `webhook_secret_env`) |
 | `GITLAB_WEBHOOK_TOKEN` | `""` | Default GitLab webhook token (referenced via repo `webhook_secret_env`) |
+| `PORTAL_SIGNING_SECRET` | unset (falls back to HMAC-SHA256 subkey derived from `ADMIN_API_TOKEN`) | Optional HMAC-SHA256 secret signing `/v1/portal/{ticket}` capabilities; mounted strictly on `api-index` (`eidos-factory-api-secrets`), never on `worker-indexer`, `svc-embed`, or `web-console` |
+| `PORTAL_TICKET_TTL_SECONDS` | `3600` (`60..86400`) | Default lifetime in seconds for minted stateless portal viewing tickets |
 | `LOG_LEVEL` | `INFO` | Structured JSON log level |
 
 ## `svc-embed` (`:8082`, DB-Free)
@@ -83,7 +85,8 @@
 | `INDEXER_MAX_CONCURRENCY` | `2` | Concurrent indexing job slots per worker replica |
 | `INDEXER_MAX_MIRROR_DISK_MB` | `4096` | LRU disk budget for bare Git mirrors before oldest mirrors are evicted |
 | `INDEXER_LEASE_SECONDS` | `300` | PostgreSQL job lease TTL (heartbeats renew every `lease_seconds / 3`) |
-| `INDEXER_ORPHAN_GC_INTERVAL_SECONDS` | `3600` | Interval between leader-elected unreferenced S3 object GC sweeps |
+| `INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS` | `120` | Per-job timeout for fail-open `eidos portal build -p eidos -o <dir> --no-single-file` subprocesses |
+| `INDEXER_ORPHAN_GC_INTERVAL_SECONDS` | `3600` | Interval between leader-elected unreferenced S3 object GC sweeps (`snapshots/` and `portals/`) |
 | `INDEXER_ORPHAN_MIN_AGE_SECONDS` | `3600` | Minimum age before deleting unreferenced S3 objects (clamped to `>= max(3600, 2 * lease_seconds)`) |
 | `INDEXER_POLLER_ENABLED` | `true` | Enable leader-elected concurrent `git ls-remote --heads` repository polling |
 | `INDEXER_POLL_CONCURRENCY` | `8` | Maximum concurrent `git ls-remote --heads` checks on the leader replica |
@@ -97,7 +100,8 @@
 | :--- | :--- | :--- |
 | `API_INDEX_URL` | `http://api-index:8081` | Upstream `api-index` base URL |
 | `CONSOLE_SESSION_SECRET` | — (required, `>= 32` chars) | Secret key for HKDF-SHA256 + AES-256-GCM HttpOnly cookies (fails closed if unset or `< 32` chars) |
-| `CONSOLE_COOKIE_SECURE` | `true` (prod) / `false` (local Compose) | Sets `Secure` attribute on session cookies |
+| `CONSOLE_COOKIE_SECURE` | `true` (prod) / `false` (local Compose) | Sets `Secure` attribute on session cookies and upgrades proxied Portal CSP scheme to `https:` behind TLS termination |
+| `CONSOLE_PUBLIC_ORIGIN` | unset | Optional bare `http://` or `https://` public origin (e.g. `https://console.example.com`) emitted in `/portal/:ticket/*` CSP headers behind reverse proxies |
 | `PORT` | `3000` | SSR HTTP listen port |
 
 ## Runtime Platform Settings (`server_settings` Table)
@@ -108,7 +112,8 @@ Editable live in `/settings` or `PUT /v1/admin/settings`:
 - `default_history_depth` (`1..100000`, default `500`)
 - `default_max_snapshots` (`1..100`, default `5`)
 - `default_poll_interval_seconds` (`0..86400`, default `300`; `0` disables polling by default)
-- `public_api_url` (`string | null`, rendered in Web Console developer snippets)
+- `public_api_url` (`string | null`, rendered in Web Console developer snippets and used as canonical CSP origin for `api-index` portal HTML responses)
 - `default_rate_limit_rpm` (`1..100000`, default `120`)
 - `presigned_redirect_enabled` (`bool`, default `false`)
 - `presigned_ttl_seconds` (`30..3600`, default `300`)
+- `portal_enabled` (`bool`, default `false`; global default for static Eidos Portal hosting, overridable per repository via `repos.portal_enabled`)

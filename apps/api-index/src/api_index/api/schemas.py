@@ -139,6 +139,7 @@ class RepoCreateRequest(BaseModel):
     github_app_private_key_file: StrictStr | None = None
     enabled: StrictBool = True
     index_enabled: StrictBool = True
+    portal_enabled: StrictBool | None = None
     history_depth: StrictInt | None = Field(default=None, ge=1, le=100_000)
     max_snapshots: StrictInt | None = Field(default=None, ge=1, le=100)
     poll_interval_seconds: StrictInt | None = Field(default=None, ge=0, le=86_400)
@@ -204,6 +205,7 @@ class RepoUpdateRequest(BaseModel):
     github_app_private_key_file: StrictStr | None = None
     enabled: StrictBool | None = None
     index_enabled: StrictBool | None = None
+    portal_enabled: StrictBool | None = None
     history_depth: StrictInt | None = Field(default=None, ge=1, le=100_000)
     max_snapshots: StrictInt | None = Field(default=None, ge=1, le=100)
     poll_interval_seconds: StrictInt | None = Field(default=None, ge=0, le=86_400)
@@ -348,6 +350,26 @@ class TokenCreateRequest(BaseModel):
         return utc
 
 
+class PortalTicketRequest(BaseModel):
+    """Optional request schema for POST /v1/repos/{repo_id}/portal/ticket."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    sha: StrictStr | None = None
+
+    @field_validator("sha")
+    @classmethod
+    def _validate_sha(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if not cleaned:
+            return None
+        if not _COMMIT_SHA_RE.fullmatch(cleaned):
+            raise ValueError("'sha' must be a 7..64 character hexadecimal commit SHA.")
+        return cleaned
+
+
 class SettingsUpdateRequest(BaseModel):
     """Request schema for PUT /v1/admin/settings."""
 
@@ -361,6 +383,7 @@ class SettingsUpdateRequest(BaseModel):
     default_rate_limit_rpm: StrictInt | None = Field(default=None, ge=1, le=100_000)
     presigned_redirect_enabled: StrictBool | None = None
     presigned_ttl_seconds: StrictInt | None = Field(default=None, ge=30, le=3600)
+    portal_enabled: StrictBool | None = None
 
     @field_validator("public_api_url")
     @classmethod
@@ -405,6 +428,7 @@ __all__ = [
     "EmbedRequest",
     "EmbedResponse",
     "HealthResponse",
+    "PortalTicketRequest",
     "ReadyResponse",
     "RebuildRequest",
     "RepoBulkItem",

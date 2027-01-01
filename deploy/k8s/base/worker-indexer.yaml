@@ -156,6 +156,11 @@ spec:
                 configMapKeyRef:
                   name: eidos-factory-config
                   key: INDEXER_LEASE_SECONDS
+            - name: INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS
             - name: INDEXER_ORPHAN_GC_INTERVAL_SECONDS
               valueFrom:
                 configMapKeyRef:

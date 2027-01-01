@@ -11,6 +11,7 @@ import type {
   CreateTokenResult,
   IndexJobRecord,
   PaginatedResponse,
+  PortalTicketResult,
   RebuildRepoInput,
   RebuildRepoResult,
   RepoCreateInput,
@@ -207,6 +208,16 @@ export class ApiIndexClient {
       return res;
     }
     return { job: res as IndexJobRecord };
+  }
+
+  createPortalTicket(
+    repoId: number,
+    input: { sha?: string | null } = {},
+  ): Promise<PortalTicketResult> {
+    return this.requestJson<PortalTicketResult>(`/v1/repos/${repoId}/portal/ticket`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
   }
 
   async listJobs(

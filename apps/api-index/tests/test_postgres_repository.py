@@ -144,11 +144,11 @@ def test_postgres_api_index_repository_sql_paths() -> None:
         repo_err, _ = _make_repo([OperationalError("SELECT 1", {}, Exception("down"))])
         assert await repo_err.check_health() is False
 
-        # 2. ServerSettings get, atomic ON CONFLICT DO UPDATE, and seed_server_defaults
-        s_model = ServerSettings(id=1, updated_at=now)
+        # 2. ServerSettings get, atomic ON CONFLICT DO UPDATE (incl. portal_enabled), and seed_server_defaults
+        s_model = ServerSettings(id=1, portal_enabled=True, updated_at=now)
         repo_s, sess_s = _make_repo([_FakeResult(scalar=s_model), _FakeResult(scalar=s_model)])
         got_s = await repo_s.get_server_settings()
-        assert got_s is not None and got_s.id == 1
+        assert got_s is not None and got_s.id == 1 and got_s.portal_enabled is True
         upd_s = await repo_s.update_server_settings(
             enable_embeddings=False,
             default_history_depth=600,
@@ -158,9 +158,10 @@ def test_postgres_api_index_repository_sql_paths() -> None:
             default_rate_limit_rpm=200,
             presigned_redirect_enabled=True,
             presigned_ttl_seconds=600,
+            portal_enabled=True,
         )
-        assert upd_s.id == 1
-        assert any("ON CONFLICT (id) DO UPDATE" in sql for sql in sess_s.compiled_sql)
+        assert upd_s.id == 1 and upd_s.portal_enabled is True
+        assert any("ON CONFLICT (id) DO UPDATE" in sql and "portal_enabled" in sql for sql in sess_s.compiled_sql)
 
         repo_s_clr, _ = _make_repo([_FakeResult(scalar=s_model)])
         await repo_s_clr.update_server_settings(clear_public_api_url=True)
@@ -176,10 +177,18 @@ def test_postgres_api_index_repository_sql_paths() -> None:
         assert (await seed_server_defaults(repo_seed_existing)).id == 1
 
         # 3. Repos create, IntegrityError duplicate, bulk_upsert, upsert, get (joined + fallback), list, count, update, delete
-        r_model = Repo(id=10, forge="github", slug="acme/api", default_branch="main", created_at=now, updated_at=now)
+        r_model = Repo(
+            id=10,
+            forge="github",
+            slug="acme/api",
+            default_branch="main",
+            portal_enabled=False,
+            created_at=now,
+            updated_at=now,
+        )
         repo_c, _ = _make_repo([])
-        created = await repo_c.create_repo(forge="github", slug="Acme/Api")
-        assert created.slug == "acme/api"
+        created = await repo_c.create_repo(forge="github", slug="Acme/Api", portal_enabled=True)
+        assert created.slug == "acme/api" and created.portal_enabled is True
 
         repo_dup, _ = _make_repo([])
         orig_flush = _RecordingSession.flush
@@ -217,9 +226,14 @@ def test_postgres_api_index_repository_sql_paths() -> None:
             ]
         )
         assert await repo_bulk.bulk_upsert_repos([]) == []
-        upserted_item, was_created = await repo_bulk.upsert_repo(RepoUpsertInput(forge="github", slug="acme/api"))
-        assert was_created is True and upserted_item.id == 10
-        assert any("ON CONFLICT ON CONSTRAINT repos_forge_slug_key DO UPDATE" in sql for sql in sess_bulk.compiled_sql)
+        upserted_item, was_created = await repo_bulk.upsert_repo(
+            RepoUpsertInput(forge="github", slug="acme/api", portal_enabled=False)
+        )
+        assert was_created is True and upserted_item.id == 10 and upserted_item.portal_enabled is False
+        assert any(
+            "ON CONFLICT ON CONSTRAINT repos_forge_slug_key DO UPDATE" in sql and "portal_enabled" in sql
+            for sql in sess_bulk.compiled_sql
+        )
         # Omitted tracked_branches preserves existing patterns on conflict (auto-syncing single-default repos)
         assert any("CASE WHEN" in sql and "repos.tracked_branches" in sql for sql in sess_bulk.compiled_sql)
 
@@ -283,11 +297,13 @@ def test_postgres_api_index_repository_sql_paths() -> None:
             webhook_secret_env="GITHUB_WEBHOOK_SECRET",
             enabled=False,
             index_enabled=False,
+            portal_enabled=True,
             history_depth=100,
             max_snapshots=3,
             poll_interval_seconds=60,
         )
         assert upd_pat.default_branch == "dev" and upd_pat.token_env == "GITHUB_TOKEN"
+        assert upd_pat.portal_enabled is True
         assert upd_pat.tracked_branches == ("dev", "release/*")
         # Valid switch PAT -> GitHub App (env)
         upd_app_env = await repo_rd.update_repo(
@@ -313,6 +329,7 @@ def test_postgres_api_index_repository_sql_paths() -> None:
             clear_clone_url=True,
             clear_token_env=True,
             clear_webhook_secret_env=True,
+            clear_portal_enabled=True,
             clear_history_depth=True,
             clear_max_snapshots=True,
             clear_poll_interval_seconds=True,
@@ -321,7 +338,12 @@ def test_postgres_api_index_repository_sql_paths() -> None:
             clear_github_app_private_key_env=True,
             clear_github_app_private_key_file=True,
         )
-        assert clr_r.clone_url is None and clr_r.history_depth is None and clr_r.github_app_id is None
+        assert (
+            clr_r.clone_url is None
+            and clr_r.history_depth is None
+            and clr_r.portal_enabled is None
+            and clr_r.github_app_id is None
+        )
 
         _RecordingSession.flush = _check_flush  # type: ignore[method-assign]
         try:
@@ -329,7 +351,6 @@ def test_postgres_api_index_repository_sql_paths() -> None:
                 await repo_rd.update_repo(10, token_env="GITHUB_TOKEN")
         finally:
             _RecordingSession.flush = orig_flush  # type: ignore[method-assign]
-
         with pytest.raises(KeyError):
             await repo_rd.update_repo(999, enabled=True)
         assert await repo_rd.delete_repo(999) is False
@@ -378,7 +399,7 @@ def test_postgres_api_index_repository_sql_paths() -> None:
         with pytest.raises(ProgrammingError):
             await repo_perm.delete_repo(10)
 
-        # 4. Snapshots read + branch-scoped + pinned-SHA default_branch tie-break + batch helpers
+        # 4. Snapshots read + branch-scoped + pinned-SHA default_branch tie-break + portal columns + batch helpers
         snap_row: dict[str, Any] = {
             "id": 5,
             "repo_id": 10,
@@ -396,6 +417,9 @@ def test_postgres_api_index_repository_sql_paths() -> None:
             "gzip_bytes": 60,
             "has_embeddings": True,
             "embedding_warning": None,
+            "portal_prefix": f"portals/repo-10/{'a' * 40}",
+            "portal_built_at": now,
+            "portal_warning": None,
             "is_latest": True,
             "built_at": now,
             "build_duration_ms": 10,
@@ -422,7 +446,11 @@ def test_postgres_api_index_repository_sql_paths() -> None:
                 _FakeResult(rows=[(10, 2)]),  # count_snapshots_for_repos
             ]
         )
-        assert (await repo_sn.get_snapshot(5)) is not None
+        got_snap = await repo_sn.get_snapshot(5)
+        assert got_snap is not None
+        assert got_snap.portal_prefix == f"portals/repo-10/{'a' * 40}"
+        assert got_snap.portal_built_at == now
+        assert got_snap.portal_warning is None
         assert (await repo_sn.get_latest_snapshot(10)) is not None
         rel_latest = await repo_sn.get_latest_snapshot(10, branch="release/2.x")
         assert rel_latest is not None and rel_latest.branch == "release/2.x"
@@ -714,20 +742,48 @@ def test_live_postgres_api_index_repository_roundtrip() -> None:
                 )
             repo = PostgresApiIndexRepository(engine)
             assert await repo.check_health() is True
-            settings = await repo.update_server_settings(default_history_depth=600)
-            assert settings.default_history_depth == 600
+
+            # server_settings.portal_enabled defaults False on first seed, toggles True, and toggles back False
+            seeded_settings = await seed_server_defaults(engine)
+            assert seeded_settings.portal_enabled is False
+            initial_settings = await repo.get_server_settings()
+            assert initial_settings is not None and initial_settings.portal_enabled is False
+            settings = await repo.update_server_settings(default_history_depth=600, portal_enabled=True)
+            assert settings.default_history_depth == 600 and settings.portal_enabled is True
+            reloaded_settings = await repo.get_server_settings()
+            assert reloaded_settings is not None and reloaded_settings.portal_enabled is True
+            settings_off = await repo.update_server_settings(portal_enabled=False)
+            assert settings_off.portal_enabled is False
+
+            # repos.portal_enabled create, bulk_upsert, update, and clear to NULL
+            created_portal_repo = await repo.create_repo(
+                forge="github",
+                slug="api-live/portal-direct",
+                portal_enabled=True,
+            )
+            assert created_portal_repo.portal_enabled is True
 
             items = [
                 RepoUpsertInput(
                     forge="github",
                     slug=f"api-live/r-{i:03d}",
+                    portal_enabled=True if i == 0 else (False if i == 1 else None),
                     tracked_branches=("main", "release/*") if i == 0 else None,
                 )
                 for i in range(10)
             ]
             upserted = await repo.bulk_upsert_repos(items)
             assert len(upserted) == 10 and all(is_new for _, is_new in upserted)
-            assert await repo.count_repos() == 10
+            assert upserted[0][0].portal_enabled is True
+            assert upserted[1][0].portal_enabled is False
+            assert upserted[2][0].portal_enabled is None
+            assert await repo.count_repos() == 11
+
+            # bulk_upsert conflict updates portal_enabled cleanly (True -> False)
+            re_upserted = await repo.bulk_upsert_repos(
+                [RepoUpsertInput(forge="github", slug="api-live/r-000", portal_enabled=False)]
+            )
+            assert re_upserted[0][1] is False and re_upserted[0][0].portal_enabled is False
 
             # Live PG GitHub App create (env & file), update, bulk-upsert, clear, and CheckViolation rejections
             gh_file = await repo.create_repo(
@@ -815,6 +871,13 @@ def test_live_postgres_api_index_repository_roundtrip() -> None:
             r1 = upserted[1][0]
             r2 = upserted[2][0]
             r3 = upserted[3][0]
+            updated_true = await repo.update_repo(r0.id, portal_enabled=True)
+            assert updated_true.portal_enabled is True
+            cleared_null = await repo.update_repo(r0.id, clear_portal_enabled=True)
+            assert cleared_null.portal_enabled is None
+            reloaded_r0 = await repo.get_repo(r0.id)
+            assert reloaded_r0 is not None and reloaded_r0.portal_enabled is None
+
             assert r0.tracked_branches == ("main", "release/*")
             assert r1.tracked_branches == ("main",)
 
@@ -834,34 +897,52 @@ def test_live_postgres_api_index_repository_roundtrip() -> None:
             patched_r0 = await repo.update_repo(r0.id, tracked_branches=["main", "release/*", "hotfix/*"])
             assert patched_r0.tracked_branches == ("main", "release/*", "hotfix/*")
 
-            # Verify worker-table read paths (branch snapshots, pinned-SHA tie-break, batched active_jobs) if migrated
+            # Verify worker-table read paths (portal metadata, branch snapshots, pinned-SHA tie-break, batched active_jobs) if migrated
             async with engine.begin() as conn:
                 has_snapshots = (await conn.execute(text("SELECT to_regclass('public.snapshots')"))).scalar()
                 has_jobs = (await conn.execute(text("SELECT to_regclass('public.index_jobs')"))).scalar()
                 if has_snapshots and has_jobs:
                     await conn.execute(text("TRUNCATE TABLE index_jobs, snapshots RESTART IDENTITY CASCADE"))
+                    portal_built_ts = datetime(2027, 1, 1, 12, 0, tzinfo=UTC)
                     shared_sha = "c" * 40
-                    # Insert main built EARLIER and release/2.x built LATER on the SAME commit SHA!
+                    portal_prefix = f"portals/repo-{r0.id}/{shared_sha}/"
+                    # Insert main built EARLIER (with portal metadata) and release/2.x built LATER on the SAME commit SHA!
                     await conn.execute(
                         text(
                             "INSERT INTO snapshots "
                             "(repo_id, commit_sha, branch, schema_version, embedding_schema_version, "
                             " uncompressed_sha256, uncompressed_bytes, zstd_object_key, zstd_sha256, zstd_bytes, "
-                            " gzip_object_key, gzip_sha256, gzip_bytes, has_embeddings, is_latest, built_at, build_duration_ms) "
+                            " gzip_object_key, gzip_sha256, gzip_bytes, has_embeddings, "
+                            " portal_prefix, portal_built_at, portal_warning, is_latest, built_at, build_duration_ms) "
                             "VALUES "
-                            "(:rid, :sha, 'main', '4', '', :h, 10, 'k/shared.zst', :h, 5, 'k/shared.gz', :h, 6, FALSE, TRUE, NOW() - INTERVAL '10 minutes', 10), "
-                            "(:rid, :sha, 'release/2.x', '4', '', :h, 10, 'k/shared.zst', :h, 5, 'k/shared.gz', :h, 6, FALSE, TRUE, NOW(), 10)"
+                            "(:rid, :sha, 'main', '4', '', :h, 10, 'k/shared.zst', :h, 5, 'k/shared.gz', :h, 6, FALSE, "
+                            " :portal_prefix, :portal_built_at, :portal_warning, TRUE, NOW() - INTERVAL '10 minutes', 10), "
+                            "(:rid, :sha, 'release/2.x', '4', '', :h, 10, 'k/shared.zst', :h, 5, 'k/shared.gz', :h, 6, FALSE, "
+                            " NULL, NULL, NULL, TRUE, NOW(), 10)"
                         ),
-                        {"rid": r0.id, "sha": shared_sha, "h": "1" * 64},
+                        {
+                            "rid": r0.id,
+                            "sha": shared_sha,
+                            "h": "1" * 64,
+                            "portal_prefix": portal_prefix,
+                            "portal_built_at": portal_built_ts,
+                            "portal_warning": "non-fatal live warning",
+                        },
                     )
 
             if has_snapshots and has_jobs:
+                latest_snap = await repo.get_latest_snapshot(r0.id)
+                assert latest_snap is not None
+                assert latest_snap.portal_prefix == f"portals/repo-{r0.id}/{'c' * 40}/"
+                assert latest_snap.portal_built_at == datetime(2027, 1, 1, 12, 0, tzinfo=UTC)
+                assert latest_snap.portal_warning == "non-fatal live warning"
                 branch_snaps = await repo.get_branch_latest_snapshots_for_repos([r0.id])
                 assert sorted(s.branch for s in branch_snaps[r0.id]) == ["main", "release/2.x"]
                 assert await repo.count_indexed_repos() == 1
                 # Pinned SHA with omitted branch MUST prefer repo.default_branch ('main') even though release/2.x was built later!
                 tie_broken = await repo.get_snapshot_by_sha(r0.id, "c" * 40)
                 assert tie_broken is not None and tie_broken.branch == "main"
+                assert tie_broken.portal_prefix == latest_snap.portal_prefix
                 explicit_rel = await repo.get_snapshot_by_sha(r0.id, "c" * 40, branch="release/2.x")
                 assert explicit_rel is not None and explicit_rel.branch == "release/2.x"
 

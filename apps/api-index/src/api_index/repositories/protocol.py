@@ -47,6 +47,7 @@ class ApiIndexRepository(Protocol):
         default_rate_limit_rpm: int | None = None,
         presigned_redirect_enabled: bool | None = None,
         presigned_ttl_seconds: int | None = None,
+        portal_enabled: bool | None = None,
     ) -> ServerSettingsRecord:
         """Atomically create or update the singleton server_settings row."""
         ...
@@ -64,6 +65,7 @@ class ApiIndexRepository(Protocol):
         webhook_secret_env: str | None = None,
         enabled: bool = True,
         index_enabled: bool = True,
+        portal_enabled: bool | None = None,
         history_depth: int | None = None,
         max_snapshots: int | None = None,
         poll_interval_seconds: int | None = None,
@@ -128,6 +130,8 @@ class ApiIndexRepository(Protocol):
         clear_webhook_secret_env: bool = False,
         enabled: bool | None = None,
         index_enabled: bool | None = None,
+        portal_enabled: bool | None = None,
+        clear_portal_enabled: bool = False,
         history_depth: int | None = None,
         clear_history_depth: bool = False,
         max_snapshots: int | None = None,

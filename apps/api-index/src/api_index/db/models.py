@@ -87,6 +87,9 @@ class ServerSettings(ApiIndexSQLModel, table=True):
     presigned_ttl_seconds: int = Field(
         default=300, sa_column=Column(Integer(), nullable=False, server_default=text("300"))
     )
+    portal_enabled: bool = Field(
+        default=False, sa_column=Column(Boolean(), nullable=False, server_default=text("false"))
+    )
     updated_at: datetime | None = Field(
         default=None,
         sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
@@ -151,6 +154,7 @@ class Repo(ApiIndexSQLModel, table=True):
     github_app_private_key_file: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
     enabled: bool = Field(default=True, sa_column=Column(Boolean(), nullable=False, server_default=text("true")))
     index_enabled: bool = Field(default=True, sa_column=Column(Boolean(), nullable=False, server_default=text("true")))
+    portal_enabled: bool | None = Field(default=None, sa_column=Column(Boolean(), nullable=True))
     history_depth: int | None = Field(default=None, sa_column=Column(Integer(), nullable=True))
     max_snapshots: int | None = Field(default=None, sa_column=Column(Integer(), nullable=True))
     poll_interval_seconds: int | None = Field(default=None, sa_column=Column(Integer(), nullable=True))
@@ -253,6 +257,9 @@ snapshots_table = sa.table(
     sa.column("gzip_bytes", BigInteger()),
     sa.column("has_embeddings", Boolean()),
     sa.column("embedding_warning", Text()),
+    sa.column("portal_prefix", Text()),
+    sa.column("portal_built_at", DateTime(timezone=True)),
+    sa.column("portal_warning", Text()),
     sa.column("is_latest", Boolean()),
     sa.column("built_at", DateTime(timezone=True)),
     sa.column("build_duration_ms", Integer()),

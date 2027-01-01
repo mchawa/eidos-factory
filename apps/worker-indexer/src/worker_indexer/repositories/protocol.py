@@ -55,6 +55,10 @@ class WorkerIndexerRepository(Protocol):
         """Return all zstd_object_key and gzip_object_key values currently referenced by snapshots."""
         ...
 
+    async def list_all_portal_prefixes(self) -> set[str]:
+        """Return all normalized portal_prefix values currently referenced by snapshots (no trailing '/')."""
+        ...
+
     async def prune_old_snapshots(
         self,
         repo_id: int,
@@ -62,7 +66,7 @@ class WorkerIndexerRepository(Protocol):
         max_snapshots: int,
         branch: str | None = None,
     ) -> list[str]:
-        """Prune snapshots beyond max_snapshots per (repo_id, branch), protecting cross-branch shared object keys."""
+        """Prune snapshots beyond max_snapshots per (repo_id, branch), protecting cross-branch shared object keys and portal prefixes (ending with '/')."""
         ...
 
     async def prune_branch_snapshots(
@@ -71,7 +75,7 @@ class WorkerIndexerRepository(Protocol):
         *,
         branches: Sequence[str],
     ) -> list[str]:
-        """Prune snapshots for deleted or untracked branches of repo_id, returning unreferenced object keys safe to delete."""
+        """Prune snapshots for deleted or untracked branches of repo_id, returning unreferenced object keys and portal prefixes (ending with '/') safe to delete."""
         ...
 
     async def enqueue_job(

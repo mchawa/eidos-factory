@@ -153,9 +153,16 @@ def test_api_index_alembic_migrations_offline_sql_and_model_parity(
     assert "alembic_version_api_index" in up_out
     for table in _EXPECTED_TABLES:
         assert f"CREATE TABLE {table}" in up_out
+    assert "ADD COLUMN portal_enabled" in up_out
 
-    # 7. Offline upgrade includes revision 0002 GitHub App columns & checks plus revision 0003 tracked_branches;
-    #    downgrades 0003:0002 and 0002:0001 drop them cleanly.
+    # 7. Offline upgrade includes revision 0002 GitHub App columns & checks, revision 0003 tracked_branches,
+    #    and revision 0004 portal_enabled; downgrades 0004:0003, 0003:0002, and 0002:0001 drop them cleanly.
+    rev_0004 = _MIGRATIONS_DIR / "versions" / "0004_add_portal_enabled.py"
+    assert rev_0004.is_file()
+    rev_0004_text = rev_0004.read_text(encoding="utf-8")
+    assert 'revision: str = "0004"' in rev_0004_text
+    assert 'down_revision: str | Sequence[str] | None = "0003"' in rev_0004_text
+    assert "portal_enabled" in rev_0004_text
     assert "ADD COLUMN github_app_id" in up_out
     assert "ADD COLUMN github_app_installation_id" in up_out
     assert "ADD COLUMN github_app_private_key_env" in up_out
@@ -164,6 +171,11 @@ def test_api_index_alembic_migrations_offline_sql_and_model_parity(
     assert "btrim(github_app_private_key_env)" in up_out
     assert "btrim(github_app_private_key_file)" in up_out
     assert "ADD COLUMN tracked_branches JSONB" in up_out
+    assert "ADD COLUMN portal_enabled" in up_out
+
+    run_downgrade("0004:0003", sql=True)
+    down_0004 = capsys.readouterr().out
+    assert "DROP COLUMN portal_enabled" in down_0004
 
     run_downgrade("0003:0002", sql=True)
     down_0003 = capsys.readouterr().out
@@ -175,9 +187,10 @@ def test_api_index_alembic_migrations_offline_sql_and_model_parity(
     assert "DROP COLUMN github_app_private_key_file" in down_0002
     assert "DROP COLUMN github_app_id" in down_0002
 
-    # 8. Offline downgrade SQL (`0003:base`) drops tracked_branches, GitHub App columns, all 3 indexes, and 5 tables cleanly
-    run_downgrade("0003:base", sql=True)
+    # 8. Offline downgrade SQL (`0004:base`) drops portal_enabled, tracked_branches, GitHub App columns, all 3 indexes, and 5 tables cleanly
+    run_downgrade("0004:base", sql=True)
     down_out = capsys.readouterr().out
+    assert "DROP COLUMN portal_enabled" in down_out
     assert "DROP COLUMN tracked_branches" in down_out
     for idx_name in _EXPECTED_INDEXES:
         assert f"DROP INDEX {idx_name}" in down_out
@@ -230,7 +243,7 @@ def test_live_postgres_api_index_migrations_and_isolated_repo_lifecycle(monkeypa
         try:
             async with engine.connect() as conn:
                 ver = (await conn.execute(text("SELECT version_num FROM alembic_version_api_index"))).scalar_one()
-                assert ver == "0003"
+                assert ver == "0004"
 
                 def _check_zero_drift(sync_conn: Connection) -> list[object]:
                     from factory_core.db.alembic_helpers import _make_include_object

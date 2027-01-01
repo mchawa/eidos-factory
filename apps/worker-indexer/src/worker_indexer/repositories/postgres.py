@@ -66,6 +66,7 @@ _REPO_WITH_POLL_COLS = (
     REPOS_TABLE.c.webhook_secret_env,
     REPOS_TABLE.c.enabled,
     REPOS_TABLE.c.index_enabled,
+    REPOS_TABLE.c.portal_enabled,
     REPOS_TABLE.c.history_depth,
     REPOS_TABLE.c.max_snapshots,
     REPOS_TABLE.c.poll_interval_seconds,
@@ -256,6 +257,9 @@ class PostgresWorkerIndexerRepository:
             gzip_bytes=snapshot.gzip_bytes,
             has_embeddings=snapshot.has_embeddings,
             embedding_warning=snapshot.embedding_warning,
+            portal_prefix=snapshot.portal_prefix,
+            portal_built_at=ensure_utc(snapshot.portal_built_at),
+            portal_warning=snapshot.portal_warning,
             is_latest=update_latest,
             built_at=built_at,
             build_duration_ms=snapshot.build_duration_ms,
@@ -271,6 +275,9 @@ class PostgresWorkerIndexerRepository:
             "gzip_bytes": stmt.excluded.gzip_bytes,
             "has_embeddings": stmt.excluded.has_embeddings,
             "embedding_warning": stmt.excluded.embedding_warning,
+            "portal_prefix": stmt.excluded.portal_prefix,
+            "portal_built_at": stmt.excluded.portal_built_at,
+            "portal_warning": stmt.excluded.portal_warning,
             "built_at": stmt.excluded.built_at,
             "build_duration_ms": stmt.excluded.build_duration_ms,
         }
@@ -341,6 +348,19 @@ class PostgresWorkerIndexerRepository:
                     keys.add(gzip_key)
             return keys
 
+    async def list_all_portal_prefixes(self) -> set[str]:
+        async with self._open_session() as session:
+            rows = (
+                (
+                    await session.execute(
+                        select(col(Snapshot.portal_prefix)).where(col(Snapshot.portal_prefix).is_not(None))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            return {str(prefix).strip().rstrip("/") for prefix in rows if prefix and str(prefix).strip()}
+
     async def prune_old_snapshots(
         self,
         repo_id: int,
@@ -380,6 +400,9 @@ class PostgresWorkerIndexerRepository:
             if not prune:
                 return []
             keep_keys = {k for s in keep for k in (s.zstd_object_key, s.gzip_object_key)}
+            keep_portals = {
+                s.portal_prefix.strip().rstrip("/") for s in keep if s.portal_prefix and s.portal_prefix.strip()
+            }
             prune_ids = [s.id for s in prune if s.id is not None]
             await session.execute(delete(Snapshot).where(col(Snapshot.id).in_(prune_ids)))
 
@@ -400,6 +423,10 @@ class PostgresWorkerIndexerRepository:
                 for key in (snap.zstd_object_key, snap.gzip_object_key):
                     if key not in keep_keys:
                         pruned_keys.add(key)
+                if snap.portal_prefix and snap.portal_prefix.strip():
+                    norm_prefix = snap.portal_prefix.strip().rstrip("/")
+                    if norm_prefix and norm_prefix not in keep_portals:
+                        pruned_keys.add(f"{norm_prefix}/")
             return sorted(pruned_keys)
 
     async def prune_branch_snapshots(
@@ -433,6 +460,9 @@ class PostgresWorkerIndexerRepository:
                 return []
             keep = [s for s in rows if s.branch not in prunable_set]
             keep_keys = {k for s in keep for k in (s.zstd_object_key, s.gzip_object_key)}
+            keep_portals = {
+                s.portal_prefix.strip().rstrip("/") for s in keep if s.portal_prefix and s.portal_prefix.strip()
+            }
             prune_ids = [s.id for s in prune if s.id is not None]
             await session.execute(delete(Snapshot).where(col(Snapshot.id).in_(prune_ids)))
             if has_running:
@@ -442,6 +472,10 @@ class PostgresWorkerIndexerRepository:
                 for key in (snap.zstd_object_key, snap.gzip_object_key):
                     if key not in keep_keys:
                         pruned_keys.add(key)
+                if snap.portal_prefix and snap.portal_prefix.strip():
+                    norm_prefix = snap.portal_prefix.strip().rstrip("/")
+                    if norm_prefix and norm_prefix not in keep_portals:
+                        pruned_keys.add(f"{norm_prefix}/")
             return sorted(pruned_keys)
 
     # --- Index Job Queue ---

@@ -7,13 +7,15 @@ import contextlib
 import gzip
 import hashlib
 import logging
+import os
 import re
 import shutil
 import sqlite3
+import stat
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -30,13 +32,18 @@ from factory_core.db.types import (
 )
 from factory_core.security import redact_secret
 from factory_core.storage import (
+    PORTAL_CONTENT_TYPES,
     ObjectNotFoundError,
     SnapshotStore,
     StorageError,
+    portal_object_key,
+    portal_object_prefix,
     snapshot_object_key,
+    validate_portal_asset_path,
 )
 from worker_indexer.config.settings import (
     DEFAULT_BUILD_TIMEOUT_SECONDS,
+    DEFAULT_PORTAL_BUILD_TIMEOUT_SECONDS,
     MIN_ORPHAN_GC_AGE_SECONDS,
 )
 from worker_indexer.repositories import WorkerIndexerRepository
@@ -54,6 +61,10 @@ _CHUNK_SIZE = 256 * 1024
 _SAFE_VER_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
 
 DEFAULT_SEMANTIC_TIMEOUT_SECONDS = 300
+MAX_PORTAL_FILES = 5000
+MAX_PORTAL_FILE_BYTES = 25 * 1024 * 1024
+MAX_PORTAL_TOTAL_BYTES = 100 * 1024 * 1024
+PORTAL_TRANSFER_CONCURRENCY = 16
 
 SeedOutcome = Literal["hit", "miss", "corrupt"]
 
@@ -78,6 +89,8 @@ class BuildArtifacts:
     seed_outcome: SeedOutcome
     embedding_warning: str | None
     evicted_mirror_repo_ids: tuple[int, ...] = ()
+    portal_files: tuple[tuple[str, Path, str], ...] = ()
+    portal_warning: str | None = None
     is_branch_head: bool | None = None
 
 
@@ -92,6 +105,7 @@ class PublishedSnapshotResult:
     embedding_warning: str | None
     evicted_mirror_repo_ids: tuple[int, ...] = ()
     duration_seconds: float = 0.0
+    portal_warning: str | None = None
     is_branch_head: bool | None = None
 
 
@@ -220,6 +234,70 @@ def _hash_file(path: Path) -> tuple[str, int]:
     return hasher.hexdigest(), size
 
 
+def _collect_portal_files(
+    portal_dir: Path,
+    *,
+    repo_id: int,
+    commit_sha: str,
+) -> tuple[tuple[str, Path, str], ...]:
+    """Validate a built static portal directory, rejecting symlinks, special files, traversal, and oversized bundles.
+
+    Returns ``(object_key, local_path, content_type)`` tuples ordered with non-HTML assets first and ``index.html`` last.
+    """
+    if portal_dir.is_symlink():
+        raise StorageError("Portal output directory must not be a symlink.")
+    if not portal_dir.is_dir():
+        raise StorageError(f"Portal output directory '{portal_dir}' was not created.")
+    portal_root = portal_dir.resolve(strict=True)
+    non_index_files: list[tuple[str, Path, str]] = []
+    index_entry: tuple[str, Path, str] | None = None
+    total_bytes = 0
+
+    for raw_dirpath, dirnames, filenames in os.walk(portal_root, topdown=True, followlinks=False):
+        dirpath = Path(raw_dirpath)
+        dirnames.sort()
+        filenames.sort()
+        for dirname in dirnames:
+            dpath = dirpath / dirname
+            if dpath.is_symlink():
+                raise StorageError(f"Refusing portal symlink directory: {dirname!r}")
+        for filename in filenames:
+            fpath = dirpath / filename
+            st = os.lstat(fpath)
+            if stat.S_ISLNK(st.st_mode):
+                raise StorageError(f"Refusing portal symlink file: {filename!r}")
+            if not stat.S_ISREG(st.st_mode):
+                raise StorageError(f"Refusing non-regular portal file: {filename!r}")
+            resolved = fpath.resolve(strict=True)
+            if not resolved.is_relative_to(portal_root):
+                raise StorageError(f"Refusing portal file escaping output directory: {filename!r}")
+            rel_posix = fpath.relative_to(portal_root).as_posix()
+            valid_rel = validate_portal_asset_path(rel_posix)
+            ext = Path(valid_rel).suffix.lower()
+            content_type = PORTAL_CONTENT_TYPES.get(ext)
+            if content_type is None:
+                _logger.warning("Skipping unsupported portal file extension '%s' (%s)", ext, valid_rel)
+                continue
+            if st.st_size > MAX_PORTAL_FILE_BYTES:
+                raise StorageError(f"Portal file '{valid_rel}' exceeds maximum size ({MAX_PORTAL_FILE_BYTES} bytes).")
+            total_bytes += st.st_size
+            if total_bytes > MAX_PORTAL_TOTAL_BYTES:
+                raise StorageError(f"Portal bundle exceeds maximum total size ({MAX_PORTAL_TOTAL_BYTES} bytes).")
+            if len(non_index_files) + (1 if index_entry is not None else 0) + 1 > MAX_PORTAL_FILES:
+                raise StorageError(f"Portal bundle exceeds maximum file count ({MAX_PORTAL_FILES}).")
+            obj_key = portal_object_key(repo_id=repo_id, commit_sha=commit_sha, relative_path=valid_rel)
+            entry = (obj_key, resolved, content_type)
+            if valid_rel == "index.html":
+                index_entry = entry
+            else:
+                non_index_files.append(entry)
+
+    if index_entry is None:
+        raise StorageError("Portal bundle is missing required index.html entrypoint.")
+    non_index_files.append(index_entry)
+    return tuple(non_index_files)
+
+
 class IncrementalSnapshotBuilder:
     """Builds incremental Eidos snapshots from bare mirrors, seeds from SnapshotStore, and uploads to RustFS/S3."""
 
@@ -234,12 +312,15 @@ class IncrementalSnapshotBuilder:
         embed_internal_token: str | None = None,
         build_timeout_seconds: int = DEFAULT_BUILD_TIMEOUT_SECONDS,
         semantic_timeout_seconds: int = DEFAULT_SEMANTIC_TIMEOUT_SECONDS,
+        portal_build_timeout_seconds: int = DEFAULT_PORTAL_BUILD_TIMEOUT_SECONDS,
         host_env: Mapping[str, str] | None = None,
     ) -> None:
         if build_timeout_seconds < 1:
             raise ValueError("build_timeout_seconds must be >= 1.")
         if semantic_timeout_seconds < 1:
             raise ValueError("semantic_timeout_seconds must be >= 1.")
+        if portal_build_timeout_seconds < 1:
+            raise ValueError("portal_build_timeout_seconds must be >= 1.")
 
         self.state_store = state_store
         self.snapshot_store = snapshot_store
@@ -249,6 +330,7 @@ class IncrementalSnapshotBuilder:
         self.embed_internal_token = embed_internal_token.strip() if embed_internal_token else None
         self.build_timeout_seconds = int(build_timeout_seconds)
         self.semantic_timeout_seconds = int(semantic_timeout_seconds)
+        self.portal_build_timeout_seconds = int(portal_build_timeout_seconds)
         self._host_env = host_env
         self._background_cleanup_tasks: set[asyncio.Task[None]] = set()
 
@@ -402,6 +484,64 @@ class IncrementalSnapshotBuilder:
                         return redact_secret(raw_warn.strip(), self.embed_internal_token or "")[:300]
         return None
 
+    async def _run_optional_portal_build(
+        self,
+        repo: RepoRecord,
+        worktree_dir: Path,
+        portal_out_dir: Path,
+        *,
+        commit_sha: str,
+        portal_enabled: bool,
+    ) -> tuple[str | None, tuple[tuple[str, Path, str], ...], str | None]:
+        """Build and validate static Eidos Portal bundle fail-open to portal_warning."""
+        if not portal_enabled:
+            return None, (), None
+        eidos_dir = worktree_dir / "eidos"
+        if eidos_dir.is_symlink():
+            warning = "portal build skipped: eidos/ must not be a symlink"
+            _logger.warning("Portal build rejected symlink eidos/ for %s@%s", repo.slug, commit_sha[:12])
+            return None, (), warning
+        if not eidos_dir.is_dir():
+            return None, (), "portal build skipped: eidos/ directory not found"
+        prefix = portal_object_prefix(repo_id=repo.id, commit_sha=commit_sha)
+        try:
+            rc, stdout_text, stderr_text = await self._run_eidos_cli(
+                ["portal", "build", "-p", "eidos", "-o", str(portal_out_dir), "--no-single-file"],
+                cwd=worktree_dir,
+                timeout=self.portal_build_timeout_seconds,
+            )
+        except TimeoutError:
+            warning = f"portal build timed out after {self.portal_build_timeout_seconds}s"
+            _logger.warning("Portal build timed out for %s@%s", repo.slug, commit_sha[:12])
+            return None, (), warning
+        except OSError as exc:
+            detail = redact_secret(str(exc), self.embed_internal_token or "")[:260]
+            warning = f"portal build error: {detail}" if detail else "portal build failed to launch"
+            _logger.warning("Portal build failed open for %s@%s: %s", repo.slug, commit_sha[:12], warning)
+            return None, (), warning
+
+        if rc != 0:
+            raw_detail = stderr_text or stdout_text or f"exit code {rc}"
+            detail = redact_secret(raw_detail, self.embed_internal_token or "")[:260]
+            warning = f"portal build failed (exit {rc}): {detail}"[:300]
+            _logger.warning("Portal build failed open for %s@%s: %s", repo.slug, commit_sha[:12], warning)
+            return None, (), warning
+
+        try:
+            files = await asyncio.to_thread(
+                _collect_portal_files,
+                portal_out_dir,
+                repo_id=repo.id,
+                commit_sha=commit_sha,
+            )
+        except (StorageError, OSError, ValueError) as exc:
+            detail = redact_secret(str(exc), self.embed_internal_token or "")[:260]
+            warning = f"portal bundle rejected: {detail}"[:300]
+            _logger.warning("Portal bundle rejected for %s@%s: %s", repo.slug, commit_sha[:12], warning)
+            return None, (), warning
+
+        return prefix, files, None
+
     async def build_artifacts(
         self,
         repo: RepoRecord,
@@ -411,10 +551,15 @@ class IncrementalSnapshotBuilder:
         branch: str | None = None,
         settings: ServerSettingsRecord | None = None,
     ) -> BuildArtifacts:
-        """Sync mirror, check out ephemeral worktree, seed, sync index, backup SQLite, and compress."""
+        """Sync mirror, check out ephemeral worktree, seed, sync index, optional portal build, backup SQLite, and compress."""
         started = time.monotonic()
         history_depth = repo.history_depth or (settings.default_history_depth if settings is not None else 500)
         enable_embeddings = settings.enable_embeddings if settings is not None else True
+        portal_enabled = (
+            repo.portal_enabled
+            if repo.portal_enabled is not None
+            else (settings.portal_enabled if settings is not None else False)
+        )
 
         def _acquire_and_hold() -> contextlib.AbstractContextManager[object]:
             return self.mirror_cache.acquire_worktree(
@@ -480,6 +625,15 @@ class IncrementalSnapshotBuilder:
                 enable_embeddings=enable_embeddings,
             )
 
+            portal_out_dir = export_dir / "portal"
+            portal_prefix, portal_files, portal_warning = await self._run_optional_portal_build(
+                repo,
+                wt_dir,
+                portal_out_dir,
+                commit_sha=checked_out.commit_sha,
+                portal_enabled=portal_enabled,
+            )
+
             src_db = wt_dir / "eidos" / ".cache" / "index.db"
             exported_db = export_dir / "index.db"
             zstd_path = export_dir / "index.db.zst"
@@ -530,6 +684,7 @@ class IncrementalSnapshotBuilder:
             encoding="gzip",
         )
 
+        now_utc = datetime.now(UTC)
         duration_ms = max(0, int((time.monotonic() - started) * 1000))
         snapshot_create = SnapshotCreate(
             repo_id=repo.id,
@@ -547,8 +702,11 @@ class IncrementalSnapshotBuilder:
             gzip_bytes=gzip_bytes,
             has_embeddings=has_embeddings,
             embedding_warning=embedding_warning,
+            portal_prefix=portal_prefix if portal_files else None,
+            portal_built_at=now_utc if portal_files else None,
+            portal_warning=portal_warning,
             build_duration_ms=duration_ms,
-            built_at=datetime.now(UTC),
+            built_at=now_utc,
         )
         return BuildArtifacts(
             snapshot=snapshot_create,
@@ -559,6 +717,8 @@ class IncrementalSnapshotBuilder:
             seed_outcome=seed_outcome,
             embedding_warning=embedding_warning,
             evicted_mirror_repo_ids=checked_out.evicted_repo_ids,
+            portal_files=portal_files,
+            portal_warning=portal_warning,
             is_branch_head=checked_out.is_branch_head,
         )
 
@@ -576,6 +736,67 @@ class IncrementalSnapshotBuilder:
             content_type="application/gzip",
             content_sha256=artifacts.snapshot.gzip_sha256,
         )
+
+    async def upload_portal_artifacts(self, artifacts: BuildArtifacts) -> SnapshotCreate:
+        """Upload validated portal static assets (non-HTML concurrently, index.html strictly last), failing open."""
+        if not artifacts.portal_files:
+            return artifacts.snapshot
+        non_html_entries = [entry for entry in artifacts.portal_files if not entry[2].lower().startswith("text/html")]
+        other_html_entries = [
+            entry
+            for entry in artifacts.portal_files
+            if entry[2].lower().startswith("text/html") and not entry[0].endswith("/index.html")
+        ]
+        index_entries = [
+            entry
+            for entry in artifacts.portal_files
+            if entry[2].lower().startswith("text/html") and entry[0].endswith("/index.html")
+        ]
+        sem = asyncio.Semaphore(PORTAL_TRANSFER_CONCURRENCY)
+
+        async def _upload_one(obj_key: str, local_path: Path, content_type: str) -> None:
+            async with sem:
+                await self.snapshot_store.put_object_file(
+                    obj_key,
+                    local_path,
+                    content_type=content_type,
+                )
+
+        upload_warning: str | None = None
+        try:
+            if non_html_entries:
+                async with asyncio.TaskGroup() as tg:
+                    for obj_key, local_path, content_type in non_html_entries:
+                        tg.create_task(_upload_one(obj_key, local_path, content_type))
+            if other_html_entries:
+                async with asyncio.TaskGroup() as tg:
+                    for obj_key, local_path, content_type in other_html_entries:
+                        tg.create_task(_upload_one(obj_key, local_path, content_type))
+            for obj_key, local_path, content_type in index_entries:
+                await self.snapshot_store.put_object_file(
+                    obj_key,
+                    local_path,
+                    content_type=content_type,
+                )
+        except* (StorageError, OSError) as exc_group:
+            first_exc = exc_group.exceptions[0]
+            detail = redact_secret(str(first_exc), self.embed_internal_token or "")[:260]
+            upload_warning = f"portal upload failed: {detail}"[:300]
+            _logger.warning(
+                "Portal upload failed open for repo %s@%s: %s",
+                artifacts.snapshot.repo_id,
+                artifacts.snapshot.commit_sha[:12],
+                upload_warning,
+            )
+
+        if upload_warning is not None:
+            return replace(
+                artifacts.snapshot,
+                portal_prefix=None,
+                portal_built_at=None,
+                portal_warning=upload_warning,
+            )
+        return artifacts.snapshot
 
     async def build_and_publish(
         self,
@@ -608,19 +829,20 @@ class IncrementalSnapshotBuilder:
                     )
 
             await self.upload_artifacts(artifacts)
+            snapshot_to_commit = await self.upload_portal_artifacts(artifacts)
 
             should_update_latest = (
                 artifacts.is_branch_head if artifacts.is_branch_head is not None else artifacts.is_default_head
             )
             if commit_fn is not None:
-                committed = await commit_fn(artifacts.snapshot, should_update_latest)
+                committed = await commit_fn(snapshot_to_commit, should_update_latest)
                 if committed is None:
                     raise LeaseLostError(
                         f"Lease fenced during atomic snapshot commit for repo {repo.id} ({repo.slug})."
                     )
             else:
                 committed = await self.state_store.commit_snapshot(
-                    artifacts.snapshot,
+                    snapshot_to_commit,
                     update_latest=should_update_latest,
                 )
 
@@ -632,12 +854,21 @@ class IncrementalSnapshotBuilder:
                 embedding_warning=artifacts.embedding_warning,
                 evicted_mirror_repo_ids=artifacts.evicted_mirror_repo_ids,
                 duration_seconds=max(0.0, time.monotonic() - started),
+                portal_warning=snapshot_to_commit.portal_warning,
                 is_branch_head=should_update_latest,
             )
 
 
+def _extract_portal_bundle_prefix(object_key: str) -> str | None:
+    """Extract the 3-segment ``portals/repo-{id}/{sha}/`` prefix from a portal object key in O(1)."""
+    parts = object_key.split("/", 3)
+    if len(parts) < 4 or parts[0] != "portals" or not parts[1] or not parts[2]:
+        return None
+    return f"{parts[0]}/{parts[1]}/{parts[2]}/"
+
+
 class OrphanGarbageCollector:
-    """Leader-elected periodic garbage collector for unreferenced grace-aged snapshot objects."""
+    """Leader-elected periodic garbage collector for unreferenced grace-aged snapshot and portal objects."""
 
     def __init__(
         self,
@@ -648,6 +879,7 @@ class OrphanGarbageCollector:
         orphan_min_age_seconds: int = MIN_ORPHAN_GC_AGE_SECONDS,
         leader_lock_key: int = POLLER_LEADER_LOCK_KEY,
         prefix: str = "snapshots/",
+        portal_prefix: str = "portals/",
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         if lease_seconds < 1:
@@ -663,10 +895,11 @@ class OrphanGarbageCollector:
         )
         self.leader_lock_key = int(leader_lock_key)
         self.prefix = prefix
+        self.portal_prefix = portal_prefix
         self._clock = clock or (lambda: datetime.now(UTC))
 
     async def run_once(self) -> OrphanGCResult:
-        """Acquire leader lock, find unreferenced snapshots/ objects older than min age, and delete them."""
+        """Acquire leader lock, find unreferenced snapshots/ and portals/ objects older than min age, and delete them."""
         async with self.state_store.leader_lock(self.leader_lock_key) as acquired:
             if not acquired:
                 return OrphanGCResult(acquired_lock=False)
@@ -676,42 +909,77 @@ class OrphanGarbageCollector:
                 now = now.replace(tzinfo=UTC)
             cutoff = now - timedelta(seconds=self.effective_min_age_seconds)
 
-            # List storage objects BEFORE querying DB referenced keys so newly committed objects are never misclassified.
-            objects = await self.snapshot_store.list_objects(self.prefix)
+            # List storage objects BEFORE querying DB referenced keys/prefixes so newly committed objects are never misclassified.
+            raw_snapshot_objects = await self.snapshot_store.list_objects(self.prefix)
+            raw_portal_objects = (
+                await self.snapshot_store.list_objects(self.portal_prefix) if self.portal_prefix else []
+            )
+            snapshot_objects = [
+                obj for obj in raw_snapshot_objects if not self.prefix or obj.key.startswith(self.prefix)
+            ]
+            portal_objects = [
+                obj for obj in raw_portal_objects if self.portal_prefix and obj.key.startswith(self.portal_prefix)
+            ]
             referenced_keys = await self.state_store.list_all_snapshot_object_keys()
+            active_portal_prefixes: set[str] = (
+                {f"{p.strip().rstrip('/')}/" for p in await self.state_store.list_all_portal_prefixes() if p.strip()}
+                if self.portal_prefix
+                else set()
+            )
 
             deleted = 0
             skipped_referenced = 0
             skipped_recent = 0
             errors = 0
 
-            for obj in objects:
+            def _is_too_recent(mtime: datetime | None) -> bool:
+                if mtime is None:
+                    return True
+                normalized = mtime.replace(tzinfo=UTC) if mtime.tzinfo is None else mtime.astimezone(UTC)
+                return normalized >= cutoff
+
+            to_delete: list[tuple[str, str]] = []
+            for obj in snapshot_objects:
                 if obj.key in referenced_keys:
                     skipped_referenced += 1
                     continue
-                if obj.last_modified is None:
+                if _is_too_recent(obj.last_modified):
                     skipped_recent += 1
                     continue
-                obj_mtime = (
-                    obj.last_modified.replace(tzinfo=UTC)
-                    if obj.last_modified.tzinfo is None
-                    else obj.last_modified.astimezone(UTC)
-                )
-                # Strictly older than effective_min_age_seconds (mtime < cutoff).
-                if obj_mtime >= cutoff:
+                to_delete.append((obj.key, "snapshot"))
+
+            for obj in portal_objects:
+                bundle_prefix = _extract_portal_bundle_prefix(obj.key)
+                if bundle_prefix is not None and bundle_prefix in active_portal_prefixes:
+                    skipped_referenced += 1
+                    continue
+                if _is_too_recent(obj.last_modified):
                     skipped_recent += 1
                     continue
-                try:
-                    removed = await self.snapshot_store.delete_object(obj.key)
-                    if removed:
+                to_delete.append((obj.key, "portal"))
+
+            if to_delete:
+                sem = asyncio.Semaphore(PORTAL_TRANSFER_CONCURRENCY)
+
+                async def _delete_candidate(obj_key: str, label: str) -> Literal["deleted", "absent", "error"]:
+                    async with sem:
+                        try:
+                            removed = await self.snapshot_store.delete_object(obj_key)
+                            return "deleted" if removed else "absent"
+                        except (StorageError, OSError) as exc:
+                            _logger.warning("Orphan GC failed to delete %s object '%s': %s", label, obj_key, exc)
+                            return "error"
+
+                outcomes = await asyncio.gather(*(_delete_candidate(k, lbl) for k, lbl in to_delete))
+                for outcome in outcomes:
+                    if outcome == "deleted":
                         deleted += 1
-                except (StorageError, OSError) as exc:
-                    errors += 1
-                    _logger.warning("Orphan GC failed to delete '%s': %s", obj.key, exc)
+                    elif outcome == "error":
+                        errors += 1
 
             return OrphanGCResult(
                 acquired_lock=True,
-                scanned=len(objects),
+                scanned=len(snapshot_objects) + len(portal_objects),
                 deleted=deleted,
                 skipped_referenced=skipped_referenced,
                 skipped_recent=skipped_recent,
@@ -721,8 +989,13 @@ class OrphanGarbageCollector:
 
 __all__ = [
     "DEFAULT_BUILD_TIMEOUT_SECONDS",
+    "DEFAULT_PORTAL_BUILD_TIMEOUT_SECONDS",
     "DEFAULT_SEMANTIC_TIMEOUT_SECONDS",
+    "MAX_PORTAL_FILES",
+    "MAX_PORTAL_FILE_BYTES",
+    "MAX_PORTAL_TOTAL_BYTES",
     "MIN_ORPHAN_GC_AGE_SECONDS",
+    "PORTAL_TRANSFER_CONCURRENCY",
     "BuildArtifacts",
     "IncrementalSnapshotBuilder",
     "LeaseLostError",

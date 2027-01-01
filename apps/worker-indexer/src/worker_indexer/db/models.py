@@ -82,6 +82,9 @@ class Snapshot(WorkerIndexerSQLModel, table=True):
         default=False, sa_column=Column(Boolean(), nullable=False, server_default=text("false"))
     )
     embedding_warning: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    portal_prefix: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    portal_built_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+    portal_warning: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
     is_latest: bool = Field(default=False, sa_column=Column(Boolean(), nullable=False, server_default=text("false")))
     built_at: datetime | None = Field(
         default=None,
@@ -199,6 +202,7 @@ REPOS_TABLE = sa.table(
     sa.column("webhook_secret_env"),
     sa.column("enabled"),
     sa.column("index_enabled"),
+    sa.column("portal_enabled"),
     sa.column("history_depth"),
     sa.column("max_snapshots"),
     sa.column("poll_interval_seconds"),
@@ -221,6 +225,7 @@ SERVER_SETTINGS_TABLE = sa.table(
     sa.column("default_rate_limit_rpm"),
     sa.column("presigned_redirect_enabled"),
     sa.column("presigned_ttl_seconds"),
+    sa.column("portal_enabled"),
     sa.column("updated_at"),
 )
 

@@ -167,6 +167,17 @@ spec:
                   name: eidos-factory-api-secrets
                   key: GITLAB_WEBHOOK_TOKEN
                   optional: true
+            - name: PORTAL_SIGNING_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-api-secrets
+                  key: PORTAL_SIGNING_SECRET
+                  optional: true
+            - name: PORTAL_TICKET_TTL_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: PORTAL_TICKET_TTL_SECONDS
             - name: LOG_LEVEL
               valueFrom:
                 configMapKeyRef:
