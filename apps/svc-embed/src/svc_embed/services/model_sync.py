@@ -386,6 +386,7 @@ async def sync_model_cache_from_store(
                 warning=warning,
             )
 
+    manifest_present = False
     try:
         target_root = target_dir.resolve()
         target_root.mkdir(parents=True, exist_ok=True)
@@ -424,6 +425,7 @@ async def sync_model_cache_from_store(
                 integrity_error=False,
             )
 
+        manifest_present = True
         manifest, manifest_bytes = manifest_bundle
         downloaded = await _verify_and_sync_manifest(
             store=active_store,
@@ -462,6 +464,19 @@ async def sync_model_cache_from_store(
             integrity_error=True,
         )
     except Exception as exc:
+        if manifest_present:
+            warning = f"Model integrity verification failed for prefix '{norm_prefix}': {exc}"
+            _logger.error(warning)
+            return ModelSyncResult(
+                attempted=True,
+                succeeded=False,
+                files_downloaded=0,
+                prefix=resolved_prefix,
+                target_dir=str(target_dir),
+                warning=warning,
+                manifest_verified=False,
+                integrity_error=True,
+            )
         warning = f"Model cache sync from prefix '{resolved_prefix}' failed (falling back to local models): {exc}"
         _logger.warning(warning)
         return ModelSyncResult(

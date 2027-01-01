@@ -10,6 +10,7 @@ import asyncio
 import logging
 import math
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -109,8 +110,11 @@ def _collect_local_model_files(model_dir: Path) -> list[tuple[str, Path]]:
                 raise ModelSeedError(f"Refusing to traverse symlink directory in model path: '{dir_entry}'.")
         for filename in filenames:
             file_path = current / filename
-            if file_path.is_symlink():
+            file_stat = file_path.lstat()
+            if stat.S_ISLNK(file_stat.st_mode):
                 raise ModelSeedError(f"Refusing to seed symlink file from model directory: '{file_path}'.")
+            if not stat.S_ISREG(file_stat.st_mode):
+                raise ModelSeedError(f"Refusing to seed non-regular file from model directory: '{file_path}'.")
             rel_posix = file_path.relative_to(root).as_posix()
             if _should_skip_local_file(rel_posix):
                 continue

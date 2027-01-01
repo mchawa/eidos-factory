@@ -791,3 +791,104 @@ sys.stdout.write(orjson.dumps(payload).decode() + "\\n")
     )
     assert help_proc.returncode == 0, help_proc.stderr
     assert "--local-dir" in help_proc.stdout and "--force" in help_proc.stdout
+
+
+def test_post_manifest_errors_fail_closed_and_fifo_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify post-manifest list_objects StorageError and OSError fail closed (integrity_error=True, /readyz=503)."""
+    src_dir = tmp_path / "src"
+    _populate_harrier_dir(src_dir)
+    store_root = tmp_path / "store"
+    store = FilesystemSnapshotStore(store_root)
+    prefix = "models/post-manifest"
+    asyncio.run(seed_model_to_store(s3_prefix=prefix, variant="quantized", local_dir=src_dir, store=store))
+
+    # Reject non-regular files (FIFO) in --local-dir without hanging.
+    fifo_dir = tmp_path / "fifo-src"
+    _populate_harrier_dir(fifo_dir)
+    os.mkfifo(fifo_dir / "pipe.bin")
+    with pytest.raises(ModelSeedError, match="non-regular file"):
+        asyncio.run(seed_model_to_store(s3_prefix=prefix, local_dir=fifo_dir, force=True, store=store))
+
+    worker_argv = _write_fake_embed_worker(tmp_path / "worker.py")
+
+    async def _run() -> None:
+        # 1. Pre-manifest StorageError on head_object remains fail-open (integrity_error=False).
+        class _HeadFailStore(FilesystemSnapshotStore):
+            async def head_object(self, key: str) -> StoredObjectMeta | None:
+                del key
+                raise StorageError("RustFS transiently down")
+
+        res_pre = await sync_model_cache_from_store(
+            model_dir=tmp_path / "out-pre",
+            s3_prefix=prefix,
+            store=_HeadFailStore(store_root),
+            env={"HF_HUB_OFFLINE": "1"},
+        )
+        assert res_pre.attempted is True
+        assert res_pre.succeeded is False
+        assert res_pre.integrity_error is False
+        assert "RustFS transiently down" in (res_pre.warning or "")
+
+        # 2. Post-manifest list_objects StorageError fails closed (integrity_error=True, /readyz=503, /v1/embed=503).
+        class _ListFailStore(FilesystemSnapshotStore):
+            async def list_objects(self, prefix: str = "") -> list[StoredObjectMeta]:
+                del prefix
+                raise StorageError("RustFS 500 during list")
+
+        pool_list = EmbeddingWorkerPool(
+            enabled=True, num_workers=1, model_dir=tmp_path / "out-list", worker_argv=worker_argv
+        )
+        app_list = build_svc_embed_app(
+            pool=pool_list,
+            internal_token="tok",
+            host_env={"HF_HUB_OFFLINE": "1"},
+            model_store=_ListFailStore(store_root),
+            model_s3_prefix=prefix,
+            warm_on_startup=True,
+        )
+        async with (
+            app_list.router.lifespan_context(app_list),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app_list), base_url="http://test") as client,
+        ):
+            sr = app_list.state.model_sync_result
+            assert sr is not None and sr.succeeded is False
+            assert sr.integrity_error is True
+            assert "RustFS 500 during list" in (sr.warning or "")
+            assert pool_list.workers_ready == 0
+            assert (await client.get("/readyz")).status_code == 503
+            assert (
+                await client.post("/v1/embed", headers={"Authorization": "Bearer tok"}, json={"texts": ["x"]})
+            ).status_code == 503
+
+        # 3. Post-manifest OSError (e.g. disk full on manifest write) fails closed (integrity_error=True, /readyz=503).
+        def _boom_write(dest: Path, data: bytes) -> None:
+            del dest, data
+            raise OSError("No space left on device")
+
+        monkeypatch.setattr("svc_embed.services.model_sync._write_bytes_atomically", _boom_write)
+        pool_os = EmbeddingWorkerPool(
+            enabled=True, num_workers=1, model_dir=tmp_path / "out-os", worker_argv=worker_argv
+        )
+        app_os = build_svc_embed_app(
+            pool=pool_os,
+            internal_token="tok",
+            host_env={"HF_HUB_OFFLINE": "1"},
+            model_store=store,
+            model_s3_prefix=prefix,
+            warm_on_startup=True,
+        )
+        async with (
+            app_os.router.lifespan_context(app_os),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app_os), base_url="http://test") as client,
+        ):
+            sr_os = app_os.state.model_sync_result
+            assert sr_os is not None and sr_os.succeeded is False
+            assert sr_os.integrity_error is True
+            assert "No space left on device" in (sr_os.warning or "")
+            assert pool_os.workers_ready == 0
+            assert (await client.get("/readyz")).status_code == 503
+            assert (
+                await client.post("/v1/embed", headers={"Authorization": "Bearer tok"}, json={"texts": ["x"]})
+            ).status_code == 503
+
+    asyncio.run(_run())
