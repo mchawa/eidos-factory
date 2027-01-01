@@ -7,7 +7,7 @@
 - **`deploy/k8s/base/`**:
   - `namespace.yaml` — `eidos-factory` namespace.
   - `configmap.yaml` — non-secret configuration (`S3_*`, `API_INDEX_URL`, `EMBED_*`, `INDEXER_*`).
-  - `secret.example.yaml` — **6 least-privilege Secrets** partitioned by trust boundary (`db`, `storage`, `api`, `embed`, `indexer`, `console`). Intentionally omitted from `kustomization.yaml`.
+  - `secret.example.yaml` — **6 least-privilege Secrets** partitioned by trust boundary (`db`, `storage`, `api`, `embed`, `indexer`, `console`), plus optional `eidos-factory-github-app-secrets` mounted read-only into `worker-indexer` only. Intentionally omitted from `kustomization.yaml`.
   - `postgres.yaml` — PostgreSQL 18 `StatefulSet` (UID/GID/fsGroup `70`, `PGDATA=/var/lib/postgresql/18/docker`, 20Gi PVC).
   - `rustfs.yaml` — Apache-2.0 RustFS `StatefulSet` (UID/GID/fsGroup `10001`, ports `9000`/`9001`, 50Gi PVC).
   - `migrate-job.yaml` — two independent per-service `Job`s: `eidos-factory-migrate-api-index` (`/app/apps/api-index/scripts/migrate.sh`: `python -m api_index.db.migrate` + idempotent S3 bucket initialization) and `eidos-factory-migrate-worker-indexer` (`/app/apps/worker-indexer/scripts/migrate.sh`: `python -m worker_indexer.db.migrate`).
@@ -30,6 +30,29 @@ Never commit real credentials. Copy `deploy/k8s/base/secret.example.yaml` into y
 kubectl apply -f deploy/k8s/base/namespace.yaml
 # Apply your populated Secrets from your secret manager before applying workloads
 ```
+
+### Optional: GitHub App Installation Token Authentication
+
+Instead of static PATs (`GITHUB_TOKEN`), register a GitHub App on your organization and grant **least-privilege permissions**:
+
+- **Repository permissions — `Contents: Read`** (required for `git ls-remote`, clones, and fetches).
+- **Repository permissions — `Webhooks: Read & Write`** (optional; only needed if enabling automated push webhook provisioning).
+- **Metadata: Read** (granted automatically by GitHub).
+
+Download the App's unencrypted RSA private key (`>= 2048`-bit PKCS#1 or PKCS#8 PEM), store it in `eidos-factory-github-app-secrets` under key `private-key.pem` (never commit it or store raw PEMs in PostgreSQL), and let `worker-indexer` mount it read-only at `/var/run/secrets/eidos-factory/github-app/private-key.pem` (`defaultMode: 292` / `0444`, `optional: true`; kubelet `..data` atomic-rotation symlinks inside `ALLOWED_SECRET_FILE_DIRS` are supported):
+
+```bash
+kubectl -n eidos-factory create secret generic eidos-factory-github-app-secrets \
+  --from-file=private-key.pem=/path/to/github-app.private-key.pem
+```
+
+Then register GitHub repositories via `POST /v1/admin/repos` (or `PATCH /v1/admin/repos/{repo_id}`) with:
+
+- `github_app_id`: numeric GitHub App ID
+- `github_app_installation_id`: numeric org installation ID
+- `github_app_private_key_file`: `/var/run/secrets/eidos-factory/github-app/private-key.pem` (or `github_app_private_key_env` for env-var injection)
+
+Do not set `token_env` on GitHub App repositories. Existing PAT repositories continue using `token_env` unchanged alongside GitHub App repositories.
 
 ## 2. Apply Base Manifests (Bundled RustFS)
 

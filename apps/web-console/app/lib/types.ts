@@ -72,6 +72,10 @@ export interface AdminRepoItem {
   clone_url: string | null;
   token_env: string | null;
   webhook_secret_env: string | null;
+  github_app_id?: number | null;
+  github_app_installation_id?: number | null;
+  github_app_private_key_env?: string | null;
+  github_app_private_key_file?: string | null;
   enabled: boolean;
   index_enabled: boolean;
   history_depth: number | null;
@@ -167,6 +171,10 @@ export interface RepoCreateInput {
   clone_url?: string | null;
   token_env?: string | null;
   webhook_secret_env?: string | null;
+  github_app_id?: number | null;
+  github_app_installation_id?: number | null;
+  github_app_private_key_env?: string | null;
+  github_app_private_key_file?: string | null;
   enabled?: boolean;
   index_enabled?: boolean;
   history_depth?: number | null;
@@ -181,6 +189,10 @@ export interface RepoUpdateInput {
   clone_url?: string | null;
   token_env?: string | null;
   webhook_secret_env?: string | null;
+  github_app_id?: number | null;
+  github_app_installation_id?: number | null;
+  github_app_private_key_env?: string | null;
+  github_app_private_key_file?: string | null;
   enabled?: boolean;
   index_enabled?: boolean;
   history_depth?: number | null;

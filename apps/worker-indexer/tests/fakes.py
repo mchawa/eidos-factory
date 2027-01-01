@@ -140,6 +140,10 @@ class InMemoryWorkerIndexerRepository:
         history_depth: int | None = None,
         max_snapshots: int | None = None,
         poll_interval_seconds: int | None = None,
+        github_app_id: int | None = None,
+        github_app_installation_id: int | None = None,
+        github_app_private_key_env: str | None = None,
+        github_app_private_key_file: str | None = None,
     ) -> RepoRecord:
         valid_forge = validate_forge(forge)
         norm_slug = normalize_repo_slug(slug)
@@ -172,6 +176,10 @@ class InMemoryWorkerIndexerRepository:
             next_poll_at=None,
             created_at=now,
             updated_at=now,
+            github_app_id=github_app_id,
+            github_app_installation_id=github_app_installation_id,
+            github_app_private_key_env=github_app_private_key_env,
+            github_app_private_key_file=github_app_private_key_file,
         )
         self._repos[rec.id] = rec
         self._repos_by_key[key] = rec.id

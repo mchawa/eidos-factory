@@ -350,6 +350,10 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
             "next_poll_at": None,
             "created_at": now,
             "updated_at": now,
+            "github_app_id": None,
+            "github_app_installation_id": None,
+            "github_app_private_key_env": None,
+            "github_app_private_key_file": None,
         }
         poll_row = RepoPollState(
             repo_id=1,
@@ -690,23 +694,77 @@ def test_live_postgres_worker_indexer_queue_and_fencing() -> None:
                 )
                 repo_ids: list[int] = []
                 for idx in range(4):
-                    rid = (
-                        await conn.execute(
-                            text(
-                                "INSERT INTO repos (forge, slug, default_branch, enabled, index_enabled) "
-                                "VALUES ('github', :slug, 'main', TRUE, TRUE) "
-                                "ON CONFLICT (forge, slug) DO UPDATE SET enabled = TRUE, index_enabled = TRUE "
-                                "RETURNING id"
-                            ),
-                            {"slug": f"acme/live-worker-{idx}"},
-                        )
-                    ).scalar_one()
+                    if idx == 0:
+                        rid = (
+                            await conn.execute(
+                                text(
+                                    "INSERT INTO repos (forge, slug, default_branch, enabled, index_enabled, "
+                                    "github_app_id, github_app_installation_id, github_app_private_key_file) "
+                                    "VALUES ('github', :slug, 'main', TRUE, TRUE, 101, 202, "
+                                    "'/var/run/secrets/eidos-factory/github-app/private-key.pem') "
+                                    "ON CONFLICT (forge, slug) DO UPDATE SET enabled = TRUE, index_enabled = TRUE, "
+                                    "token_env = NULL, github_app_id = 101, github_app_installation_id = 202, "
+                                    "github_app_private_key_env = NULL, "
+                                    "github_app_private_key_file = '/var/run/secrets/eidos-factory/github-app/private-key.pem' "
+                                    "RETURNING id"
+                                ),
+                                {"slug": f"acme/live-worker-{idx}"},
+                            )
+                        ).scalar_one()
+                    elif idx == 1:
+                        rid = (
+                            await conn.execute(
+                                text(
+                                    "INSERT INTO repos (forge, slug, default_branch, enabled, index_enabled, "
+                                    "github_app_id, github_app_installation_id, github_app_private_key_env) "
+                                    "VALUES ('github', :slug, 'main', TRUE, TRUE, 303, 404, 'GH_APP_PRIVATE_KEY') "
+                                    "ON CONFLICT (forge, slug) DO UPDATE SET enabled = TRUE, index_enabled = TRUE, "
+                                    "token_env = NULL, github_app_id = 303, github_app_installation_id = 404, "
+                                    "github_app_private_key_env = 'GH_APP_PRIVATE_KEY', "
+                                    "github_app_private_key_file = NULL "
+                                    "RETURNING id"
+                                ),
+                                {"slug": f"acme/live-worker-{idx}"},
+                            )
+                        ).scalar_one()
+                    else:
+                        rid = (
+                            await conn.execute(
+                                text(
+                                    "INSERT INTO repos (forge, slug, default_branch, enabled, index_enabled) "
+                                    "VALUES ('github', :slug, 'main', TRUE, TRUE) "
+                                    "ON CONFLICT (forge, slug) DO UPDATE SET enabled = TRUE, index_enabled = TRUE "
+                                    "RETURNING id"
+                                ),
+                                {"slug": f"acme/live-worker-{idx}"},
+                            )
+                        ).scalar_one()
                     repo_ids.append(int(rid))
 
             repo_store = PostgresWorkerIndexerRepository(engine)
             assert await repo_store.check_health() is True
+
+            # Verify worker-indexer reads back github_app_* columns cleanly via get_repo and list_repos_due_for_poll
+            gh_file_repo = await repo_store.get_repo(repo_ids[0])
+            assert gh_file_repo is not None
+            assert gh_file_repo.github_app_id == 101
+            assert gh_file_repo.github_app_installation_id == 202
+            assert gh_file_repo.github_app_private_key_env is None
+            assert gh_file_repo.github_app_private_key_file == (
+                "/var/run/secrets/eidos-factory/github-app/private-key.pem"
+            )
+
+            gh_env_repo = await repo_store.get_repo(repo_ids[1])
+            assert gh_env_repo is not None
+            assert gh_env_repo.github_app_id == 303
+            assert gh_env_repo.github_app_installation_id == 404
+            assert gh_env_repo.github_app_private_key_env == "GH_APP_PRIVATE_KEY"
+            assert gh_env_repo.github_app_private_key_file is None
+
             due = await repo_store.list_repos_due_for_poll(limit=20)
-            assert any(r.id == repo_ids[0] for r in due)
+            due_0 = next((r for r in due if r.id == repo_ids[0]), None)
+            assert due_0 is not None and due_0.github_app_id == 101
+            assert due_0.github_app_private_key_file == "/var/run/secrets/eidos-factory/github-app/private-key.pem"
 
             polled = await repo_store.record_repo_poll_result(
                 repo_ids[0],

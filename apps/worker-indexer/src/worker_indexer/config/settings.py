@@ -11,7 +11,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from factory_core.security import parse_allowed_secret_envs
+from factory_core.security import parse_allowed_secret_envs, parse_allowed_secret_file_dirs
 
 DEFAULT_INDEXER_WORK_DIR = "/work"
 DEFAULT_MAX_CONCURRENCY = 2
@@ -89,6 +89,7 @@ class IndexerWorkerConfig(BaseModel):
     embed_service_url: str | None = None
     embed_internal_token: str | None = None
     allowed_secret_envs: frozenset[str] | None = None
+    allowed_secret_file_dirs: tuple[str, ...] | None = None
     eidos_binary: str = Field(default="eidos", min_length=1)
 
     @field_validator("poll_tick_seconds", "claim_poll_seconds", "reclaim_interval_seconds")
@@ -120,6 +121,7 @@ def load_worker_config_from_env(env: Mapping[str, str] | None = None) -> Indexer
     embed_service_url = source.get("EMBED_SERVICE_URL", "").strip() or None
     embed_internal_token = source.get("EMBED_INTERNAL_TOKEN", "").strip() or None
     allowed_secret_envs = parse_allowed_secret_envs(source.get("ALLOWED_SECRET_ENVS"))
+    allowed_secret_file_dirs = parse_allowed_secret_file_dirs(source.get("ALLOWED_SECRET_FILE_DIRS"))
     eidos_binary = source.get("EIDOS_BINARY", "").strip() or "eidos"
 
     return IndexerWorkerConfig(
@@ -191,6 +193,7 @@ def load_worker_config_from_env(env: Mapping[str, str] | None = None) -> Indexer
         embed_service_url=embed_service_url,
         embed_internal_token=embed_internal_token,
         allowed_secret_envs=allowed_secret_envs,
+        allowed_secret_file_dirs=allowed_secret_file_dirs,
         eidos_binary=eidos_binary,
     )
 

@@ -279,6 +279,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert "http://svc-embed:8082" in api_svc["environment"]["EMBED_SERVICE_URL"]
     assert "35" in str(api_svc["environment"]["EMBED_PROXY_TIMEOUT_SECONDS"])
     assert "S3_FORCE_PATH_STYLE" in api_svc["environment"]
+    assert "ALLOWED_SECRET_FILE_DIRS" in api_svc["environment"]
     assert "GITHUB_TOKEN" not in api_svc["environment"] and "GITLAB_TOKEN" not in api_svc["environment"]
 
     embed_svc = compose_apps["services"]["svc-embed"]
@@ -308,6 +309,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert ":?" in indexer_svc["environment"]["EMBED_INTERNAL_TOKEN"]
     assert "http://svc-embed:8082" in indexer_svc["environment"]["EMBED_SERVICE_URL"]
     assert "S3_FORCE_PATH_STYLE" in indexer_svc["environment"]
+    assert "ALLOWED_SECRET_FILE_DIRS" in indexer_svc["environment"]
     assert any(str(t).startswith("/work") for t in indexer_svc.get("tmpfs", []))
 
     web_svc = compose_apps["services"]["web-console"]
@@ -338,6 +340,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         "EMBED_PROXY_TIMEOUT_SECONDS=35",
         "EMBED_REQUEST_TIMEOUT_SECONDS=30",
         "HF_HUB_OFFLINE=1",
+        "ALLOWED_SECRET_FILE_DIRS=",
         "CONSOLE_SESSION_SECRET=",
     ):
         assert required_var in env_apps_example
@@ -478,10 +481,21 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert api_c["readinessProbe"]["timeoutSeconds"] >= 5
     api_env_map = {e["name"]: e for e in api_c["env"]}
     api_env_names = set(api_env_map)
-    assert {"DATABASE_URL", "ADMIN_API_TOKEN", "EMBED_SERVICE_URL", "EMBED_INTERNAL_TOKEN"} <= api_env_names
+    assert {
+        "DATABASE_URL",
+        "ADMIN_API_TOKEN",
+        "EMBED_SERVICE_URL",
+        "EMBED_INTERNAL_TOKEN",
+        "ALLOWED_SECRET_FILE_DIRS",
+    } <= api_env_names
     assert "GITHUB_TOKEN" not in api_env_names and "GITLAB_TOKEN" not in api_env_names
     cm_data = parsed["deploy/k8s/base/configmap.yaml"][0]["data"]
+    assert cm_data["ALLOWED_SECRET_FILE_DIRS"] == "/var/run/secrets/eidos-factory/github-app"
     assert cm_data["EMBED_MODEL_S3_PREFIX"]
+    assert api_env_map["ALLOWED_SECRET_FILE_DIRS"]["valueFrom"]["configMapKeyRef"] == {
+        "name": "eidos-factory-config",
+        "key": "ALLOWED_SECRET_FILE_DIRS",
+    }
     assert api_env_map["EMBED_PROXY_TIMEOUT_SECONDS"]["valueFrom"]["configMapKeyRef"]["key"] == (
         "EMBED_PROXY_TIMEOUT_SECONDS"
     )
@@ -513,7 +527,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     embed_vols = {v["name"]: v for v in embed_pod["volumes"]}
     assert embed_vols["models"]["emptyDir"]["sizeLimit"] == "6Gi"
 
-    # worker-indexer: Deployment (/healthz + /readyz, /work mount), HPA, PDB
+    # worker-indexer: Deployment (/healthz + /readyz, /work mount, optional 0444/292 GitHub App Secret), HPA, PDB
     indexer_docs = {doc["kind"]: doc for doc in parsed["deploy/k8s/base/worker-indexer.yaml"]}
     assert {"Service", "Deployment", "HorizontalPodAutoscaler", "PodDisruptionBudget"} == set(indexer_docs)
     indexer_pod = indexer_docs["Deployment"]["spec"]["template"]["spec"]
@@ -525,6 +539,22 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert indexer_c["readinessProbe"]["httpGet"]["path"] == "/readyz"
     assert indexer_c["readinessProbe"]["timeoutSeconds"] >= 5
     assert any(m["mountPath"] == "/work" for m in indexer_c["volumeMounts"])
+    indexer_env_map = {e["name"]: e for e in indexer_c["env"]}
+    assert "ALLOWED_SECRET_FILE_DIRS" in indexer_env_map
+    assert indexer_env_map["ALLOWED_SECRET_FILE_DIRS"]["valueFrom"]["configMapKeyRef"] == {
+        "name": "eidos-factory-config",
+        "key": "ALLOWED_SECRET_FILE_DIRS",
+    }
+    gh_app_mount = next(
+        (m for m in indexer_c["volumeMounts"] if m["mountPath"] == "/var/run/secrets/eidos-factory/github-app"),
+        None,
+    )
+    assert gh_app_mount is not None and gh_app_mount.get("readOnly") is True
+    gh_app_vol = next((v for v in indexer_pod.get("volumes", []) if v["name"] == gh_app_mount["name"]), None)
+    assert gh_app_vol is not None
+    assert gh_app_vol["secret"]["secretName"] == "eidos-factory-github-app-secrets"
+    assert gh_app_vol["secret"]["defaultMode"] == 292
+    assert gh_app_vol["secret"]["optional"] is True
 
     # web-console: Deployment (ZERO DATABASE_URL, ZERO Forge/admin secrets), PDB
     web_docs = {doc["kind"]: doc for doc in parsed["deploy/k8s/base/web-console.yaml"]}
@@ -546,6 +576,22 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     }
     assert web_secret_names == {"eidos-factory-console-secrets"}
 
+    # eidos-factory-github-app-secrets must NEVER be mounted or referenced on api-index, svc-embed, or web-console.
+    for isolated_label, isolated_pod in (("api-index", api_pod), ("svc-embed", embed_pod), ("web-console", web_pod)):
+        vol_secret_names = {
+            vol["secret"]["secretName"]
+            for vol in isolated_pod.get("volumes", [])
+            if isinstance(vol.get("secret"), dict) and "secretName" in vol["secret"]
+        }
+        assert "eidos-factory-github-app-secrets" not in vol_secret_names, isolated_label
+        env_secret_names = {
+            e["valueFrom"]["secretKeyRef"]["name"]
+            for container in isolated_pod["containers"]
+            for e in container.get("env", [])
+            if isinstance(e.get("valueFrom"), dict) and "secretKeyRef" in e["valueFrom"]
+        }
+        assert "eidos-factory-github-app-secrets" not in env_secret_names, isolated_label
+
     # Partitioned Secrets example never leaks DB secrets into embed or console secrets.
     secrets_by_name = {doc["metadata"]["name"]: doc for doc in parsed["deploy/k8s/base/secret.example.yaml"]}
     assert {
@@ -554,6 +600,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         "eidos-factory-api-secrets",
         "eidos-factory-embed-secrets",
         "eidos-factory-indexer-secrets",
+        "eidos-factory-github-app-secrets",
         "eidos-factory-console-secrets",
     } <= set(secrets_by_name)
     assert "DATABASE_URL" not in secrets_by_name["eidos-factory-embed-secrets"]["stringData"]

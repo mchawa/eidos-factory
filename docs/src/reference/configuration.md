@@ -45,7 +45,8 @@
 | `EMBED_SERVICE_URL` | `http://svc-embed:8082` | Internal URL for `svc-embed` proxy and health checks |
 | `EMBED_INTERNAL_TOKEN` | — (required when `EMBED_SERVICE_URL` set) | Internal Bearer token sent to `svc-embed` (client tokens are never forwarded) |
 | `EMBED_PROXY_TIMEOUT_SECONDS` | `35` | Upstream embed proxy timeout (strictly greater than `svc-embed`'s `30s` `EMBED_REQUEST_TIMEOUT_SECONDS` so `504` propagates cleanly) |
-| `ALLOWED_SECRET_ENVS` | unset (uses built-in denylist) | Optional comma-separated allowlist restricting env var names accepted for repo `token_env` and `webhook_secret_env` |
+| `ALLOWED_SECRET_ENVS` | unset (uses built-in denylist) | Optional comma-separated allowlist restricting env var names accepted for repo `token_env`, `webhook_secret_env`, and `github_app_private_key_env` |
+| `ALLOWED_SECRET_FILE_DIRS` | `/var/run/secrets/eidos-factory,/run/secrets/eidos-factory,/etc/eidos-factory/secrets` | Optional comma-separated allowlist of absolute secret mount directories accepted for repo `github_app_private_key_file` |
 | `GITHUB_WEBHOOK_SECRET` | `""` | Default GitHub HMAC-SHA256 webhook secret (referenced via repo `webhook_secret_env`) |
 | `GITLAB_WEBHOOK_TOKEN` | `""` | Default GitLab webhook token (referenced via repo `webhook_secret_env`) |
 | `LOG_LEVEL` | `INFO` | Structured JSON log level |
@@ -76,7 +77,8 @@
 | :--- | :--- | :--- |
 | `EMBED_SERVICE_URL` | `http://svc-embed:8082` | Internal URL passed to `eidos index semantic sync` |
 | `EMBED_INTERNAL_TOKEN` | — | Internal Bearer token passed to `eidos index semantic sync` |
-| `ALLOWED_SECRET_ENVS` | unset | Optional comma-separated allowlist for repo `token_env` resolution |
+| `ALLOWED_SECRET_ENVS` | unset | Optional comma-separated allowlist for repo `token_env` and `github_app_private_key_env` resolution |
+| `ALLOWED_SECRET_FILE_DIRS` | `/var/run/secrets/eidos-factory,/run/secrets/eidos-factory,/etc/eidos-factory/secrets` | Optional comma-separated allowlist of absolute secret mount directories permitted for `github_app_private_key_file` |
 | `INDEXER_WORK_DIR` | `/work` | Ephemeral workspace holding LRU bare Git mirrors and detached worktrees |
 | `INDEXER_MAX_CONCURRENCY` | `2` | Concurrent indexing job slots per worker replica |
 | `INDEXER_MAX_MIRROR_DISK_MB` | `4096` | LRU disk budget for bare Git mirrors before oldest mirrors are evicted |
@@ -85,7 +87,7 @@
 | `INDEXER_ORPHAN_MIN_AGE_SECONDS` | `3600` | Minimum age before deleting unreferenced S3 objects (clamped to `>= max(3600, 2 * lease_seconds)`) |
 | `INDEXER_POLLER_ENABLED` | `true` | Enable leader-elected concurrent `git ls-remote` repository polling |
 | `INDEXER_POLL_CONCURRENCY` | `8` | Maximum concurrent `git ls-remote` checks on the leader replica |
-| `GITHUB_TOKEN` / `GITLAB_TOKEN` | `""` | Read-only Forge PATs referenced via repo `token_env` (ephemeral `0o700` `GIT_ASKPASS`) |
+| `GITHUB_TOKEN` / `GITLAB_TOKEN` | `""` | Read-only Forge PATs referenced via repo `token_env` (ephemeral `0o700` `GIT_ASKPASS`); GitHub App repos use short-lived cached installation tokens instead |
 | `LOG_LEVEL` | `INFO` | Structured JSON log level |
 
 ## `web-console` (`:3000`)

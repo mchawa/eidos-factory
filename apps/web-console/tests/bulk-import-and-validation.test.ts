@@ -16,12 +16,14 @@ import {
   stateTone,
 } from "../app/lib/format";
 import {
+  containsPemMaterial,
   parseIntStrict,
   validateBranchName,
   validateEnvVarRef,
   validateHttpsCloneUrl,
   validatePublicApiUrl,
   validateRepoSlug,
+  validateSecretFileRef,
 } from "../app/lib/validation";
 
 describe("Bulk JSON/YAML repository import parser", () => {
@@ -61,6 +63,149 @@ describe("Bulk JSON/YAML repository import parser", () => {
       expect(seqRes.payload.repos).toHaveLength(2);
       expect(seqRes.payload.repos[0]?.history_depth).toBeNull();
       expect(seqRes.payload.repos[1]?.forge).toBe("bare_git");
+    }
+  });
+
+  it("preserves and validates github_app_* fields in JSON and YAML without stripping credentials", () => {
+    const jsonAppRes = parseBulkReposInput(
+      JSON.stringify([
+        {
+          slug: "acme/app-file",
+          forge: "github",
+          github_app_id: 101,
+          github_app_installation_id: 202,
+          github_app_private_key_file: "/var/run/secrets/eidos-factory/github-app/private-key.pem",
+        },
+        {
+          slug: "acme/app-env",
+          forge: "github",
+          github_app_id: 303,
+          github_app_installation_id: 404,
+          github_app_private_key_env: "GITHUB_APP_PRIVATE_KEY",
+        },
+      ]),
+    );
+    expect(jsonAppRes.ok).toBe(true);
+    if (jsonAppRes.ok) {
+      expect(jsonAppRes.payload.repos[0]).toMatchObject({
+        slug: "acme/app-file",
+        token_env: null,
+        github_app_id: 101,
+        github_app_installation_id: 202,
+        github_app_private_key_env: null,
+        github_app_private_key_file: "/var/run/secrets/eidos-factory/github-app/private-key.pem",
+      });
+      expect(jsonAppRes.payload.repos[1]).toMatchObject({
+        slug: "acme/app-env",
+        token_env: null,
+        github_app_id: 303,
+        github_app_installation_id: 404,
+        github_app_private_key_env: "GITHUB_APP_PRIVATE_KEY",
+        github_app_private_key_file: null,
+      });
+    }
+
+    const yamlApp = [
+      "repos:",
+      "  - slug: acme/yaml-app",
+      "    forge: github",
+      "    github_app_id: 777",
+      "    github_app_installation_id: 888",
+      "    github_app_private_key_file: /var/run/secrets/eidos-factory/github-app/private-key.pem",
+    ].join("\n");
+    const yamlAppRes = parseBulkReposInput(yamlApp);
+    expect(yamlAppRes.ok).toBe(true);
+    if (yamlAppRes.ok) {
+      expect(yamlAppRes.payload.repos[0]).toMatchObject({
+        slug: "acme/yaml-app",
+        github_app_id: 777,
+        github_app_installation_id: 888,
+        github_app_private_key_file: "/var/run/secrets/eidos-factory/github-app/private-key.pem",
+        github_app_private_key_env: null,
+      });
+    }
+
+    const dashes = "-".repeat(5);
+    const rawPem = `${dashes}BEGIN RSA PRIVATE KEY${dashes}\nMIIBFAKE\n${dashes}END RSA PRIVATE KEY${dashes}`;
+    const invalidGitHubAppCases = [
+      // Mutual exclusion with token_env
+      {
+        slug: "acme/conflict",
+        forge: "github",
+        token_env: "GITHUB_TOKEN",
+        github_app_id: 1,
+        github_app_installation_id: 2,
+        github_app_private_key_env: "GH_APP_KEY",
+      },
+      // Non-github forge
+      {
+        slug: "acme/gitlab-app",
+        forge: "gitlab",
+        github_app_id: 1,
+        github_app_installation_id: 2,
+        github_app_private_key_env: "GH_APP_KEY",
+      },
+      // Missing installation_id
+      {
+        slug: "acme/no-inst",
+        forge: "github",
+        github_app_id: 1,
+        github_app_private_key_env: "GH_APP_KEY",
+      },
+      // Both key env and key file
+      {
+        slug: "acme/both-keys",
+        forge: "github",
+        github_app_id: 1,
+        github_app_installation_id: 2,
+        github_app_private_key_env: "GH_APP_KEY",
+        github_app_private_key_file: "/var/run/secrets/eidos-factory/github-app/private-key.pem",
+      },
+      // Neither key env nor key file
+      {
+        slug: "acme/no-key",
+        forge: "github",
+        github_app_id: 1,
+        github_app_installation_id: 2,
+      },
+      // Raw PEM in key env, key file, or token_env
+      {
+        slug: "acme/pem-env",
+        forge: "github",
+        github_app_id: 1,
+        github_app_installation_id: 2,
+        github_app_private_key_env: rawPem,
+      },
+      {
+        slug: "acme/pem-file",
+        forge: "github",
+        github_app_id: 1,
+        github_app_installation_id: 2,
+        github_app_private_key_file: rawPem,
+      },
+      {
+        slug: "acme/pem-token",
+        forge: "github",
+        token_env: rawPem,
+      },
+      // Traversal / relative path / boolean ID
+      {
+        slug: "acme/traversal",
+        forge: "github",
+        github_app_id: 1,
+        github_app_installation_id: 2,
+        github_app_private_key_file: "/var/run/secrets/eidos-factory/../../etc/passwd",
+      },
+      {
+        slug: "acme/bool-id",
+        forge: "github",
+        github_app_id: true,
+        github_app_installation_id: 2,
+        github_app_private_key_env: "GH_APP_KEY",
+      },
+    ];
+    for (const bad of invalidGitHubAppCases) {
+      expect(parseBulkReposInput(JSON.stringify([bad])).ok).toBe(false);
     }
   });
 
@@ -107,7 +252,7 @@ describe("Bulk JSON/YAML repository import parser", () => {
 });
 
 describe("Validation and formatting helpers", () => {
-  it("validates slugs, branches, HTTPS URLs, env-var references, and strict integers", () => {
+  it("validates slugs, branches, HTTPS URLs, env-var references, secret-file refs, and strict integers", () => {
     expect(validateRepoSlug("Acme/Payments")).toEqual({ ok: true, value: "acme/payments" });
     expect(validateRepoSlug("invalid-slug").ok).toBe(false);
     expect(validateRepoSlug("acme/../evil").ok).toBe(false);
@@ -137,6 +282,19 @@ describe("Validation and formatting helpers", () => {
     expect(validateEnvVarRef("ADMIN_API_TOKEN", "webhook_secret_env").ok).toBe(false);
     expect(validateEnvVarRef("S3_ACCESS_KEY_ID", "token_env").ok).toBe(false);
     expect(validateEnvVarRef("KUBERNETES_SERVICE_HOST", "token_env").ok).toBe(false);
+
+    const dashes = "-".repeat(5);
+    expect(containsPemMaterial(`${dashes}BEGIN PRIVATE KEY${dashes}`)).toBe(true);
+    expect(containsPemMaterial("/var/run/secrets/eidos-factory/github-app/private-key.pem")).toBe(false);
+    expect(
+      validateSecretFileRef("/var/run/secrets/eidos-factory/github-app/private-key.pem", "github_app_private_key_file"),
+    ).toEqual({
+      ok: true,
+      value: "/var/run/secrets/eidos-factory/github-app/private-key.pem",
+    });
+    expect(validateSecretFileRef("relative/key.pem", "github_app_private_key_file").ok).toBe(false);
+    expect(validateSecretFileRef("/var/run/secrets/../etc/passwd", "github_app_private_key_file").ok).toBe(false);
+    expect(validateSecretFileRef("file:///var/run/secrets/key.pem", "github_app_private_key_file").ok).toBe(false);
 
     expect(parseIntStrict("42", { min: 1, max: 100 })).toBe(42);
     expect(parseIntStrict("42.5", { min: 1, max: 100 })).toBeNull();

@@ -23,6 +23,7 @@ data:
   EIDOS_SEMANTIC_VARIANT: "quantized"
   EMBED_MODEL_S3_PREFIX: "models/harrier-oss-v1-0.6b/quantized"
   ALLOWED_SECRET_ENVS: ""
+  ALLOWED_SECRET_FILE_DIRS: "/var/run/secrets/eidos-factory/github-app"
   INDEXER_MAX_CONCURRENCY: "2"
   INDEXER_MAX_MIRROR_DISK_MB: "4096"
   INDEXER_LEASE_SECONDS: "300"

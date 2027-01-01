@@ -5,6 +5,7 @@ import {
   validateEnvVarRef,
   validateHttpsCloneUrl,
   validateRepoSlug,
+  validateSecretFileRef,
 } from "./validation";
 
 export const MAX_BULK_REPOS = 500;
@@ -260,20 +261,29 @@ function validateRepoEntry(entry: unknown, index: number): { ok: true; repo: Rep
     return { ok: false, error: `${prefix} (${slugRes.value}): ${cloneUrlRes.error}` };
   }
 
-  const tokenEnvRes = validateEnvVarRef(
-    obj.token_env === undefined || obj.token_env === null ? null : String(obj.token_env),
-    "token_env",
-  );
+  const parseOptionalString = (
+    val: unknown,
+    field: string,
+  ): { ok: true; value: string | null } | { ok: false; error: string } => {
+    if (val === undefined || val === null) {
+      return { ok: true, value: null };
+    }
+    if (typeof val !== "string") {
+      return { ok: false, error: `${prefix} (${slugRes.value}): '${field}' must be a string.` };
+    }
+    return { ok: true, value: val };
+  };
+
+  const tokenRaw = parseOptionalString(obj.token_env, "token_env");
+  if (!tokenRaw.ok) return tokenRaw;
+  const tokenEnvRes = validateEnvVarRef(tokenRaw.value, "token_env");
   if (!tokenEnvRes.ok) {
     return { ok: false, error: `${prefix} (${slugRes.value}): ${tokenEnvRes.error}` };
   }
 
-  const webhookEnvRes = validateEnvVarRef(
-    obj.webhook_secret_env === undefined || obj.webhook_secret_env === null
-      ? null
-      : String(obj.webhook_secret_env),
-    "webhook_secret_env",
-  );
+  const webhookRaw = parseOptionalString(obj.webhook_secret_env, "webhook_secret_env");
+  if (!webhookRaw.ok) return webhookRaw;
+  const webhookEnvRes = validateEnvVarRef(webhookRaw.value, "webhook_secret_env");
   if (!webhookEnvRes.ok) {
     return { ok: false, error: `${prefix} (${slugRes.value}): ${webhookEnvRes.error}` };
   }
@@ -298,12 +308,71 @@ function validateRepoEntry(entry: unknown, index: number): { ok: true; repo: Rep
     if (val === undefined || val === null || val === "") {
       return { ok: true, value: null };
     }
+    if (typeof val === "boolean") {
+      return { ok: false, error: `${prefix} (${slugRes.value}): '${field}' must be an integer (${min}..${max}).` };
+    }
     const parsed = parseIntStrict(val, { min, max });
     if (parsed === null) {
       return { ok: false, error: `${prefix} (${slugRes.value}): '${field}' must be an integer (${min}..${max}).` };
     }
     return { ok: true, value: parsed };
   };
+
+  const appIdRes = parseOptionalInt(obj.github_app_id, "github_app_id", 1, Number.MAX_SAFE_INTEGER);
+  if (!appIdRes.ok) return appIdRes;
+  const appInstIdRes = parseOptionalInt(
+    obj.github_app_installation_id,
+    "github_app_installation_id",
+    1,
+    Number.MAX_SAFE_INTEGER,
+  );
+  if (!appInstIdRes.ok) return appInstIdRes;
+
+  const appKeyEnvRaw = parseOptionalString(obj.github_app_private_key_env, "github_app_private_key_env");
+  if (!appKeyEnvRaw.ok) return appKeyEnvRaw;
+  const appKeyEnvRes = validateEnvVarRef(appKeyEnvRaw.value, "github_app_private_key_env");
+  if (!appKeyEnvRes.ok) {
+    return { ok: false, error: `${prefix} (${slugRes.value}): ${appKeyEnvRes.error}` };
+  }
+
+  const appKeyFileRaw = parseOptionalString(obj.github_app_private_key_file, "github_app_private_key_file");
+  if (!appKeyFileRaw.ok) return appKeyFileRaw;
+  const appKeyFileRes = validateSecretFileRef(appKeyFileRaw.value, "github_app_private_key_file");
+  if (!appKeyFileRes.ok) {
+    return { ok: false, error: `${prefix} (${slugRes.value}): ${appKeyFileRes.error}` };
+  }
+
+  const hasGitHubApp =
+    appIdRes.value !== null ||
+    appInstIdRes.value !== null ||
+    appKeyEnvRes.value !== null ||
+    appKeyFileRes.value !== null;
+  if (hasGitHubApp) {
+    if (forge !== "github") {
+      return {
+        ok: false,
+        error: `${prefix} (${slugRes.value}): GitHub App authentication is only supported for forge='github'.`,
+      };
+    }
+    if (tokenEnvRes.value !== null) {
+      return {
+        ok: false,
+        error: `${prefix} (${slugRes.value}): configure either 'token_env' or GitHub App authentication, not both.`,
+      };
+    }
+    if (appIdRes.value === null || appInstIdRes.value === null) {
+      return {
+        ok: false,
+        error: `${prefix} (${slugRes.value}): both 'github_app_id' and 'github_app_installation_id' are required for GitHub App authentication.`,
+      };
+    }
+    if (Boolean(appKeyEnvRes.value) === Boolean(appKeyFileRes.value)) {
+      return {
+        ok: false,
+        error: `${prefix} (${slugRes.value}): specify exactly one of 'github_app_private_key_env' or 'github_app_private_key_file'.`,
+      };
+    }
+  }
 
   const depthRes = parseOptionalInt(obj.history_depth, "history_depth", 1, 100_000);
   if (!depthRes.ok) return depthRes;
@@ -321,6 +390,14 @@ function validateRepoEntry(entry: unknown, index: number): { ok: true; repo: Rep
       clone_url: cloneUrlRes.value,
       token_env: tokenEnvRes.value,
       webhook_secret_env: webhookEnvRes.value,
+      ...(hasGitHubApp
+        ? {
+            github_app_id: appIdRes.value,
+            github_app_installation_id: appInstIdRes.value,
+            github_app_private_key_env: appKeyEnvRes.value,
+            github_app_private_key_file: appKeyFileRes.value,
+          }
+        : {}),
       enabled,
       index_enabled: indexEnabled,
       history_depth: depthRes.value,

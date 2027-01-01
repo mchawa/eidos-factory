@@ -790,6 +790,113 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
     expect(screen.getByText("repos.bulk_upsert")).toBeInTheDocument();
   });
 
+  it("renders GitHub App badge in repo table, shows read-only notice in RepoEditorSheet, and omits unchanged token_env on edit", async () => {
+    const user = userEvent.setup();
+    const submitted: Array<Record<string, string>> = [];
+    const githubAppRepo: AdminRepoItem = {
+      ...SAMPLE_REPOS[0]!,
+      id: 9,
+      slug: "acme/app-auth-repo",
+      token_env: null,
+      webhook_secret_env: "GITHUB_WEBHOOK_SECRET",
+      github_app_id: 101,
+      github_app_installation_id: 202,
+      github_app_private_key_env: null,
+      github_app_private_key_file: "/var/run/secrets/eidos-factory/github-app/private-key.pem",
+    };
+
+    const AppStub = createRoutesStub([
+      {
+        path: "/",
+        Component: ConsoleLayout,
+        HydrateFallback: () => null,
+        loader: () => ({
+          actor: "ops@acme",
+          expiresAt: "2026-12-31T00:00:00Z",
+          overview: SAMPLE_OVERVIEW,
+          backendError: null,
+        }),
+        children: [
+          {
+            index: true,
+            Component: ReposOverviewPage,
+            HydrateFallback: () => null,
+            loader: () => ({
+              repos: [githubAppRepo],
+              total: 1,
+              page: 1,
+              pageSize: 50,
+              filters: { q: "", forge: "", enabled: "" },
+              settings: SAMPLE_SETTINGS,
+              serverNowMs: Date.parse("2026-12-30T12:00:00Z"),
+            }),
+            action: async ({ request }) => {
+              const fd = await request.formData();
+              const fields: Record<string, string> = {};
+              for (const [k, v] of fd.entries()) fields[k] = String(v);
+              submitted.push(fields);
+              return { ok: true, message: "Updated repository #9." };
+            },
+          },
+        ],
+      },
+    ]);
+
+    render(<AppStub initialEntries={["/"]} />);
+    expect(await screen.findByText("acme/app-auth-repo")).toBeInTheDocument();
+    expect(screen.getByText("GitHub App #101 (inst #202)")).toBeInTheDocument();
+    expect(
+      screen.getByText("key file: /var/run/secrets/eidos-factory/github-app/private-key.pem"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("token: —")).not.toBeInTheDocument();
+
+    // Open edit drawer and verify read-only GitHub App info notice + omitted token_env on save
+    await user.click(screen.getByRole("button", { name: "Edit repository acme/app-auth-repo" }));
+    const editDialog = await screen.findByRole("dialog");
+    expect(within(editDialog).getByText(/Authenticated via/i)).toBeInTheDocument();
+    expect(within(editDialog).getByText("GitHub App #101 (inst #202)")).toBeInTheDocument();
+    expect(within(editDialog).getByText(/token_env/i)).toBeInTheDocument();
+
+    await user.click(within(editDialog).getByRole("button", { name: "Save Repository" }));
+    await waitFor(() => {
+      expect(submitted).toHaveLength(1);
+    });
+    expect(submitted[0]?.intent).toBe("save_repo");
+    expect(submitted[0]?.repo_id).toBe("9");
+    expect("token_env" in (submitted[0] ?? {})).toBe(false);
+
+    // Server action also omits token_env from upstream PATCH JSON when absent from FormData
+    await withAdminCookie(async (cookie) => {
+      let patchBody: Record<string, unknown> | null = null;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        if (String(input).includes("/v1/admin/repos/9") && init?.method === "PATCH") {
+          patchBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return Response.json(githubAppRepo);
+        }
+        return Response.json({});
+      });
+      const fd = new FormData();
+      fd.set("intent", "save_repo");
+      fd.set("repo_id", "9");
+      fd.set("forge", "github");
+      fd.set("default_branch", "main");
+      fd.set("enabled", "on");
+      fd.set("index_enabled", "on");
+      const res = await reposAction({
+        request: new Request("http://console.local/", {
+          method: "POST",
+          headers: { Cookie: cookie },
+          body: fd,
+        }),
+        params: {},
+        context: {},
+      } as never);
+      expect(res).toMatchObject({ ok: true });
+      expect(patchBody).not.toBeNull();
+      expect("token_env" in (patchBody ?? {})).toBe(false);
+    });
+  });
+
   it("renders /login with fail-closed alert when CONSOLE_SESSION_SECRET is unconfigured", async () => {
     const LoginStub = createRoutesStub([
       {

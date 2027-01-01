@@ -112,6 +112,25 @@ class Repo(ApiIndexSQLModel, table=True):
             "poll_interval_seconds IS NULL OR (poll_interval_seconds >= 0 AND poll_interval_seconds <= 86400)",
             name="repos_poll_interval_seconds_check",
         ),
+        CheckConstraint(
+            "github_app_id IS NULL OR github_app_id >= 1",
+            name="repos_github_app_id_check",
+        ),
+        CheckConstraint(
+            "github_app_installation_id IS NULL OR github_app_installation_id >= 1",
+            name="repos_github_app_installation_id_check",
+        ),
+        CheckConstraint(
+            "(github_app_id IS NULL AND github_app_installation_id IS NULL "
+            "AND github_app_private_key_env IS NULL AND github_app_private_key_file IS NULL) "
+            "OR (forge = 'github' AND token_env IS NULL "
+            "AND github_app_id IS NOT NULL AND github_app_installation_id IS NOT NULL "
+            "AND ((github_app_private_key_env IS NOT NULL AND btrim(github_app_private_key_env) <> '' "
+            "AND github_app_private_key_file IS NULL) "
+            "OR (github_app_private_key_file IS NOT NULL AND btrim(github_app_private_key_file) <> '' "
+            "AND github_app_private_key_env IS NULL)))",
+            name="repos_github_app_config_check",
+        ),
         Index("idx_repos_enabled", "enabled", "index_enabled"),
     )
 
@@ -122,6 +141,10 @@ class Repo(ApiIndexSQLModel, table=True):
     clone_url: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
     token_env: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
     webhook_secret_env: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    github_app_id: int | None = Field(default=None, sa_column=Column(BigInteger(), nullable=True))
+    github_app_installation_id: int | None = Field(default=None, sa_column=Column(BigInteger(), nullable=True))
+    github_app_private_key_env: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    github_app_private_key_file: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
     enabled: bool = Field(default=True, sa_column=Column(Boolean(), nullable=False, server_default=text("true")))
     index_enabled: bool = Field(default=True, sa_column=Column(Boolean(), nullable=False, server_default=text("true")))
     history_depth: int | None = Field(default=None, sa_column=Column(Integer(), nullable=True))

@@ -21,7 +21,7 @@ protocol: openapi
 - `GET /metrics` — Prometheus v0.0.4 text exposition metrics.
 
 ## Client Endpoints
-- `GET /v1/repos` — (`readOrAdminBearer`) lists enabled repositories authorized for the caller token (`all_repos` or `selected_repos`) with latest snapshot summary metadata and optional `available_snapshots` summaries (`commit_sha`, `schema_version`, `embedding_schema_version`, `has_embeddings`, `built_at`), deduplicated per `(commit_sha, schema_version)`, ordered newest to oldest, and bounded by effective `max_snapshots` (preserving `is_latest`).
+- `GET /v1/repos` — (`readOrAdminBearer`) lists enabled repositories authorized for the caller token (`all_repos` or `selected_repos`) with latest snapshot summary metadata and optional `available_snapshots` summaries (`commit_sha`, `schema_version`, `embedding_schema_version`, `has_embeddings`, `built_at`), deduplicated per `(commit_sha, schema_version)`, ordered newest to oldest, and bounded by effective `max_snapshots` (preserving `is_latest`; omits all internal credential refs including `token_env` and `github_app_*`).
 - `GET /v1/repos/{repo_id}/index-snapshot` — (`readOrAdminBearer`) downloads an immutable compressed SQLite `index.db` snapshot (`?sha=latest|<hex>&encoding=zstd|gzip&schema_version=<ver>`), enforcing repository scope (`403`), evaluating `If-None-Match` (`304`) prior to generating any `302` presigned S3/RustFS redirect (`Cache-Control: private, no-store`), preserving `Cache-Control: public, max-age=31536000, immutable` on pinned-SHA `200` responses (shared caches/CDNs in front of `api-index` must enforce Bearer authentication and repository-scope checks or avoid caching authenticated responses across principals), and emitting `ETag` plus all 9 integrity/schema headers (`X-Eidos-Repo-Id`, `X-Eidos-Commit-Sha`, `X-Eidos-Snapshot-Sha256`, `X-Eidos-Snapshot-Wire-Sha256`, `X-Eidos-Snapshot-Encoding`, `X-Eidos-Snapshot-Uncompressed-Bytes`, `X-Eidos-Schema-Version`, `X-Eidos-Embedding-Schema-Version`, `X-Eidos-Has-Embeddings`) on `200`, `302`, and `304`. All `404` responses emit `Cache-Control: no-store`; snapshot-miss `404` responses for authorized enabled repositories include deduplicated `available_snapshots` for closest merge-base fallback (omitted when the repository itself is missing/disabled, and excluding the requested snapshot row when its backing artifact is missing from object storage on direct stream requests). Strictly read-only (non-GET writes rejected `405`).
 - `POST /v1/embed` — (`readOrAdminBearer`) enforces per-token rate limiting (`429` + `Retry-After`) and `256 KiB` body cap (`413`), validates `texts` (1..16 strings up to 16384 chars) and `is_query`, and proxies to internal `svc-embed` using `EMBED_INTERNAL_TOKEN` (never leaking client tokens), propagating `503`/`504` gracefully.
 
@@ -31,11 +31,11 @@ protocol: openapi
 
 ## Operator Admin Endpoints (`/v1/admin/*`, `adminBearer`)
 - `GET /v1/admin/overview` — aggregated platform counts (`repos`, `snapshots`, `jobs`, `tokens`), live DB/storage/`svc-embed` health, and active `server_settings`.
-- `GET /v1/admin/repos` — paginated repository list (`q`, `forge`, `enabled`, `limit`, `offset`) with latest snapshot and active job summaries.
-- `POST /v1/admin/repos` — registers a single repository (HTTPS-only `clone_url`, env-var secret refs only).
+- `GET /v1/admin/repos` — paginated repository list (`q`, `forge`, `enabled`, `limit`, `offset`) with latest snapshot, active job summaries, and non-secret credential references (`token_env`, `webhook_secret_env`, `github_app_*`).
+- `POST /v1/admin/repos` — registers a single repository (HTTPS-only `clone_url`, env-var or allowed secret-file refs only; rejects raw PEM material, non-GitHub App configs, and simultaneous `token_env` + GitHub App auth).
 - `POST /v1/admin/repos/bulk` — atomically upserts up to 500 repositories (`2 MiB` cap) with optional `trigger_rebuild`.
 - `GET /v1/admin/repos/{repo_id}` — returns repository detail, active job, and recent snapshots.
-- `PATCH /v1/admin/repos/{repo_id}` — partially updates repository settings (HTTPS-only `clone_url`, env-var refs only).
+- `PATCH /v1/admin/repos/{repo_id}` — partially updates repository settings (`RepoUpdateRequest`, validating merged GitHub App / PAT auth state, HTTPS-only `clone_url`, and env-var/secret-file refs only).
 - `DELETE /v1/admin/repos/{repo_id}` — deletes a repository and cascades its snapshots, jobs, and token bindings.
 - `POST /v1/admin/repos/{repo_id}/rebuild` — enqueues or coalesces an administrative rebuild job (`202`).
 - `GET /v1/admin/jobs` — lists indexing jobs filtered by `status` or `repo_id`.
