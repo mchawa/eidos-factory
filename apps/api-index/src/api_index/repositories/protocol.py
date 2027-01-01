@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -140,8 +140,13 @@ class ApiIndexRepository(Protocol):
         """Fetch a snapshot by primary key."""
         ...
 
-    async def get_latest_snapshot(self, repo_id: int) -> SnapshotRecord | None:
-        """Fetch the current is_latest=True snapshot for repo_id."""
+    async def get_latest_snapshot(
+        self,
+        repo_id: int,
+        *,
+        schema_version: str | None = None,
+    ) -> SnapshotRecord | None:
+        """Fetch the current is_latest=True snapshot (or newest matching schema_version) for repo_id."""
         ...
 
     async def get_snapshot_by_sha(
@@ -173,6 +178,7 @@ class ApiIndexRepository(Protocol):
         *,
         max_per_repo: Mapping[int, int] | None = None,
         default_limit: int = 5,
+        exclude_snapshot_ids: Collection[int] | None = None,
     ) -> dict[int, list[SnapshotRecord]]:
         """Batch-fetch retained snapshots per repo ordered newest-first, preserving is_latest rows."""
         ...

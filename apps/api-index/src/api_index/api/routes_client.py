@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection, Sequence
 from typing import Any
 
 from fastapi import APIRouter, Request, Response
@@ -33,10 +32,41 @@ from api_index.api.schemas import (
 )
 from api_index.services.auth import AuthError
 from api_index.services.embed_proxy import EmbedProxyError
-from factory_core.db.types import RepoRecord
+from factory_core.db.types import RepoRecord, SnapshotRecord
 from factory_core.storage import ObjectNotFoundError, StorageError
 
 _SNAPSHOT_SHA_QUERY_RE = re.compile(r"\A(?:latest|[0-9a-fA-F]{7,64})\Z")
+_MAX_SCHEMA_VERSION_LEN = 64
+_SCHEMA_VERSION_INVALID_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\s]")
+
+
+def _parse_schema_version_param(raw: str | None) -> tuple[str | None, Response | None]:
+    """Validate optional schema_version query parameter (1..64 printable non-whitespace characters)."""
+    if raw is None:
+        return None, None
+    if not raw or len(raw) > _MAX_SCHEMA_VERSION_LEN or _SCHEMA_VERSION_INVALID_RE.search(raw) is not None:
+        return None, error_response(
+            f"Invalid 'schema_version' query parameter; expected 1..{_MAX_SCHEMA_VERSION_LEN} printable non-whitespace characters.",
+            status_code=400,
+        )
+    return raw, None
+
+
+def _dedupe_retained_snapshots(snapshots: Sequence[SnapshotRecord]) -> list[SnapshotRecord]:
+    """Deduplicate retained rows by (commit_sha, schema_version), keeping the winning row newest-first."""
+    winners: dict[tuple[str, str], SnapshotRecord] = {}
+    for snap in snapshots:
+        key = (snap.commit_sha.lower(), snap.schema_version)
+        existing = winners.get(key)
+        if existing is None or (snap.is_latest, snap.built_at, snap.id) > (
+            existing.is_latest,
+            existing.built_at,
+            existing.id,
+        ):
+            winners[key] = snap
+    deduped = list(winners.values())
+    deduped.sort(key=lambda s: (s.built_at, s.id), reverse=True)
+    return deduped
 
 
 def _etag_matches_if_none_match(header_value: str, *, etag: str, raw_sha256: str) -> bool:
@@ -75,11 +105,15 @@ async def _retained_snapshot_summaries(
     runtime: ApiIndexRuntime,
     repo: RepoRecord,
     *,
-    exclude_snapshot_id: int | None = None,
+    exclude_snapshot_ids: Collection[int] | None = None,
+    exclude_commit_schema: tuple[str, str] | None = None,
+    default_max_snapshots: int | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch compact retained snapshot summaries for one authorized enabled repo."""
     if repo.max_snapshots is not None:
         effective_max = repo.max_snapshots
+    elif default_max_snapshots is not None:
+        effective_max = default_max_snapshots
     else:
         settings = await get_effective_settings(runtime.store)
         effective_max = settings.default_max_snapshots
@@ -87,10 +121,12 @@ async def _retained_snapshot_summaries(
         [repo.id],
         max_per_repo={repo.id: effective_max},
         default_limit=effective_max,
+        exclude_snapshot_ids=exclude_snapshot_ids,
     )
-    retained = retained_map.get(repo.id, [])
-    if exclude_snapshot_id is not None:
-        retained = [snap for snap in retained if snap.id != exclude_snapshot_id]
+    retained = _dedupe_retained_snapshots(retained_map.get(repo.id, []))
+    if exclude_commit_schema is not None:
+        excl_sha, excl_sv = exclude_commit_schema
+        retained = [snap for snap in retained if (snap.commit_sha.lower(), snap.schema_version) != (excl_sha, excl_sv)]
     return [serialize_retained_snapshot(snap) for snap in retained]
 
 
@@ -135,22 +171,22 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
         max_per_repo = {
             repo.id: (repo.max_snapshots if repo.max_snapshots is not None else default_max) for repo in repos
         }
-        latest_by_repo, retained_by_repo = await asyncio.gather(
-            runtime.store.get_latest_snapshots_for_repos(page_ids),
-            runtime.store.list_snapshots_for_repos(
-                page_ids,
-                max_per_repo=max_per_repo,
-                default_limit=default_max,
-            ),
+        retained_by_repo = await runtime.store.list_snapshots_for_repos(
+            page_ids,
+            max_per_repo=max_per_repo,
+            default_limit=default_max,
         )
-        items = [
-            serialize_client_repo(
-                repo,
-                latest_snapshot=latest_by_repo.get(repo.id),
-                available_snapshots=retained_by_repo.get(repo.id, []),
+        items: list[dict[str, Any]] = []
+        for repo in repos:
+            retained = retained_by_repo.get(repo.id, [])
+            latest_snapshot = next((snap for snap in retained if snap.is_latest), None)
+            items.append(
+                serialize_client_repo(
+                    repo,
+                    latest_snapshot=latest_snapshot,
+                    available_snapshots=_dedupe_retained_snapshots(retained),
+                )
             )
-            for repo in repos
-        ]
         return orjson_response({"items": items, "total": total, "limit": limit, "offset": offset})
 
     @router.get("/v1/repos/{repo_id}/index-snapshot")
@@ -185,16 +221,28 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
         if encoding_raw not in ("zstd", "gzip"):
             return error_response("Unsupported 'encoding'; expected 'zstd' or 'gzip'.", status_code=400)
 
+        schema_version, schema_err = _parse_schema_version_param(request.query_params.get("schema_version"))
+        if schema_err is not None:
+            return schema_err
+
         repo = await runtime.store.get_repo(parsed_repo_id)
         if repo is None or not repo.enabled:
             runtime.metrics.snapshot_downloads.inc(encoding=encoding_raw, outcome="not_found")
-            return error_response("Repository not found.", status_code=404)
+            return error_response(
+                "Repository not found.",
+                status_code=404,
+                headers={"Cache-Control": "no-store"},
+            )
 
         is_latest_query = sha.lower() == "latest"
         if is_latest_query:
-            snapshot = await runtime.store.get_latest_snapshot(parsed_repo_id)
+            snapshot = await runtime.store.get_latest_snapshot(parsed_repo_id, schema_version=schema_version)
         else:
-            snapshot = await runtime.store.get_snapshot_by_sha(parsed_repo_id, sha.lower())
+            snapshot = await runtime.store.get_snapshot_by_sha(
+                parsed_repo_id,
+                sha.lower(),
+                schema_version=schema_version,
+            )
 
         if snapshot is None:
             available_snapshots = await _retained_snapshot_summaries(runtime, repo)
@@ -259,7 +307,9 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
             available_snapshots = await _retained_snapshot_summaries(
                 runtime,
                 repo,
-                exclude_snapshot_id=snapshot.id,
+                exclude_snapshot_ids=(snapshot.id,),
+                exclude_commit_schema=(snapshot.commit_sha.lower(), snapshot.schema_version),
+                default_max_snapshots=settings.default_max_snapshots,
             )
             runtime.metrics.snapshot_downloads.inc(encoding=encoding_raw, outcome="not_found")
             return error_response(

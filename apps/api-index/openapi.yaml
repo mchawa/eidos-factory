@@ -85,9 +85,10 @@ components:
         available_snapshots:
           type: array
           description: >
-            Retained snapshot summaries for the repository ordered newest to oldest (bounded by effective
-            max_snapshots). Omitted when the repository itself is missing or disabled, and excludes any
-            snapshot whose backing artifact is missing from object storage.
+            Retained snapshot summaries for the repository ordered newest to oldest, deduplicated per
+            (commit_sha, schema_version) (bounded by effective max_snapshots). Omitted when the repository
+            itself is missing or disabled, and excludes the requested snapshot row when its backing
+            artifact is missing from object storage on direct stream requests.
           items: { $ref: "#/components/schemas/RetainedSnapshotSummary" }
     SnapshotSummary:
       type: object
@@ -148,8 +149,8 @@ components:
         available_snapshots:
           type: array
           description: >
-            Retained snapshot summaries for this repository ordered newest to oldest (bounded by effective
-            max_snapshots, preserving is_latest).
+            Retained snapshot summaries for this repository ordered newest to oldest, deduplicated per
+            (commit_sha, schema_version) (bounded by effective max_snapshots, preserving is_latest).
           items: { $ref: "#/components/schemas/RetainedSnapshotSummary" }
     IndexJob:
       type: object
@@ -385,13 +386,25 @@ paths:
           in: query
           required: false
           schema: { type: string, enum: [zstd, gzip], default: zstd }
+        - name: schema_version
+          in: query
+          required: false
+          description: >
+            Optional Eidos SQLite schema version filter (1..64 printable non-whitespace characters).
+            Disambiguates multi-schema snapshots sharing the same commit_sha, and selects the newest
+            matching snapshot when paired with sha=latest.
+          schema: { type: string, minLength: 1, maxLength: 64 }
         - name: If-None-Match
           in: header
           required: false
           schema: { type: string }
       responses:
         "200":
-          description: Streamed compressed SQLite index snapshot bytes
+          description: >
+            Streamed compressed SQLite index snapshot bytes. Emits Cache-Control: no-cache for sha=latest
+            and Cache-Control: public, max-age=31536000, immutable for pinned SHAs. Shared caches/CDNs in
+            front of api-index must enforce Bearer auth and repository-scope authorization checks (or avoid
+            caching authenticated responses across principals).
           headers:
             ETag: { schema: { type: string } }
             Cache-Control: { schema: { type: string } }
@@ -426,13 +439,15 @@ paths:
         "304":
           description: Snapshot unchanged (evaluated prior to 302 redirect generation)
         "400":
-          description: Invalid repo_id, sha, or encoding
+          description: Invalid repo_id, sha, encoding, or schema_version
         "401":
           description: Unauthorized
         "403":
           description: Token not scoped to requested repository
         "404":
-          description: Repository or snapshot not found (snapshot misses return Cache-Control no-store and available_snapshots)
+          description: >
+            Repository or snapshot not found (emits Cache-Control: no-store; snapshot misses for authorized
+            enabled repositories return available_snapshots)
           headers:
             Cache-Control: { schema: { type: string } }
           content:

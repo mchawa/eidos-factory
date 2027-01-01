@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib.util
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 from fastapi.testclient import TestClient
 
-from api_index import build_api_index_app
+from api_index import RetainedSnapshotSummary, build_api_index_app
 from api_index.services.auth import generate_api_token
 from factory_core.db.types import SnapshotCreate
 from factory_core.storage import FilesystemSnapshotStore, S3Config, S3SnapshotStore, snapshot_object_key
@@ -260,6 +261,51 @@ def test_snapshot_scoped_auth_etag_headers_and_presign_redirect(tmp_path: Path) 
             )
             assert write_resp.status_code == 405
 
+        # Snapshot-miss 404 for authorized enabled repo returns Cache-Control: no-store + available_snapshots
+        miss_resp = client.get(
+            f"/v1/repos/{repo_a_id}/index-snapshot?sha={'e' * 40}",
+            headers={"Authorization": f"Bearer {scoped_plain}"},
+        )
+        assert miss_resp.status_code == 404
+        assert miss_resp.headers["cache-control"] == "no-store"
+        miss_avail = miss_resp.json()["available_snapshots"]
+        assert [s["commit_sha"] for s in miss_avail] == [sha_latest, sha_old]
+        for item in miss_avail:
+            RetainedSnapshotSummary.model_validate(item)
+
+        # Missing and disabled repos return 404 with Cache-Control: no-store and omit available_snapshots
+        missing_repo_404 = client.get(
+            "/v1/repos/99999/index-snapshot",
+            headers={"Authorization": f"Bearer {all_plain}"},
+        )
+        assert missing_repo_404.status_code == 404
+        assert missing_repo_404.headers["cache-control"] == "no-store"
+        assert "available_snapshots" not in missing_repo_404.json()
+
+        disabled_repo = asyncio.run(store.get_repo_by_forge_slug("github", "acme/disabled"))
+        assert disabled_repo is not None
+        disabled_repo_404 = client.get(
+            f"/v1/repos/{disabled_repo.id}/index-snapshot",
+            headers={"Authorization": f"Bearer {all_plain}"},
+        )
+        assert disabled_repo_404.status_code == 404
+        assert disabled_repo_404.headers["cache-control"] == "no-store"
+        assert "available_snapshots" not in disabled_repo_404.json()
+
+        # max_snapshots bounds available_snapshots on both GET /v1/repos and snapshot-miss 404
+        asyncio.run(store.update_repo(repo_a_id, max_snapshots=1))
+        bounded_repos = client.get("/v1/repos", headers={"Authorization": f"Bearer {scoped_plain}"})
+        assert bounded_repos.status_code == 200
+        assert [s["commit_sha"] for s in bounded_repos.json()["items"][0]["available_snapshots"]] == [sha_latest]
+        bounded_miss = client.get(
+            f"/v1/repos/{repo_a_id}/index-snapshot?sha={'e' * 40}",
+            headers={"Authorization": f"Bearer {scoped_plain}"},
+        )
+        assert bounded_miss.status_code == 404
+        assert bounded_miss.headers["cache-control"] == "no-store"
+        assert [s["commit_sha"] for s in bounded_miss.json()["available_snapshots"]] == [sha_latest]
+        asyncio.run(store.update_repo(repo_a_id, clear_max_snapshots=True))
+
     # Now verify S3 302 presigned redirect with S3_PUBLIC_ENDPOINT_URL AND If-None-Match evaluated FIRST!
     asyncio.run(store.update_server_settings(presigned_redirect_enabled=True, presigned_ttl_seconds=180))
     s3_store = S3SnapshotStore(
@@ -309,6 +355,50 @@ def test_snapshot_scoped_auth_etag_headers_and_presign_redirect(tmp_path: Path) 
         assert redir.headers["x-eidos-has-embeddings"] == "true"
 
 
+class _CountingClientStore(InMemoryApiIndexRepository):
+    """Counting InMemoryApiIndexRepository subclass to assert query batching and settings caching."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.single_latest_calls = 0
+        self.batch_latest_calls = 0
+        self.single_list_calls = 0
+        self.batch_list_calls = 0
+        self.settings_calls = 0
+
+    async def get_server_settings(self):  # type: ignore[override]
+        self.settings_calls += 1
+        return await super().get_server_settings()
+
+    async def get_latest_snapshot(self, repo_id: int, *, schema_version: str | None = None):  # type: ignore[override]
+        self.single_latest_calls += 1
+        return await super().get_latest_snapshot(repo_id, schema_version=schema_version)
+
+    async def get_latest_snapshots_for_repos(self, repo_ids):  # type: ignore[override]
+        self.batch_latest_calls += 1
+        return await super().get_latest_snapshots_for_repos(repo_ids)
+
+    async def list_snapshots(self, repo_id: int, *, limit: int = 50):  # type: ignore[override]
+        self.single_list_calls += 1
+        return await super().list_snapshots(repo_id, limit=limit)
+
+    async def list_snapshots_for_repos(
+        self,
+        repo_ids,
+        *,
+        max_per_repo=None,
+        default_limit=5,
+        exclude_snapshot_ids=None,
+    ):  # type: ignore[override]
+        self.batch_list_calls += 1
+        return await super().list_snapshots_for_repos(
+            repo_ids,
+            max_per_repo=max_per_repo,
+            default_limit=default_limit,
+            exclude_snapshot_ids=exclude_snapshot_ids,
+        )
+
+
 def test_snapshot_validation_and_missing_artifact_errors(tmp_path: Path) -> None:
     """Verify invalid params (400), missing repo/snapshot (404), and missing backing object (404)."""
     store = InMemoryApiIndexRepository()
@@ -321,17 +411,26 @@ def test_snapshot_validation_and_missing_artifact_errors(tmp_path: Path) -> None
         assert client.get("/v1/repos/abc/index-snapshot", headers=headers).status_code == 400
         assert client.get(f"/v1/repos/{repo_a_id}/index-snapshot?sha=not-hex!", headers=headers).status_code == 400
         assert client.get(f"/v1/repos/{repo_a_id}/index-snapshot?encoding=lz4", headers=headers).status_code == 400
+        # Invalid schema_version query values (empty, whitespace, oversized, control chars) -> 400
+        for bad_sv in ("", "%20%20", "a" * 65, "4%0a5", "4%00", "4%205"):
+            bad_sv_resp = client.get(
+                f"/v1/repos/{repo_a_id}/index-snapshot?schema_version={bad_sv}",
+                headers=headers,
+            )
+            assert bad_sv_resp.status_code == 400, f"expected 400 for schema_version={bad_sv!r}"
         assert client.get("/v1/repos?limit=0", headers=headers).status_code == 400
         assert client.get("/v1/repos?offset=-1", headers=headers).status_code == 400
-        # Missing repo & disabled repo -> 404 without available_snapshots
+        # Missing repo & disabled repo -> 404 with Cache-Control: no-store and without available_snapshots
         missing_repo_resp = client.get("/v1/repos/9999/index-snapshot", headers=headers)
         assert missing_repo_resp.status_code == 404
+        assert missing_repo_resp.headers["cache-control"] == "no-store"
         assert "available_snapshots" not in missing_repo_resp.json()
 
         disabled_repo = asyncio.run(store.get_repo_by_forge_slug("github", "acme/disabled"))
         assert disabled_repo is not None
         disabled_repo_resp = client.get(f"/v1/repos/{disabled_repo.id}/index-snapshot", headers=headers)
         assert disabled_repo_resp.status_code == 404
+        assert disabled_repo_resp.headers["cache-control"] == "no-store"
         assert "available_snapshots" not in disabled_repo_resp.json()
 
         # Enabled repo without snapshots -> 404 with empty available_snapshots and Cache-Control: no-store
@@ -344,12 +443,18 @@ def test_snapshot_validation_and_missing_artifact_errors(tmp_path: Path) -> None
         missing_obj_latest = client.get(f"/v1/repos/{repo_a_id}/index-snapshot", headers=headers)
         assert missing_obj_latest.status_code == 404
         assert missing_obj_latest.headers["cache-control"] == "no-store"
-        assert [s["commit_sha"] for s in missing_obj_latest.json()["available_snapshots"]] == [_sha_old]
+        avail_latest = missing_obj_latest.json()["available_snapshots"]
+        assert [s["commit_sha"] for s in avail_latest] == [_sha_old]
+        for item in avail_latest:
+            RetainedSnapshotSummary.model_validate(item)
 
         missing_obj_old = client.get(f"/v1/repos/{repo_a_id}/index-snapshot?sha={_sha_old}", headers=headers)
         assert missing_obj_old.status_code == 404
         assert missing_obj_old.headers["cache-control"] == "no-store"
-        assert [s["commit_sha"] for s in missing_obj_old.json()["available_snapshots"]] == [_sha_latest]
+        avail_old = missing_obj_old.json()["available_snapshots"]
+        assert [s["commit_sha"] for s in avail_old] == [_sha_latest]
+        for item in avail_old:
+            RetainedSnapshotSummary.model_validate(item)
 
     # StorageError during streaming -> 503
     class _BrokenSnapshotStore(FilesystemSnapshotStore):
@@ -385,40 +490,8 @@ def test_snapshot_validation_and_missing_artifact_errors(tmp_path: Path) -> None
 
 
 def test_client_list_repos_pagination_total_and_zero_n_plus_one(tmp_path: Path) -> None:
-    """GET /v1/repos returns true paginated total and batches latest-snapshot lookups without N+1 queries."""
-
-    class _CountingStore(InMemoryApiIndexRepository):
-        def __init__(self) -> None:
-            super().__init__()
-            self.single_latest_calls = 0
-            self.batch_latest_calls = 0
-            self.single_list_calls = 0
-            self.batch_list_calls = 0
-            self.settings_calls = 0
-
-        async def get_server_settings(self):  # type: ignore[override]
-            self.settings_calls += 1
-            return await super().get_server_settings()
-
-        async def get_latest_snapshot(self, repo_id: int):  # type: ignore[override]
-            self.single_latest_calls += 1
-            return await super().get_latest_snapshot(repo_id)
-
-        async def get_latest_snapshots_for_repos(self, repo_ids):  # type: ignore[override]
-            self.batch_latest_calls += 1
-            return await super().get_latest_snapshots_for_repos(repo_ids)
-
-        async def list_snapshots(self, repo_id: int, *, limit: int = 50):  # type: ignore[override]
-            self.single_list_calls += 1
-            return await super().list_snapshots(repo_id, limit=limit)
-
-        async def list_snapshots_for_repos(self, repo_ids, *, max_per_repo=None, default_limit=5):  # type: ignore[override]
-            self.batch_list_calls += 1
-            return await super().list_snapshots_for_repos(
-                repo_ids, max_per_repo=max_per_repo, default_limit=default_limit
-            )
-
-    store = _CountingStore()
+    """GET /v1/repos returns true paginated total and runs a single atomic list_snapshots_for_repos query per page."""
+    store = _CountingClientStore()
     fs_store = FilesystemSnapshotStore(tmp_path / "snaps")
 
     async def _seed() -> tuple[list[int], str, str]:
@@ -494,6 +567,8 @@ def test_client_list_repos_pagination_total_and_zero_n_plus_one(tmp_path: Path) 
         assert [item["slug"] for item in body["items"]] == ["acme/repo-2", "acme/repo-3"]
         assert all(item["latest_snapshot"] is not None for item in body["items"])
         assert all(len(item["available_snapshots"]) == 1 for item in body["items"])
+        assert store.batch_list_calls == 1
+        assert store.batch_latest_calls == 0
 
         scoped_page = client.get("/v1/repos?limit=2&offset=2", headers={"Authorization": f"Bearer {scoped_plain}"})
         assert scoped_page.status_code == 200
@@ -502,6 +577,8 @@ def test_client_list_repos_pagination_total_and_zero_n_plus_one(tmp_path: Path) 
         assert len(scoped_body["items"]) == 1
         assert scoped_body["items"][0]["slug"] == "acme/repo-2"
         assert len(scoped_body["items"][0]["available_snapshots"]) == 1
+        assert store.batch_list_calls == 2
+        assert store.batch_latest_calls == 0
 
         # Empty page short-circuits without querying settings or snapshot tables.
         empty_page = client.get("/v1/repos?limit=2&offset=100", headers={"Authorization": f"Bearer {all_plain}"})
@@ -509,7 +586,470 @@ def test_client_list_repos_pagination_total_and_zero_n_plus_one(tmp_path: Path) 
         assert empty_page.json() == {"items": [], "total": 5, "limit": 2, "offset": 100}
 
     assert store.single_latest_calls == 0
-    assert store.batch_latest_calls == 2
+    assert store.batch_latest_calls == 0
     assert store.single_list_calls == 0
     assert store.batch_list_calls == 2
     assert store.settings_calls == 2
+
+
+def test_client_list_repos_all_overrides_skips_settings_query(tmp_path: Path) -> None:
+    """When every repo on a GET /v1/repos page sets max_snapshots, get_server_settings is skipped."""
+    store = _CountingClientStore()
+    fs_store = FilesystemSnapshotStore(tmp_path / "snaps")
+    digest = hashlib.sha256(b"payload").hexdigest()
+
+    async def _seed() -> str:
+        for idx, limit in enumerate((2, 3)):
+            repo = await store.create_repo(forge="github", slug=f"acme/ovr-{idx}", max_snapshots=limit)
+            sha = f"{idx + 1:040x}"
+            await store.commit_snapshot(
+                SnapshotCreate(
+                    repo_id=repo.id,
+                    commit_sha=sha,
+                    branch="main",
+                    schema_version="4",
+                    embedding_schema_version="",
+                    uncompressed_sha256=digest,
+                    uncompressed_bytes=7,
+                    zstd_object_key=snapshot_object_key(
+                        repo_id=repo.id,
+                        commit_sha=sha,
+                        schema_version="4",
+                        embedding_schema_version="",
+                        uncompressed_sha256=digest,
+                        encoding="zstd",
+                    ),
+                    zstd_sha256=digest,
+                    zstd_bytes=7,
+                    gzip_object_key=snapshot_object_key(
+                        repo_id=repo.id,
+                        commit_sha=sha,
+                        schema_version="4",
+                        embedding_schema_version="",
+                        uncompressed_sha256=digest,
+                        encoding="gzip",
+                    ),
+                    gzip_sha256=digest,
+                    gzip_bytes=7,
+                ),
+                update_latest=True,
+            )
+        plain, prefix, thash = generate_api_token("read")
+        await store.create_api_token(
+            name="ovr-reader",
+            token_prefix=prefix,
+            token_hash=thash,
+            role="read",
+            scope_mode="all_repos",
+        )
+        return plain
+
+    token = asyncio.run(_seed())
+    app = build_api_index_app(store=store, snapshot_store=fs_store)
+    with TestClient(app) as client:
+        resp = client.get("/v1/repos", headers={"Authorization": f"Bearer {token}"})
+        assert resp.status_code == 200
+        items = resp.json()["items"]
+        assert len(items) == 2
+        assert all(item["latest_snapshot"] is not None for item in items)
+        assert all(len(item["available_snapshots"]) == 1 for item in items)
+
+    assert store.settings_calls == 0
+    assert store.batch_latest_calls == 0
+    assert store.batch_list_calls == 1
+
+
+def test_disabled_repo_with_snapshots_and_selected_repos_token_omits_available_snapshots(tmp_path: Path) -> None:
+    """A disabled repo with retained snapshots must never leak available_snapshots even to a selected_repos token."""
+    store = InMemoryApiIndexRepository()
+    fs_store = FilesystemSnapshotStore(tmp_path / "snaps")
+    sha = "a" * 40
+    digest = hashlib.sha256(b"disabled-snap").hexdigest()
+
+    async def _seed() -> tuple[int, str]:
+        repo = await store.create_repo(forge="github", slug="acme/disabled-with-snaps", enabled=False)
+        zkey = snapshot_object_key(
+            repo_id=repo.id,
+            commit_sha=sha,
+            schema_version="4",
+            embedding_schema_version="",
+            uncompressed_sha256=digest,
+            encoding="zstd",
+        )
+        gkey = snapshot_object_key(
+            repo_id=repo.id,
+            commit_sha=sha,
+            schema_version="4",
+            embedding_schema_version="",
+            uncompressed_sha256=digest,
+            encoding="gzip",
+        )
+        await fs_store.put_object_bytes(zkey, b"disabled-snap")
+        await fs_store.put_object_bytes(gkey, b"disabled-snap")
+        await store.commit_snapshot(
+            SnapshotCreate(
+                repo_id=repo.id,
+                commit_sha=sha,
+                branch="main",
+                schema_version="4",
+                embedding_schema_version="",
+                uncompressed_sha256=digest,
+                uncompressed_bytes=13,
+                zstd_object_key=zkey,
+                zstd_sha256=digest,
+                zstd_bytes=13,
+                gzip_object_key=gkey,
+                gzip_sha256=digest,
+                gzip_bytes=13,
+            ),
+            update_latest=True,
+        )
+        plain, prefix, thash = generate_api_token("read")
+        await store.create_api_token(
+            name="disabled-repo-reader",
+            token_prefix=prefix,
+            token_hash=thash,
+            role="read",
+            scope_mode="selected_repos",
+            repo_ids=[repo.id],
+        )
+        return repo.id, plain
+
+    disabled_id, token = asyncio.run(_seed())
+    app = build_api_index_app(store=store, snapshot_store=fs_store)
+    with TestClient(app) as client:
+        headers = {"Authorization": f"Bearer {token}"}
+        repos_resp = client.get("/v1/repos", headers=headers)
+        assert repos_resp.status_code == 200
+        assert repos_resp.json()["items"] == []
+        assert repos_resp.json()["total"] == 0
+
+        for query in ("sha=latest", f"sha={sha}", f"sha={'b' * 40}"):
+            resp = client.get(f"/v1/repos/{disabled_id}/index-snapshot?{query}", headers=headers)
+            assert resp.status_code == 404
+            assert resp.headers["cache-control"] == "no-store"
+            assert "available_snapshots" not in resp.json()
+
+
+def test_missing_artifact_promotes_fallback_under_max_snapshots_one_without_double_settings_query(
+    tmp_path: Path,
+) -> None:
+    """ObjectNotFoundError excludes missing row before ROW_NUMBER() so fallback #2 appears even at max_snapshots=1."""
+    store = _CountingClientStore()
+    fs_store = FilesystemSnapshotStore(tmp_path / "snaps")
+    base_time = datetime(2027, 1, 1, 15, 0, 0, tzinfo=UTC)
+    sha_healthy = "1" * 40
+    sha_missing = "2" * 40
+    healthy_bytes = b"HEALTHY_FALLBACK_BYTES"
+    healthy_digest = hashlib.sha256(healthy_bytes).hexdigest()
+    missing_digest = hashlib.sha256(b"MISSING_BYTES").hexdigest()
+
+    async def _seed() -> tuple[int, int, str]:
+        await store.update_server_settings(default_max_snapshots=1)
+        repo_default = await store.create_repo(forge="github", slug="acme/fallback-default", max_snapshots=None)
+        repo_override = await store.create_repo(forge="github", slug="acme/fallback-override", max_snapshots=1)
+
+        for repo in (repo_default, repo_override):
+            h_zkey = snapshot_object_key(
+                repo_id=repo.id,
+                commit_sha=sha_healthy,
+                schema_version="4",
+                embedding_schema_version="",
+                uncompressed_sha256=healthy_digest,
+                encoding="zstd",
+            )
+            h_gkey = snapshot_object_key(
+                repo_id=repo.id,
+                commit_sha=sha_healthy,
+                schema_version="4",
+                embedding_schema_version="",
+                uncompressed_sha256=healthy_digest,
+                encoding="gzip",
+            )
+            await fs_store.put_object_bytes(h_zkey, healthy_bytes)
+            await fs_store.put_object_bytes(h_gkey, healthy_bytes)
+            await store.commit_snapshot(
+                SnapshotCreate(
+                    repo_id=repo.id,
+                    commit_sha=sha_healthy,
+                    branch="main",
+                    schema_version="4",
+                    embedding_schema_version="",
+                    uncompressed_sha256=healthy_digest,
+                    uncompressed_bytes=len(healthy_bytes),
+                    zstd_object_key=h_zkey,
+                    zstd_sha256=healthy_digest,
+                    zstd_bytes=len(healthy_bytes),
+                    gzip_object_key=h_gkey,
+                    gzip_sha256=healthy_digest,
+                    gzip_bytes=len(healthy_bytes),
+                    built_at=base_time,
+                ),
+                update_latest=True,
+            )
+            # Commit newer is_latest=True snapshot WITHOUT writing its object to fs_store!
+            m_zkey = snapshot_object_key(
+                repo_id=repo.id,
+                commit_sha=sha_missing,
+                schema_version="4",
+                embedding_schema_version="",
+                uncompressed_sha256=missing_digest,
+                encoding="zstd",
+            )
+            m_gkey = snapshot_object_key(
+                repo_id=repo.id,
+                commit_sha=sha_missing,
+                schema_version="4",
+                embedding_schema_version="",
+                uncompressed_sha256=missing_digest,
+                encoding="gzip",
+            )
+            await store.commit_snapshot(
+                SnapshotCreate(
+                    repo_id=repo.id,
+                    commit_sha=sha_missing,
+                    branch="main",
+                    schema_version="4",
+                    embedding_schema_version="",
+                    uncompressed_sha256=missing_digest,
+                    uncompressed_bytes=13,
+                    zstd_object_key=m_zkey,
+                    zstd_sha256=missing_digest,
+                    zstd_bytes=13,
+                    gzip_object_key=m_gkey,
+                    gzip_sha256=missing_digest,
+                    gzip_bytes=13,
+                    built_at=base_time + timedelta(minutes=5),
+                ),
+                update_latest=True,
+            )
+
+        plain, prefix, thash = generate_api_token("read")
+        await store.create_api_token(
+            name="fallback-reader",
+            token_prefix=prefix,
+            token_hash=thash,
+            role="read",
+            scope_mode="all_repos",
+        )
+        return repo_default.id, repo_override.id, plain
+
+    repo_default_id, repo_override_id, token = asyncio.run(_seed())
+    app = build_api_index_app(store=store, snapshot_store=fs_store)
+    with TestClient(app) as client:
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # 1. Repo inheriting default_max_snapshots=1 -> healthy fallback #2 returned AND settings fetched only once!
+        store.settings_calls = 0
+        resp_def = client.get(f"/v1/repos/{repo_default_id}/index-snapshot?sha=latest", headers=headers)
+        assert resp_def.status_code == 404
+        assert resp_def.headers["cache-control"] == "no-store"
+        avail_def = resp_def.json()["available_snapshots"]
+        assert [s["commit_sha"] for s in avail_def] == [sha_healthy]
+        RetainedSnapshotSummary.model_validate(avail_def[0])
+        assert store.settings_calls == 1
+
+        # 2. Repo with explicit max_snapshots=1 -> healthy fallback #2 returned and fetchable immediately!
+        resp_ovr = client.get(f"/v1/repos/{repo_override_id}/index-snapshot?sha=latest", headers=headers)
+        assert resp_ovr.status_code == 404
+        assert resp_ovr.headers["cache-control"] == "no-store"
+        avail_ovr = resp_ovr.json()["available_snapshots"]
+        assert [s["commit_sha"] for s in avail_ovr] == [sha_healthy]
+        RetainedSnapshotSummary.model_validate(avail_ovr[0])
+
+        fb_ok = client.get(f"/v1/repos/{repo_override_id}/index-snapshot?sha={sha_healthy}", headers=headers)
+        assert fb_ok.status_code == 200
+        assert fb_ok.content == healthy_bytes
+
+
+def test_multi_schema_same_commit_sha_disambiguation_and_deduplication(tmp_path: Path) -> None:
+    """Multi-schema rows sharing commit_sha are deduplicated per (commit_sha, schema_version) and fetchable via ?schema_version=."""
+    store = InMemoryApiIndexRepository()
+    fs_store = FilesystemSnapshotStore(tmp_path / "snaps")
+    base_time = datetime(2027, 1, 1, 16, 0, 0, tzinfo=UTC)
+    shared_sha = "c" * 40
+
+    v4_old_bytes = b"V4_NO_EMB_PAYLOAD"
+    v4_new_bytes = b"V4_HARRIER_PAYLOAD"
+    v5_bytes = b"V5_HARRIER_PAYLOAD"
+
+    async def _seed() -> tuple[int, str, str, str]:
+        repo = await store.create_repo(forge="github", slug="acme/multi-schema", max_snapshots=10)
+
+        async def _commit(
+            payload: bytes,
+            *,
+            schema_version: str,
+            embedding_schema_version: str,
+            has_embeddings: bool,
+            built_at: datetime,
+            update_latest: bool,
+        ) -> str:
+            digest = hashlib.sha256(payload).hexdigest()
+            zkey = snapshot_object_key(
+                repo_id=repo.id,
+                commit_sha=shared_sha,
+                schema_version=schema_version,
+                embedding_schema_version=embedding_schema_version,
+                uncompressed_sha256=digest,
+                encoding="zstd",
+            )
+            gkey = snapshot_object_key(
+                repo_id=repo.id,
+                commit_sha=shared_sha,
+                schema_version=schema_version,
+                embedding_schema_version=embedding_schema_version,
+                uncompressed_sha256=digest,
+                encoding="gzip",
+            )
+            await fs_store.put_object_bytes(zkey, payload)
+            await fs_store.put_object_bytes(gkey, payload)
+            await store.commit_snapshot(
+                SnapshotCreate(
+                    repo_id=repo.id,
+                    commit_sha=shared_sha,
+                    branch="main",
+                    schema_version=schema_version,
+                    embedding_schema_version=embedding_schema_version,
+                    uncompressed_sha256=digest,
+                    uncompressed_bytes=len(payload),
+                    zstd_object_key=zkey,
+                    zstd_sha256=digest,
+                    zstd_bytes=len(payload),
+                    gzip_object_key=gkey,
+                    gzip_sha256=digest,
+                    gzip_bytes=len(payload),
+                    has_embeddings=has_embeddings,
+                    built_at=built_at,
+                ),
+                update_latest=update_latest,
+            )
+            return zkey
+
+        await _commit(
+            v4_old_bytes,
+            schema_version="4",
+            embedding_schema_version="",
+            has_embeddings=False,
+            built_at=base_time,
+            update_latest=False,
+        )
+        v4_new_zkey = await _commit(
+            v4_new_bytes,
+            schema_version="4",
+            embedding_schema_version="harrier-v1",
+            has_embeddings=True,
+            built_at=base_time + timedelta(minutes=5),
+            update_latest=False,
+        )
+        v5_zkey = await _commit(
+            v5_bytes,
+            schema_version="5",
+            embedding_schema_version="harrier-v1",
+            has_embeddings=True,
+            built_at=base_time + timedelta(minutes=10),
+            update_latest=True,
+        )
+        plain, prefix, thash = generate_api_token("read")
+        await store.create_api_token(
+            name="multi-reader",
+            token_prefix=prefix,
+            token_hash=thash,
+            role="read",
+            scope_mode="all_repos",
+        )
+        return repo.id, plain, v4_new_zkey, v5_zkey
+
+    repo_id, token, v4_new_zkey, v5_zkey = asyncio.run(_seed())
+    app = build_api_index_app(store=store, snapshot_store=fs_store)
+    with TestClient(app) as client:
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # GET /v1/repos deduplicates (shared_sha, "4") to the winning row and keeps both ("5") and ("4").
+        repos_resp = client.get("/v1/repos", headers=headers)
+        assert repos_resp.status_code == 200
+        avail = repos_resp.json()["items"][0]["available_snapshots"]
+        assert [(s["commit_sha"], s["schema_version"], s["embedding_schema_version"]) for s in avail] == [
+            (shared_sha, "5", "harrier-v1"),
+            (shared_sha, "4", "harrier-v1"),
+        ]
+        for item in avail:
+            RetainedSnapshotSummary.model_validate(item)
+
+        # Direct pinned fetches with explicit schema_version disambiguate cleanly.
+        resp_v4 = client.get(
+            f"/v1/repos/{repo_id}/index-snapshot?sha={shared_sha}&schema_version=4",
+            headers=headers,
+        )
+        assert resp_v4.status_code == 200
+        assert resp_v4.content == v4_new_bytes
+        assert resp_v4.headers["x-eidos-schema-version"] == "4"
+        assert resp_v4.headers["x-eidos-embedding-schema-version"] == "harrier-v1"
+        assert resp_v4.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+        resp_v5 = client.get(
+            f"/v1/repos/{repo_id}/index-snapshot?sha={shared_sha}&schema_version=5",
+            headers=headers,
+        )
+        assert resp_v5.status_code == 200
+        assert resp_v5.content == v5_bytes
+        assert resp_v5.headers["x-eidos-schema-version"] == "5"
+
+        # Omitting schema_version remains backward-compatible and returns the winning (v5 is_latest) row.
+        resp_default = client.get(f"/v1/repos/{repo_id}/index-snapshot?sha={shared_sha}", headers=headers)
+        assert resp_default.status_code == 200
+        assert resp_default.content == v5_bytes
+        assert resp_default.headers["x-eidos-schema-version"] == "5"
+
+        # sha=latest with schema_version=4 selects newest v4 snapshot with Cache-Control: no-cache.
+        resp_latest_v4 = client.get(
+            f"/v1/repos/{repo_id}/index-snapshot?sha=latest&schema_version=4",
+            headers=headers,
+        )
+        assert resp_latest_v4.status_code == 200
+        assert resp_latest_v4.content == v4_new_bytes
+        assert resp_latest_v4.headers["x-eidos-schema-version"] == "4"
+        assert resp_latest_v4.headers["cache-control"] == "no-cache"
+
+        # Unknown schema_version returns 404 with deduplicated available_snapshots.
+        resp_miss_sv = client.get(
+            f"/v1/repos/{repo_id}/index-snapshot?sha={shared_sha}&schema_version=99",
+            headers=headers,
+        )
+        assert resp_miss_sv.status_code == 404
+        assert resp_miss_sv.headers["cache-control"] == "no-store"
+        miss_avail = resp_miss_sv.json()["available_snapshots"]
+        assert [(s["commit_sha"], s["schema_version"]) for s in miss_avail] == [
+            (shared_sha, "5"),
+            (shared_sha, "4"),
+        ]
+        for item in miss_avail:
+            RetainedSnapshotSummary.model_validate(item)
+
+        # If v5 artifact disappears from storage, 404 excludes v5 row while keeping (shared_sha, "4") fetchable!
+        asyncio.run(fs_store.delete_object(v5_zkey))
+        resp_obj_miss = client.get(f"/v1/repos/{repo_id}/index-snapshot?sha={shared_sha}", headers=headers)
+        assert resp_obj_miss.status_code == 404
+        assert resp_obj_miss.headers["cache-control"] == "no-store"
+        obj_miss_avail = resp_obj_miss.json()["available_snapshots"]
+        assert [(s["commit_sha"], s["schema_version"]) for s in obj_miss_avail] == [(shared_sha, "4")]
+        RetainedSnapshotSummary.model_validate(obj_miss_avail[0])
+
+        resp_v4_after = client.get(
+            f"/v1/repos/{repo_id}/index-snapshot?sha={shared_sha}&schema_version=4",
+            headers=headers,
+        )
+        assert resp_v4_after.status_code == 200
+        assert resp_v4_after.content == v4_new_bytes
+
+        # If winning v4 artifact also disappears, shadowed older v4 row is NOT re-advertised (prevents retry loop).
+        asyncio.run(fs_store.delete_object(v4_new_zkey))
+        resp_v4_missing = client.get(
+            f"/v1/repos/{repo_id}/index-snapshot?sha={shared_sha}&schema_version=4",
+            headers=headers,
+        )
+        assert resp_v4_missing.status_code == 404
+        assert resp_v4_missing.headers["cache-control"] == "no-store"
+        assert [(s["commit_sha"], s["schema_version"]) for s in resp_v4_missing.json()["available_snapshots"]] == [
+            (shared_sha, "5")
+        ]

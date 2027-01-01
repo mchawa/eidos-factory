@@ -42,14 +42,18 @@ def _select_closest_snapshot_sha(
 
     by_sha = {snap["commit_sha"].lower(): snap["commit_sha"] for snap in compatible}
 
-    # Shallow clone / missing local history: fall back to newest compatible snapshot (or latest).
-    if not merge_base or not first_parent_history:
+    # Shallow clone without known merge_base: fall back to newest compatible snapshot.
+    if not merge_base:
         return compatible[0]["commit_sha"]
 
-    # 1. Exact match on merge_base.
+    # 1. Exact match on merge_base (applies even on shallow clones lacking first_parent_history).
     norm_merge_base = merge_base.lower()
     if norm_merge_base in by_sha:
         return by_sha[norm_merge_base]
+
+    # Shallow clone / missing local history: fall back to newest compatible snapshot.
+    if not first_parent_history:
+        return compatible[0]["commit_sha"]
 
     # 2. Newest cached ancestor walking first-parent history from merge_base.
     for commit in first_parent_history:
@@ -57,9 +61,8 @@ def _select_closest_snapshot_sha(
         if hit is not None:
             return hit
 
-    # 3. Stale branch older than every retained compatible snapshot: pick oldest compatible.
-    oldest = min(compatible, key=lambda s: (s["built_at"], s["commit_sha"]))
-    return oldest["commit_sha"]
+    # 3. Stale branch older than every retained compatible snapshot: pick oldest compatible (server tail).
+    return compatible[-1]["commit_sha"]
 
 
 def _resolve_snapshot_with_api(
@@ -74,42 +77,49 @@ def _resolve_snapshot_with_api(
     """Exercise the real api-index client endpoints following the documented pull flow."""
     headers = {"Authorization": f"Bearer {token}"}
 
-    # Shallow clone without merge_base starts directly at latest.
+    # Shallow clone without merge_base starts directly at latest filtered by compatible schema_version.
     if not merge_base:
-        resp = client.get(f"/v1/repos/{repo_id}/index-snapshot?sha=latest&encoding=zstd", headers=headers)
+        resp = client.get(
+            f"/v1/repos/{repo_id}/index-snapshot?sha=latest&schema_version={compatible_schema_version}&encoding=zstd",
+            headers=headers,
+        )
         if resp.status_code == 200:
-            if resp.headers.get("x-eidos-schema-version") == compatible_schema_version:
-                return resp.headers["x-eidos-commit-sha"], 200, dict(resp.headers)
-            # Schema mismatch on latest: inspect GET /v1/repos available_snapshots.
-            repos_resp = client.get("/v1/repos", headers=headers)
-            assert repos_resp.status_code == 200
-            repo_entry = next(r for r in repos_resp.json()["items"] if r["repo_id"] == repo_id)
+            assert resp.headers.get("x-eidos-schema-version") == compatible_schema_version
+            return resp.headers["x-eidos-commit-sha"], 200, dict(resp.headers)
+        if resp.status_code == 404:
+            assert resp.headers.get("cache-control") == "no-store"
+            available = resp.json()["available_snapshots"]
+            for item in available:
+                RetainedSnapshotSummary.model_validate(item)
             chosen = _select_closest_snapshot_sha(
-                repo_entry["available_snapshots"],
+                available,
                 compatible_schema_version=compatible_schema_version,
                 merge_base=None,
                 first_parent_history=None,
             )
             if chosen is None:
                 return None, None, {}
-            fb_resp = client.get(f"/v1/repos/{repo_id}/index-snapshot?sha={chosen}&encoding=zstd", headers=headers)
+            fb_resp = client.get(
+                f"/v1/repos/{repo_id}/index-snapshot?sha={chosen}&schema_version={compatible_schema_version}&encoding=zstd",
+                headers=headers,
+            )
             return fb_resp.headers["x-eidos-commit-sha"], fb_resp.status_code, dict(fb_resp.headers)
         return None, resp.status_code, dict(resp.headers)
 
-    # First request: exact merge-base SHA.
-    resp = client.get(f"/v1/repos/{repo_id}/index-snapshot?sha={merge_base}&encoding=zstd", headers=headers)
+    # First request: exact merge-base SHA scoped to compatible schema_version.
+    resp = client.get(
+        f"/v1/repos/{repo_id}/index-snapshot?sha={merge_base}&schema_version={compatible_schema_version}&encoding=zstd",
+        headers=headers,
+    )
     if resp.status_code == 200:
-        if resp.headers.get("x-eidos-schema-version") == compatible_schema_version:
-            return resp.headers["x-eidos-commit-sha"], 200, dict(resp.headers)
-        # Exact SHA matched a snapshot with an incompatible schema_version; discover via GET /v1/repos.
-        repos_resp = client.get("/v1/repos", headers=headers)
-        assert repos_resp.status_code == 200
-        repo_entry = next(r for r in repos_resp.json()["items"] if r["repo_id"] == repo_id)
-        available = repo_entry["available_snapshots"]
-    elif resp.status_code == 404:
+        assert resp.headers.get("x-eidos-schema-version") == compatible_schema_version
+        return resp.headers["x-eidos-commit-sha"], 200, dict(resp.headers)
+    if resp.status_code == 404:
         assert resp.headers.get("cache-control") == "no-store"
         body = resp.json()
         available = body["available_snapshots"]
+        for item in available:
+            RetainedSnapshotSummary.model_validate(item)
     else:
         return None, resp.status_code, dict(resp.headers)
 
@@ -122,8 +132,12 @@ def _resolve_snapshot_with_api(
     if chosen is None:
         return None, None, {}
 
-    fb_resp = client.get(f"/v1/repos/{repo_id}/index-snapshot?sha={chosen}&encoding=zstd", headers=headers)
+    fb_resp = client.get(
+        f"/v1/repos/{repo_id}/index-snapshot?sha={chosen}&schema_version={compatible_schema_version}&encoding=zstd",
+        headers=headers,
+    )
     assert fb_resp.status_code == 200
+    assert fb_resp.headers.get("x-eidos-schema-version") == compatible_schema_version
     return fb_resp.headers["x-eidos-commit-sha"], fb_resp.status_code, dict(fb_resp.headers)
 
 
@@ -284,7 +298,35 @@ def test_closest_merge_base_resolution_all_cases(tmp_path: Path) -> None:
         assert status == 200
         assert hdrs["cache-control"] == "no-cache"
 
-        # Shallow clone with merge_base known but empty first_parent_history -> newest compatible (E)
+        # Shallow clone with merge_base matching a cached snapshot but empty first_parent_history -> exact match (C)!
+        assert (
+            _select_closest_snapshot_sha(
+                [
+                    {"commit_sha": sha_e, "schema_version": "4", "built_at": "2027-01-01T10:20:00+00:00"},
+                    {"commit_sha": sha_c, "schema_version": "4", "built_at": "2027-01-01T10:00:00+00:00"},
+                ],
+                compatible_schema_version="4",
+                merge_base=sha_c.upper(),
+                first_parent_history=None,
+            )
+            == sha_c
+        )
+
+        # Equal built_at timestamps: oldest-entry fallback aligns with server tail compatible[-1]
+        assert (
+            _select_closest_snapshot_sha(
+                [
+                    {"commit_sha": sha_e, "schema_version": "4", "built_at": "2027-01-01T10:00:00+00:00"},
+                    {"commit_sha": sha_d, "schema_version": "4", "built_at": "2027-01-01T10:00:00+00:00"},
+                ],
+                compatible_schema_version="4",
+                merge_base=sha_b,
+                first_parent_history=[sha_b, sha_a],
+            )
+            == sha_d
+        )
+
+        # Shallow clone with merge_base known (uncached) and empty first_parent_history -> newest compatible (E)
         chosen, status, hdrs = _resolve_snapshot_with_api(
             client,
             repo_id=repo_id,
@@ -365,7 +407,7 @@ def test_schema_version_filtering_and_mismatch_fallback(tmp_path: Path) -> None:
     app = build_api_index_app(store=store, snapshot_store=fs_store)
 
     with TestClient(app) as client:
-        # Exact hit on E (schema 5) when client requires schema 4 -> falls back via GET /v1/repos to D (schema 4)
+        # Exact hit on E (schema 5 only) when client requires schema 4 -> 404 -> falls back to D (schema 4)
         chosen, status, hdrs = _resolve_snapshot_with_api(
             client,
             repo_id=repo_id,
@@ -391,7 +433,7 @@ def test_schema_version_filtering_and_mismatch_fallback(tmp_path: Path) -> None:
         assert status == 200
         assert hdrs["x-eidos-schema-version"] == "4"
 
-        # Shallow clone with incompatible latest (v5) -> falls back to newest compatible v4 (D)
+        # Shallow clone with incompatible latest (v5) -> ?sha=latest&schema_version=4 resolves directly to D (v4)
         chosen, status, hdrs = _resolve_snapshot_with_api(
             client,
             repo_id=repo_id,
@@ -403,6 +445,7 @@ def test_schema_version_filtering_and_mismatch_fallback(tmp_path: Path) -> None:
         assert chosen == sha_d_v4
         assert status == 200
         assert hdrs["x-eidos-schema-version"] == "4"
+        assert hdrs["cache-control"] == "no-cache"
 
         # Shallow clone when NO compatible schema exists -> returns None
         chosen, status, _ = _resolve_snapshot_with_api(
@@ -490,14 +533,16 @@ def test_available_snapshots_bounds_backfill_is_latest_and_openapi_schema(tmp_pa
             for snap in item["available_snapshots"]:
                 RetainedSnapshotSummary.model_validate(snap)
 
-        # Verify 404 body matches bounds & ordering
+        # Verify 404 body matches bounds & ordering and passes RetainedSnapshotSummary validation
         miss_resp = client.get(f"/v1/repos/{repo_default_id}/index-snapshot?sha={'9' * 40}", headers=headers)
         assert miss_resp.status_code == 404
         assert miss_resp.headers["cache-control"] == "no-store"
         miss_body = miss_resp.json()
         assert [s["commit_sha"] for s in miss_body["available_snapshots"]] == [shas[2], shas[0]]
+        for snap in miss_body["available_snapshots"]:
+            RetainedSnapshotSummary.model_validate(snap)
 
-    # Verify OpenAPI 3.1 contract declares RetainedSnapshotSummary, SnapshotNotFoundResponse, and available_snapshots
+    # Verify OpenAPI 3.1 contract declares RetainedSnapshotSummary, SnapshotNotFoundResponse, available_snapshots, and schema_version
     openapi_path = Path(__file__).resolve().parents[1] / "openapi.yaml"
     raw_spec = fast_yaml.safe_load(openapi_path.read_text(encoding="utf-8"))
     assert isinstance(raw_spec, dict)
@@ -514,5 +559,8 @@ def test_available_snapshots_bounds_backfill_is_latest_and_openapi_schema(tmp_pa
     assert "available_snapshots" in schemas["ClientRepoSummary"]["properties"]
     assert "available_snapshots" not in schemas["ClientRepoSummary"]["required"]
     assert "available_snapshots" in schemas["SnapshotNotFoundResponse"]["properties"]
-    snap_404 = spec["paths"]["/v1/repos/{repo_id}/index-snapshot"]["get"]["responses"]["404"]
+    snap_get = spec["paths"]["/v1/repos/{repo_id}/index-snapshot"]["get"]
+    param_names = {p["name"] for p in snap_get["parameters"]}
+    assert {"repo_id", "sha", "encoding", "schema_version", "If-None-Match"}.issubset(param_names)
+    snap_404 = snap_get["responses"]["404"]
     assert snap_404["content"]["application/json"]["schema"]["$ref"] == "#/components/schemas/SnapshotNotFoundResponse"

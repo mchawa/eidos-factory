@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from typing import Any, cast
@@ -499,11 +499,31 @@ class PostgresApiIndexRepository:
             row = (await session.execute(stmt)).mappings().one_or_none()
             return snapshot_to_record(row) if row is not None else None
 
-    async def get_latest_snapshot(self, repo_id: int) -> SnapshotRecord | None:
-        stmt = select(snapshots_table).where(
-            snapshots_table.c.repo_id == repo_id,
-            snapshots_table.c.is_latest.is_(True),
-        )
+    async def get_latest_snapshot(
+        self,
+        repo_id: int,
+        *,
+        schema_version: str | None = None,
+    ) -> SnapshotRecord | None:
+        if schema_version is None:
+            stmt = select(snapshots_table).where(
+                snapshots_table.c.repo_id == repo_id,
+                snapshots_table.c.is_latest.is_(True),
+            )
+        else:
+            stmt = (
+                select(snapshots_table)
+                .where(
+                    snapshots_table.c.repo_id == repo_id,
+                    snapshots_table.c.schema_version == schema_version,
+                )
+                .order_by(
+                    desc(snapshots_table.c.is_latest),
+                    desc(snapshots_table.c.built_at),
+                    desc(snapshots_table.c.id),
+                )
+                .limit(1)
+            )
         async with self._open_session() as session:
             row = (await session.execute(stmt)).mappings().one_or_none()
             return snapshot_to_record(row) if row is not None else None
@@ -525,7 +545,11 @@ class PostgresApiIndexRepository:
             stmt = stmt.where(snapshots_table.c.schema_version == schema_version)
         if embedding_schema_version is not None:
             stmt = stmt.where(snapshots_table.c.embedding_schema_version == embedding_schema_version)
-        stmt = stmt.order_by(desc(snapshots_table.c.built_at), desc(snapshots_table.c.id)).limit(1)
+        stmt = stmt.order_by(
+            desc(snapshots_table.c.is_latest),
+            desc(snapshots_table.c.built_at),
+            desc(snapshots_table.c.id),
+        ).limit(1)
         async with self._open_session() as session:
             row = (await session.execute(stmt)).mappings().one_or_none()
             return snapshot_to_record(row) if row is not None else None
@@ -564,6 +588,7 @@ class PostgresApiIndexRepository:
         *,
         max_per_repo: Mapping[int, int] | None = None,
         default_limit: int = 5,
+        exclude_snapshot_ids: Collection[int] | None = None,
     ) -> dict[int, list[SnapshotRecord]]:
         unique_ids = sorted(set(int(rid) for rid in repo_ids))
         if not unique_ids:
@@ -577,6 +602,7 @@ class PostgresApiIndexRepository:
             )
             for rid in unique_ids
         }
+        excluded_ids = sorted(set(int(sid) for sid in exclude_snapshot_ids)) if exclude_snapshot_ids else []
         row_num = (
             func.row_number()
             .over(
@@ -589,19 +615,26 @@ class PostgresApiIndexRepository:
             )
             .label("_rn")
         )
-        ranked = (
-            select(*snapshots_table.c, row_num)
-            .where(snapshots_table.c.repo_id.in_(unique_ids))
-            .subquery("ranked_snapshots")
-        )
-        distinct_limits = set(limits.values())
-        if len(distinct_limits) == 1:
-            limit_expr: Any = next(iter(distinct_limits))
+        inner = select(*snapshots_table.c, row_num).where(snapshots_table.c.repo_id.in_(unique_ids))
+        if excluded_ids:
+            inner = inner.where(snapshots_table.c.id.notin_(excluded_ids))
+        ranked = inner.subquery("ranked_snapshots")
+
+        repos_by_limit: dict[int, list[int]] = {}
+        for rid, lim in sorted(limits.items()):
+            repos_by_limit.setdefault(lim, []).append(rid)
+
+        if len(repos_by_limit) == 1:
+            limit_expr: Any = next(iter(repos_by_limit))
         else:
-            overrides = [
-                (ranked.c.repo_id == rid, lim) for rid, lim in sorted(limits.items()) if lim != clamped_default
+            modal_limit = max(
+                repos_by_limit.items(),
+                key=lambda item: (len(item[1]), item[0] == clamped_default, -item[0]),
+            )[0]
+            whens = [
+                (ranked.c.repo_id.in_(rids), lim) for lim, rids in sorted(repos_by_limit.items()) if lim != modal_limit
             ]
-            limit_expr = case(*overrides, else_=clamped_default)
+            limit_expr = case(*whens, else_=modal_limit)
         stmt = (
             select(ranked)
             .where(ranked.c._rn <= limit_expr)

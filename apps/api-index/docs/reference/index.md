@@ -16,8 +16,8 @@ The OpenAPI 3.1 contract lives at `apps/api-index/openapi.yaml`.
 
 | Method & Path | Behavior |
 | :--- | :--- |
-| `GET /v1/repos` | Lists enabled repositories authorized by the token (`all_repos` or `selected_repos` join) with latest snapshot metadata and bounded newest-first `available_snapshots`. |
-| `GET /v1/repos/{repo_id}/index-snapshot?sha=latest\|<hex>&encoding=zstd\|gzip` | Enforces repo scope (`403`), evaluates `If-None-Match` (`304`) first, optionally redirects (`302`, `Cache-Control: private, no-store`), or streams compressed snapshot (`200`, `Content-Length`, `Cache-Control`). Emits `ETag` and all `X-Eidos-*` headers on `200`, `302`, and `304`. Snapshot-miss `404` responses return `Cache-Control: no-store` with `available_snapshots` (omitted for missing/disabled repos; excludes missing backing artifacts). Rejects non-GET writes (`405`). |
+| `GET /v1/repos` | Lists enabled repositories authorized by the token (`all_repos` or `selected_repos` join) with latest snapshot metadata and bounded newest-first `available_snapshots` (deduplicated per `(commit_sha, schema_version)`). |
+| `GET /v1/repos/{repo_id}/index-snapshot?sha=latest\|<hex>&encoding=zstd\|gzip&schema_version=<ver>` | Enforces repo scope (`403`), evaluates `If-None-Match` (`304`) first, optionally redirects (`302`, `Cache-Control: private, no-store`), or streams compressed snapshot (`200`, `Content-Length`, `Cache-Control`). Emits `ETag` and all `X-Eidos-*` headers on `200`, `302`, and `304`. All `404` responses emit `Cache-Control: no-store`; snapshot-miss `404` responses include `available_snapshots` (omitted for missing/disabled repos; excludes the requested snapshot row when its backing artifact is missing on direct stream requests). Rejects non-GET writes (`405`). |
 | `POST /v1/embed` | Authenticates token -> per-token rate limit (`429` + `Retry-After`) -> `256 KiB` cap (`413`) -> forwards to `{EMBED_SERVICE_URL}/v1/embed` with `EMBED_INTERNAL_TOKEN`. |
 
 ### Push webhooks (`1 MiB` body cap)
