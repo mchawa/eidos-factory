@@ -26,7 +26,7 @@
 
 | Variable | Default | Required On | Purpose |
 | :--- | :--- | :--- | :--- |
-| `STORAGE_BACKEND` | `s3` (if `S3_ENDPOINT_URL` set) else `filesystem` | `migrate`, `api-index`, `worker-indexer`, `svc-embed` | `s3` or `filesystem` |
+| `STORAGE_BACKEND` | `s3` (if `S3_ENDPOINT_URL` set) else `filesystem` | `migrate`, `api-index`, `worker-indexer`, `svc-embed`, `model-seed` | `s3` or `filesystem` |
 | `S3_ENDPOINT_URL` | `http://rustfs:9000` | `s3` backend | Internal S3/RustFS API endpoint |
 | `S3_PUBLIC_ENDPOINT_URL` | `S3_ENDPOINT_URL` | `api-index` | Public endpoint used when signing `302` presigned GET URLs for external clients |
 | `S3_BUCKET` | `eidos-snapshots` | `s3` backend | Target bucket for immutable snapshots & optional model cache |
@@ -55,14 +55,19 @@
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `EMBED_INTERNAL_TOKEN` | — (required) | Shared internal Bearer token required on `POST /v1/embed` (fail-closed `401` if unset) |
-| `EMBED_ENABLED` | `true` | Set `false` to run without ONNX workers (`/readyz` returns `200`, `POST /v1/embed` returns `503`) |
+| `EMBED_ENABLED` | `true` | Set `false` to run without ONNX workers (skips model sync; `/readyz` returns `200`, `POST /v1/embed` returns `503`) |
 | `EMBED_WORKERS` | `2` | Number of persistent warm `/opt/eidos` embed-worker subprocesses |
 | `EMBED_MAX_QUEUE_DEPTH` | `32` | Bounded pending request queue depth; overflow fails fast with `503` + `Retry-After: 1` |
 | `EMBED_STARTUP_TIMEOUT_SECONDS` | `120` | Startup/model-load timeout per worker subprocess |
 | `EMBED_REQUEST_TIMEOUT_SECONDS` | `30` | Per-batch inference timeout (`504` + worker respawn; kept lower than `api-index`'s `35s` `EMBED_PROXY_TIMEOUT_SECONDS`) |
+| `EMBED_MODEL_SYNC_RETRY_SECONDS` | `5` | Background retry interval when `svc-embed` is awaiting initial `model-manifest.json` seeding or RustFS readiness |
 | `EIDOS_SEMANTIC_MODEL_DIR` | `/models` | Writable directory storing Harrier ONNX model artifacts |
-| `EIDOS_SEMANTIC_VARIANT` | `quantized` | Model variant passed to `eidos index embed-worker` |
-| `EMBED_MODEL_S3_PREFIX` | `""` | Optional S3/RustFS object prefix synced into `EIDOS_SEMANTIC_MODEL_DIR` on startup |
+| `EIDOS_SEMANTIC_VARIANT` | `quantized` | Model variant passed to `eidos index embed-worker` and `model_seed` (verified against `model-manifest.json`) |
+| `HF_HUB_OFFLINE` | `1` (Compose/K8s) | When `1`, runs air-gapped and requires SHA-256 verification against `model-manifest.json` if `EMBED_MODEL_S3_PREFIX` is set |
+| `EMBED_MODEL_S3_PREFIX` | `""` (Compose) / `models/harrier-oss-v1-0.6b/quantized` (K8s base) | S3/RustFS object prefix seeded by `python -m svc_embed.services.model_seed` and synced into `EIDOS_SEMANTIC_MODEL_DIR` on startup |
+| `EMBED_SEED_LOCAL_DIR` | *(unset)* | Optional pre-staged local directory for `model_seed` offline imports (equivalent to `--local-dir`) |
+| `EMBED_SEED_STAGING_DIR` | temp dir (`/staging` in K8s/Compose) | Working directory for `model_seed` downloads via `eidos index semantic setup` |
+| `EMBED_SEED_STORAGE_WAIT_SECONDS` | `120` | Max seconds `model_seed` retries `ensure_bucket()` while RustFS/S3 finishes booting (`0` fails immediately; equivalent to `--storage-wait-seconds`) |
 | `LOG_LEVEL` | `INFO` | Structured JSON log level |
 
 ## `worker-indexer` (`:8083`)

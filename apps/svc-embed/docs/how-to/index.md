@@ -20,9 +20,9 @@ export EMBED_ENABLED="false"
 uv run python -m svc_embed --host 127.0.0.1 --port 8082
 ```
 
-## Sync Harrier ONNX model artifacts from RustFS/S3 on startup
+## Seed and sync Harrier ONNX model artifacts from RustFS/S3
 
-When running stateless pods without a shared persistent volume, set `EMBED_MODEL_S3_PREFIX` together with S3/RustFS credentials:
+Seed pinned Harrier ONNX weights once into RustFS/S3 (uploads payload files first, writes `model-manifest.json` last, safe to re-run idempotently):
 
 ```bash
 export STORAGE_BACKEND="s3"
@@ -32,11 +32,18 @@ export S3_REGION="us-east-1"
 export S3_ACCESS_KEY_ID="rustfsadmin"
 export S3_SECRET_ACCESS_KEY="replace-with-storage-secret"
 export S3_FORCE_PATH_STYLE="true"
-export EMBED_MODEL_S3_PREFIX="models/harrier-oss-v1-270m/"
+export EMBED_MODEL_S3_PREFIX="models/harrier-oss-v1-0.6b/quantized"
 export EIDOS_SEMANTIC_MODEL_DIR="/models"
+export HF_HUB_OFFLINE="1"
+
+# Download via /opt/eidos (`eidos index semantic setup`) and publish to RustFS/S3
+python -m svc_embed.services.model_seed
+
+# Or import from a pre-staged local directory in air-gapped networks
+python -m svc_embed.services.model_seed --local-dir /path/to/harrier-model
 ```
 
-Startup sync fails open with a warning if object storage is temporarily unreachable so pre-mounted `/models` caches remain usable.
+With `HF_HUB_OFFLINE=1`, `svc-embed` requires `model-manifest.json` under `EMBED_MODEL_S3_PREFIX`, checks `EIDOS_SEMANTIC_VARIANT` parity, stages and verifies every artifact's path safety, size, and SHA-256 digest before atomically committing files and pruning stale local artifacts. Corrupted manifests or mismatched digests fail closed permanently (`/readyz` and `/v1/embed` return `503` without warming workers or tearing existing `/models` caches); missing manifests or transient pre-manifest RustFS outages stay fail-closed (`503`) while retrying every `EMBED_MODEL_SYNC_RETRY_SECONDS` (default `5s`) until `model-seed` finishes and workers warm automatically. When `EMBED_ENABLED=false`, model sync is skipped completely.
 
 ## Encode texts via `/v1/embed`
 
