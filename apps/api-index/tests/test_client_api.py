@@ -562,7 +562,7 @@ def test_multibranch_snapshot_lookup_and_default_fallback(tmp_path: Path) -> Non
         )
 
         # Invalid / non-ASCII branch params rejected with 400 (never 500 UnicodeEncodeError in X-Eidos-Branch)
-        for bad_branch in ("bad..name", "caf%C3%A9", "a/.hidden", "a.lock/b", "bad]name"):
+        for bad_branch in ("bad..name", "release/%E6%97%A5%E6%9C%AC", "a/.hidden", "a.lock/b", "bad]name"):
             assert (
                 client.get(f"/v1/repos/{both_id}/index-snapshot?branch={bad_branch}", headers=headers).status_code
                 == 400

@@ -631,7 +631,7 @@ def test_live_postgres_api_index_repository_roundtrip() -> None:
                 assert j_main.id != j_rel.id
                 active_map = await repo.get_active_jobs_for_repos([r0.id, r1.id])
                 assert sorted(j.branch for j in active_map[r0.id]) == ["main", "release/2.x"]
-                assert r1.id not in active_map
+                assert active_map[r1.id] == []
 
             plain, pref, thash = generate_api_token("read")
             tok = await repo.create_api_token(
