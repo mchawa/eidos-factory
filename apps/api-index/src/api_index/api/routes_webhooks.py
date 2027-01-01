@@ -21,7 +21,7 @@ from api_index.services.webhooks import (
     verify_and_parse_github_push,
     verify_and_parse_gitlab_push,
 )
-from factory_core.security import resolve_secret_env
+from factory_core.security import match_tracked_branches, resolve_secret_env
 
 DEFAULT_GITHUB_WEBHOOK_SECRET_ENV = "GITHUB_WEBHOOK_SECRET"
 DEFAULT_GITLAB_WEBHOOK_TOKEN_ENV = "GITLAB_WEBHOOK_TOKEN"
@@ -116,16 +116,17 @@ def build_webhook_router(runtime: ApiIndexRuntime) -> APIRouter:
                 status_code=200,
             )
 
-        if event.branch != repo.default_branch:
+        if not match_tracked_branches(event.branch, repo.tracked_branches):
             runtime.metrics.webhooks.inc(forge=forge, outcome="ignored")
             return orjson_response(
                 {
                     "status": "ignored",
-                    "reason": "non_default_branch",
+                    "reason": "untracked_branch",
                     "repo_id": repo.id,
                     "slug": repo.slug,
                     "branch": event.branch,
                     "default_branch": repo.default_branch,
+                    "tracked_branches": list(repo.tracked_branches),
                 },
                 status_code=200,
             )

@@ -50,22 +50,34 @@ def _new_fake_store(*, clock: Any = None) -> InMemoryWorkerIndexerRepository:
 _TEST_DB_URL = os.environ.get("EIDOS_FACTORY_TEST_DATABASE_URL", "").strip()
 
 
-def _make_snapshot(repo_id: int, sha: str, *, suffix: str = "1") -> SnapshotCreate:
+def _make_snapshot(
+    repo_id: int,
+    sha: str,
+    *,
+    suffix: str = "1",
+    schema_version: str = "v3",
+    portal_prefix: str | None = None,
+    portal_built_at: datetime | None = None,
+    portal_warning: str | None = None,
+) -> SnapshotCreate:
     return SnapshotCreate(
         repo_id=repo_id,
         commit_sha=sha,
         branch="main",
-        schema_version="v3",
+        schema_version=schema_version,
         embedding_schema_version="harrier-v1",
         uncompressed_sha256=(suffix * 64)[:64],
         uncompressed_bytes=4096,
-        zstd_object_key=f"snapshots/repo-{repo_id}/{sha}/v3_harrier-v1/{(suffix * 16)[:16]}/index.db.zst",
+        zstd_object_key=f"snapshots/repo-{repo_id}/{sha}/{schema_version}_harrier-v1/{(suffix * 16)[:16]}/index.db.zst",
         zstd_sha256="b" * 64,
         zstd_bytes=1024,
-        gzip_object_key=f"snapshots/repo-{repo_id}/{sha}/v3_harrier-v1/{(suffix * 16)[:16]}/index.db.gz",
+        gzip_object_key=f"snapshots/repo-{repo_id}/{sha}/{schema_version}_harrier-v1/{(suffix * 16)[:16]}/index.db.gz",
         gzip_sha256="c" * 64,
         gzip_bytes=1536,
         has_embeddings=True,
+        portal_prefix=portal_prefix,
+        portal_built_at=portal_built_at,
+        portal_warning=portal_warning,
         build_duration_ms=250,
     )
 
@@ -307,7 +319,7 @@ def test_job_queue_claim_heartbeat_recovery_backoff_and_coalescing() -> None:
         assert "FOR UPDATE SKIP LOCKED" in sql_list[0]
         assert "pg_try_advisory_xact_lock" not in sql_list[0]
         assert "pg_try_advisory_xact_lock" in sql_list[1]
-        assert "NOT IN" in sql_list[2]
+        assert "index_jobs.repo_id NOT IN" in sql_list[2]
 
     asyncio.run(_run())
 
@@ -337,6 +349,7 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
             "default_rate_limit_rpm": 120,
             "presigned_redirect_enabled": False,
             "presigned_ttl_seconds": 300,
+            "portal_enabled": True,
             "updated_at": now,
         }
         repo_map: dict[str, Any] = {
@@ -349,6 +362,7 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
             "webhook_secret_env": None,
             "enabled": True,
             "index_enabled": True,
+            "portal_enabled": False,
             "history_depth": None,
             "max_snapshots": None,
             "poll_interval_seconds": None,
@@ -358,6 +372,10 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
             "next_poll_at": None,
             "created_at": now,
             "updated_at": now,
+            "github_app_id": None,
+            "github_app_installation_id": None,
+            "github_app_private_key_env": None,
+            "github_app_private_key_file": None,
         }
         poll_row = RepoPollState(
             repo_id=1,
@@ -379,8 +397,10 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
                 _FakeResult(mapping=None),
             ]
         )
-        assert (await pg_basic.get_server_settings()) is not None
-        assert (await pg_basic.get_repo(1)) is not None
+        got_settings = await pg_basic.get_server_settings()
+        assert got_settings is not None and got_settings.portal_enabled is True
+        got_repo = await pg_basic.get_repo(1)
+        assert got_repo is not None and got_repo.portal_enabled is False
         assert len(await pg_basic.list_repos_due_for_poll(now=now)) == 1
         assert "LEFT OUTER JOIN repo_poll_state" in basic_sessions[2].executed_sql[0]
 
@@ -400,7 +420,7 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
         assert "pg_advisory_xact_lock" in basic_sessions[4].executed_sql[0]
         assert "INSERT INTO repo_poll_state" not in "\n".join(basic_sessions[4].executed_sql)
 
-        # Snapshots: get_latest, commit_snapshot, list_all_snapshot_object_keys, prune_old_snapshots
+        # Snapshots: get_latest, commit_snapshot, list_all_snapshot_object_keys, list_all_portal_prefixes, prune_old_snapshots + keep_portals dedup
         snap_new = Snapshot(
             id=10,
             repo_id=1,
@@ -417,12 +437,38 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
             gzip_sha256="b" * 64,
             gzip_bytes=768,
             has_embeddings=True,
+            portal_prefix=f"portals/repo-1/{'a' * 40}",
+            portal_built_at=now,
+            portal_warning=None,
             is_latest=True,
             built_at=now,
             build_duration_ms=100,
         )
-        snap_old = Snapshot(
+        snap_shared_portal = Snapshot(
             id=9,
+            repo_id=1,
+            commit_sha="a" * 40,
+            branch="main",
+            schema_version="v2",
+            embedding_schema_version="harrier-v1",
+            uncompressed_sha256="2" * 64,
+            uncompressed_bytes=1500,
+            zstd_object_key="snapshots/repo-1/a-v2/index.db.zst",
+            zstd_sha256="e" * 64,
+            zstd_bytes=400,
+            gzip_object_key="snapshots/repo-1/a-v2/index.db.gz",
+            gzip_sha256="f" * 64,
+            gzip_bytes=500,
+            has_embeddings=True,
+            portal_prefix=f"portals/repo-1/{'a' * 40}",
+            portal_built_at=now - timedelta(minutes=30),
+            portal_warning=None,
+            is_latest=False,
+            built_at=now - timedelta(minutes=30),
+            build_duration_ms=90,
+        )
+        snap_old = Snapshot(
+            id=8,
             repo_id=1,
             commit_sha="0" * 40,
             branch="main",
@@ -437,6 +483,9 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
             gzip_sha256="d" * 64,
             gzip_bytes=384,
             has_embeddings=False,
+            portal_prefix=f"portals/repo-1/{'0' * 40}",
+            portal_built_at=now - timedelta(hours=1),
+            portal_warning="minor warn",
             is_latest=False,
             built_at=now - timedelta(hours=1),
             build_duration_ms=50,
@@ -444,6 +493,7 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
         pg_snaps, snap_sessions = _pg_repo_with(
             [
                 _FakeResult(scalar=snap_new),  # get_latest_snapshot
+                _FakeResult(scalars=[snap_new]),  # get_branch_latest_snapshots_for_repo
                 _FakeResult(scalar=None),  # commit_snapshot advisory lock
                 _FakeResult(scalar=1),  # repo exists
                 _FakeResult(rowcount=1),  # clear is_latest
@@ -451,27 +501,78 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
                 _FakeResult(scalar=None),  # commit_snapshot missing repo advisory lock
                 _FakeResult(scalar=None),  # repo missing -> KeyError
                 _FakeResult(rows=[("snapshots/repo-1/a/index.db.zst", "snapshots/repo-1/a/index.db.gz")]),
+                _FakeResult(scalars=[f"portals/repo-1/{'a' * 40}/", "  ", f"portals/repo-1/{'0' * 40}"]),
                 _FakeResult(scalar=None),  # prune advisory lock
+                _FakeResult(scalars=[snap_new, snap_shared_portal, snap_old]),  # prune select
+                _FakeResult(rowcount=2),  # prune delete
+                _FakeResult(scalar=None),  # prune has_running check (none -> safe to delete S3 keys)
+                _FakeResult(scalar=None),  # prune advisory lock (running job defer)
                 _FakeResult(scalars=[snap_new, snap_old]),  # prune select
                 _FakeResult(rowcount=1),  # prune delete
+                _FakeResult(scalar=77),  # prune has_running check (running job -> defer S3 delete!)
                 _FakeResult(scalar=None),  # prune empty advisory lock
                 _FakeResult(scalars=[snap_new]),  # prune nothing to drop
+                _FakeResult(scalar=None),  # prune_branch_snapshots advisory lock
+                _FakeResult(rows=[("release/active", "queued")]),  # active jobs -> skip release/active, no running
+                _FakeResult(scalars=[snap_new, snap_old]),  # snapshots for repo
+                _FakeResult(rowcount=1),  # delete pruned branch snapshot rows
+                _FakeResult(scalar=None),  # prune_branch_snapshots advisory lock (all active -> no-op)
+                _FakeResult(rows=[("main", "running")]),
             ]
         )
-        assert (await pg_snaps.get_latest_snapshot(1)) is not None
-        assert (await pg_snaps.commit_snapshot(_make_snapshot(1, "a" * 40), update_latest=True)).id == 10
-        assert "pg_advisory_xact_lock" in snap_sessions[1].executed_sql[0]
-        assert "FROM repos" in snap_sessions[1].executed_sql[1]
+        latest_snap = await pg_snaps.get_latest_snapshot(1)
+        assert latest_snap is not None and latest_snap.portal_prefix == f"portals/repo-1/{'a' * 40}"
+        branch_snaps = await pg_snaps.get_branch_latest_snapshots_for_repo(1)
+        assert list(branch_snaps.keys()) == ["main"]
+        committed_snap = await pg_snaps.commit_snapshot(
+            _make_snapshot(
+                1,
+                "a" * 40,
+                portal_prefix=f"portals/repo-1/{'a' * 40}",
+                portal_built_at=now,
+            ),
+            update_latest=True,
+        )
+        assert committed_snap.id == 10 and committed_snap.portal_prefix == f"portals/repo-1/{'a' * 40}"
+        assert "pg_advisory_xact_lock" in snap_sessions[2].executed_sql[0]
+        assert "FROM repos" in snap_sessions[2].executed_sql[1]
+        assert "portal_prefix" in snap_sessions[2].executed_sql[3]
         with pytest.raises(KeyError, match="not found"):
             await pg_snaps.commit_snapshot(_make_snapshot(999, "a" * 40))
-        assert "pg_advisory_xact_lock" in snap_sessions[2].executed_sql[0]
-        assert "INSERT INTO snapshots" not in "\n".join(snap_sessions[2].executed_sql)
+        assert "pg_advisory_xact_lock" in snap_sessions[3].executed_sql[0]
+        assert "INSERT INTO snapshots" not in "\n".join(snap_sessions[3].executed_sql)
         assert len(await pg_snaps.list_all_snapshot_object_keys()) == 2
+        active_prefixes = await pg_snaps.list_all_portal_prefixes()
+        assert active_prefixes == {f"portals/repo-1/{'a' * 40}", f"portals/repo-1/{'0' * 40}"}
+        assert "portal_prefix IS NOT NULL" in snap_sessions[5].executed_sql[0]
+
+        # prune_old_snapshots prunes unshared snap_old portal prefix, but keeps shared snap_new portal prefix!
         pruned = await pg_snaps.prune_old_snapshots(1, max_snapshots=1)
-        assert pruned == ["snapshots/repo-1/0/index.db.gz", "snapshots/repo-1/0/index.db.zst"]
+        assert pruned == [
+            f"portals/repo-1/{'0' * 40}/",
+            "snapshots/repo-1/0/index.db.gz",
+            "snapshots/repo-1/0/index.db.zst",
+            "snapshots/repo-1/a-v2/index.db.gz",
+            "snapshots/repo-1/a-v2/index.db.zst",
+        ]
+        assert f"portals/repo-1/{'a' * 40}/" not in pruned
+        # When another job on repo_id is running, S3 deletion is deferred to OrphanGarbageCollector
+        assert await pg_snaps.prune_old_snapshots(1, max_snapshots=1) == []
         assert await pg_snaps.prune_old_snapshots(1, max_snapshots=2) == []
         with pytest.raises(ValueError, match="max_snapshots"):
             await pg_snaps.prune_old_snapshots(1, max_snapshots=0)
+
+        # prune_branch_snapshots deletes only inactive branch rows and respects shared keys & portal prefixes
+        snap_old.branch = "release/deleted"
+        assert await pg_snaps.prune_branch_snapshots(1, branches=[]) == []
+        pruned_br = await pg_snaps.prune_branch_snapshots(1, branches=["release/deleted", "release/active"])
+        assert pruned_br == [
+            f"portals/repo-1/{'0' * 40}/",
+            "snapshots/repo-1/0/index.db.gz",
+            "snapshots/repo-1/0/index.db.zst",
+        ]
+        assert await pg_snaps.prune_branch_snapshots(1, branches=["main"]) == []
+        snap_old.branch = "main"
 
         # Job enqueue (via pure-SQL enqueue_index_job_in_session), heartbeat, commit, fail, reclaim, queue stats
         running_m = IndexJob(
@@ -595,6 +696,49 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
 
         assert (await pg_jobs.commit_snapshot_and_complete_job(999, "w-1", 1, _make_snapshot(1, "a" * 40))) is None
 
+        # Branch mismatch between fenced_job.branch ('main') and snapshot.branch ('release/2.x') raises ValueError
+        from dataclasses import replace as _dc_replace
+
+        pg_mismatch, _ = _pg_repo_with(
+            [
+                _FakeResult(scalar=1),  # commit job_repo_id
+                _FakeResult(scalar=None),  # commit advisory lock
+                _FakeResult(scalar=running_m),  # commit fenced job (branch='main')
+            ]
+        )
+        running_m.status = "running"
+        with pytest.raises(ValueError, match="does not match job branch"):
+            await pg_mismatch.commit_snapshot_and_complete_job(
+                50, "w-1", 1, _dc_replace(_make_snapshot(1, "a" * 40), branch="release/2.x")
+            )
+
+        # clear_last_remote_sha explicitly clears last_remote_sha to NULL in SQL upsert
+        poll_cleared = RepoPollState(
+            repo_id=1,
+            last_polled_at=now,
+            last_remote_sha=None,
+            branch_heads={},
+            poll_failure_count=0,
+            next_poll_at=now + timedelta(minutes=5),
+            updated_at=now,
+        )
+        pg_clr, clr_sessions = _pg_repo_with(
+            [
+                _FakeResult(scalar=None),  # advisory lock
+                _FakeResult(mapping=repo_map),  # repo lookup
+                _FakeResult(scalar=poll_cleared),  # upsert returning
+            ]
+        )
+        cleared_rec = await pg_clr.record_repo_poll_result(
+            1,
+            next_poll_at=now + timedelta(minutes=5),
+            branch_heads={},
+            clear_last_remote_sha=True,
+            failed=False,
+        )
+        assert cleared_rec.last_remote_sha is None
+        assert "COALESCE" not in clr_sessions[0].executed_sql[2]
+
         running_m.status = "running"
         assert await pg_jobs.fail_job(50, "w-1", 1, "transient", retry_delay_seconds=15) is True
         running_m.status = "running"
@@ -619,6 +763,13 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
         async with pg_jobs.leader_lock() as held:
             assert held is True
 
+        # Session-factory fallback repo_lock acquires and unlocks cleanly
+        pg_rlock, rlock_sessions = _pg_repo_with([_FakeResult(scalar=True), _FakeResult(scalar=True)])
+        async with pg_rlock.repo_lock(1) as got_rlock:
+            assert got_rlock is True
+        assert "pg_try_advisory_lock" in rlock_sessions[0].executed_sql[0]
+        assert "pg_advisory_unlock" in rlock_sessions[0].executed_sql[1]
+
         # Validation guards
         with pytest.raises(ValueError, match="worker_id"):
             await pg_jobs.claim_next_job("   ")
@@ -627,7 +778,7 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
         with pytest.raises(ValueError, match="lease_seconds"):
             await pg_jobs.heartbeat_job(1, "w-1", 1, lease_seconds=0)
 
-        # Engine-backed check_health + leader_lock connection invalidation on CancelledError
+        # Engine-backed check_health + leader_lock + repo_lock connection invalidation on CancelledError
         class _FakeConn:
             def __init__(self, *, fail_unlock: bool) -> None:
                 self.fail_unlock = fail_unlock
@@ -665,7 +816,9 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
         assert await pg_eng_ok.check_health() is True
         async with pg_eng_ok.leader_lock() as got_ok:
             assert got_ok is True
-        assert conn_ok.invalidated is False and conn_ok.committed == 2
+        async with pg_eng_ok.repo_lock(42):
+            pass
+        assert conn_ok.invalidated is False and conn_ok.committed == 4
 
         conn_bad = _FakeConn(fail_unlock=True)
         pg_eng_bad = PostgresWorkerIndexerRepository(engine=cast(Any, _FakeEngine(conn_bad)))
@@ -674,10 +827,18 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
                 assert got_bad is True
         assert conn_bad.invalidated is True
 
+        conn_bad_rl = _FakeConn(fail_unlock=True)
+        pg_eng_bad_rl = PostgresWorkerIndexerRepository(engine=cast(Any, _FakeEngine(conn_bad_rl)))
+        with pytest.raises(asyncio.CancelledError):
+            async with pg_eng_bad_rl.repo_lock(42):
+                pass
+        assert conn_bad_rl.invalidated is True
+
         # Core table explicit types prevent Psycopg v3 JSONB/BIGINT binding errors
         assert isinstance(AUDIT_EVENTS_TABLE.c.details.type, JSONB)
         assert isinstance(DISCOVERY_SOURCES_TABLE.c.topic_filter.type, JSONB)
         assert REPOS_TABLE.c.id.type is not None
+        assert isinstance(REPOS_TABLE.c.tracked_branches.type, JSONB)
 
         # session_factory leader_lock: commit immediately after acquire, invalidate/close on unlock error, or delegate to bind.connect()
         class _FakeLockSession:
@@ -803,6 +964,7 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
             default_index_enabled=True,
         )
         assert r_reg.outcome == "registered"
+        assert "tracked_branches" in disc_sessions[2].executed_sql[0]
         r_man = await pg_disc.upsert_discovered_repo(
             source_id=3,
             forge="github",
@@ -875,13 +1037,15 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
     reason="Set EIDOS_FACTORY_TEST_DATABASE_URL to run live PostgreSQL 18 integration tests.",
 )
 def test_live_postgres_worker_indexer_queue_and_fencing() -> None:
-    """Live PG 18 integration test for PostgresWorkerIndexerRepository SKIP LOCKED claiming, poll state, discovery, and fencing."""
+    """Live PG 18 integration test for multi-branch snapshots, SKIP LOCKED queue, repo_lock, shared-key pruning, poll state, discovery, and fencing."""
     assert _TEST_DB_URL
     run_upgrade("head", database_url=_TEST_DB_URL)
     run_downgrade("base", database_url=_TEST_DB_URL)
     run_upgrade("head", database_url=_TEST_DB_URL)
 
     async def _exercise() -> None:
+        from dataclasses import replace as _dc_replace
+
         engine = create_async_db_engine(_TEST_DB_URL)
         try:
             async with engine.begin() as conn:
@@ -893,17 +1057,51 @@ def test_live_postgres_worker_indexer_queue_and_fencing() -> None:
                 )
                 repo_ids: list[int] = []
                 for idx in range(4):
-                    rid = (
-                        await conn.execute(
-                            text(
-                                "INSERT INTO repos (forge, slug, default_branch, enabled, index_enabled) "
-                                "VALUES ('github', :slug, 'main', TRUE, TRUE) "
-                                "ON CONFLICT (forge, slug) DO UPDATE SET enabled = TRUE, index_enabled = TRUE "
-                                "RETURNING id"
-                            ),
-                            {"slug": f"acme/live-worker-{idx}"},
-                        )
-                    ).scalar_one()
+                    if idx == 0:
+                        rid = (
+                            await conn.execute(
+                                text(
+                                    "INSERT INTO repos (forge, slug, default_branch, enabled, index_enabled, "
+                                    "github_app_id, github_app_installation_id, github_app_private_key_file) "
+                                    "VALUES ('github', :slug, 'main', TRUE, TRUE, 101, 202, "
+                                    "'/var/run/secrets/eidos-factory/github-app/private-key.pem') "
+                                    "ON CONFLICT (forge, slug) DO UPDATE SET enabled = TRUE, index_enabled = TRUE, "
+                                    "token_env = NULL, github_app_id = 101, github_app_installation_id = 202, "
+                                    "github_app_private_key_env = NULL, "
+                                    "github_app_private_key_file = '/var/run/secrets/eidos-factory/github-app/private-key.pem' "
+                                    "RETURNING id"
+                                ),
+                                {"slug": f"acme/live-worker-{idx}"},
+                            )
+                        ).scalar_one()
+                    elif idx == 1:
+                        rid = (
+                            await conn.execute(
+                                text(
+                                    "INSERT INTO repos (forge, slug, default_branch, enabled, index_enabled, "
+                                    "github_app_id, github_app_installation_id, github_app_private_key_env) "
+                                    "VALUES ('github', :slug, 'main', TRUE, TRUE, 303, 404, 'GH_APP_PRIVATE_KEY') "
+                                    "ON CONFLICT (forge, slug) DO UPDATE SET enabled = TRUE, index_enabled = TRUE, "
+                                    "token_env = NULL, github_app_id = 303, github_app_installation_id = 404, "
+                                    "github_app_private_key_env = 'GH_APP_PRIVATE_KEY', "
+                                    "github_app_private_key_file = NULL "
+                                    "RETURNING id"
+                                ),
+                                {"slug": f"acme/live-worker-{idx}"},
+                            )
+                        ).scalar_one()
+                    else:
+                        rid = (
+                            await conn.execute(
+                                text(
+                                    "INSERT INTO repos (forge, slug, default_branch, enabled, index_enabled) "
+                                    "VALUES ('github', :slug, 'main', TRUE, TRUE) "
+                                    "ON CONFLICT (forge, slug) DO UPDATE SET enabled = TRUE, index_enabled = TRUE "
+                                    "RETURNING id"
+                                ),
+                                {"slug": f"acme/live-worker-{idx}"},
+                            )
+                        ).scalar_one()
                     repo_ids.append(int(rid))
 
                 src_id = int(
@@ -921,21 +1119,62 @@ def test_live_postgres_worker_indexer_queue_and_fencing() -> None:
 
             repo_store = PostgresWorkerIndexerRepository(engine)
             assert await repo_store.check_health() is True
+
+            # Verify worker-indexer reads back github_app_* columns cleanly via get_repo and list_repos_due_for_poll
+            gh_file_repo = await repo_store.get_repo(repo_ids[0])
+            assert gh_file_repo is not None
+            assert gh_file_repo.github_app_id == 101
+            assert gh_file_repo.github_app_installation_id == 202
+            assert gh_file_repo.github_app_private_key_env is None
+            assert gh_file_repo.github_app_private_key_file == (
+                "/var/run/secrets/eidos-factory/github-app/private-key.pem"
+            )
+
+            gh_env_repo = await repo_store.get_repo(repo_ids[1])
+            assert gh_env_repo is not None
+            assert gh_env_repo.github_app_id == 303
+            assert gh_env_repo.github_app_installation_id == 404
+            assert gh_env_repo.github_app_private_key_env == "GH_APP_PRIVATE_KEY"
+            assert gh_env_repo.github_app_private_key_file is None
+
             due = await repo_store.list_repos_due_for_poll(limit=20)
-            assert any(r.id == repo_ids[0] for r in due)
+            due_0 = next((r for r in due if r.id == repo_ids[0]), None)
+            assert due_0 is not None and due_0.github_app_id == 101
+            assert due_0.github_app_private_key_file == "/var/run/secrets/eidos-factory/github-app/private-key.pem"
 
             polled = await repo_store.record_repo_poll_result(
                 repo_ids[0],
                 next_poll_at=datetime.now(UTC) + timedelta(minutes=5),
                 last_remote_sha="1" * 40,
+                branch_heads={"main": "1" * 40, "release/2.x": "2" * 40},
                 failed=False,
             )
             assert polled.last_remote_sha == "1" * 40 and polled.poll_failure_count == 0
+            assert polled.branch_heads == {"main": "1" * 40, "release/2.x": "2" * 40}
+
+            cleared = await repo_store.record_repo_poll_result(
+                repo_ids[0],
+                next_poll_at=datetime.now(UTC) + timedelta(minutes=5),
+                branch_heads={"release/2.x": "2" * 40},
+                clear_last_remote_sha=True,
+                failed=False,
+            )
+            assert cleared.last_remote_sha is None
+            assert cleared.branch_heads == {"release/2.x": "2" * 40}
 
             for rid in repo_ids:
-                await repo_store.enqueue_job(rid, requested_sha="1" * 40, trigger_source="poll")
-                await repo_store.enqueue_job(rid, requested_sha="2" * 40, trigger_source="poll", priority=50)
+                await repo_store.enqueue_job(rid, requested_sha="1" * 40, branch="main", trigger_source="poll")
+                await repo_store.enqueue_job(
+                    rid, requested_sha="2" * 40, branch="main", trigger_source="poll", priority=50
+                )
 
+            # Separate queued jobs per (repo_id, branch) coexist under uq_index_jobs_repo_branch_queued!
+            j0_rel = await repo_store.enqueue_job(
+                repo_ids[0], requested_sha="2" * 40, branch="release/2.x", trigger_source="webhook", priority=60
+            )
+            assert j0_rel.branch == "release/2.x"
+
+            # Concurrency: uq_index_jobs_repo_running ensures only 1 running job per repo_id across 6 workers!
             claimed = await asyncio.gather(
                 *[repo_store.claim_next_job(f"live-w-{i}", lease_seconds=60) for i in range(6)]
             )
@@ -945,10 +1184,62 @@ def test_live_postgres_worker_indexer_queue_and_fencing() -> None:
             j0 = next(j for j in non_null if j.repo_id == repo_ids[0])
             assert await repo_store.heartbeat_job(j0.id, j0.worker_id or "", j0.attempts, lease_seconds=120) is True
             assert await repo_store.heartbeat_job(j0.id, "wrong", j0.attempts, lease_seconds=120) is False
+            now_portal = datetime.now(UTC)
+            sha_old = "1" * 40
+            sha_cur = "2" * 40
+            pfx_old = f"portals/repo-{repo_ids[0]}/{sha_old}"
+            pfx_cur = f"portals/repo-{repo_ids[0]}/{sha_cur}"
+
+            # Commit an older snapshot with its own portal bundle + warning, and an older schema variant sharing pfx_cur
+            snap_old = await repo_store.commit_snapshot(
+                _make_snapshot(
+                    repo_ids[0],
+                    sha_old,
+                    suffix="1",
+                    schema_version="v3",
+                    portal_prefix=pfx_old,
+                    portal_built_at=now_portal - timedelta(minutes=10),
+                    portal_warning="stale warn",
+                ),
+                update_latest=False,
+            )
+            assert snap_old.portal_prefix == pfx_old
+            assert snap_old.portal_built_at is not None
+            assert snap_old.portal_warning == "stale warn"
+
+            snap_shared = await repo_store.commit_snapshot(
+                _make_snapshot(
+                    repo_ids[0],
+                    sha_cur,
+                    suffix="2",
+                    schema_version="v2",
+                    portal_prefix=pfx_cur,
+                    portal_built_at=now_portal - timedelta(minutes=5),
+                    portal_warning=None,
+                ),
+                update_latest=False,
+            )
+            assert snap_shared.portal_prefix == pfx_cur
+
             snap = await repo_store.commit_snapshot_and_complete_job(
-                j0.id, j0.worker_id or "", j0.attempts, _make_snapshot(repo_ids[0], "2" * 40), update_latest=True
+                j0.id,
+                j0.worker_id or "",
+                j0.attempts,
+                _make_snapshot(
+                    repo_ids[0],
+                    sha_cur,
+                    suffix="3",
+                    schema_version="v3",
+                    portal_prefix=pfx_cur,
+                    portal_built_at=now_portal,
+                    portal_warning=None,
+                ),
+                update_latest=True,
             )
             assert snap is not None and snap.is_latest is True
+            assert snap.portal_prefix == pfx_cur
+            assert snap.portal_built_at is not None
+            assert snap.portal_warning is None
             assert snap.zstd_object_key in await repo_store.list_all_snapshot_object_keys()
 
             # Discovery repository methods + JSONB append_audit_event against live PostgreSQL 18 (Psycopg v3)
@@ -966,8 +1257,9 @@ def test_live_postgres_worker_indexer_queue_and_fencing() -> None:
                 default_index_enabled=True,
             )
             assert reg.outcome == "registered" and reg.repo.discovery_source_id == src_id
+            assert reg.repo.tracked_branches == ("main",)
 
-            # Manually registered repo must NOT be adopted by discovery
+            # Manually registered repo (incl. GitHub App auth) must NOT be adopted by discovery
             manual = await repo_store.upsert_discovered_repo(
                 source_id=src_id,
                 forge="github",
@@ -1027,6 +1319,65 @@ def test_live_postgres_worker_indexer_queue_and_fencing() -> None:
                 ).scalar_one()
                 assert audit_details["source_id"] == src_id and audit_details["nested"]["ok"] is True
 
+            # Holding repo_lock(repo_ids[0]) prevents claim_next_job from claiming j0_rel until released!
+            async with repo_store.repo_lock(repo_ids[0]):
+                assert await repo_store.claim_next_job("live-w-blocked", lease_seconds=60) is None
+
+            # Now claim release/2.x and commit SAME commit_sha ('2'*40) and portal_prefix (pfx_cur) on release/2.x:
+            # Exercises snapshots_repo_branch_commit_schema_key, uq_snapshots_repo_branch_latest, and cross-branch shared portal protection!
+            claimed_rel = await repo_store.claim_next_job("live-w-rel", lease_seconds=60)
+            assert claimed_rel is not None and claimed_rel.id == j0_rel.id
+            snap_rel_shared = await repo_store.commit_snapshot_and_complete_job(
+                claimed_rel.id,
+                claimed_rel.worker_id or "",
+                claimed_rel.attempts,
+                _dc_replace(
+                    _make_snapshot(
+                        repo_ids[0],
+                        sha_cur,
+                        suffix="3",
+                        schema_version="v3",
+                        portal_prefix=pfx_cur,
+                        portal_built_at=now_portal,
+                        portal_warning=None,
+                    ),
+                    branch="release/2.x",
+                ),
+                update_latest=True,
+            )
+            assert snap_rel_shared is not None and snap_rel_shared.branch == "release/2.x"
+            assert snap_rel_shared.is_latest is True
+            by_branch = await repo_store.get_branch_latest_snapshots_for_repo(repo_ids[0])
+            assert set(by_branch.keys()) == {"main", "release/2.x"}
+
+            prefixes_before = await repo_store.list_all_portal_prefixes()
+            assert {pfx_old, pfx_cur} <= prefixes_before
+
+            # Prune main down to max_snapshots=1: pfx_old/ and snap_shared keys MUST be pruned, while pfx_cur/ MUST be preserved
+            pruned = await repo_store.prune_old_snapshots(repo_ids[0], max_snapshots=1, branch="main")
+            assert f"{pfx_old}/" in pruned
+            assert f"{pfx_cur}/" not in pruned
+            assert snap_old.zstd_object_key in pruned
+            assert snap_shared.zstd_object_key in pruned
+            assert snap.zstd_object_key not in pruned
+
+            # Commit a newer snapshot on main (sha='4'*40), then prune main down to max_snapshots=1:
+            # Drops snap row, MUST return [] (shared S3 keys AND pfx_cur/ still referenced by release/2.x!)
+            await repo_store.commit_snapshot(_make_snapshot(repo_ids[0], "4" * 40, suffix="4"), update_latest=True)
+            pruned_shared = await repo_store.prune_old_snapshots(repo_ids[0], max_snapshots=1, branch="main")
+            assert pruned_shared == []
+            assert pfx_cur in await repo_store.list_all_portal_prefixes()
+
+            # prune_branch_snapshots drops deleted branch 'release/2.x' and NOW returns both unreferenced S3 keys AND pfx_cur/!
+            pruned_rel_keys = await repo_store.prune_branch_snapshots(repo_ids[0], branches=["release/2.x"])
+            assert snap_rel_shared.zstd_object_key in pruned_rel_keys
+            assert f"{pfx_cur}/" in pruned_rel_keys
+            assert set((await repo_store.get_branch_latest_snapshots_for_repo(repo_ids[0])).keys()) == {"main"}
+
+            prefixes_after = await repo_store.list_all_portal_prefixes()
+            assert pfx_cur not in prefixes_after
+            assert pfx_old not in prefixes_after
+
             async with repo_store.leader_lock() as got_1:
                 assert got_1 is True
                 async with repo_store.leader_lock() as got_2:
@@ -1035,3 +1386,57 @@ def test_live_postgres_worker_indexer_queue_and_fencing() -> None:
             await engine.dispose()
 
     asyncio.run(_exercise())
+
+
+def test_multibranch_queue_coalescing_pruning_and_superseding_isolation() -> None:
+    """Verify per-(repo_id, branch) job coalescing, shared-key-safe pruning, and non-superseding retries across branches."""
+
+    async def _run() -> None:
+        clock = [datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC)]
+        store = _new_fake_store(clock=lambda: clock[0])
+        repo = await store.create_repo(
+            forge="github",
+            slug="acme/multi",
+            default_branch="main",
+            tracked_branches=["main", "release/*"],
+        )
+
+        # 1. Separate queued jobs per branch; running job remains serialized per repo_id
+        j_main = await store.enqueue_job(repo.id, requested_sha="1" * 40, branch="main", trigger_source="webhook")
+        j_rel = await store.enqueue_job(repo.id, requested_sha="2" * 40, branch="release/2.x", trigger_source="webhook")
+        assert j_main.id != j_rel.id
+        j_main_2 = await store.enqueue_job(repo.id, requested_sha="3" * 40, branch="main", trigger_source="webhook")
+        assert j_main_2.id == j_main.id
+
+        claimed_main = await store.claim_next_job("w-1", lease_seconds=60)
+        assert claimed_main is not None and claimed_main.branch == "main"
+        # Single-mirror exclusivity: release/2.x waits while main is running for the same repo
+        assert await store.claim_next_job("w-2", lease_seconds=60) is None
+
+        # 2. Failing main MUST NOT cancel/supersede just because release/2.x is queued
+        assert await store.fail_job(claimed_main.id, "w-1", 1, "transient err", retry_delay_seconds=10) is True
+        main_after_fail = await store.get_job(claimed_main.id)
+        assert main_after_fail is not None and main_after_fail.status == "queued"
+
+        # 3. Same commit SHA on both main and release/2.x keeps independent is_latest rows sharing S3 keys
+        from dataclasses import replace
+
+        shared_snap_main = _make_snapshot(repo.id, "a" * 40, suffix="a")
+        shared_snap_rel = replace(shared_snap_main, branch="release/2.x")
+        s_main = await store.commit_snapshot(shared_snap_main, update_latest=True)
+        s_rel = await store.commit_snapshot(shared_snap_rel, update_latest=True)
+        assert s_main.id != s_rel.id
+        assert (await store.get_latest_snapshot(repo.id, branch="main")) == s_main
+        assert (await store.get_latest_snapshot(repo.id, branch="release/2.x")) == s_rel
+
+        # Add a newer main snapshot so shared_snap_main becomes prunable on main
+        new_main = await store.commit_snapshot(_make_snapshot(repo.id, "b" * 40, suffix="b"), update_latest=True)
+        assert (await store.get_latest_snapshot(repo.id, branch="main")) == new_main
+        assert (await store.get_latest_snapshot(repo.id, branch="release/2.x")) == s_rel
+
+        # Pruning main with max_snapshots=1 drops s_main row but MUST NOT return object keys still used by s_rel!
+        pruned_keys = await store.prune_old_snapshots(repo.id, max_snapshots=1, branch="main")
+        assert pruned_keys == []
+        assert await store.get_latest_snapshot(repo.id, branch="release/2.x") == s_rel
+
+    asyncio.run(_run())

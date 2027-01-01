@@ -93,6 +93,12 @@ spec:
                 configMapKeyRef:
                   name: eidos-factory-config
                   key: CONSOLE_COOKIE_SECURE
+            - name: CONSOLE_PUBLIC_ORIGIN
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: CONSOLE_PUBLIC_ORIGIN
+                  optional: true
             - name: TMPDIR
               value: /tmp
           volumeMounts:

@@ -41,22 +41,25 @@ class Snapshot(WorkerIndexerSQLModel, table=True):
     __table_args__ = (
         UniqueConstraint(
             "repo_id",
+            "branch",
             "commit_sha",
             "schema_version",
             "embedding_schema_version",
-            name="snapshots_repo_commit_schema_key",
+            name="snapshots_repo_branch_commit_schema_key",
         ),
         CheckConstraint(
             "uncompressed_bytes >= 0 AND zstd_bytes >= 0 AND gzip_bytes >= 0 AND build_duration_ms >= 0",
             name="snapshots_bytes_check",
         ),
         Index(
-            "uq_snapshots_repo_latest",
+            "uq_snapshots_repo_branch_latest",
             "repo_id",
+            "branch",
             unique=True,
             postgresql_where=text("is_latest = TRUE"),
         ),
         Index("idx_snapshots_repo_built_at", "repo_id", desc("built_at")),
+        Index("idx_snapshots_repo_branch_built_at", "repo_id", "branch", desc("built_at")),
     )
 
     id: int | None = Field(default=None, sa_column=Column(BigInteger(), primary_key=True, autoincrement=True))
@@ -79,6 +82,9 @@ class Snapshot(WorkerIndexerSQLModel, table=True):
         default=False, sa_column=Column(Boolean(), nullable=False, server_default=text("false"))
     )
     embedding_warning: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    portal_prefix: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    portal_built_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+    portal_warning: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
     is_latest: bool = Field(default=False, sa_column=Column(Boolean(), nullable=False, server_default=text("false")))
     built_at: datetime | None = Field(
         default=None,
@@ -105,8 +111,9 @@ class IndexJob(WorkerIndexerSQLModel, table=True):
             name="index_jobs_attempts_check",
         ),
         Index(
-            "uq_index_jobs_repo_queued",
+            "uq_index_jobs_repo_branch_queued",
             "repo_id",
+            "branch",
             unique=True,
             postgresql_where=text("status = 'queued'"),
         ),
@@ -170,6 +177,10 @@ class RepoPollState(WorkerIndexerSQLModel, table=True):
     repo_id: int = Field(sa_column=Column(BigInteger(), primary_key=True, autoincrement=False))
     last_polled_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
     last_remote_sha: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    branch_heads: dict[str, str] = Field(
+        default_factory=dict,
+        sa_column=Column(JSONB(astext_type=Text()), nullable=False, server_default=text("'{}'::jsonb")),
+    )
     poll_failure_count: int = Field(default=0, sa_column=Column(Integer(), nullable=False, server_default=text("0")))
     next_poll_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
     updated_at: datetime | None = Field(
@@ -185,17 +196,23 @@ REPOS_TABLE = sa.table(
     sa.column("forge", Text()),
     sa.column("slug", Text()),
     sa.column("default_branch", Text()),
+    sa.column("tracked_branches", JSONB(astext_type=Text())),
     sa.column("clone_url", Text()),
     sa.column("token_env", Text()),
     sa.column("webhook_secret_env", Text()),
     sa.column("enabled", Boolean()),
     sa.column("index_enabled", Boolean()),
+    sa.column("portal_enabled", Boolean()),
     sa.column("history_depth", Integer()),
     sa.column("max_snapshots", Integer()),
     sa.column("poll_interval_seconds", Integer()),
     sa.column("discovery_source_id", BigInteger()),
     sa.column("created_at", DateTime(timezone=True)),
     sa.column("updated_at", DateTime(timezone=True)),
+    sa.column("github_app_id", BigInteger()),
+    sa.column("github_app_installation_id", BigInteger()),
+    sa.column("github_app_private_key_env", Text()),
+    sa.column("github_app_private_key_file", Text()),
 )
 
 DISCOVERY_SOURCES_TABLE = sa.table(
@@ -248,6 +265,7 @@ SERVER_SETTINGS_TABLE = sa.table(
     sa.column("default_rate_limit_rpm", Integer()),
     sa.column("presigned_redirect_enabled", Boolean()),
     sa.column("presigned_ttl_seconds", Integer()),
+    sa.column("portal_enabled", Boolean()),
     sa.column("updated_at", DateTime(timezone=True)),
 )
 

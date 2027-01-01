@@ -28,6 +28,14 @@ from worker_indexer.services.discovery import (
     GitHubDiscoveryClient,
     GitLabDiscoveryClient,
 )
+from worker_indexer.services.github_app import (
+    CachedInstallationToken,
+    GitHubAppAuthError,
+    GitHubAppTokenManager,
+    RSAPrivateKey,
+    parse_rsa_private_key_pem,
+    sign_rs256_jwt,
+)
 from worker_indexer.services.mirror_cache import (
     HARDENED_GIT_FLAGS,
     CheckedOutWorktree,
@@ -50,6 +58,7 @@ from worker_indexer.services.worker import (
 __all__ = [
     "HARDENED_GIT_FLAGS",
     "BuildArtifacts",
+    "CachedInstallationToken",
     "CheckedOutWorktree",
     "DiscoveredRepo",
     "DiscoveryCycleResult",
@@ -59,6 +68,8 @@ __all__ = [
     "ForgeDiscoveryClient",
     "ForgeDiscoveryError",
     "ForgeRateLimitError",
+    "GitHubAppAuthError",
+    "GitHubAppTokenManager",
     "GitHubDiscoveryClient",
     "GitLabDiscoveryClient",
     "HealthResponse",
@@ -77,6 +88,7 @@ __all__ = [
     "PollCycleResult",
     "PostgresWorkerIndexerRepository",
     "PublishedSnapshotResult",
+    "RSAPrivateKey",
     "ReadyResponse",
     "RepoPoller",
     "SeedOutcome",
@@ -87,7 +99,9 @@ __all__ = [
     "export_clean_sqlite_backup",
     "load_worker_config_from_env",
     "minimal_subprocess_env",
+    "parse_rsa_private_key_pem",
     "resolve_repo_clone_source",
     "serve_worker_indexer",
+    "sign_rs256_jwt",
     "validate_commit_sha",
 ]

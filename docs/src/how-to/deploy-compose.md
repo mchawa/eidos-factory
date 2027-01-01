@@ -3,7 +3,7 @@
 Run `eidos-factory` locally or on a single VPS using two cleanly separated Compose stacks connected by the shared `eidos-factory` Docker network:
 
 - **Infrastructure (`deploy/compose/docker-compose.infra.yml` + `.env.infra.example`)** — stateful backing stores (`postgres` and `rustfs`).
-- **Applications (`deploy/compose/docker-compose.apps.yml` + `.env.apps.example`)** — stateless application services (`migrate-api-index`, `migrate-worker-indexer`, `api-index`, `svc-embed`, `worker-indexer`, and `web-console`).
+- **Applications (`deploy/compose/docker-compose.apps.yml` + `.env.apps.example`)** — stateless application services (`migrate-api-index`, `migrate-worker-indexer`, `api-index`, `svc-embed`, `worker-indexer`, and `web-console`) plus the optional one-shot `model-seed` profile (`--profile model-seed`).
 
 For running a single service directly on your host during development, each service also maintains its own environment template at `apps/<service>/config/.env.example`.
 
@@ -23,7 +23,8 @@ For running a single service directly on your host during development, each serv
 | `migrate-api-index` | one-shot | Runs `/app/apps/api-index/scripts/migrate.sh` (retries PostgreSQL, runs `python -m api_index.db.migrate`, seeds `server_settings`, and ensures `S3_BUCKET` exists) |
 | `migrate-worker-indexer` | one-shot | Runs `/app/apps/worker-indexer/scripts/migrate.sh` (retries PostgreSQL and runs `python -m worker_indexer.db.migrate`) |
 | `api-index` | `127.0.0.1:8081` | Stateless client, webhook, embed-proxy, and `/v1/admin/*` HTTP API |
-| `svc-embed` | `127.0.0.1:8082` | DB-free warm Harrier ONNX embedding pool (`/models` volume) |
+| `svc-embed` | `127.0.0.1:8082` | DB-free warm Harrier ONNX embedding pool (`/models` volume, `HF_HUB_OFFLINE=1` default) |
+| `model-seed` | optional profile (`model-seed`) | One-shot CPU/ONNX seeder (`python -m svc_embed.services.model_seed`, disk-backed `embed_seed_staging:/staging` volume) uploading pinned Harrier artifacts + `model-manifest.json` last into RustFS/S3 |
 | `worker-indexer` | `127.0.0.1:8083` | Stateless Git + Eidos incremental snapshot builder, poller, org/group auto-discovery, and GC |
 | `web-console` | `127.0.0.1:3000` | React Router v8 SSR Operator Web Console |
 
@@ -72,6 +73,24 @@ docker compose --env-file deploy/compose/.env \
 ```
 
 `migrate-api-index` (`/app/apps/api-index/scripts/migrate.sh`) and `migrate-worker-indexer` (`/app/apps/worker-indexer/scripts/migrate.sh`) retry briefly until PostgreSQL 18 and RustFS accept connections, run independently in any order against their isolated Alembic version tables, and exit `0` before `api-index` and `worker-indexer` start. All services enforce `read_only: true`, `cap_drop: ["ALL"]`, and `no-new-privileges:true`.
+
+To seed Harrier ONNX weights into RustFS once so `svc-embed` boots air-gapped (`HF_HUB_OFFLINE=1`) with `EMBED_MODEL_S3_PREFIX=models/harrier-oss-v1-0.6b/quantized`:
+
+```bash
+docker compose --env-file deploy/compose/.env.apps \
+  -f deploy/compose/docker-compose.apps.yml \
+  --profile model-seed run --rm model-seed
+```
+
+Extra flags (such as `--force`) can be appended directly after `model-seed`. To import from a pre-staged offline host directory instead of downloading via `/opt/eidos`, bind-mount it read-only at `/import:ro` (avoiding collision with the `embed_seed_staging:/staging` volume) and pass `--local-dir /import`:
+
+```bash
+docker compose --env-file deploy/compose/.env.apps \
+  -f deploy/compose/docker-compose.apps.yml \
+  --profile model-seed run --rm \
+  -v /path/to/harrier-model:/import:ro \
+  model-seed --local-dir /import
+```
 
 ## 3. Verify Health & Endpoints
 

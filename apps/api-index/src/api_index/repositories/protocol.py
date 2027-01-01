@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -49,6 +49,7 @@ class ApiIndexRepository(Protocol):
         default_rate_limit_rpm: int | None = None,
         presigned_redirect_enabled: bool | None = None,
         presigned_ttl_seconds: int | None = None,
+        portal_enabled: bool | None = None,
     ) -> ServerSettingsRecord:
         """Atomically create or update the singleton server_settings row."""
         ...
@@ -60,14 +61,20 @@ class ApiIndexRepository(Protocol):
         forge: ForgeKind,
         slug: str,
         default_branch: str = "main",
+        tracked_branches: Sequence[str] | None = None,
         clone_url: str | None = None,
         token_env: str | None = None,
         webhook_secret_env: str | None = None,
         enabled: bool = True,
         index_enabled: bool = True,
+        portal_enabled: bool | None = None,
         history_depth: int | None = None,
         max_snapshots: int | None = None,
         poll_interval_seconds: int | None = None,
+        github_app_id: int | None = None,
+        github_app_installation_id: int | None = None,
+        github_app_private_key_env: str | None = None,
+        github_app_private_key_file: str | None = None,
     ) -> RepoRecord:
         """Register a new repository, raising ValueError if (forge, slug) already exists."""
         ...
@@ -115,6 +122,8 @@ class ApiIndexRepository(Protocol):
         repo_id: int,
         *,
         default_branch: str | None = None,
+        tracked_branches: Sequence[str] | None = None,
+        clear_tracked_branches: bool = False,
         clone_url: str | None = None,
         clear_clone_url: bool = False,
         token_env: str | None = None,
@@ -123,12 +132,22 @@ class ApiIndexRepository(Protocol):
         clear_webhook_secret_env: bool = False,
         enabled: bool | None = None,
         index_enabled: bool | None = None,
+        portal_enabled: bool | None = None,
+        clear_portal_enabled: bool = False,
         history_depth: int | None = None,
         clear_history_depth: bool = False,
         max_snapshots: int | None = None,
         clear_max_snapshots: bool = False,
         poll_interval_seconds: int | None = None,
         clear_poll_interval_seconds: bool = False,
+        github_app_id: int | None = None,
+        clear_github_app_id: bool = False,
+        github_app_installation_id: int | None = None,
+        clear_github_app_installation_id: bool = False,
+        github_app_private_key_env: str | None = None,
+        clear_github_app_private_key_env: bool = False,
+        github_app_private_key_file: str | None = None,
+        clear_github_app_private_key_file: bool = False,
     ) -> RepoRecord:
         """Update repository attributes by ID, raising KeyError if not found."""
         ...
@@ -142,8 +161,14 @@ class ApiIndexRepository(Protocol):
         """Fetch a snapshot by primary key."""
         ...
 
-    async def get_latest_snapshot(self, repo_id: int) -> SnapshotRecord | None:
-        """Fetch the current is_latest=True snapshot for repo_id."""
+    async def get_latest_snapshot(
+        self,
+        repo_id: int,
+        *,
+        branch: str | None = None,
+        schema_version: str | None = None,
+    ) -> SnapshotRecord | None:
+        """Fetch the current is_latest=True snapshot (or newest matching schema_version) for (repo_id, branch)."""
         ...
 
     async def get_snapshot_by_sha(
@@ -151,10 +176,11 @@ class ApiIndexRepository(Protocol):
         repo_id: int,
         commit_sha: str,
         *,
+        branch: str | None = None,
         schema_version: str | None = None,
         embedding_schema_version: str | None = None,
     ) -> SnapshotRecord | None:
-        """Fetch a snapshot for repo_id matching commit_sha."""
+        """Fetch a snapshot for repo_id matching commit_sha (optionally scoped to branch)."""
         ...
 
     async def list_snapshots(self, repo_id: int, *, limit: int = 50) -> list[SnapshotRecord]:
@@ -162,11 +188,26 @@ class ApiIndexRepository(Protocol):
         ...
 
     async def count_indexed_repos(self) -> int:
-        """Count repositories that currently have an is_latest=True snapshot."""
+        """Count distinct repositories that currently have at least one is_latest=True snapshot."""
         ...
 
     async def get_latest_snapshots_for_repos(self, repo_ids: Sequence[int]) -> dict[int, SnapshotRecord]:
-        """Batch-fetch is_latest=True snapshots for repo_ids in a single query."""
+        """Batch-fetch default-branch is_latest=True snapshots for repo_ids in a single query."""
+        ...
+
+    async def get_branch_latest_snapshots_for_repos(self, repo_ids: Sequence[int]) -> dict[int, list[SnapshotRecord]]:
+        """Batch-fetch all per-branch is_latest=True snapshots for repo_ids in a single query."""
+        ...
+
+    async def list_snapshots_for_repos(
+        self,
+        repo_ids: Sequence[int],
+        *,
+        max_per_repo: Mapping[int, int] | None = None,
+        default_limit: int = 5,
+        exclude_snapshot_ids: Collection[int] | None = None,
+    ) -> dict[int, list[SnapshotRecord]]:
+        """Batch-fetch retained snapshots per repo ordered newest-first, preserving is_latest rows."""
         ...
 
     async def count_snapshots_for_repos(self, repo_ids: Sequence[int]) -> dict[int, int]:
@@ -201,6 +242,10 @@ class ApiIndexRepository(Protocol):
         offset: int = 0,
     ) -> list[IndexJobRecord]:
         """List index jobs ordered newest-first with optional filtering."""
+        ...
+
+    async def get_active_jobs_for_repos(self, repo_ids: Sequence[int]) -> dict[int, list[IndexJobRecord]]:
+        """Batch-fetch active (running/queued) jobs for repo_ids ordered running-first, then priority/id ASC."""
         ...
 
     async def retry_job(self, job_id: int) -> IndexJobRecord:

@@ -30,13 +30,13 @@ mutations:
           - "discovery_source_to_record"
   - operation: modify
     target: CMP-API-INDEX-DB
-    details: "Add DiscoverySource ORM table (discovery_sources), nullable Repo.discovery_source_id FK (ON DELETE SET NULL), and Alembic migration 0002_discovery_sources.py (6 owned tables)."
+    details: "Add DiscoverySource ORM table (discovery_sources), nullable Repo.discovery_source_id FK (ON DELETE SET NULL), and Alembic migration 0005_discovery_sources.py (6 owned tables)."
     expect:
       body:
         contains:
           - "DiscoverySource"
           - "discovery_sources"
-          - "0002_discovery_sources.py"
+          - "0005_discovery_sources.py"
   - operation: modify
     target: CMP-API-INDEX-REPOSITORY
     details: "Add discovery source CRUD and request_discovery_source_sync methods to ApiIndexRepository and PostgresApiIndexRepository."
@@ -159,19 +159,19 @@ Operators manually managing 100+ repositories via the UI or bulk API suffer cata
 
 ## Non-Goals
 - GitHub App installation-token authentication (handled separately in Issue #4; auth stays cleanly focused on nullable `token_env` with an extensible `ForgeAuthHeaderProvider` hook).
-- Changing `worker-indexer` owned table schema or `index_jobs.trigger_source` CHECK constraint (auto-discovered initial builds reuse `trigger_source="poll"` to keep `worker-indexer` migration `0001` untouched).
+- Changing `worker-indexer` owned table schema or `index_jobs.trigger_source` CHECK constraint (auto-discovered initial builds reuse `trigger_source="poll"` to keep `worker-indexer` migrations untouched).
 - Automatic deletion of repository rows or historical `snapshots` / `audit_events` (archived or removed upstream repos are soft-disabled via `enabled = false`).
 
 ## Proposed Specification Changes
 - `CNT-FACTORY-DB` / `CMP-DB-ENGINE`: Add `DISCOVERY_LEADER_LOCK_KEY` (`-4540741`), `VALID_DISCOVERY_FORGES`, `DiscoveryForgeKind`, `DiscoverySourceRecord`, `DiscoverySourceUpsertInput`, `discovery_source_to_record`, `validate_discovery_forge`, `validate_org_or_group`, `validate_topic_filter`, `validate_discovery_bounds`, `validate_safe_regex`, `compile_safe_regex`, and optional `RepoRecord.discovery_source_id`.
-- `CMP-API-INDEX-DB` / `CAP-SNAPSHOT-DISTRIBUTION`: Add `DiscoverySource` (`discovery_sources`), nullable `Repo.discovery_source_id` (`REFERENCES discovery_sources(id) ON DELETE SET NULL`), and `apps/api-index/alembic/migrations/versions/0002_discovery_sources.py` (`down_revision = "0001"`).
+- `CMP-API-INDEX-DB` / `CAP-SNAPSHOT-DISTRIBUTION`: Add `DiscoverySource` (`discovery_sources`), nullable `Repo.discovery_source_id` (`REFERENCES discovery_sources(id) ON DELETE SET NULL`), and `apps/api-index/alembic/migrations/versions/0005_discovery_sources.py` (`down_revision = "0004"`).
 - `CMP-API-INDEX-REPOSITORY` / `CMP-API-INDEX-APP` / `CTR-API-INDEX`: Add 6 admin endpoints under `/v1/admin/discovery-sources` (CRUD + `POST /{source_id}/sync` setting `sync_requested_at = NOW()` and returning `202`), strict Pydantic schemas, OpenAPI 3.1 parity (`1.1.0`), and `audit_events` logging.
 - `CMP-WORKER-INDEXER-DB` / `CMP-WORKER-INDEXER-REPOSITORY` / `CMP-INDEXER-DAEMON` / `CNT-WORKER-INDEXER` / `CAP-DISTRIBUTED-INDEXING`: Exclude `discovery_sources` from worker Alembic autogenerate, add `DISCOVERY_SOURCES_TABLE` and `AUDIT_EVENTS_TABLE` Core descriptors, add `discovery.py` with paginated GitHub/GitLab clients (same-origin Link check, `follow_redirects=False`, bounded concurrency, `Retry-After` / `X-RateLimit-Reset` exponential backoff, optional webhook verify/provision), wire `DiscoveryRunner` into `IndexerWorker`, and bind `INV-DISCOVERY-LEADER-BACKOFF-AND-DISABLE`.
 - `CAP-OPERATOR-WEB-CONSOLE` / `SCR-SERVER-SETTINGS`: Add Discovery Sources tab/panel on `/settings` (`apps/web-console/app/routes/settings.tsx`, `api.server.ts`, `types.ts`, `validation.ts`) showing sync status, discovered/registered/disabled counts, CRUD controls, and a "Sync Now" button.
 
 ## Implementation Plan
 1. **Shared core (`packages/factory-core/src/factory_core/db/{types,engine,__init__}.py`)**: Implement discovery DTOs, lock key, safe-regex scanner, org/group/topic/bounds validators, `discovery_source_to_record`, and `RepoRecord.discovery_source_id` (covered via `CNT-FACTORY-DB`, `CMP-DB-ENGINE`).
-2. **api-index DB & migration (`apps/api-index/src/api_index/db/{models,__init__}.py`, `apps/api-index/alembic/migrations/versions/0002_discovery_sources.py`)**: Add `DiscoverySource`, `Repo.discovery_source_id`, and migration `0002` (covered via `CMP-API-INDEX-DB`).
+2. **api-index DB & migration (`apps/api-index/src/api_index/db/{models,__init__}.py`, `apps/api-index/alembic/migrations/versions/0005_discovery_sources.py`)**: Add `DiscoverySource`, `Repo.discovery_source_id`, and migration `0005` (covered via `CMP-API-INDEX-DB`).
 3. **api-index repository, schemas, routes, OpenAPI (`apps/api-index/src/api_index/repositories/{protocol,postgres}.py`, `apps/api-index/src/api_index/api/{app,schemas,routes_admin}.py`, `apps/api-index/src/api_index/__init__.py`, `apps/api-index/openapi.yaml`)**: Add CRUD + `sync` endpoints, audit events, and OpenAPI 3.1 parity (covered via `CMP-API-INDEX-REPOSITORY`, `CMP-API-INDEX-APP`, `CTR-API-INDEX`).
 4. **worker-indexer DB descriptors, env exclusions, repository & discovery service (`apps/worker-indexer/alembic/migrations/env.py`, `apps/worker-indexer/src/worker_indexer/db/{models,__init__}.py`, `repositories/{protocol,postgres}.py`, `config/settings.py`, `api/health.py`, `services/{discovery,worker}.py`, `__init__.py`, `config/.env.example`)**: Implement leader-elected paginated discovery, ReDoS-safe filtering, `eidos/` checks, safe auto-disable only on clean full syncs, webhook verify/provision, rate-limit backoff, and Prometheus metrics (covered via `CMP-WORKER-INDEXER-DB`, `CMP-WORKER-INDEXER-REPOSITORY`, `CMP-INDEXER-DAEMON`, `CNT-WORKER-INDEXER`).
 5. **Operator UI (`apps/web-console/app/lib/{types,api.server,validation}.ts`, `apps/web-console/app/routes/settings.tsx`)**: Add Discovery Sources tab/section under `/settings` (covered via `SCR-SERVER-SETTINGS`, `CNT-WEB-CONSOLE` body-only/unchanged public surface).

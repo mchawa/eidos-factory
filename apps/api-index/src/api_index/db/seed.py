@@ -35,6 +35,7 @@ async def seed_server_defaults_in_session(
             default_rate_limit_rpm=120,
             presigned_redirect_enabled=False,
             presigned_ttl_seconds=300,
+            portal_enabled=False,
             updated_at=now,
         )
         .on_conflict_do_nothing(index_elements=[col(ServerSettings.id)])
@@ -85,6 +86,7 @@ async def seed_server_defaults(
         default_rate_limit_rpm=120,
         presigned_redirect_enabled=False,
         presigned_ttl_seconds=300,
+        portal_enabled=False,
     )
 
 

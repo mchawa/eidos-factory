@@ -580,6 +580,7 @@ class ServerSettingsRecord:
     presigned_redirect_enabled: bool
     presigned_ttl_seconds: int
     updated_at: datetime
+    portal_enabled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -589,6 +590,7 @@ class RepoPollStateRecord:
     repo_id: int
     last_polled_at: datetime | None = None
     last_remote_sha: str | None = None
+    branch_heads: dict[str, str] = field(default_factory=dict)
     poll_failure_count: int = 0
     next_poll_at: datetime | None = None
     updated_at: datetime = field(default_factory=_utc_now)
@@ -610,13 +612,24 @@ class RepoRecord:
     history_depth: int | None
     max_snapshots: int | None
     poll_interval_seconds: int | None
+    tracked_branches: tuple[str, ...] = ()
     last_polled_at: datetime | None = None
     last_remote_sha: str | None = None
+    branch_heads: dict[str, str] = field(default_factory=dict)
     poll_failure_count: int = 0
     next_poll_at: datetime | None = None
     discovery_source_id: int | None = None
     created_at: datetime = field(default_factory=_utc_now)
     updated_at: datetime = field(default_factory=_utc_now)
+    portal_enabled: bool | None = None
+    github_app_id: int | None = None
+    github_app_installation_id: int | None = None
+    github_app_private_key_env: str | None = None
+    github_app_private_key_file: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.tracked_branches:
+            object.__setattr__(self, "tracked_branches", (self.default_branch or "main",))
 
 
 @dataclass(frozen=True, slots=True)
@@ -626,6 +639,7 @@ class RepoUpsertInput:
     forge: ForgeKind
     slug: str
     default_branch: str = "main"
+    tracked_branches: tuple[str, ...] | None = None
     clone_url: str | None = None
     token_env: str | None = None
     webhook_secret_env: str | None = None
@@ -635,6 +649,11 @@ class RepoUpsertInput:
     max_snapshots: int | None = None
     poll_interval_seconds: int | None = None
     discovery_source_id: int | None = None
+    portal_enabled: bool | None = None
+    github_app_id: int | None = None
+    github_app_installation_id: int | None = None
+    github_app_private_key_env: str | None = None
+    github_app_private_key_file: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -705,6 +724,9 @@ class SnapshotCreate:
     gzip_bytes: int
     has_embeddings: bool = False
     embedding_warning: str | None = None
+    portal_prefix: str | None = None
+    portal_built_at: datetime | None = None
+    portal_warning: str | None = None
     build_duration_ms: int = 0
     built_at: datetime | None = None
 
@@ -732,6 +754,9 @@ class SnapshotRecord:
     is_latest: bool
     built_at: datetime
     build_duration_ms: int
+    portal_prefix: str | None = None
+    portal_built_at: datetime | None = None
+    portal_warning: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -817,7 +842,33 @@ def _settings_model_to_record(model: Any) -> ServerSettingsRecord:
         presigned_redirect_enabled=bool(_field(model, "presigned_redirect_enabled", False)),
         presigned_ttl_seconds=int(_field(model, "presigned_ttl_seconds", 300)),
         updated_at=ensure_utc(_field(model, "updated_at")) or _utc_now(),
+        portal_enabled=bool(_field(model, "portal_enabled", False)),
     )
+
+
+def _normalize_branch_heads_map(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+            out[k.strip()] = v.strip().lower()
+    return out
+
+
+def _normalize_tracked_branches_tuple(raw: Any, default_branch: str) -> tuple[str, ...]:
+    fallback = (default_branch,) if default_branch else ("main",)
+    if not isinstance(raw, (list, tuple)):
+        return fallback
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if isinstance(item, str):
+            cleaned = item.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                deduped.append(cleaned)
+    return tuple(deduped) if deduped else fallback
 
 
 def _poll_state_model_to_record(model: Any) -> RepoPollStateRecord:
@@ -825,6 +876,7 @@ def _poll_state_model_to_record(model: Any) -> RepoPollStateRecord:
         repo_id=int(_field(model, "repo_id")),
         last_polled_at=ensure_utc(_field(model, "last_polled_at")),
         last_remote_sha=_field(model, "last_remote_sha"),
+        branch_heads=_normalize_branch_heads_map(_field(model, "branch_heads")),
         poll_failure_count=int(_field(model, "poll_failure_count", 0)),
         next_poll_at=ensure_utc(_field(model, "next_poll_at")),
         updated_at=ensure_utc(_field(model, "updated_at")) or _utc_now(),
@@ -834,19 +886,28 @@ def _poll_state_model_to_record(model: Any) -> RepoPollStateRecord:
 def _repo_model_to_record(model: Any, *, poll_state: RepoPollStateRecord | None = None) -> RepoRecord:
     raw_id = _field(model, "id")
     assert raw_id is not None
+    default_branch = str(_field(model, "default_branch", "main")).strip() or "main"
+    tracked_branches = _normalize_tracked_branches_tuple(_field(model, "tracked_branches"), default_branch)
     last_polled_at = (
         poll_state.last_polled_at if poll_state is not None else ensure_utc(_field(model, "last_polled_at"))
     )
     last_remote_sha = poll_state.last_remote_sha if poll_state is not None else _field(model, "last_remote_sha")
+    branch_heads = (
+        dict(poll_state.branch_heads)
+        if poll_state is not None
+        else _normalize_branch_heads_map(_field(model, "branch_heads"))
+    )
     poll_failure_count = (
         poll_state.poll_failure_count if poll_state is not None else int(_field(model, "poll_failure_count", 0) or 0)
     )
     next_poll_at = poll_state.next_poll_at if poll_state is not None else ensure_utc(_field(model, "next_poll_at"))
+    raw_portal_enabled = _field(model, "portal_enabled")
     return RepoRecord(
         id=int(raw_id),
         forge=cast(ForgeKind, _field(model, "forge")),
         slug=str(_field(model, "slug")),
-        default_branch=str(_field(model, "default_branch", "main")),
+        default_branch=default_branch,
+        tracked_branches=tracked_branches,
         clone_url=_field(model, "clone_url"),
         token_env=_field(model, "token_env"),
         webhook_secret_env=_field(model, "webhook_secret_env"),
@@ -857,6 +918,7 @@ def _repo_model_to_record(model: Any, *, poll_state: RepoPollStateRecord | None 
         poll_interval_seconds=_field(model, "poll_interval_seconds"),
         last_polled_at=last_polled_at,
         last_remote_sha=last_remote_sha,
+        branch_heads=branch_heads,
         poll_failure_count=poll_failure_count,
         next_poll_at=next_poll_at,
         discovery_source_id=(
@@ -864,6 +926,15 @@ def _repo_model_to_record(model: Any, *, poll_state: RepoPollStateRecord | None 
         ),
         created_at=ensure_utc(_field(model, "created_at")) or _utc_now(),
         updated_at=ensure_utc(_field(model, "updated_at")) or _utc_now(),
+        portal_enabled=None if raw_portal_enabled is None else bool(raw_portal_enabled),
+        github_app_id=(int(_field(model, "github_app_id")) if _field(model, "github_app_id") is not None else None),
+        github_app_installation_id=(
+            int(_field(model, "github_app_installation_id"))
+            if _field(model, "github_app_installation_id") is not None
+            else None
+        ),
+        github_app_private_key_env=_field(model, "github_app_private_key_env"),
+        github_app_private_key_file=_field(model, "github_app_private_key_file"),
     )
 
 
@@ -926,6 +997,9 @@ def _snapshot_model_to_record(model: Any) -> SnapshotRecord:
         is_latest=bool(_field(model, "is_latest", False)),
         built_at=ensure_utc(_field(model, "built_at")) or _utc_now(),
         build_duration_ms=int(_field(model, "build_duration_ms", 0)),
+        portal_prefix=_field(model, "portal_prefix"),
+        portal_built_at=ensure_utc(_field(model, "portal_built_at")),
+        portal_warning=_field(model, "portal_warning"),
     )
 
 

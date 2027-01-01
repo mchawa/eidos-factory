@@ -7,6 +7,7 @@ resources:
   - postgres.yaml
   - rustfs.yaml
   - migrate-job.yaml
+  - model-seed-job.yaml
   - api-index.yaml
   - svc-embed.yaml
   - worker-indexer.yaml

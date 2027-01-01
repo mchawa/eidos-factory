@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { createRoutesStub } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { resolvePortalProxyOrigin } from "../app/config/env.server";
 import { createSessionCookie } from "../app/lib/session.server";
 import type {
   AdminOverviewPayload,
@@ -21,6 +22,14 @@ import JobsQueuePage, {
   loader as jobsLoader,
   meta as jobsMeta,
 } from "../app/routes/jobs";
+import {
+  action as portalProxyAction,
+  loader as portalProxyLoader,
+} from "../app/routes/portal-proxy";
+import {
+  action as repoPortalOpenAction,
+  loader as repoPortalOpenLoader,
+} from "../app/routes/repo-portal-open";
 import ReposOverviewPage, {
   action as reposAction,
   loader as reposLoader,
@@ -50,6 +59,7 @@ const SAMPLE_SETTINGS: ServerSettingsRecord = {
   default_rate_limit_rpm: 120,
   presigned_redirect_enabled: true,
   presigned_ttl_seconds: 300,
+  portal_enabled: true,
   updated_at: "2026-12-30T11:55:00Z",
 };
 
@@ -95,6 +105,7 @@ const SAMPLE_REPOS: AdminRepoItem[] = [
     webhook_secret_env: "GITHUB_WEBHOOK_SECRET",
     enabled: true,
     index_enabled: true,
+    portal_enabled: true,
     history_depth: 250,
     max_snapshots: 5,
     poll_interval_seconds: 120,
@@ -122,6 +133,9 @@ const SAMPLE_REPOS: AdminRepoItem[] = [
       gzip_bytes: 655_360,
       has_embeddings: true,
       embedding_warning: null,
+      portal_prefix: "portals/repo-1/abcdef1234567890abcdef1234567890abcdef12",
+      portal_built_at: "2026-12-30T11:50:00Z",
+      portal_warning: null,
       is_latest: true,
       built_at: "2026-12-30T11:50:00Z",
       build_duration_ms: 4200,
@@ -438,6 +452,7 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
           slug: "acme/search",
           forge: "github",
           default_branch: "main",
+          tracked_branches: "main, release/*",
           clone_url: "https://github.com/acme/search.git",
           token_env: "GITHUB_TOKEN",
           enabled: "on",
@@ -446,7 +461,15 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
         }),
       ).toMatchObject({ ok: true, message: expect.stringContaining("acme/search") });
 
-      // Reject non-HTTPS clone_url and reserved control-plane env var refs with HTTP 400
+      // Reject non-HTTPS clone_url, invalid tracked_branches, and reserved control-plane env var refs with HTTP 400
+      const badBranchesRes = (await postForm(reposAction, "http://console.local/", {
+        intent: "save_repo",
+        slug: "acme/bad-br",
+        forge: "github",
+        tracked_branches: "main, release/***",
+      })) as Response;
+      expect(badBranchesRes.status).toBe(400);
+
       const badCloneRes = (await postForm(reposAction, "http://console.local/", {
         intent: "save_repo",
         slug: "acme/local",
@@ -481,13 +504,20 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
         }),
       ).toMatchObject({ ok: true, message: expect.stringContaining("2 created") });
 
-      // Rebuild Now posts to POST /v1/admin/repos/1/rebuild
+      // Rebuild Now posts to POST /v1/admin/repos/1/rebuild (default and explicit branch)
       expect(
         await postForm(reposAction, "http://console.local/", {
           intent: "rebuild_repo",
           repo_id: "1",
         }),
       ).toMatchObject({ ok: true, message: expect.stringContaining("job #99") });
+      expect(
+        await postForm(reposAction, "http://console.local/", {
+          intent: "rebuild_repo",
+          repo_id: "1",
+          branch: "release/2.x",
+        }),
+      ).toMatchObject({ ok: true, message: expect.stringContaining("release/2.x") });
 
       // Edit repo uses PATCH /v1/admin/repos/1
       expect(
@@ -1023,6 +1053,113 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
     expect(await screen.findByText("Updated discovery source github:acme-eng.")).toBeInTheDocument();
   }, 15_000);
 
+  it("renders GitHub App badge in repo table, shows read-only notice in RepoEditorSheet, and omits unchanged token_env on edit", async () => {
+    const user = userEvent.setup();
+    const submitted: Array<Record<string, string>> = [];
+    const githubAppRepo: AdminRepoItem = {
+      ...SAMPLE_REPOS[0]!,
+      id: 9,
+      slug: "acme/app-auth-repo",
+      token_env: null,
+      webhook_secret_env: "GITHUB_WEBHOOK_SECRET",
+      github_app_id: 101,
+      github_app_installation_id: 202,
+      github_app_private_key_env: null,
+      github_app_private_key_file: "/var/run/secrets/eidos-factory/github-app/private-key.pem",
+    };
+
+    const AppStub = createRoutesStub([
+      {
+        path: "/",
+        Component: ConsoleLayout,
+        HydrateFallback: () => null,
+        loader: () => ({
+          actor: "ops@acme",
+          expiresAt: "2026-12-31T00:00:00Z",
+          overview: SAMPLE_OVERVIEW,
+          backendError: null,
+        }),
+        children: [
+          {
+            index: true,
+            Component: ReposOverviewPage,
+            HydrateFallback: () => null,
+            loader: () => ({
+              repos: [githubAppRepo],
+              total: 1,
+              page: 1,
+              pageSize: 50,
+              filters: { q: "", forge: "", enabled: "" },
+              settings: SAMPLE_SETTINGS,
+              serverNowMs: Date.parse("2026-12-30T12:00:00Z"),
+            }),
+            action: async ({ request }) => {
+              const fd = await request.formData();
+              const fields: Record<string, string> = {};
+              for (const [k, v] of fd.entries()) fields[k] = String(v);
+              submitted.push(fields);
+              return { ok: true, message: "Updated repository #9." };
+            },
+          },
+        ],
+      },
+    ]);
+
+    render(<AppStub initialEntries={["/"]} />);
+    expect(await screen.findByText("acme/app-auth-repo")).toBeInTheDocument();
+    expect(screen.getByText("GitHub App #101 (inst #202)")).toBeInTheDocument();
+    expect(
+      screen.getByText("key file: /var/run/secrets/eidos-factory/github-app/private-key.pem"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("token: —")).not.toBeInTheDocument();
+
+    // Open edit drawer and verify read-only GitHub App info notice + omitted token_env on save
+    await user.click(screen.getByRole("button", { name: "Edit repository acme/app-auth-repo" }));
+    const editDialog = await screen.findByRole("dialog");
+    expect(within(editDialog).getByText(/Authenticated via/i)).toBeInTheDocument();
+    expect(within(editDialog).getByText("GitHub App #101 (inst #202)")).toBeInTheDocument();
+    expect(within(editDialog).getByText(/token_env/i)).toBeInTheDocument();
+
+    await user.click(within(editDialog).getByRole("button", { name: "Save Repository" }));
+    await waitFor(() => {
+      expect(submitted).toHaveLength(1);
+    });
+    expect(submitted[0]?.intent).toBe("save_repo");
+    expect(submitted[0]?.repo_id).toBe("9");
+    expect("token_env" in (submitted[0] ?? {})).toBe(false);
+
+    // Server action also omits token_env from upstream PATCH JSON when absent from FormData
+    await withAdminCookie(async (cookie) => {
+      let patchBody: Record<string, unknown> | null = null;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        if (String(input).includes("/v1/admin/repos/9") && init?.method === "PATCH") {
+          patchBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return Response.json(githubAppRepo);
+        }
+        return Response.json({});
+      });
+      const fd = new FormData();
+      fd.set("intent", "save_repo");
+      fd.set("repo_id", "9");
+      fd.set("forge", "github");
+      fd.set("default_branch", "main");
+      fd.set("enabled", "on");
+      fd.set("index_enabled", "on");
+      const res = await reposAction({
+        request: new Request("http://console.local/", {
+          method: "POST",
+          headers: { Cookie: cookie },
+          body: fd,
+        }),
+        params: {},
+        context: {},
+      } as never);
+      expect(res).toMatchObject({ ok: true });
+      expect(patchBody).not.toBeNull();
+      expect("token_env" in (patchBody ?? {})).toBe(false);
+    });
+  });
+
   it("renders /login with fail-closed alert when CONSOLE_SESSION_SECRET is unconfigured", async () => {
     const LoginStub = createRoutesStub([
       {
@@ -1035,5 +1172,616 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
     render(<LoginStub initialEntries={["/login"]} />);
     expect(await screen.findByText(/Fail-Closed:/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Sign In/i })).toBeDisabled();
+  });
+
+  it("test_portal_open_proxy_isolation_and_ui_controls", async () => {
+    // INV-WEB-CONSOLE-PORTAL-PROXY-ISOLATION
+    const cookieHeader = createSessionCookie(
+      { token: TEST_ADMIN_TOKEN, actor: "ops-portal" },
+      { CONSOLE_SESSION_SECRET: VALID_SECRET },
+    ).split(";")[0]!;
+    const sampleTicket = "v1.eyJ2IjoxLCJyIjoxfQ.dGVzdHNpZ25hdHVyZQ";
+
+    const origFetch = globalThis.fetch;
+    const origSecret = process.env.CONSOLE_SESSION_SECRET;
+    const origApiUrl = process.env.API_INDEX_URL;
+    const origPublicOrigin = process.env.CONSOLE_PUBLIC_ORIGIN;
+    const origCookieSecure = process.env.CONSOLE_COOKIE_SECURE;
+    process.env.CONSOLE_SESSION_SECRET = VALID_SECRET;
+    process.env.API_INDEX_URL = "http://api-index.test:8081";
+    delete process.env.CONSOLE_PUBLIC_ORIGIN;
+    delete process.env.CONSOLE_COOKIE_SECURE;
+
+    const capturedCalls: Array<{ url: string; headers: Headers }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const headers = new Headers(init?.headers);
+        capturedCalls.push({ url, headers });
+
+        if (url.endsWith("/v1/repos/1/portal/ticket")) {
+          return new Response(
+            JSON.stringify({
+              ticket: sampleTicket,
+              repo_id: 1,
+              commit_sha: "abcdef1234567890abcdef1234567890abcdef12",
+              portal_prefix: "portals/repo-1/abcdef1234567890abcdef1234567890abcdef12",
+              expires_at: "2027-01-01T18:00:00Z",
+              portal_path: `/v1/portal/${sampleTicket}/`,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.endsWith(`/v1/portal/${sampleTicket}/`)) {
+          return new Response("<!doctype html><html>Portal</html>", {
+            status: 200,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              "Set-Cookie": "evil=1; Path=/",
+              "Content-Security-Policy": "default-src *",
+            },
+          });
+        }
+        if (url.endsWith(`/v1/portal/${sampleTicket}/assets/portal-a09faa7e733a.js`)) {
+          return new Response("console.log('ok');", {
+            status: 200,
+            headers: {
+              "Content-Type": "text/javascript; charset=utf-8",
+              "Content-Length": "18",
+              "Cache-Control": "private, max-age=31536000, immutable",
+              "Cross-Origin-Resource-Policy": "cross-origin",
+              "Access-Control-Allow-Origin": "*",
+            },
+          });
+        }
+        if (url.endsWith(`/v1/portal/${sampleTicket}/assets/compressed-a09faa7e733a.js`)) {
+          return new Response("console.log('decompressed-longer-payload');", {
+            status: 200,
+            headers: {
+              "Content-Type": "text/javascript; charset=utf-8",
+              "Content-Encoding": "gzip",
+              "Content-Length": "12",
+              "Cache-Control": "private, max-age=31536000, immutable",
+            },
+          });
+        }
+        if (url.endsWith(`/v1/portal/${sampleTicket}/favicon.svg`)) {
+          return new Response("<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'></svg>", {
+            status: 200,
+            headers: {
+              "Content-Type": "image/svg+xml",
+              "Cache-Control": "private, no-store",
+              "Content-Security-Policy": "default-src *",
+            },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      }),
+    );
+
+    const makeArgs = (
+      url: string,
+      params: Record<string, string | undefined>,
+      pattern: string,
+      init?: RequestInit,
+    ) => ({
+      request: new Request(url, init),
+      params,
+      context: {} as never,
+      url: new URL(url),
+      pattern,
+    });
+
+    try {
+      // 1. /repos/:repoId/portal requires admin session, rejects invalid repoId with nosniff 400, and redirects cleanly
+      await expect(
+        repoPortalOpenLoader(makeArgs("http://console.test:3000/repos/1/portal", { repoId: "1" }, "/repos/:repoId/portal")),
+      ).rejects.toSatisfy((res: unknown) => res instanceof Response && res.status === 302);
+
+      const badRepoIdResp = await repoPortalOpenLoader(
+        makeArgs("http://console.test:3000/repos/abc/portal", { repoId: "abc" }, "/repos/:repoId/portal", {
+          headers: { Cookie: cookieHeader },
+        }),
+      );
+      expect(badRepoIdResp.status).toBe(400);
+      expect(badRepoIdResp.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(badRepoIdResp.headers.get("Referrer-Policy")).toBe("no-referrer");
+      expect(badRepoIdResp.headers.get("Cache-Control")).toBe("no-store");
+
+      const openResp = await repoPortalOpenLoader(
+        makeArgs("http://console.test:3000/repos/1/portal", { repoId: "1" }, "/repos/:repoId/portal", {
+          headers: { Cookie: cookieHeader },
+        }),
+      );
+      expect(openResp.status).toBe(302);
+      expect(openResp.headers.get("Location")).toBe(`/portal/${sampleTicket}/`);
+      expect(openResp.headers.get("Location")).not.toContain(TEST_ADMIN_TOKEN);
+      expect(openResp.headers.get("Cache-Control")).toBe("no-store");
+      expect(openResp.headers.get("Referrer-Policy")).toBe("no-referrer");
+      expect(openResp.headers.get("X-Content-Type-Options")).toBe("nosniff");
+
+      // Exported action() handlers return 405 with defensive headers on both portal-proxy and repo-portal-open
+      for (const actionFn of [portalProxyAction, repoPortalOpenAction]) {
+        const action405 = await actionFn();
+        expect(action405.status).toBe(405);
+        expect(action405.headers.get("X-Content-Type-Options")).toBe("nosniff");
+        expect(action405.headers.get("Referrer-Policy")).toBe("no-referrer");
+        expect(action405.headers.get("Cache-Control")).toBe("no-store");
+        expect(action405.headers.get("Allow")).toBe("GET, HEAD");
+      }
+
+      // 2. Cookie-free /portal/:ticket/* proxy strips Cookie/Authorization upstream and Set-Cookie downstream
+      capturedCalls.length = 0;
+      const htmlResp = await portalProxyLoader(
+        makeArgs(
+          `http://console.test:3000/portal/${sampleTicket}/`,
+          { ticket: sampleTicket, "*": "" },
+          "/portal/:ticket/*",
+          { headers: { Cookie: cookieHeader, Authorization: `Bearer ${TEST_ADMIN_TOKEN}` } },
+        ),
+      );
+      expect(htmlResp.status).toBe(200);
+      expect(htmlResp.headers.get("Set-Cookie")).toBeNull();
+      expect(htmlResp.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(htmlResp.headers.get("Referrer-Policy")).toBe("no-referrer");
+      expect(htmlResp.headers.get("X-Frame-Options")).toBe("DENY");
+      const csp = htmlResp.headers.get("Content-Security-Policy") ?? "";
+      expect(csp).toContain("sandbox allow-scripts;");
+      expect(csp).not.toContain("allow-same-origin");
+      expect(csp).not.toContain("allow-forms");
+      expect(csp).not.toContain("allow-top-navigation");
+      expect(csp).not.toContain("allow-popups");
+      expect(csp).toContain("http://console.test:3000");
+      expect(capturedCalls[0]!.headers.get("cookie")).toBeNull();
+      expect(capturedCalls[0]!.headers.get("authorization")).toBeNull();
+
+      // Reverse-proxy / TLS-termination HTTPS CSP origin derivation
+      const fwdHttpsResp = await portalProxyLoader(
+        makeArgs(
+          `http://web-console:3000/portal/${sampleTicket}/`,
+          { ticket: sampleTicket, "*": "" },
+          "/portal/:ticket/*",
+          {
+            headers: {
+              "X-Forwarded-Proto": "https",
+              "X-Forwarded-Host": "console.acme.example",
+            },
+          },
+        ),
+      );
+      expect(fwdHttpsResp.status).toBe(200);
+      const fwdHttpsCsp = fwdHttpsResp.headers.get("Content-Security-Policy") ?? "";
+      expect(fwdHttpsCsp).toContain("script-src 'unsafe-inline' https://console.acme.example;");
+      expect(fwdHttpsCsp).toContain("style-src 'unsafe-inline' https://console.acme.example;");
+      expect(fwdHttpsCsp).toContain("connect-src https://console.acme.example;");
+      expect(fwdHttpsCsp).not.toContain("http://web-console:3000");
+
+      // CONSOLE_COOKIE_SECURE=true upgrades scheme to https: even without X-Forwarded-Proto
+      process.env.CONSOLE_COOKIE_SECURE = "true";
+      const cookieSecureResp = await portalProxyLoader(
+        makeArgs(
+          `http://console.acme.example/portal/${sampleTicket}/`,
+          { ticket: sampleTicket, "*": "" },
+          "/portal/:ticket/*",
+        ),
+      );
+      const cookieSecureCsp = cookieSecureResp.headers.get("Content-Security-Policy") ?? "";
+      expect(cookieSecureCsp).toContain("script-src 'unsafe-inline' https://console.acme.example;");
+      expect(cookieSecureCsp).toContain("connect-src https://console.acme.example;");
+      delete process.env.CONSOLE_COOKIE_SECURE;
+
+      // CONSOLE_PUBLIC_ORIGIN takes precedence over internal request host and forwarded headers
+      process.env.CONSOLE_PUBLIC_ORIGIN = "https://portal.acme.example";
+      const publicOriginResp = await portalProxyLoader(
+        makeArgs(
+          `http://web-console:3000/portal/${sampleTicket}/`,
+          { ticket: sampleTicket, "*": "" },
+          "/portal/:ticket/*",
+          { headers: { "X-Forwarded-Host": "spoofed.internal" } },
+        ),
+      );
+      const publicOriginCsp = publicOriginResp.headers.get("Content-Security-Policy") ?? "";
+      expect(publicOriginCsp).toContain("script-src 'unsafe-inline' https://portal.acme.example;");
+      expect(publicOriginCsp).toContain("connect-src https://portal.acme.example;");
+      expect(publicOriginCsp).not.toContain("spoofed.internal");
+      delete process.env.CONSOLE_PUBLIC_ORIGIN;
+
+      // Host-header injection in X-Forwarded-Host fails closed to origin-less CSP
+      expect(
+        resolvePortalProxyOrigin(
+          new Request("http://web-console:3000/portal/v1.a.b/", {
+            headers: {
+              "X-Forwarded-Proto": "https",
+              "X-Forwarded-Host": "evil.example; script-src *",
+            },
+          }),
+          {},
+        ),
+      ).toBeNull();
+      expect(
+        resolvePortalProxyOrigin(
+          new Request("http://web-console:3000/portal/v1.a.b/", {
+            headers: { "X-Forwarded-Proto": "https", Host: "console.host.example" },
+          }),
+          {},
+        ),
+      ).toBe("https://console.host.example");
+
+      // Hashed asset keeps immutable Cache-Control and Content-Length when uncompressed
+      const assetResp = await portalProxyLoader(
+        makeArgs(
+          `http://console.test:3000/portal/${sampleTicket}/assets/portal-a09faa7e733a.js`,
+          { ticket: sampleTicket, "*": "assets/portal-a09faa7e733a.js" },
+          "/portal/:ticket/*",
+        ),
+      );
+      expect(assetResp.status).toBe(200);
+      expect(assetResp.headers.get("Cache-Control")).toBe("private, max-age=31536000, immutable");
+      expect(assetResp.headers.get("Content-Length")).toBe("18");
+
+      // Compressed upstream (Content-Encoding present) drops Content-Length to prevent ERR_CONTENT_LENGTH_MISMATCH
+      const compressedResp = await portalProxyLoader(
+        makeArgs(
+          `http://console.test:3000/portal/${sampleTicket}/assets/compressed-a09faa7e733a.js`,
+          { ticket: sampleTicket, "*": "assets/compressed-a09faa7e733a.js" },
+          "/portal/:ticket/*",
+        ),
+      );
+      expect(compressedResp.status).toBe(200);
+      expect(compressedResp.headers.get("Content-Length")).toBeNull();
+      expect(compressedResp.headers.get("Content-Encoding")).toBeNull();
+
+      // SVG responses enforce strict sandbox CSP (no allow-scripts or allow-same-origin) and X-Frame-Options: DENY
+      const svgResp = await portalProxyLoader(
+        makeArgs(
+          `http://console.test:3000/portal/${sampleTicket}/favicon.svg`,
+          { ticket: sampleTicket, "*": "favicon.svg" },
+          "/portal/:ticket/*",
+        ),
+      );
+      expect(svgResp.status).toBe(200);
+      expect(svgResp.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(svgResp.headers.get("X-Frame-Options")).toBe("DENY");
+      const svgCsp = svgResp.headers.get("Content-Security-Policy") ?? "";
+      expect(svgCsp).toBe(
+        "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'; frame-ancestors 'none'",
+      );
+      expect(svgCsp).not.toContain("allow-scripts");
+      expect(svgCsp).not.toContain("allow-same-origin");
+
+      // Root redirect adds trailing slash; bad method, invalid ticket, and traversal are rejected
+      const redirRoot = await portalProxyLoader(
+        makeArgs(`http://console.test:3000/portal/${sampleTicket}`, { ticket: sampleTicket }, "/portal/:ticket"),
+      );
+      expect(redirRoot.status).toBe(302);
+      expect(redirRoot.headers.get("Location")).toBe(`/portal/${sampleTicket}/`);
+
+      const methodResp = await portalProxyLoader(
+        makeArgs(
+          `http://console.test:3000/portal/${sampleTicket}/`,
+          { ticket: sampleTicket, "*": "" },
+          "/portal/:ticket/*",
+          { method: "POST" },
+        ),
+      );
+      expect(methodResp.status).toBe(405);
+
+      const badTicketResp = await portalProxyLoader(
+        makeArgs("http://console.test:3000/portal/invalid/", { ticket: "invalid", "*": "" }, "/portal/:ticket/*"),
+      );
+      expect(badTicketResp.status).toBe(401);
+
+      for (const [badReqUrl, splat] of [
+        [`http://console.test:3000/portal/${sampleTicket}/%2e%2e/secret`, ""],
+        [`http://console.test:3000/portal/${sampleTicket}/assets%5cevil.js`, ""],
+        [`http://console.test:3000/portal/${sampleTicket}/.env`, ".env"],
+      ] as const) {
+        const badResp = await portalProxyLoader(
+          makeArgs(badReqUrl, { ticket: sampleTicket, "*": splat }, "/portal/:ticket/*"),
+        );
+        expect(badResp.status).toBe(400);
+      }
+
+      // 3. Repos UI shows Open Portal link for repo #1, portal_warning for repo #2, portal paused (NOT pending) for disabled repo #3, and Settings portal toggle
+      const warnRepos: AdminRepoItem[] = [
+        SAMPLE_REPOS[0]!,
+        {
+          ...SAMPLE_REPOS[1]!,
+          portal_enabled: true,
+          latest_snapshot: {
+            ...SAMPLE_REPOS[0]!.latest_snapshot!,
+            id: 12,
+            repo_id: 2,
+            portal_prefix: null,
+            portal_built_at: null,
+            portal_warning: "portal build failed (exit 2): syntax error",
+          },
+        },
+        {
+          ...SAMPLE_REPOS[1]!,
+          id: 3,
+          slug: "acme/archived",
+          enabled: false,
+          portal_enabled: true,
+          latest_snapshot: {
+            ...SAMPLE_REPOS[0]!.latest_snapshot!,
+            id: 13,
+            repo_id: 3,
+            portal_prefix: "portals/repo-3/abcdef1234567890abcdef1234567890abcdef12",
+            portal_built_at: "2026-12-30T11:55:00Z",
+            portal_warning: null,
+          },
+        },
+      ];
+      const PortalUiStub = createRoutesStub([
+        {
+          path: "/",
+          Component: ConsoleLayout,
+          HydrateFallback: () => null,
+          loader: () => ({
+            session: { actor: "ops-portal", expiresAt: "2027-01-01T18:00:00Z" },
+            overview: SAMPLE_OVERVIEW,
+            overviewError: null,
+          }),
+          children: [
+            {
+              index: true,
+              Component: ReposOverviewPage,
+              HydrateFallback: () => null,
+              loader: () => ({
+                repos: warnRepos,
+                total: warnRepos.length,
+                page: 1,
+                pageSize: 50,
+                filters: { q: "", forge: "", enabled: "" },
+                settings: SAMPLE_SETTINGS,
+                serverNowMs: Date.parse("2026-12-30T12:00:00Z"),
+              }),
+            },
+            {
+              path: "settings",
+              Component: ServerSettingsPage,
+              HydrateFallback: () => null,
+              loader: () => ({
+                settings: SAMPLE_SETTINGS,
+                audit: [],
+                auditTotal: 0,
+                page: 1,
+                pageSize: 50,
+                filters: { actor: "", action: "", targetType: "" },
+                serverNowMs: Date.parse("2026-12-30T12:00:00Z"),
+              }),
+            },
+          ],
+        },
+      ]);
+      const user = userEvent.setup();
+      render(<PortalUiStub initialEntries={["/"]} />);
+      const openLink = await screen.findByRole("link", { name: /Open Portal/i });
+      expect(openLink).toHaveAttribute("href", "/repos/1/portal");
+      expect(openLink).toHaveAttribute("target", "_blank");
+      expect(openLink).toHaveAttribute("rel", "noopener noreferrer");
+      expect(screen.getAllByRole("link", { name: /Open Portal/i })).toHaveLength(1);
+      expect(screen.getByText("portal build failed (exit 2): syntax error")).toBeInTheDocument();
+      // Disabled repo #3 displays "portal paused" instead of misleading "portal pending"
+      expect(screen.getByText("portal paused")).toBeInTheDocument();
+      expect(screen.getAllByText("portal pending")).toHaveLength(1);
+
+      await user.click(screen.getByRole("link", { name: /Settings & Audit/i }));
+      const portalToggle = await screen.findByLabelText(/Enable Eidos Living Portal Hosting/i);
+      expect(portalToggle).toBeChecked();
+    } finally {
+      globalThis.fetch = origFetch;
+      if (origSecret === undefined) delete process.env.CONSOLE_SESSION_SECRET;
+      else process.env.CONSOLE_SESSION_SECRET = origSecret;
+      if (origApiUrl === undefined) delete process.env.API_INDEX_URL;
+      else process.env.API_INDEX_URL = origApiUrl;
+      if (origPublicOrigin === undefined) delete process.env.CONSOLE_PUBLIC_ORIGIN;
+      else process.env.CONSOLE_PUBLIC_ORIGIN = origPublicOrigin;
+      if (origCookieSecure === undefined) delete process.env.CONSOLE_COOKIE_SECURE;
+      else process.env.CONSOLE_COOKIE_SECURE = origCookieSecure;
+    }
+  });
+
+  it("renders tracked_branches and per-branch snapshots with independent branch rebuild triggers", async () => {
+    const user = userEvent.setup();
+    const submitted: Array<Record<string, string>> = [];
+    const readForm = async (request: Request) => {
+      const fd = await request.formData();
+      const out: Record<string, string> = {};
+      for (const [k, v] of fd.entries()) out[k] = String(v);
+      return out;
+    };
+
+    const multiRepo: AdminRepoItem = {
+      ...SAMPLE_REPOS[0]!,
+      tracked_branches: ["main", "release/*"],
+      branch_snapshots: [
+        SAMPLE_REPOS[0]!.latest_snapshot!,
+        {
+          ...SAMPLE_REPOS[0]!.latest_snapshot!,
+          id: 12,
+          branch: "release/2.x",
+          commit_sha: "fedcba9876543210fedcba9876543210fedcba98",
+        },
+      ],
+    };
+
+    const MultiStub = createRoutesStub([
+      {
+        path: "/",
+        Component: ConsoleLayout,
+        HydrateFallback: () => null,
+        loader: () => ({ actor: "ops@acme", overview: SAMPLE_OVERVIEW }),
+        children: [
+          {
+            index: true,
+            Component: ReposOverviewPage,
+            loader: () => ({
+              repos: [multiRepo],
+              total: 1,
+              page: 1,
+              pageSize: 50,
+              filters: { q: "", forge: "", enabled: "" },
+              settings: SAMPLE_SETTINGS,
+              serverNowMs: Date.parse("2026-12-30T12:00:00Z"),
+            }),
+            action: async ({ request }) => {
+              submitted.push(await readForm(request));
+              return { ok: true, message: "Queued branch rebuild." };
+            },
+          },
+        ],
+      },
+    ]);
+
+    render(<MultiStub initialEntries={["/"]} />);
+    expect(await screen.findByText(/tracks: main, release\/\*/i)).toBeInTheDocument();
+    expect(screen.getByText("release/2.x")).toBeInTheDocument();
+    expect(screen.getByText("fedcba98")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Rebuild acme/payments branch release/2.x" }));
+    await waitFor(() => {
+      expect(
+        submitted.some(
+          (s) =>
+            s.intent === "rebuild_repo" && s.repo_id === "1" && s.branch === "release/2.x",
+        ),
+      ).toBe(true);
+    });
+  });
+
+  it("surfaces multi-branch active_jobs, disables active branch rebuilds, shows snap count on non-default row, auto-syncs single-branch editor, and validates rebuild branch", async () => {
+    const user = userEvent.setup();
+
+    // 1. Server action rejects invalid / non-ASCII branch on rebuild_repo with 400 before calling API
+    await withAdminCookie(async (cookie) => {
+      const badRebuildFd = new FormData();
+      badRebuildFd.set("intent", "rebuild_repo");
+      badRebuildFd.set("repo_id", "1");
+      badRebuildFd.set("branch", "café");
+      const badRebuildRes = (await reposAction({
+        request: new Request("http://console.local/", {
+          method: "POST",
+          headers: { Cookie: cookie },
+          body: badRebuildFd,
+        }),
+        params: {},
+        context: {},
+      } as never)) as Response;
+      expect(badRebuildRes.status).toBe(400);
+    });
+
+    // 2. UI renders all active_jobs badges (running + queued with branch names), disables only active branch buttons,
+    //    renders N snaps on idx === 0 even when default_branch has no snapshot, and auto-syncs RepoEditorSheet default_branch
+    const activeRelJob: IndexJobRecord = {
+      ...SAMPLE_REPOS[1]!.active_job!,
+      id: 71,
+      repo_id: 1,
+      repo_slug: "acme/payments",
+      branch: "release/2.x",
+      status: "running",
+    };
+    const queuedHotfixJob: IndexJobRecord = {
+      ...activeRelJob,
+      id: 72,
+      branch: "hotfix/1",
+      status: "queued",
+      worker_id: null,
+      started_at: null,
+    };
+    const nonDefaultSnapRepo: AdminRepoItem = {
+      ...SAMPLE_REPOS[0]!,
+      default_branch: "main",
+      tracked_branches: ["main"],
+      snapshot_count: 3,
+      latest_snapshot: null,
+      branch_snapshots: [
+        {
+          ...SAMPLE_REPOS[0]!.latest_snapshot!,
+          id: 21,
+          branch: "release/2.x",
+          commit_sha: "1111222233334444555566667777888899990000",
+        },
+        {
+          ...SAMPLE_REPOS[0]!.latest_snapshot!,
+          id: 22,
+          branch: "release/3.x",
+          commit_sha: "aaaabbbbccccddddeeeeffff0000111122223333",
+        },
+      ],
+      active_job: activeRelJob,
+      active_jobs: [activeRelJob, queuedHotfixJob],
+    };
+
+    const submitted: Array<Record<string, string>> = [];
+    const ActiveStub = createRoutesStub([
+      {
+        path: "/",
+        Component: ConsoleLayout,
+        HydrateFallback: () => null,
+        loader: () => ({ actor: "ops@acme", overview: SAMPLE_OVERVIEW }),
+        children: [
+          {
+            index: true,
+            Component: ReposOverviewPage,
+            loader: () => ({
+              repos: [nonDefaultSnapRepo],
+              total: 1,
+              page: 1,
+              pageSize: 50,
+              filters: { q: "", forge: "", enabled: "" },
+              settings: SAMPLE_SETTINGS,
+              serverNowMs: Date.parse("2026-12-30T12:00:00Z"),
+            }),
+            action: async ({ request }) => {
+              const fd = await request.formData();
+              const fields: Record<string, string> = {};
+              for (const [k, v] of fd.entries()) fields[k] = String(v);
+              submitted.push(fields);
+              return { ok: true, message: "Saved." };
+            },
+          },
+        ],
+      },
+    ]);
+
+    render(<ActiveStub initialEntries={["/"]} />);
+    expect(await screen.findByText("3 snaps")).toBeInTheDocument();
+    expect(screen.getByText("building")).toBeInTheDocument();
+    expect(screen.getByText("queued hotfix/1")).toBeInTheDocument();
+
+    // release/2.x has an active running job -> its per-branch rebuild button MUST be disabled
+    expect(
+      screen.getByRole("button", { name: "Rebuild acme/payments branch release/2.x" }),
+    ).toBeDisabled();
+    // release/3.x has NO active job -> its per-branch rebuild button MUST remain enabled!
+    expect(
+      screen.getByRole("button", { name: "Rebuild acme/payments branch release/3.x" }),
+    ).toBeEnabled();
+
+    // Edit single-branch repo: changing Default Branch from main -> trunk auto-syncs Tracked Branches!
+    await user.click(screen.getByRole("button", { name: "Edit repository acme/payments" }));
+    const editDialog = await screen.findByRole("dialog");
+    const defaultBranchInput = within(editDialog).getByLabelText("Default Branch");
+    const trackedBranchesInput = within(editDialog).getByLabelText(
+      "Tracked Branches & Glob Patterns",
+    );
+    expect(trackedBranchesInput).toHaveValue("main");
+    await user.clear(defaultBranchInput);
+    await user.type(defaultBranchInput, "trunk");
+    expect(trackedBranchesInput).toHaveValue("trunk");
+    await user.click(within(editDialog).getByRole("button", { name: "Save Repository" }));
+    await waitFor(() => {
+      expect(
+        submitted.some(
+          (s) =>
+            s.intent === "save_repo" &&
+            s.default_branch === "trunk" &&
+            s.tracked_branches === "trunk",
+        ),
+      ).toBe(true);
+    });
   });
 });

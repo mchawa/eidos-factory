@@ -80,6 +80,7 @@ class _RecordingSession:
     def __init__(self, responses: list[Any]) -> None:
         self._responses = list(responses)
         self.compiled_sql: list[str] = []
+        self.compiled_params: list[dict[str, Any]] = []
         self.added: list[Any] = []
         self.rollbacks = 0
 
@@ -105,9 +106,12 @@ class _RecordingSession:
     async def execute(self, stmt: Any, params: Any = None) -> Any:
         del params
         if hasattr(stmt, "compile"):
-            self.compiled_sql.append(str(stmt.compile(dialect=postgresql.dialect())))
+            compiled = stmt.compile(dialect=postgresql.dialect())
+            self.compiled_sql.append(str(compiled))
+            self.compiled_params.append(dict(compiled.params))
         else:
             self.compiled_sql.append(str(stmt))
+            self.compiled_params.append({})
         if not self._responses:
             return _FakeResult()
         nxt = self._responses.pop(0)
@@ -140,11 +144,11 @@ def test_postgres_api_index_repository_sql_paths() -> None:
         repo_err, _ = _make_repo([OperationalError("SELECT 1", {}, Exception("down"))])
         assert await repo_err.check_health() is False
 
-        # 2. ServerSettings get, atomic ON CONFLICT DO UPDATE, and seed_server_defaults
-        s_model = ServerSettings(id=1, updated_at=now)
+        # 2. ServerSettings get, atomic ON CONFLICT DO UPDATE (incl. portal_enabled), and seed_server_defaults
+        s_model = ServerSettings(id=1, portal_enabled=True, updated_at=now)
         repo_s, sess_s = _make_repo([_FakeResult(scalar=s_model), _FakeResult(scalar=s_model)])
         got_s = await repo_s.get_server_settings()
-        assert got_s is not None and got_s.id == 1
+        assert got_s is not None and got_s.id == 1 and got_s.portal_enabled is True
         upd_s = await repo_s.update_server_settings(
             enable_embeddings=False,
             default_history_depth=600,
@@ -154,9 +158,10 @@ def test_postgres_api_index_repository_sql_paths() -> None:
             default_rate_limit_rpm=200,
             presigned_redirect_enabled=True,
             presigned_ttl_seconds=600,
+            portal_enabled=True,
         )
-        assert upd_s.id == 1
-        assert any("ON CONFLICT (id) DO UPDATE" in sql for sql in sess_s.compiled_sql)
+        assert upd_s.id == 1 and upd_s.portal_enabled is True
+        assert any("ON CONFLICT (id) DO UPDATE" in sql and "portal_enabled" in sql for sql in sess_s.compiled_sql)
 
         repo_s_clr, _ = _make_repo([_FakeResult(scalar=s_model)])
         await repo_s_clr.update_server_settings(clear_public_api_url=True)
@@ -172,16 +177,24 @@ def test_postgres_api_index_repository_sql_paths() -> None:
         assert (await seed_server_defaults(repo_seed_existing)).id == 1
 
         # 3. Repos create, IntegrityError duplicate, bulk_upsert, upsert, get (joined + fallback), list, count, update, delete
-        r_model = Repo(id=10, forge="github", slug="acme/api", default_branch="main", created_at=now, updated_at=now)
+        r_model = Repo(
+            id=10,
+            forge="github",
+            slug="acme/api",
+            default_branch="main",
+            portal_enabled=False,
+            created_at=now,
+            updated_at=now,
+        )
         repo_c, _ = _make_repo([])
-        created = await repo_c.create_repo(forge="github", slug="Acme/Api")
-        assert created.slug == "acme/api"
+        created = await repo_c.create_repo(forge="github", slug="Acme/Api", portal_enabled=True)
+        assert created.slug == "acme/api" and created.portal_enabled is True
 
         repo_dup, _ = _make_repo([])
         orig_flush = _RecordingSession.flush
 
         async def _dup_flush(self: _RecordingSession) -> None:
-            raise IntegrityError("INSERT", {}, Exception("duplicate"))
+            raise IntegrityError("INSERT", {}, psycopg.errors.UniqueViolation("duplicate key"))
 
         _RecordingSession.flush = _dup_flush  # type: ignore[method-assign]
         try:
@@ -190,11 +203,47 @@ def test_postgres_api_index_repository_sql_paths() -> None:
         finally:
             _RecordingSession.flush = orig_flush  # type: ignore[method-assign]
 
-        repo_bulk, sess_bulk = _make_repo([_FakeResult(one=(r_model, True))])
+        from api_index.db.models import repo_poll_state_table
+
+        assert "branch_heads" not in repo_poll_state_table.c
+
+        async def _check_flush(self: _RecordingSession) -> None:
+            raise IntegrityError("INSERT", {}, psycopg.errors.CheckViolation("repos_github_app_config_check"))
+
+        _RecordingSession.flush = _check_flush  # type: ignore[method-assign]
+        try:
+            with pytest.raises(ValueError, match="check constraint") as chk_exc:
+                await repo_dup.create_repo(forge="github", slug="acme/bad-check")
+            assert "already exists" not in str(chk_exc.value).lower()
+        finally:
+            _RecordingSession.flush = orig_flush  # type: ignore[method-assign]
+
+        repo_bulk, sess_bulk = _make_repo(
+            [
+                _FakeResult(one=(r_model, True)),
+                _FakeResult(one=(r_model, False)),
+                IntegrityError("INSERT", {}, psycopg.errors.CheckViolation("repos_github_app_config_check")),
+            ]
+        )
         assert await repo_bulk.bulk_upsert_repos([]) == []
-        upserted_item, was_created = await repo_bulk.upsert_repo(RepoUpsertInput(forge="github", slug="acme/api"))
-        assert was_created is True and upserted_item.id == 10
-        assert any("ON CONFLICT ON CONSTRAINT repos_forge_slug_key DO UPDATE" in sql for sql in sess_bulk.compiled_sql)
+        upserted_item, was_created = await repo_bulk.upsert_repo(
+            RepoUpsertInput(forge="github", slug="acme/api", portal_enabled=False)
+        )
+        assert was_created is True and upserted_item.id == 10 and upserted_item.portal_enabled is False
+        assert any(
+            "ON CONFLICT ON CONSTRAINT repos_forge_slug_key DO UPDATE" in sql and "portal_enabled" in sql
+            for sql in sess_bulk.compiled_sql
+        )
+        # Omitted tracked_branches preserves existing patterns on conflict (auto-syncing single-default repos)
+        assert any("CASE WHEN" in sql and "repos.tracked_branches" in sql for sql in sess_bulk.compiled_sql)
+
+        upserted_explicit, was_created_2 = await repo_bulk.upsert_repo(
+            RepoUpsertInput(forge="github", slug="acme/api", tracked_branches=("main", "release/*"))
+        )
+        assert was_created_2 is False and upserted_explicit.id == 10
+        assert "CASE WHEN" not in sess_bulk.compiled_sql[-1]
+        with pytest.raises(ValueError, match="check constraint"):
+            await repo_bulk.bulk_upsert_repos([RepoUpsertInput(forge="github", slug="acme/bad-bulk")])
 
         joined_row = (r_model, 10, now, "a" * 40, 1, now + timedelta(minutes=5), now)
         undef_tbl = ProgrammingError("SELECT", {}, Exception("relation repo_poll_state does not exist"))
@@ -210,8 +259,11 @@ def test_postgres_api_index_repository_sql_paths() -> None:
                 undef_tbl,  # list_repos fallback trigger
                 _FakeResult(scalars=[r_model]),  # list_repos fallback result
                 _FakeResult(scalar=1),  # count_repos
-                _FakeResult(scalar=r_model),  # update_repo
+                _FakeResult(scalar=r_model),  # update_repo (PAT)
+                _FakeResult(scalar=r_model),  # update_repo (switch to GitHub App env)
+                _FakeResult(scalar=r_model),  # update_repo (switch to GitHub App file)
                 _FakeResult(scalar=r_model),  # update_repo clear
+                _FakeResult(scalar=r_model),  # update_repo CheckViolation
                 _FakeResult(scalar=None),  # update_repo missing
                 _FakeResult(),  # delete_repo(999) advisory lock
                 _FakeResult(rowcount=0),  # delete_repo missing
@@ -235,29 +287,70 @@ def test_postgres_api_index_repository_sql_paths() -> None:
         assert await repo_rd.count_repos(repo_ids=[]) == 0
         assert await repo_rd.count_repos(enabled_only=True, repo_ids=[10], search="acme") == 1
 
-        upd_r = await repo_rd.update_repo(
+        # Valid PAT update (mutually exclusive from GitHub App)
+        upd_pat = await repo_rd.update_repo(
             10,
             default_branch="dev",
+            tracked_branches=["dev", "release/*"],
             clone_url="https://github.com/acme/api.git",
             token_env="GITHUB_TOKEN",
             webhook_secret_env="GITHUB_WEBHOOK_SECRET",
             enabled=False,
             index_enabled=False,
+            portal_enabled=True,
             history_depth=100,
             max_snapshots=3,
             poll_interval_seconds=60,
         )
-        assert upd_r.default_branch == "dev"
+        assert upd_pat.default_branch == "dev" and upd_pat.token_env == "GITHUB_TOKEN"
+        assert upd_pat.portal_enabled is True
+        assert upd_pat.tracked_branches == ("dev", "release/*")
+        # Valid switch PAT -> GitHub App (env)
+        upd_app_env = await repo_rd.update_repo(
+            10,
+            clear_token_env=True,
+            github_app_id=101,
+            github_app_installation_id=202,
+            github_app_private_key_env="GH_APP_KEY",
+        )
+        assert upd_app_env.token_env is None and upd_app_env.github_app_id == 101
+        assert upd_app_env.github_app_private_key_env == "GH_APP_KEY"
+        # Valid switch GitHub App (env -> file)
+        upd_app_file = await repo_rd.update_repo(
+            10,
+            clear_github_app_private_key_env=True,
+            github_app_private_key_file="/var/run/secrets/eidos-factory/github-app/private-key.pem",
+        )
+        assert upd_app_file.github_app_private_key_env is None
+        assert upd_app_file.github_app_private_key_file == "/var/run/secrets/eidos-factory/github-app/private-key.pem"
+        # Clear all optional fields
         clr_r = await repo_rd.update_repo(
             10,
             clear_clone_url=True,
             clear_token_env=True,
             clear_webhook_secret_env=True,
+            clear_portal_enabled=True,
             clear_history_depth=True,
             clear_max_snapshots=True,
             clear_poll_interval_seconds=True,
+            clear_github_app_id=True,
+            clear_github_app_installation_id=True,
+            clear_github_app_private_key_env=True,
+            clear_github_app_private_key_file=True,
         )
-        assert clr_r.clone_url is None and clr_r.history_depth is None
+        assert (
+            clr_r.clone_url is None
+            and clr_r.history_depth is None
+            and clr_r.portal_enabled is None
+            and clr_r.github_app_id is None
+        )
+
+        _RecordingSession.flush = _check_flush  # type: ignore[method-assign]
+        try:
+            with pytest.raises(ValueError, match="check constraint"):
+                await repo_rd.update_repo(10, token_env="GITHUB_TOKEN")
+        finally:
+            _RecordingSession.flush = orig_flush  # type: ignore[method-assign]
         with pytest.raises(KeyError):
             await repo_rd.update_repo(999, enabled=True)
         assert await repo_rd.delete_repo(999) is False
@@ -267,6 +360,7 @@ def test_postgres_api_index_repository_sql_paths() -> None:
         assert delete_sql[0].startswith("SELECT pg_advisory_xact_lock(")
         assert "DELETE FROM repos" in delete_sql[1]
         assert sess_rd.rollbacks == 3
+        assert all("branch_heads" not in sql for sql in sess_rd.compiled_sql)
 
         # SQLSTATE 42P01 is accepted; non-42P01 SQLSTATEs (42703/42883/3F000) and non-relation messages MUST NOT be swallowed
         assert _is_undefined_table_error(
@@ -305,7 +399,7 @@ def test_postgres_api_index_repository_sql_paths() -> None:
         with pytest.raises(ProgrammingError):
             await repo_perm.delete_repo(10)
 
-        # 4. Snapshots read + batch helpers (Core mappings rows)
+        # 4. Snapshots read + branch-scoped + pinned-SHA default_branch tie-break + portal columns + batch helpers
         snap_row: dict[str, Any] = {
             "id": 5,
             "repo_id": 10,
@@ -323,34 +417,155 @@ def test_postgres_api_index_repository_sql_paths() -> None:
             "gzip_bytes": 60,
             "has_embeddings": True,
             "embedding_warning": None,
+            "portal_prefix": f"portals/repo-10/{'a' * 40}",
+            "portal_built_at": now,
+            "portal_warning": None,
             "is_latest": True,
             "built_at": now,
             "build_duration_ms": 10,
         }
-        repo_sn, _ = _make_repo(
+        snap_rel_row = {**snap_row, "id": 6, "branch": "release/2.x"}
+        repo_sn, sess_sn = _make_repo(
             [
-                _FakeResult(mappings_rows=[snap_row]),
-                _FakeResult(mappings_rows=[snap_row]),
-                _FakeResult(mappings_rows=[snap_row]),
-                _FakeResult(mappings_rows=[snap_row]),
-                _FakeResult(scalar=1),
-                _FakeResult(mappings_rows=[snap_row]),
-                _FakeResult(rows=[(10, 2)]),
+                _FakeResult(mappings_rows=[snap_row]),  # get_snapshot
+                _FakeResult(mappings_rows=[snap_row]),  # get_latest_snapshot (default)
+                _FakeResult(mappings_rows=[snap_rel_row]),  # get_latest_snapshot (explicit branch)
+                _FakeResult(mappings_rows=[snap_row]),  # get_latest_snapshot (schema_version="4")
+                _FakeResult(
+                    mappings_rows=[snap_row]
+                ),  # get_snapshot_by_sha (omitted branch -> default_branch tie-break)
+                _FakeResult(mappings_rows=[snap_rel_row]),  # get_snapshot_by_sha (explicit branch)
+                _FakeResult(mappings_rows=[snap_row]),  # list_snapshots
+                _FakeResult(scalar=1),  # count_indexed_repos
+                _FakeResult(mappings_rows=[snap_row]),  # get_latest_snapshots_for_repos
+                _FakeResult(mappings_rows=[snap_row, snap_rel_row]),  # get_branch_latest_snapshots_for_repos
+                _FakeResult(mappings_rows=[snap_row]),  # list_snapshots_for_repos uniform high clamp
+                _FakeResult(mappings_rows=[snap_row]),  # list_snapshots_for_repos uniform override
+                _FakeResult(mappings_rows=[snap_row]),  # list_snapshots_for_repos sparse CASE + low clamp
+                _FakeResult(mappings_rows=[snap_row]),  # list_snapshots_for_repos modal grouped CASE + exclude
+                _FakeResult(rows=[(10, 2)]),  # count_snapshots_for_repos
             ]
         )
-        assert (await repo_sn.get_snapshot(5)) is not None
+        got_snap = await repo_sn.get_snapshot(5)
+        assert got_snap is not None
+        assert got_snap.portal_prefix == f"portals/repo-10/{'a' * 40}"
+        assert got_snap.portal_built_at == now
+        assert got_snap.portal_warning is None
         assert (await repo_sn.get_latest_snapshot(10)) is not None
+        rel_latest = await repo_sn.get_latest_snapshot(10, branch="release/2.x")
+        assert rel_latest is not None and rel_latest.branch == "release/2.x"
+        assert "snapshots.branch =" in sess_sn.compiled_sql[2]
+
+        sql_before_latest_sv = len(sess_sn.compiled_sql)
+        assert (await repo_sn.get_latest_snapshot(10, schema_version="4")) is not None
+        latest_sv_sql = sess_sn.compiled_sql[sql_before_latest_sv]
+        latest_sv_params = sess_sn.compiled_params[sql_before_latest_sv]
+        assert "snapshots.schema_version =" in latest_sv_sql
+        assert "ORDER BY snapshots.is_latest DESC, snapshots.built_at DESC, snapshots.id DESC" in latest_sv_sql
+        assert latest_sv_params["repo_id_1"] == 10
+        assert latest_sv_params["schema_version_1"] == "4"
+        assert latest_sv_params["param_1"] == 1
+
+        sql_before_by_sha = len(sess_sn.compiled_sql)
         assert (
             await repo_sn.get_snapshot_by_sha(10, "a" * 40, schema_version="4", embedding_schema_version="harrier-v1")
         ) is not None
+        by_sha_sql = sess_sn.compiled_sql[sql_before_by_sha]
+        assert "LEFT OUTER JOIN repos" in by_sha_sql
+        assert "CASE WHEN (snapshots.branch = repos.default_branch)" in by_sha_sql
+        assert "snapshots.is_latest DESC, snapshots.built_at DESC, snapshots.id DESC" in by_sha_sql
+
+        sql_before_pinned_rel = len(sess_sn.compiled_sql)
+        pinned_rel = await repo_sn.get_snapshot_by_sha(10, "a" * 40, branch="release/2.x")
+        assert pinned_rel is not None and pinned_rel.branch == "release/2.x"
+        assert "snapshots.branch =" in sess_sn.compiled_sql[sql_before_pinned_rel]
+        assert (
+            "ORDER BY snapshots.is_latest DESC, snapshots.built_at DESC, snapshots.id DESC"
+            in sess_sn.compiled_sql[sql_before_pinned_rel]
+        )
+
         assert len(await repo_sn.list_snapshots(10)) == 1
         assert await repo_sn.count_indexed_repos() == 1
         assert await repo_sn.get_latest_snapshots_for_repos([]) == {}
         assert (await repo_sn.get_latest_snapshots_for_repos([10]))[10].id == 5
+        assert await repo_sn.get_branch_latest_snapshots_for_repos([]) == {}
+        branch_map = await repo_sn.get_branch_latest_snapshots_for_repos([10])
+        assert [s.branch for s in branch_map[10]] == ["main", "release/2.x"]
+        assert await repo_sn.list_snapshots_for_repos([]) == {}
+
+        # Uniform default_limit=999 clamps to 100 with zero limit CASE and zero NOT IN
+        sql_before_uniform = len(sess_sn.compiled_sql)
+        uniform_snaps = await repo_sn.list_snapshots_for_repos([10, 11], default_limit=999)
+        assert len(uniform_snaps[10]) == 1 and uniform_snaps[11] == []
+        uniform_sql = sess_sn.compiled_sql[sql_before_uniform]
+        uniform_params = sess_sn.compiled_params[sql_before_uniform]
+        assert "row_number() OVER (PARTITION BY snapshots.repo_id" in uniform_sql
+        assert "snapshots.is_latest DESC, CASE WHEN (snapshots.branch = repos.default_branch)" in uniform_sql
+        assert "snapshots.built_at DESC, snapshots.id DESC" in uniform_sql
+        assert (
+            "ORDER BY ranked_snapshots.repo_id ASC, ranked_snapshots.built_at DESC, ranked_snapshots.id DESC"
+            in uniform_sql
+        )
+        assert "CASE WHEN (ranked_snapshots.repo_id IN" not in uniform_sql
+        assert "NOT IN" not in uniform_sql
+        assert uniform_params["repo_id_1"] == [10, 11]
+        assert 100 in uniform_params.values()
+        assert 999 not in uniform_params.values()
+
+        # Uniform override page (all repos overridden to 12) emits zero limit CASE and binds 12
+        sql_before_uniform_ovr = len(sess_sn.compiled_sql)
+        await repo_sn.list_snapshots_for_repos([10, 11], max_per_repo={10: 12, 11: 12}, default_limit=5)
+        uniform_ovr_sql = sess_sn.compiled_sql[sql_before_uniform_ovr]
+        uniform_ovr_params = sess_sn.compiled_params[sql_before_uniform_ovr]
+        assert "CASE WHEN (ranked_snapshots.repo_id IN" not in uniform_ovr_sql
+        assert uniform_ovr_params["repo_id_1"] == [10, 11]
+        assert 12 in uniform_ovr_params.values()
+        assert 5 not in uniform_ovr_params.values()
+
+        # Sparse CASE override with low clamping (0 -> 1) and default modal limit 5 as ELSE
+        sql_before_override = len(sess_sn.compiled_sql)
+        override_snaps = await repo_sn.list_snapshots_for_repos(
+            [10, 11],
+            max_per_repo={10: 0, 11: 5},
+            default_limit=5,
+        )
+        assert len(override_snaps[10]) == 1 and override_snaps[11] == []
+        override_sql = sess_sn.compiled_sql[sql_before_override]
+        override_params = sess_sn.compiled_params[sql_before_override]
+        assert "CASE WHEN (ranked_snapshots.repo_id IN" in override_sql
+        assert override_sql.split(") AS ranked_snapshots", maxsplit=1)[1].count("WHEN") == 1
+        assert override_params["repo_id_1"] == [10, 11]
+        assert override_params["repo_id_2"] == [10]
+        assert override_params["param_1"] == 1
+        assert override_params["param_2"] == 0
+        assert override_params["param_3"] == 1
+        assert override_params["param_4"] == 5
+
+        # Grouped CASE using modal non-default limit (10) as ELSE + pre-ranking exclude_snapshot_ids
+        sql_before_grouped = len(sess_sn.compiled_sql)
+        await repo_sn.list_snapshots_for_repos(
+            [10, 11, 12, 13, 14],
+            max_per_repo={10: 2, 11: 2, 12: 10, 13: 10, 14: 10},
+            default_limit=5,
+            exclude_snapshot_ids=(99, 42, 42),
+        )
+        grouped_sql = sess_sn.compiled_sql[sql_before_grouped]
+        grouped_params = sess_sn.compiled_params[sql_before_grouped]
+        subquery_part, outer_part = grouped_sql.split(") AS ranked_snapshots", maxsplit=1)
+        assert "snapshots.id NOT IN" in subquery_part
+        assert "NOT IN" not in outer_part
+        assert outer_part.count("WHEN") == 1
+        assert grouped_params["repo_id_1"] == [10, 11, 12, 13, 14]
+        assert grouped_params["id_1"] == [42, 99]
+        assert grouped_params["repo_id_2"] == [10, 11]
+        assert grouped_params["param_3"] == 2
+        assert grouped_params["param_4"] == 10
+        assert 5 not in grouped_params.values()
+
         assert await repo_sn.count_snapshots_for_repos([]) == {}
         assert await repo_sn.count_snapshots_for_repos([10, 11]) == {10: 2, 11: 0}
 
-        # 5. Jobs: enqueue (pure-SQL enqueue_index_job_in_session), get, list, retry, cancel, get_queue_stats
+        # 5. Jobs: enqueue (pure-SQL enqueue_index_job_in_session), get, list, get_active_jobs_for_repos, retry, cancel, get_queue_stats
         j_queued_row: dict[str, Any] = {
             "id": 21,
             "repo_id": 10,
@@ -371,6 +586,7 @@ def test_postgres_api_index_repository_sql_paths() -> None:
             "created_at": now,
             "updated_at": now,
         }
+        j_running_rel = {**j_queued_row, "id": 23, "branch": "release/2.x", "status": "running", "worker_id": "w-1"}
         j_failed_row = {**j_queued_row, "id": 22, "status": "failed", "attempts": 3}
         j_cancelled_row = {**j_queued_row, "status": "cancelled", "error_message": "stop", "finished_at": now}
         repo_jb, sess_jb = _make_repo(
@@ -380,6 +596,7 @@ def test_postgres_api_index_repository_sql_paths() -> None:
                 _FakeResult(mappings_rows=[j_queued_row]),  # ON CONFLICT RETURNING
                 _FakeResult(mappings_rows=[j_queued_row]),  # get_job
                 _FakeResult(mappings_rows=[j_queued_row]),  # list_jobs
+                _FakeResult(mappings_rows=[j_running_rel, j_queued_row]),  # get_active_jobs_for_repos
                 _FakeResult(one_or_none=None),  # retry missing
                 _FakeResult(mappings_rows=[j_queued_row]),  # retry conflict
                 _FakeResult(mappings_rows=[j_failed_row]),  # retry ok -> get_job
@@ -403,9 +620,13 @@ def test_postgres_api_index_repository_sql_paths() -> None:
         )
         enq = await repo_jb.enqueue_job(10, requested_sha="a" * 40)
         assert enq.id == 21
-        assert any("ON CONFLICT (repo_id)" in sql for sql in sess_jb.compiled_sql)
+        assert any("ON CONFLICT (repo_id, branch)" in sql for sql in sess_jb.compiled_sql)
         assert (await repo_jb.get_job(21)) is not None
         assert len(await repo_jb.list_jobs(repo_id=10, status="queued")) == 1
+        assert await repo_jb.get_active_jobs_for_repos([]) == {}
+        active_by_repo = await repo_jb.get_active_jobs_for_repos([10])
+        assert [j.id for j in active_by_repo[10]] == [23, 21]
+        assert "index_jobs.repo_id IN" in sess_jb.compiled_sql[5]
         with pytest.raises(KeyError):
             await repo_jb.retry_job(999)
         with pytest.raises(JobStateConflictError):
@@ -596,7 +817,7 @@ _TEST_DB_URL = os.environ.get("EIDOS_FACTORY_TEST_DATABASE_URL", "").strip()
     reason="Set EIDOS_FACTORY_TEST_DATABASE_URL to run live PostgreSQL 18 integration tests.",
 )
 def test_live_postgres_api_index_repository_roundtrip() -> None:
-    """Exercise PostgresApiIndexRepository end-to-end against live PostgreSQL 18."""
+    """Exercise PostgresApiIndexRepository end-to-end against live PostgreSQL 18 including multi-branch queries."""
     assert _TEST_DB_URL
     run_upgrade("head", database_url=_TEST_DB_URL)
     run_downgrade("base", database_url=_TEST_DB_URL)
@@ -608,21 +829,227 @@ def test_live_postgres_api_index_repository_roundtrip() -> None:
             async with engine.begin() as conn:
                 await conn.execute(
                     text(
-                        "TRUNCATE TABLE audit_events, api_token_repos, api_tokens, repos, discovery_sources "
+                        "TRUNCATE TABLE snapshots, audit_events, api_token_repos, api_tokens, repos, discovery_sources "
                         "RESTART IDENTITY CASCADE"
                     )
                 )
             repo = PostgresApiIndexRepository(engine)
             assert await repo.check_health() is True
-            settings = await repo.update_server_settings(default_history_depth=600)
-            assert settings.default_history_depth == 600
 
-            items = [RepoUpsertInput(forge="github", slug=f"api-live/r-{i:03d}") for i in range(10)]
+            # server_settings.portal_enabled defaults False on first seed, toggles True, and toggles back False
+            seeded_settings = await seed_server_defaults(engine)
+            assert seeded_settings.portal_enabled is False
+            initial_settings = await repo.get_server_settings()
+            assert initial_settings is not None and initial_settings.portal_enabled is False
+            settings = await repo.update_server_settings(default_history_depth=600, portal_enabled=True)
+            assert settings.default_history_depth == 600 and settings.portal_enabled is True
+            reloaded_settings = await repo.get_server_settings()
+            assert reloaded_settings is not None and reloaded_settings.portal_enabled is True
+            settings_off = await repo.update_server_settings(portal_enabled=False)
+            assert settings_off.portal_enabled is False
+
+            # repos.portal_enabled create, bulk_upsert, update, and clear to NULL
+            created_portal_repo = await repo.create_repo(
+                forge="github",
+                slug="api-live/portal-direct",
+                portal_enabled=True,
+            )
+            assert created_portal_repo.portal_enabled is True
+
+            items = [
+                RepoUpsertInput(
+                    forge="github",
+                    slug=f"api-live/r-{i:03d}",
+                    portal_enabled=True if i == 0 else (False if i == 1 else None),
+                    tracked_branches=("main", "release/*") if i == 0 else None,
+                )
+                for i in range(10)
+            ]
             upserted = await repo.bulk_upsert_repos(items)
             assert len(upserted) == 10 and all(is_new for _, is_new in upserted)
-            assert await repo.count_repos() == 10
+            assert upserted[0][0].portal_enabled is True
+            assert upserted[1][0].portal_enabled is False
+            assert upserted[2][0].portal_enabled is None
+            assert await repo.count_repos() == 11
+
+            # bulk_upsert conflict updates portal_enabled cleanly (True -> False)
+            re_upserted = await repo.bulk_upsert_repos(
+                [RepoUpsertInput(forge="github", slug="api-live/r-000", portal_enabled=False)]
+            )
+            assert re_upserted[0][1] is False and re_upserted[0][0].portal_enabled is False
+
+            # Live PG GitHub App create (env & file), update, bulk-upsert, clear, and CheckViolation rejections
+            gh_file = await repo.create_repo(
+                forge="github",
+                slug="api-live/gh-app-file",
+                github_app_id=101,
+                github_app_installation_id=202,
+                github_app_private_key_file="/var/run/secrets/eidos-factory/github-app/private-key.pem",
+            )
+            assert gh_file.github_app_id == 101 and gh_file.github_app_installation_id == 202
+            assert gh_file.github_app_private_key_file == "/var/run/secrets/eidos-factory/github-app/private-key.pem"
+            assert gh_file.github_app_private_key_env is None
+
+            gh_switched = await repo.update_repo(
+                gh_file.id,
+                clear_github_app_private_key_file=True,
+                github_app_private_key_env="GH_APP_KEY",
+            )
+            assert gh_switched.github_app_private_key_file is None
+            assert gh_switched.github_app_private_key_env == "GH_APP_KEY"
+
+            gh_cleared = await repo.update_repo(
+                gh_file.id,
+                clear_github_app_id=True,
+                clear_github_app_installation_id=True,
+                clear_github_app_private_key_env=True,
+                token_env="GITHUB_TOKEN",
+            )
+            assert gh_cleared.github_app_id is None and gh_cleared.token_env == "GITHUB_TOKEN"
+
+            bulk_gh = await repo.bulk_upsert_repos(
+                [
+                    RepoUpsertInput(
+                        forge="github",
+                        slug="api-live/gh-app-file",
+                        github_app_id=303,
+                        github_app_installation_id=404,
+                        github_app_private_key_env="GH_APP_KEY_2",
+                    ),
+                    RepoUpsertInput(
+                        forge="github",
+                        slug="api-live/gh-app-new",
+                        github_app_id=505,
+                        github_app_installation_id=606,
+                        github_app_private_key_file="/var/run/secrets/eidos-factory/github-app/key2.pem",
+                    ),
+                ]
+            )
+            assert bulk_gh[0][1] is False and bulk_gh[0][0].github_app_id == 303 and bulk_gh[0][0].token_env is None
+            assert bulk_gh[1][1] is True and bulk_gh[1][0].github_app_id == 505
+
+            # Live PG CheckViolation rejections translate cleanly to ValueError (never "already exists")
+            with pytest.raises(ValueError, match="check constraint") as chk_create:
+                await repo.create_repo(
+                    forge="github",
+                    slug="api-live/chk-both",
+                    github_app_id=101,
+                    github_app_installation_id=202,
+                    github_app_private_key_env="GH_APP_KEY",
+                    github_app_private_key_file="/var/run/secrets/eidos-factory/github-app/private-key.pem",
+                )
+            assert "already exists" not in str(chk_create.value).lower()
+
+            with pytest.raises(ValueError, match="check constraint"):
+                await repo.update_repo(gh_file.id, token_env="GITHUB_TOKEN")
+
+            with pytest.raises(ValueError, match="check constraint"):
+                await repo.bulk_upsert_repos(
+                    [
+                        RepoUpsertInput(
+                            forge="github",
+                            slug="api-live/chk-bulk-blank",
+                            github_app_id=101,
+                            github_app_installation_id=202,
+                            github_app_private_key_file="   ",
+                        )
+                    ]
+                )
+
+            # Duplicate UniqueViolation still raises ValueError matching "already exists"
+            with pytest.raises(ValueError, match="already exists"):
+                await repo.create_repo(forge="github", slug="api-live/gh-app-new")
 
             r0 = upserted[0][0]
+            r1 = upserted[1][0]
+            r2 = upserted[2][0]
+            r3 = upserted[3][0]
+            updated_true = await repo.update_repo(r0.id, portal_enabled=True)
+            assert updated_true.portal_enabled is True
+            cleared_null = await repo.update_repo(r0.id, clear_portal_enabled=True)
+            assert cleared_null.portal_enabled is None
+            reloaded_r0 = await repo.get_repo(r0.id)
+            assert reloaded_r0 is not None and reloaded_r0.portal_enabled is None
+
+            assert r0.tracked_branches == ("main", "release/*")
+            assert r1.tracked_branches == ("main",)
+
+            # Omitting tracked_branches on bulk_upsert preserves custom patterns AND auto-syncs single-default repos!
+            updated_batch = await repo.bulk_upsert_repos(
+                [
+                    RepoUpsertInput(forge="github", slug=r0.slug, default_branch="main"),
+                    RepoUpsertInput(forge="github", slug=r1.slug, default_branch="trunk"),
+                ]
+            )
+            assert updated_batch[0][0].tracked_branches == ("main", "release/*")
+            assert updated_batch[1][0].tracked_branches == ("trunk",)
+            # Restore r1 default_branch back to 'main' for downstream snapshot checks.
+            await repo.update_repo(r1.id, default_branch="main")
+
+            # Explicit tracked_branches in update_repo and bulk_upsert overwrites as expected
+            patched_r0 = await repo.update_repo(r0.id, tracked_branches=["main", "release/*", "hotfix/*"])
+            assert patched_r0.tracked_branches == ("main", "release/*", "hotfix/*")
+
+            # Verify worker-table read paths (portal metadata, branch snapshots, pinned-SHA tie-break, batched active_jobs) if migrated
+            async with engine.begin() as conn:
+                has_snapshots = (await conn.execute(text("SELECT to_regclass('public.snapshots')"))).scalar()
+                has_jobs = (await conn.execute(text("SELECT to_regclass('public.index_jobs')"))).scalar()
+                if has_snapshots and has_jobs:
+                    await conn.execute(text("TRUNCATE TABLE index_jobs, snapshots RESTART IDENTITY CASCADE"))
+                    portal_built_ts = datetime(2027, 1, 1, 12, 0, tzinfo=UTC)
+                    shared_sha = "c" * 40
+                    portal_prefix = f"portals/repo-{r0.id}/{shared_sha}/"
+                    # Insert main built EARLIER (with portal metadata) and release/2.x built LATER on the SAME commit SHA!
+                    await conn.execute(
+                        text(
+                            "INSERT INTO snapshots "
+                            "(repo_id, commit_sha, branch, schema_version, embedding_schema_version, "
+                            " uncompressed_sha256, uncompressed_bytes, zstd_object_key, zstd_sha256, zstd_bytes, "
+                            " gzip_object_key, gzip_sha256, gzip_bytes, has_embeddings, "
+                            " portal_prefix, portal_built_at, portal_warning, is_latest, built_at, build_duration_ms) "
+                            "VALUES "
+                            "(:rid, :sha, 'main', '4', '', :h, 10, 'k/shared.zst', :h, 5, 'k/shared.gz', :h, 6, FALSE, "
+                            " :portal_prefix, :portal_built_at, :portal_warning, TRUE, NOW() - INTERVAL '10 minutes', 10), "
+                            "(:rid, :sha, 'release/2.x', '4', '', :h, 10, 'k/shared.zst', :h, 5, 'k/shared.gz', :h, 6, FALSE, "
+                            " NULL, NULL, NULL, TRUE, NOW(), 10)"
+                        ),
+                        {
+                            "rid": r0.id,
+                            "sha": shared_sha,
+                            "h": "1" * 64,
+                            "portal_prefix": portal_prefix,
+                            "portal_built_at": portal_built_ts,
+                            "portal_warning": "non-fatal live warning",
+                        },
+                    )
+
+            if has_snapshots and has_jobs:
+                latest_snap = await repo.get_latest_snapshot(r0.id)
+                assert latest_snap is not None
+                assert latest_snap.portal_prefix == f"portals/repo-{r0.id}/{'c' * 40}/"
+                assert latest_snap.portal_built_at == datetime(2027, 1, 1, 12, 0, tzinfo=UTC)
+                assert latest_snap.portal_warning == "non-fatal live warning"
+                branch_snaps = await repo.get_branch_latest_snapshots_for_repos([r0.id])
+                assert sorted(s.branch for s in branch_snaps[r0.id]) == ["main", "release/2.x"]
+                assert await repo.count_indexed_repos() == 1
+                # Pinned SHA with omitted branch MUST prefer repo.default_branch ('main') even though release/2.x was built later!
+                tie_broken = await repo.get_snapshot_by_sha(r0.id, "c" * 40)
+                assert tie_broken is not None and tie_broken.branch == "main"
+                assert tie_broken.portal_prefix == latest_snap.portal_prefix
+                explicit_rel = await repo.get_snapshot_by_sha(r0.id, "c" * 40, branch="release/2.x")
+                assert explicit_rel is not None and explicit_rel.branch == "release/2.x"
+
+                j_main = await repo.enqueue_job(r0.id, branch="main", trigger_source="admin")
+                j_rel = await repo.enqueue_job(r0.id, branch="release/2.x", trigger_source="admin")
+                assert j_main.id != j_rel.id
+                active_map = await repo.get_active_jobs_for_repos([r0.id, r1.id])
+                assert sorted(j.branch for j in active_map[r0.id]) == ["main", "release/2.x"]
+                assert active_map[r1.id] == []
+                # Clean r0 snapshots so downstream PR #8 assertions see r0 with 0 snapshots!
+                async with engine.begin() as conn:
+                    await conn.execute(text("DELETE FROM index_jobs WHERE repo_id = :rid"), {"rid": r0.id})
+                    await conn.execute(text("DELETE FROM snapshots WHERE repo_id = :rid"), {"rid": r0.id})
+
             plain, pref, thash = generate_api_token("read")
             tok = await repo.create_api_token(
                 name="live-reader",
@@ -720,6 +1147,201 @@ def test_live_postgres_api_index_repository_roundtrip() -> None:
             assert await repo.delete_discovery_source(ds_gh.id) is False
             r0_after = await repo.get_repo(r0.id)
             assert r0_after is not None and r0_after.discovery_source_id is None
+
+            # Seed real snapshots rows across r1, r2, r3 (leaving r0 with 0 snapshots) via raw SQL.
+            base_time = datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC)
+
+            async def _insert_snapshot(
+                conn: Any,
+                *,
+                repo_id: int,
+                commit_sha: str,
+                schema_version: str = "4",
+                embedding_schema_version: str = "",
+                has_embeddings: bool = False,
+                is_latest: bool = False,
+                built_at: datetime,
+            ) -> int:
+                suffix = f"{repo_id}-{commit_sha[:8]}-{schema_version}-{embedding_schema_version or 'none'}"
+                digest = (commit_sha + "0" * 24)[:64]
+                sid = (
+                    await conn.execute(
+                        text(
+                            "INSERT INTO snapshots ("
+                            "repo_id, commit_sha, branch, schema_version, embedding_schema_version, "
+                            "uncompressed_sha256, uncompressed_bytes, zstd_object_key, zstd_sha256, zstd_bytes, "
+                            "gzip_object_key, gzip_sha256, gzip_bytes, has_embeddings, is_latest, built_at, build_duration_ms"
+                            ") VALUES ("
+                            ":repo_id, :commit_sha, 'main', :schema_version, :embedding_schema_version, "
+                            ":digest, 100, :zkey, :digest, 50, :gkey, :digest, 60, :has_embeddings, :is_latest, :built_at, 10"
+                            ") RETURNING id"
+                        ),
+                        {
+                            "repo_id": repo_id,
+                            "commit_sha": commit_sha,
+                            "schema_version": schema_version,
+                            "embedding_schema_version": embedding_schema_version,
+                            "digest": digest,
+                            "zkey": f"snapshots/{suffix}.zst",
+                            "gkey": f"snapshots/{suffix}.gz",
+                            "has_embeddings": has_embeddings,
+                            "is_latest": is_latest,
+                            "built_at": built_at,
+                        },
+                    )
+                ).scalar_one()
+                return int(sid)
+
+            async with engine.begin() as conn:
+                # r1: is_latest=True has OLDER built_at than two newer backfills.
+                s_r1_latest_old = await _insert_snapshot(
+                    conn,
+                    repo_id=r1.id,
+                    commit_sha="1" * 40,
+                    is_latest=True,
+                    built_at=base_time,
+                )
+                s_r1_bf_mid = await _insert_snapshot(
+                    conn,
+                    repo_id=r1.id,
+                    commit_sha="2" * 40,
+                    is_latest=False,
+                    built_at=base_time + timedelta(minutes=10),
+                )
+                s_r1_bf_new = await _insert_snapshot(
+                    conn,
+                    repo_id=r1.id,
+                    commit_sha="3" * 40,
+                    is_latest=False,
+                    built_at=base_time + timedelta(minutes=20),
+                )
+
+                # r2: identical built_at rows exercising id DESC tie-breaking + 4th older row dropped by limit=3.
+                tie_time = base_time + timedelta(hours=1)
+                s_r2_oldest = await _insert_snapshot(
+                    conn,
+                    repo_id=r2.id,
+                    commit_sha="d" * 40,
+                    is_latest=False,
+                    built_at=tie_time - timedelta(minutes=5),
+                )
+                s_r2_tie_1 = await _insert_snapshot(
+                    conn,
+                    repo_id=r2.id,
+                    commit_sha="a" * 40,
+                    is_latest=False,
+                    built_at=tie_time,
+                )
+                s_r2_tie_2 = await _insert_snapshot(
+                    conn,
+                    repo_id=r2.id,
+                    commit_sha="b" * 40,
+                    is_latest=False,
+                    built_at=tie_time,
+                )
+                s_r2_tie_3 = await _insert_snapshot(
+                    conn,
+                    repo_id=r2.id,
+                    commit_sha="c" * 40,
+                    is_latest=False,
+                    built_at=tie_time,
+                )
+
+                # r3: multi-schema rows for the SAME commit_sha + older v4 row.
+                multi_sha = "e" * 40
+                s_r3_v4_old_emb = await _insert_snapshot(
+                    conn,
+                    repo_id=r3.id,
+                    commit_sha=multi_sha,
+                    schema_version="4",
+                    embedding_schema_version="",
+                    has_embeddings=False,
+                    is_latest=False,
+                    built_at=base_time,
+                )
+                s_r3_v4_new_emb = await _insert_snapshot(
+                    conn,
+                    repo_id=r3.id,
+                    commit_sha=multi_sha,
+                    schema_version="4",
+                    embedding_schema_version="harrier-v1",
+                    has_embeddings=True,
+                    is_latest=False,
+                    built_at=base_time + timedelta(minutes=5),
+                )
+                s_r3_v5_latest = await _insert_snapshot(
+                    conn,
+                    repo_id=r3.id,
+                    commit_sha=multi_sha,
+                    schema_version="5",
+                    embedding_schema_version="harrier-v1",
+                    has_embeddings=True,
+                    is_latest=True,
+                    built_at=base_time + timedelta(minutes=10),
+                )
+                s_r3_older_v4 = await _insert_snapshot(
+                    conn,
+                    repo_id=r3.id,
+                    commit_sha="f" * 40,
+                    schema_version="4",
+                    embedding_schema_version="harrier-v1",
+                    has_embeddings=True,
+                    is_latest=False,
+                    built_at=base_time - timedelta(minutes=5),
+                )
+
+            # Single batched query exercising heterogeneous CASE limits across 0-snapshot, backfill, tie-break, multi-schema repos.
+            batched = await repo.list_snapshots_for_repos(
+                [r0.id, r1.id, r2.id, r3.id],
+                max_per_repo={r1.id: 2, r2.id: 3},
+                default_limit=5,
+            )
+            assert batched[r0.id] == []
+            assert [s.id for s in batched[r1.id]] == [s_r1_bf_new, s_r1_latest_old]
+            assert [s.id for s in batched[r2.id]] == [s_r2_tie_3, s_r2_tie_2, s_r2_tie_1]
+            assert s_r2_oldest not in {s.id for s in batched[r2.id]}
+            assert [s.id for s in batched[r3.id]] == [
+                s_r3_v5_latest,
+                s_r3_v4_new_emb,
+                s_r3_v4_old_emb,
+                s_r3_older_v4,
+            ]
+
+            # exclude_snapshot_ids runs BEFORE ROW_NUMBER(), promoting fallback rows into the retained window.
+            excl_r1 = await repo.list_snapshots_for_repos(
+                [r1.id],
+                max_per_repo={r1.id: 1},
+                default_limit=1,
+                exclude_snapshot_ids=(s_r1_latest_old,),
+            )
+            assert [s.id for s in excl_r1[r1.id]] == [s_r1_bf_new]
+
+            excl_both = await repo.list_snapshots_for_repos(
+                [r1.id, r2.id],
+                max_per_repo={r1.id: 2, r2.id: 3},
+                default_limit=5,
+                exclude_snapshot_ids=(s_r1_bf_new, s_r2_tie_3),
+            )
+            assert [s.id for s in excl_both[r1.id]] == [s_r1_bf_mid, s_r1_latest_old]
+            assert [s.id for s in excl_both[r2.id]] == [s_r2_tie_2, s_r2_tie_1, s_r2_oldest]
+
+            # Multi-schema get_snapshot_by_sha and get_latest_snapshot queries.
+            by_sha_default = await repo.get_snapshot_by_sha(r3.id, multi_sha)
+            assert by_sha_default is not None and by_sha_default.id == s_r3_v5_latest
+            by_sha_v4 = await repo.get_snapshot_by_sha(r3.id, multi_sha, schema_version="4")
+            assert by_sha_v4 is not None and by_sha_v4.id == s_r3_v4_new_emb
+            by_sha_v5 = await repo.get_snapshot_by_sha(r3.id, multi_sha, schema_version="5")
+            assert by_sha_v5 is not None and by_sha_v5.id == s_r3_v5_latest
+            assert await repo.get_snapshot_by_sha(r3.id, multi_sha, schema_version="99") is None
+
+            assert await repo.get_latest_snapshot(r0.id) is None
+            latest_default = await repo.get_latest_snapshot(r3.id)
+            assert latest_default is not None and latest_default.id == s_r3_v5_latest
+            latest_v5 = await repo.get_latest_snapshot(r3.id, schema_version="5")
+            assert latest_v5 is not None and latest_v5.id == s_r3_v5_latest
+            latest_v4 = await repo.get_latest_snapshot(r3.id, schema_version="4")
+            assert latest_v4 is not None and latest_v4.id == s_r3_v4_new_emb
+            assert await repo.get_latest_snapshot(r3.id, schema_version="99") is None
         finally:
             await engine.dispose()
 

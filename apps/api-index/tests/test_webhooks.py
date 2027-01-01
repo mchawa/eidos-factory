@@ -7,7 +7,7 @@ import hashlib
 import hmac
 import importlib.util
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import orjson
 import pytest
@@ -159,7 +159,7 @@ def test_github_and_gitlab_push_webhooks_verify_and_coalesce_jobs(tmp_path: Path
         )
         assert ignored_branch.status_code == 200
         assert ignored_branch.json()["status"] == "ignored"
-        assert ignored_branch.json()["reason"] == "non_default_branch"
+        assert ignored_branch.json()["reason"] == "untracked_branch"
 
         # 6. Tag push and branch deletion ignored (200)
         tag_payload = orjson.dumps(
@@ -391,3 +391,96 @@ def test_webhook_parsers_unit_edge_cases() -> None:
         )
         is None
     )
+
+
+def test_webhooks_multibranch_glob_and_independent_coalescing(tmp_path: Path) -> None:
+    """Push webhooks matching tracked_branches enqueue per (repo_id, branch) without overwriting other branches."""
+    store = InMemoryApiIndexRepository()
+    fs_store = FilesystemSnapshotStore(tmp_path / "snaps")
+    gh_repo = asyncio.run(
+        store.create_repo(
+            forge="github",
+            slug="acme/multi-gh",
+            default_branch="main",
+            tracked_branches=["main", "release/*"],
+        )
+    )
+    gl_repo = asyncio.run(
+        store.create_repo(
+            forge="gitlab",
+            slug="acme/multi-gl",
+            default_branch="main",
+            tracked_branches=["main", "release/*"],
+        )
+    )
+    host_env = {
+        "GITHUB_WEBHOOK_SECRET": "gh-secret",
+        "GITLAB_WEBHOOK_TOKEN": "gl-secret",
+    }
+    app = build_api_index_app(
+        store=store,
+        snapshot_store=fs_store,
+        host_env=host_env,
+        allowed_secret_envs=frozenset(host_env.keys()),
+    )
+
+    with TestClient(app) as client:
+
+        def _post_gh(ref: str, after: str) -> Any:
+            body = orjson.dumps(
+                {
+                    "ref": ref,
+                    "after": after,
+                    "repository": {"full_name": "acme/multi-gh"},
+                }
+            )
+            return client.post(
+                "/webhooks/github",
+                content=body,
+                headers={"X-GitHub-Event": "push", "X-Hub-Signature-256": _sign_github(body, "gh-secret")},
+            )
+
+        r_main = _post_gh("refs/heads/main", "1" * 40)
+        r_rel1 = _post_gh("refs/heads/release/2.x", "2" * 40)
+        r_rel2 = _post_gh("refs/heads/release/2.x", "3" * 40)
+        assert r_main.status_code == 202
+        assert r_rel1.status_code == 202
+        assert r_rel2.status_code == 202
+        # Distinct queued job IDs across main and release/2.x; coalesced on repeated release/2.x push!
+        assert r_rel1.json()["job_id"] != r_main.json()["job_id"]
+        assert r_rel2.json()["job_id"] == r_rel1.json()["job_id"]
+
+        jobs = {j.branch: j for j in asyncio.run(store.list_jobs(repo_id=gh_repo.id, status="queued"))}
+        assert set(jobs.keys()) == {"main", "release/2.x"}
+        assert jobs["main"].requested_sha == "1" * 40
+        assert jobs["release/2.x"].requested_sha == "3" * 40
+
+        # Wrong case, extra slash, tag, and branch deletion are ignored
+        for bad_ref, sha in (
+            ("refs/heads/Release/2.x", "4" * 40),
+            ("refs/heads/release/2.x/hotfix", "5" * 40),
+            ("refs/heads/feature/demo", "6" * 40),
+            ("refs/tags/v2.0.0", "7" * 40),
+            ("refs/heads/release/2.x", "0" * 40),
+        ):
+            ignored = _post_gh(bad_ref, sha)
+            assert ignored.status_code == 200
+            assert ignored.json()["status"] == "ignored"
+
+        # GitLab push matching release/* queues independently
+        gl_body = orjson.dumps(
+            {
+                "object_kind": "push",
+                "ref": "refs/heads/release/3.0",
+                "after": "8" * 40,
+                "project": {"path_with_namespace": "acme/multi-gl"},
+            }
+        )
+        gl_resp = client.post(
+            "/webhooks/gitlab",
+            content=gl_body,
+            headers={"X-Gitlab-Event": "Push Hook", "X-Gitlab-Token": "gl-secret"},
+        )
+        assert gl_resp.status_code == 202
+        gl_jobs = asyncio.run(store.list_jobs(repo_id=gl_repo.id, status="queued"))
+        assert len(gl_jobs) == 1 and gl_jobs[0].branch == "release/3.0"

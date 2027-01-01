@@ -8,12 +8,13 @@ source_path:
   - "apps/svc-embed/src/svc_embed/config/settings.py"
   - "apps/svc-embed/src/svc_embed/services/pool.py"
   - "apps/svc-embed/src/svc_embed/services/model_sync.py"
+  - "apps/svc-embed/src/svc_embed/services/model_seed.py"
 domain: DOM-REMOTE-INDEXING
 ---
 # Component: Warm Harrier ONNX Subprocess Pool & Model Cache Sync
 
 ## Responsibility
-Manages a pool (`EmbeddingWorkerPool`) of `K` persistent `eidos index embed-worker --model-dir /models` stdio JSON-lines subprocesses launched from `/opt/eidos` (`shell=False`, allowlisted secret-stripped env, `limit=4 MiB` StreamReader, bounded 4 KiB stderr ring drain) with FIFO bounded pending queue backpressure (`EMBED_MAX_QUEUE_DEPTH` -> `EmbeddingPoolOverloadedError` HTTP `503` + `Retry-After: 1`), separate cold-startup (`EMBED_STARTUP_TIMEOUT_SECONDS`) vs request (`EMBED_REQUEST_TIMEOUT_SECONDS` -> `504` + kill/respawn) timeouts, single-retry automatic crash recovery, and fail-open startup model-cache sync from RustFS/S3 (`sync_model_cache_from_store`).
+Manages a pool (`EmbeddingWorkerPool`) of `K` persistent `eidos index embed-worker --model-dir /models` stdio JSON-lines subprocesses launched from `/opt/eidos` (`shell=False`, allowlisted secret-stripped env, `limit=4 MiB` StreamReader, bounded 4 KiB stderr ring drain) with FIFO bounded pending queue backpressure (`EMBED_MAX_QUEUE_DEPTH` -> `EmbeddingPoolOverloadedError` HTTP `503` + `Retry-After: 1`), separate cold-startup (`EMBED_STARTUP_TIMEOUT_SECONDS`) vs request (`EMBED_REQUEST_TIMEOUT_SECONDS` -> `504` + kill/respawn) timeouts, single-retry automatic crash recovery, idempotent one-shot Harrier ONNX model seeding (`seed_model_to_store`, `python -m svc_embed.services.model_seed`, with bounded `EMBED_SEED_STORAGE_WAIT_SECONDS` storage readiness retries, staging-root escape and variant ONNX guards, payload-first `model-manifest.json`-last upload, and post-publish remote orphan pruning), and atomic all-or-nothing SHA-256 manifest-verified startup model-cache sync from RustFS/S3 (`sync_model_cache_from_store`, enforcing variant parity, pruning stale local files, separating hard `integrity_error` from retryable `awaiting_seed` under `HF_HUB_OFFLINE=1`).
 
 ## Public Surface
 - `SvcEmbedSettings`
@@ -22,7 +23,15 @@ Manages a pool (`EmbeddingWorkerPool`) of `K` persistent `eidos index embed-work
 - `EmbeddingPoolError`
 - `EmbeddingPoolOverloadedError`
 - `create_pool_from_env`
+- `MODEL_MANIFEST_FILENAME`
+- `MODEL_MANIFEST_SCHEMA_VERSION`
+- `ModelIntegrityError`
+- `ModelManifest`
+- `ModelManifestFile`
+- `ModelSeedError`
+- `ModelSeedResult`
 - `ModelSyncResult`
+- `seed_model_to_store`
 - `sync_model_cache_from_store`
 - `DEFAULT_EMBED_WORKERS`
 - `DEFAULT_MAX_EMBED_BATCH_SIZE`

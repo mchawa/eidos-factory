@@ -17,7 +17,7 @@ from factory_core.db.engine import create_async_db_engine
 from factory_core.db.types import IndexJobRecord, SnapshotCreate, SnapshotRecord
 from factory_core.observability import configure_json_logging
 from factory_core.security import redact_secret
-from factory_core.storage import SnapshotStore, StorageError, create_snapshot_store_from_env
+from factory_core.storage import SnapshotStore, StorageError, create_snapshot_store_from_env, validate_prefix
 from worker_indexer.api.health import IndexerMetrics, build_indexer_health_app
 from worker_indexer.config.settings import (
     DEFAULT_BASE_RETRY_BACKOFF_SECONDS,
@@ -36,6 +36,7 @@ from worker_indexer.config.settings import (
 )
 from worker_indexer.repositories import PostgresWorkerIndexerRepository, WorkerIndexerRepository
 from worker_indexer.services.builder import (
+    PORTAL_TRANSFER_CONCURRENCY,
     IncrementalSnapshotBuilder,
     LeaseLostError,
     OrphanGarbageCollector,
@@ -126,11 +127,39 @@ class IndexerWorker:
         return min(self.max_retry_backoff_seconds, self.base_retry_backoff_seconds * (2**exponent))
 
     async def _delete_pruned_keys(self, keys: list[str]) -> None:
+        sem = asyncio.Semaphore(PORTAL_TRANSFER_CONCURRENCY)
+
+        async def _delete_one(obj_key: str, *, label: str) -> None:
+            async with sem:
+                try:
+                    await self.snapshot_store.delete_object(obj_key)
+                except (StorageError, OSError) as exc:
+                    _logger.warning("Failed to delete pruned %s object '%s': %s", label, obj_key, exc)
+
+        direct_keys: list[str] = []
+        portal_keys: list[str] = []
         for key in keys:
-            try:
-                await self.snapshot_store.delete_object(key)
-            except (StorageError, OSError) as exc:
-                _logger.warning("Failed to delete pruned snapshot object '%s': %s", key, exc)
+            if key.endswith("/"):
+                try:
+                    clean_prefix = validate_prefix(key)
+                    if not clean_prefix.startswith("portals/"):
+                        _logger.warning("Refusing to prune unexpected prefix '%s'", clean_prefix)
+                        continue
+                    objects = await self.snapshot_store.list_objects(clean_prefix)
+                except (StorageError, OSError) as exc:
+                    _logger.warning("Failed to list pruned portal prefix '%s': %s", key, exc)
+                    continue
+                for obj in objects:
+                    if obj.key.startswith(clean_prefix):
+                        portal_keys.append(obj.key)
+                continue
+            direct_keys.append(key)
+
+        tasks = [_delete_one(k, label="snapshot") for k in direct_keys] + [
+            _delete_one(k, label="portal") for k in portal_keys
+        ]
+        if tasks:
+            await asyncio.gather(*tasks)
 
     async def process_job(self, job: IndexJobRecord) -> JobOutcome:
         """Execute a single claimed job with background lease heartbeats, fencing, and retention pruning."""
@@ -191,13 +220,13 @@ class IndexerWorker:
                     lease_lost.set()
                 return ok
 
-            async def _commit_fenced(snapshot: SnapshotCreate, is_default_head: bool) -> SnapshotRecord | None:
+            async def _commit_fenced(snapshot: SnapshotCreate, is_branch_head: bool) -> SnapshotRecord | None:
                 return await self.state_store.commit_snapshot_and_complete_job(
                     job.id,
                     self.worker_id,
                     job.attempts,
                     snapshot,
-                    update_latest=is_default_head,
+                    update_latest=is_branch_head,
                 )
 
             if lease_lost.is_set():
@@ -231,9 +260,16 @@ class IndexerWorker:
                 self.metrics.mirror_evictions.inc(float(len(published.evicted_mirror_repo_ids)))
 
             max_snapshots = repo.max_snapshots or (settings.default_max_snapshots if settings is not None else 5)
-            pruned_keys = await self.state_store.prune_old_snapshots(repo.id, max_snapshots=max_snapshots)
-            if pruned_keys:
-                await self._delete_pruned_keys(pruned_keys)
+            async with self.state_store.repo_lock(repo.id) as lock_acquired:
+                pruned_keys = await self.state_store.prune_old_snapshots(
+                    repo.id,
+                    max_snapshots=max_snapshots,
+                    branch=published.snapshot.branch,
+                )
+                if pruned_keys and lock_acquired:
+                    await self._delete_pruned_keys(pruned_keys)
+                elif pruned_keys:
+                    pruned_keys = []
 
             self.metrics.jobs_completed.inc(outcome="succeeded")
             return JobOutcome(
@@ -398,6 +434,7 @@ def build_worker_runtime(
         config.work_dir,
         max_mirror_disk_mb=config.max_mirror_disk_mb,
         allowed_secret_envs=config.allowed_secret_envs,
+        allowed_secret_file_dirs=config.allowed_secret_file_dirs,
         host_env=host_env,
         allow_local_paths=allow_local_paths,
         allow_private_host=config.allow_private_clone_hosts,
@@ -411,13 +448,16 @@ def build_worker_runtime(
         embed_service_url=config.embed_service_url,
         embed_internal_token=config.embed_internal_token,
         build_timeout_seconds=config.build_timeout_seconds,
+        portal_build_timeout_seconds=config.portal_build_timeout_seconds,
         host_env=host_env,
     )
     poller = RepoPoller(
         state_store=state_store,
         mirror_cache=mirror_cache,
+        snapshot_store=snapshot_store,
         metrics=metrics,
         poll_concurrency=config.poll_concurrency,
+        max_matched_branches_per_repo=config.max_matched_branches_per_repo,
     )
     discovery_runner = DiscoveryRunner(
         state_store=state_store,
@@ -467,6 +507,7 @@ def build_worker_runtime(
             yield
         finally:
             await worker.stop()
+            mirror_cache.close()
 
     app = build_indexer_health_app(
         state_store=state_store,
@@ -503,6 +544,7 @@ def serve_worker_indexer(*, host: str = "127.0.0.1", port: int = 8083) -> None:
             yield
         finally:
             await worker.stop()
+            worker.builder.mirror_cache.close()
             await snapshot_store.aclose()
             await engine.dispose()
 

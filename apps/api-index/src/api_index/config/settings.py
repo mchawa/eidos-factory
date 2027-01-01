@@ -8,7 +8,7 @@ from collections.abc import Mapping
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from factory_core.security import parse_allowed_secret_envs
+from factory_core.security import parse_allowed_secret_envs, parse_allowed_secret_file_dirs
 
 DEFAULT_MAX_BODY_BYTES = 256 * 1024
 DEFAULT_MAX_WEBHOOK_BYTES = 1024 * 1024
@@ -18,6 +18,7 @@ DEFAULT_READYZ_PROBE_TIMEOUT_SECONDS = 2.0
 DEFAULT_READYZ_EMBED_TIMEOUT_SECONDS = 0.75
 DEFAULT_EMBED_PROXY_TIMEOUT_SECONDS = 35.0
 DEFAULT_EMBED_HEALTH_TIMEOUT_SECONDS = 3.0
+DEFAULT_PORTAL_TICKET_TTL_SECONDS = 3600
 
 
 def parse_bool_env(raw: str | None, *, default: bool = False) -> bool:
@@ -40,6 +41,18 @@ def parse_positive_float_env(raw: str | None, *, default: float, minimum: float)
     return parsed
 
 
+def _parse_bounded_int_env(raw: str | None, *, default: int, minimum: int, maximum: int) -> int:
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = int(raw.strip())
+    except ValueError:
+        return default
+    if parsed < minimum or parsed > maximum:
+        return default
+    return parsed
+
+
 class ApiIndexSettings(BaseModel):
     """Typed Pydantic v2 runtime settings loaded from canonical api-index environment variables."""
 
@@ -47,11 +60,14 @@ class ApiIndexSettings(BaseModel):
 
     database_url: str = Field(min_length=1)
     admin_api_token: str | None = None
+    portal_signing_secret: str | None = None
+    portal_ticket_ttl_seconds: int = Field(default=DEFAULT_PORTAL_TICKET_TTL_SECONDS, ge=60, le=86_400)
     embed_service_url: str | None = None
     embed_internal_token: str | None = None
     embed_proxy_timeout_seconds: float = Field(default=DEFAULT_EMBED_PROXY_TIMEOUT_SECONDS, ge=1.0)
     embed_health_timeout_seconds: float = Field(default=DEFAULT_EMBED_HEALTH_TIMEOUT_SECONDS, ge=0.5)
     allowed_secret_envs: frozenset[str] | None = None
+    allowed_secret_file_dirs: tuple[str, ...] | None = None
     allow_private_clone_hosts: bool = False
     allow_loopback_clone_hosts: bool = False
     readyz_probe_timeout_seconds: float = Field(default=DEFAULT_READYZ_PROBE_TIMEOUT_SECONDS, ge=0.1)
@@ -95,6 +111,13 @@ def load_api_index_settings_from_env(env: Mapping[str, str] | None = None) -> Ap
         raw_embed_timeout = source.get("EMBED_REQUEST_TIMEOUT_SECONDS")
 
     admin_token = source.get("ADMIN_API_TOKEN", "").strip() or None
+    portal_signing_secret = source.get("PORTAL_SIGNING_SECRET", "").strip() or None
+    portal_ticket_ttl_seconds = _parse_bounded_int_env(
+        source.get("PORTAL_TICKET_TTL_SECONDS"),
+        default=DEFAULT_PORTAL_TICKET_TTL_SECONDS,
+        minimum=60,
+        maximum=86_400,
+    )
     embed_url = source.get("EMBED_SERVICE_URL", "").strip() or None
     embed_token = source.get("EMBED_INTERNAL_TOKEN", "").strip() or None
     log_level = source.get("LOG_LEVEL", "").strip().upper() or "INFO"
@@ -102,6 +125,8 @@ def load_api_index_settings_from_env(env: Mapping[str, str] | None = None) -> Ap
     return ApiIndexSettings(
         database_url=database_url,
         admin_api_token=admin_token,
+        portal_signing_secret=portal_signing_secret,
+        portal_ticket_ttl_seconds=portal_ticket_ttl_seconds,
         embed_service_url=embed_url,
         embed_internal_token=embed_token,
         embed_proxy_timeout_seconds=parse_positive_float_env(
@@ -115,6 +140,7 @@ def load_api_index_settings_from_env(env: Mapping[str, str] | None = None) -> Ap
             minimum=0.5,
         ),
         allowed_secret_envs=parse_allowed_secret_envs(source.get("ALLOWED_SECRET_ENVS")),
+        allowed_secret_file_dirs=parse_allowed_secret_file_dirs(source.get("ALLOWED_SECRET_FILE_DIRS")),
         allow_private_clone_hosts=parse_bool_env(source.get("API_INDEX_ALLOW_PRIVATE_CLONE_HOSTS"), default=False),
         allow_loopback_clone_hosts=parse_bool_env(source.get("API_INDEX_ALLOW_LOOPBACK_CLONE_HOSTS"), default=False),
         readyz_probe_timeout_seconds=parse_positive_float_env(
@@ -138,6 +164,7 @@ __all__ = [
     "DEFAULT_MAX_BULK_BODY_BYTES",
     "DEFAULT_MAX_BULK_REPOS",
     "DEFAULT_MAX_WEBHOOK_BYTES",
+    "DEFAULT_PORTAL_TICKET_TTL_SECONDS",
     "DEFAULT_READYZ_EMBED_TIMEOUT_SECONDS",
     "DEFAULT_READYZ_PROBE_TIMEOUT_SECONDS",
     "ApiIndexSettings",

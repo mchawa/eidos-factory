@@ -45,10 +45,9 @@ _ENQUEUE_JOB_SQL_NOW = text(
         :repo_id, :requested_sha, :branch, :trigger_source, 'queued',
         :priority, 0, :max_attempts, NOW(), NOW(), NOW()
     )
-    ON CONFLICT (repo_id) WHERE status = 'queued'
+    ON CONFLICT (repo_id, branch) WHERE status = 'queued'
     DO UPDATE SET
         requested_sha = EXCLUDED.requested_sha,
-        branch = EXCLUDED.branch,
         trigger_source = EXCLUDED.trigger_source,
         priority = LEAST(index_jobs.priority, EXCLUDED.priority),
         attempts = 0,
@@ -74,10 +73,9 @@ _ENQUEUE_JOB_SQL_WITH_RUN_AFTER = text(
         :repo_id, :requested_sha, :branch, :trigger_source, 'queued',
         :priority, 0, :max_attempts, :run_after, NOW(), NOW()
     )
-    ON CONFLICT (repo_id) WHERE status = 'queued'
+    ON CONFLICT (repo_id, branch) WHERE status = 'queued'
     DO UPDATE SET
         requested_sha = EXCLUDED.requested_sha,
-        branch = EXCLUDED.branch,
         trigger_source = EXCLUDED.trigger_source,
         priority = LEAST(index_jobs.priority, EXCLUDED.priority),
         attempts = 0,
@@ -222,7 +220,7 @@ async def enqueue_index_job_in_session(
 ) -> IndexJobRecord:
     """Atomically enqueue or coalesce a queued build job using pure parameterized SQL (zero ORM table coupling).
 
-    Uses ``pg_advisory_xact_lock(repo_id)`` + ``ON CONFLICT (repo_id) WHERE status = 'queued' DO UPDATE``,
+    Uses ``pg_advisory_xact_lock(repo_id)`` + ``ON CONFLICT (repo_id, branch) WHERE status = 'queued' DO UPDATE``,
     resetting ``attempts = 0``, ``max_attempts = EXCLUDED.max_attempts``, and ``error_message = NULL``.
     """
     valid_source = validate_trigger_source(trigger_source)

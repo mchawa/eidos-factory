@@ -8,7 +8,7 @@ import math
 import os
 import re
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -26,6 +26,7 @@ from api_index.config.settings import (
     DEFAULT_MAX_BULK_BODY_BYTES,
     DEFAULT_MAX_BULK_REPOS,
     DEFAULT_MAX_WEBHOOK_BYTES,
+    DEFAULT_PORTAL_TICKET_TTL_SECONDS,
     DEFAULT_READYZ_EMBED_TIMEOUT_SECONDS,
     DEFAULT_READYZ_PROBE_TIMEOUT_SECONDS,
     load_api_index_settings_from_env,
@@ -33,6 +34,7 @@ from api_index.config.settings import (
 from api_index.repositories import ApiIndexRepository, PostgresApiIndexRepository
 from api_index.services.auth import AuthenticatedPrincipal, AuthError, TokenAuthenticator, TokenRateLimiter
 from api_index.services.embed_proxy import EmbedProxyClient
+from api_index.services.portal import PortalTicketSigner, install_portal_access_log_filter
 from factory_core.db.engine import create_async_db_engine
 from factory_core.db.types import (
     ApiTokenRecord,
@@ -204,6 +206,7 @@ def default_server_settings() -> ServerSettingsRecord:
         default_rate_limit_rpm=120,
         presigned_redirect_enabled=False,
         presigned_ttl_seconds=300,
+        portal_enabled=False,
         updated_at=datetime.now(UTC),
     )
 
@@ -225,6 +228,7 @@ def serialize_settings(settings: ServerSettingsRecord) -> dict[str, Any]:
         "default_rate_limit_rpm": settings.default_rate_limit_rpm,
         "presigned_redirect_enabled": settings.presigned_redirect_enabled,
         "presigned_ttl_seconds": settings.presigned_ttl_seconds,
+        "portal_enabled": settings.portal_enabled,
         "updated_at": format_iso(settings.updated_at),
     }
 
@@ -248,6 +252,9 @@ def serialize_snapshot(snapshot: SnapshotRecord) -> dict[str, Any]:
         "gzip_bytes": snapshot.gzip_bytes,
         "has_embeddings": snapshot.has_embeddings,
         "embedding_warning": snapshot.embedding_warning,
+        "portal_prefix": snapshot.portal_prefix,
+        "portal_built_at": format_iso(snapshot.portal_built_at),
+        "portal_warning": snapshot.portal_warning,
         "is_latest": snapshot.is_latest,
         "built_at": format_iso(snapshot.built_at),
         "build_duration_ms": snapshot.build_duration_ms,
@@ -281,24 +288,46 @@ def serialize_job(job: IndexJobRecord, *, repo_slug: str | None = None) -> dict[
     return payload
 
 
+def _sort_branch_snapshots(
+    branch_snapshots: Sequence[SnapshotRecord],
+    *,
+    default_branch: str,
+) -> list[SnapshotRecord]:
+    return sorted(branch_snapshots, key=lambda snap: (snap.branch != default_branch, snap.branch))
+
+
 def serialize_admin_repo(
     repo: RepoRecord,
     *,
     latest_snapshot: SnapshotRecord | None = None,
+    branch_snapshots: Sequence[SnapshotRecord] | None = None,
     snapshot_count: int | None = None,
     active_job: IndexJobRecord | None = None,
+    active_jobs: Sequence[IndexJobRecord] | None = None,
 ) -> dict[str, Any]:
     """Serialize RepoRecord for /v1/admin/repos endpoints (env-var refs only; zero raw secrets)."""
+    resolved_active_jobs = (
+        list(active_jobs) if active_jobs is not None else ([active_job] if active_job is not None else [])
+    )
+    resolved_active_job = (
+        active_job if active_job is not None else (resolved_active_jobs[0] if resolved_active_jobs else None)
+    )
     payload: dict[str, Any] = {
         "id": repo.id,
         "forge": repo.forge,
         "slug": repo.slug,
         "default_branch": repo.default_branch,
+        "tracked_branches": list(repo.tracked_branches),
         "clone_url": repo.clone_url,
         "token_env": repo.token_env,
         "webhook_secret_env": repo.webhook_secret_env,
+        "github_app_id": repo.github_app_id,
+        "github_app_installation_id": repo.github_app_installation_id,
+        "github_app_private_key_env": repo.github_app_private_key_env,
+        "github_app_private_key_file": repo.github_app_private_key_file,
         "enabled": repo.enabled,
         "index_enabled": repo.index_enabled,
+        "portal_enabled": repo.portal_enabled,
         "history_depth": repo.history_depth,
         "max_snapshots": repo.max_snapshots,
         "poll_interval_seconds": repo.poll_interval_seconds,
@@ -310,12 +339,29 @@ def serialize_admin_repo(
         "created_at": format_iso(repo.created_at),
         "updated_at": format_iso(repo.updated_at),
     }
-    if latest_snapshot is not None or snapshot_count is not None or active_job is not None:
+    if (
+        latest_snapshot is not None
+        or snapshot_count is not None
+        or resolved_active_job is not None
+        or active_jobs is not None
+    ):
         payload["latest_snapshot"] = serialize_snapshot(latest_snapshot) if latest_snapshot is not None else None
+    if branch_snapshots is not None:
+        payload["branch_snapshots"] = [
+            serialize_snapshot(snap)
+            for snap in _sort_branch_snapshots(branch_snapshots, default_branch=repo.default_branch)
+        ]
+    elif latest_snapshot is not None:
+        payload["branch_snapshots"] = [serialize_snapshot(latest_snapshot)]
+    elif snapshot_count is not None:
+        payload["branch_snapshots"] = []
     if snapshot_count is not None:
         payload["snapshot_count"] = snapshot_count
-    if active_job is not None or snapshot_count is not None:
-        payload["active_job"] = serialize_job(active_job, repo_slug=repo.slug) if active_job is not None else None
+    if resolved_active_job is not None or active_jobs is not None or snapshot_count is not None:
+        payload["active_job"] = (
+            serialize_job(resolved_active_job, repo_slug=repo.slug) if resolved_active_job is not None else None
+        )
+        payload["active_jobs"] = [serialize_job(job, repo_slug=repo.slug) for job in resolved_active_jobs]
     return payload
 
 
@@ -349,18 +395,45 @@ def serialize_discovery_source(source: DiscoverySourceRecord) -> dict[str, Any]:
     }
 
 
-def serialize_client_repo(repo: RepoRecord, *, latest_snapshot: SnapshotRecord | None) -> dict[str, Any]:
-    """Serialize RepoRecord summary for client GET /v1/repos (omits internal env-var references)."""
+def serialize_retained_snapshot(snapshot: SnapshotRecord) -> dict[str, Any]:
+    """Serialize compact SnapshotRecord summary for closest merge-base client resolution."""
     return {
+        "commit_sha": snapshot.commit_sha,
+        "schema_version": snapshot.schema_version,
+        "embedding_schema_version": snapshot.embedding_schema_version,
+        "has_embeddings": snapshot.has_embeddings,
+        "built_at": format_iso(snapshot.built_at),
+    }
+
+
+def serialize_client_repo(
+    repo: RepoRecord,
+    *,
+    latest_snapshot: SnapshotRecord | None,
+    branch_snapshots: Sequence[SnapshotRecord] | None = None,
+    available_snapshots: Sequence[SnapshotRecord] | None = None,
+) -> dict[str, Any]:
+    """Serialize RepoRecord summary for client GET /v1/repos (omits internal env-var references)."""
+    resolved_branch_snaps = (
+        _sort_branch_snapshots(branch_snapshots, default_branch=repo.default_branch)
+        if branch_snapshots is not None
+        else ([latest_snapshot] if latest_snapshot is not None else [])
+    )
+    payload: dict[str, Any] = {
         "id": repo.id,
         "repo_id": repo.id,
         "forge": repo.forge,
         "slug": repo.slug,
         "default_branch": repo.default_branch,
+        "tracked_branches": list(repo.tracked_branches),
         "enabled": repo.enabled,
         "index_enabled": repo.index_enabled,
         "latest_snapshot": serialize_snapshot(latest_snapshot) if latest_snapshot is not None else None,
+        "branch_snapshots": [serialize_snapshot(snap) for snap in resolved_branch_snaps],
     }
+    if available_snapshots is not None:
+        payload["available_snapshots"] = [serialize_retained_snapshot(snap) for snap in available_snapshots]
+    return payload
 
 
 def serialize_token(token: ApiTokenRecord) -> dict[str, Any]:
@@ -448,6 +521,7 @@ class ApiIndexRuntime:
     metrics_registry: MetricsRegistry
     metrics: ApiIndexMetrics
     allowed_secret_envs: frozenset[str] | None = None
+    allowed_secret_file_dirs: tuple[str, ...] | None = None
     host_env: Mapping[str, str] | None = None
     allow_private_clone_hosts: bool = False
     allow_loopback_clone_hosts: bool = False
@@ -457,9 +531,16 @@ class ApiIndexRuntime:
     max_bulk_repos: int = DEFAULT_MAX_BULK_REPOS
     readyz_probe_timeout_seconds: float = DEFAULT_READYZ_PROBE_TIMEOUT_SECONDS
     readyz_embed_timeout_seconds: float = DEFAULT_READYZ_EMBED_TIMEOUT_SECONDS
+    portal_signer: PortalTicketSigner | None = None
+    portal_ticket_ttl_seconds: int = DEFAULT_PORTAL_TICKET_TTL_SECONDS
     _engine: AsyncEngine | None = None
     _owns_snapshot_store: bool = False
     _owns_embed_proxy: bool = False
+
+    def get_portal_signer(self) -> PortalTicketSigner:
+        if self.portal_signer is None:
+            self.portal_signer = PortalTicketSigner(default_ttl_seconds=self.portal_ticket_ttl_seconds)
+        return self.portal_signer
 
     async def aclose(self) -> None:
         """Release owned HTTP pools and database engines on ASGI shutdown."""
@@ -531,6 +612,11 @@ def build_api_index_runtime_from_env(env: Mapping[str, str] | None = None) -> Ap
         timeout_seconds=settings.embed_proxy_timeout_seconds,
         health_timeout_seconds=settings.embed_health_timeout_seconds,
     )
+    portal_signer = PortalTicketSigner(
+        signing_secret=settings.portal_signing_secret,
+        fallback_secret=settings.admin_api_token,
+        default_ttl_seconds=settings.portal_ticket_ttl_seconds,
+    )
     registry = MetricsRegistry()
     metrics = create_api_index_metrics(registry)
 
@@ -543,6 +629,7 @@ def build_api_index_runtime_from_env(env: Mapping[str, str] | None = None) -> Ap
         metrics_registry=registry,
         metrics=metrics,
         allowed_secret_envs=settings.allowed_secret_envs,
+        allowed_secret_file_dirs=settings.allowed_secret_file_dirs,
         host_env=source,
         allow_private_clone_hosts=settings.allow_private_clone_hosts,
         allow_loopback_clone_hosts=settings.allow_loopback_clone_hosts,
@@ -552,6 +639,8 @@ def build_api_index_runtime_from_env(env: Mapping[str, str] | None = None) -> Ap
         max_bulk_repos=settings.max_bulk_repos,
         readyz_probe_timeout_seconds=settings.readyz_probe_timeout_seconds,
         readyz_embed_timeout_seconds=settings.readyz_embed_timeout_seconds,
+        portal_signer=portal_signer,
+        portal_ticket_ttl_seconds=settings.portal_ticket_ttl_seconds,
         _engine=engine,
         _owns_snapshot_store=True,
         _owns_embed_proxy=True,
@@ -568,8 +657,11 @@ def build_api_index_app(
     embed_proxy: EmbedProxyClient | None = None,
     metrics_registry: MetricsRegistry | None = None,
     allowed_secret_envs: frozenset[str] | None = None,
+    allowed_secret_file_dirs: tuple[str, ...] | None = None,
     host_env: Mapping[str, str] | None = None,
     bootstrap_admin_token: str | None = None,
+    portal_signing_secret: str | None = None,
+    portal_ticket_ttl_seconds: int = DEFAULT_PORTAL_TICKET_TTL_SECONDS,
     allow_private_clone_hosts: bool = False,
     allow_loopback_clone_hosts: bool = False,
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
@@ -591,6 +683,11 @@ def build_api_index_app(
         )
         resolved_limiter = rate_limiter or TokenRateLimiter()
         resolved_embed = embed_proxy or EmbedProxyClient.from_env(host_env)
+        resolved_signer = PortalTicketSigner(
+            signing_secret=portal_signing_secret,
+            fallback_secret=bootstrap_admin_token,
+            default_ttl_seconds=portal_ticket_ttl_seconds,
+        )
         runtime = ApiIndexRuntime(
             store=store,
             snapshot_store=snapshot_store,
@@ -600,6 +697,7 @@ def build_api_index_app(
             metrics_registry=resolved_registry,
             metrics=create_api_index_metrics(resolved_registry),
             allowed_secret_envs=allowed_secret_envs,
+            allowed_secret_file_dirs=allowed_secret_file_dirs,
             host_env=host_env,
             allow_private_clone_hosts=allow_private_clone_hosts,
             allow_loopback_clone_hosts=allow_loopback_clone_hosts,
@@ -609,6 +707,8 @@ def build_api_index_app(
             max_bulk_repos=max_bulk_repos,
             readyz_probe_timeout_seconds=readyz_probe_timeout_seconds,
             readyz_embed_timeout_seconds=readyz_embed_timeout_seconds,
+            portal_signer=resolved_signer,
+            portal_ticket_ttl_seconds=portal_ticket_ttl_seconds,
             _owns_embed_proxy=embed_proxy is None,
         )
 
@@ -718,6 +818,7 @@ def build_api_index_app(
         body = runtime.metrics_registry.render_prometheus()
         return PlainTextResponse(content=body, status_code=200, media_type=CONTENT_TYPE_PROMETHEUS)
 
+    install_portal_access_log_filter()
     app.include_router(build_client_router(runtime))
     app.include_router(build_webhook_router(runtime))
     app.include_router(build_admin_router(runtime))
@@ -728,6 +829,7 @@ def build_api_index_app(
 def serve_api_index(*, host: str = "127.0.0.1", port: int = 8081) -> None:
     """Configure JSON logging, build the api-index FastAPI app from env, and launch uvicorn."""
     configure_json_logging("api-index")
+    install_portal_access_log_filter()
     runtime = build_api_index_runtime_from_env()
     app = build_api_index_app(runtime=runtime)
     uvicorn.run(app, host=host, port=port, log_config=None)
@@ -764,6 +866,7 @@ __all__ = [
     "serialize_client_repo",
     "serialize_discovery_source",
     "serialize_job",
+    "serialize_retained_snapshot",
     "serialize_settings",
     "serialize_snapshot",
     "serialize_token",

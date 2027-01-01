@@ -25,10 +25,11 @@ decisions:
 # Container: S3/RustFS & Filesystem Snapshot Storage Library
 
 ## Architectural Boundary
-Persistence-tier object-storage library implementing `SnapshotStore` for immutable content-addressed `.zst`/`.gz` Eidos SQLite snapshots (`snapshots/repo-{repo_id}/{commit_sha}/{schema_version}_{emb_ver}/{uncompressed_sha256[:16]}/index.db.{zst|gz}`) and optional Harrier ONNX model-cache synchronization (`sync_prefix_to_dir`). Consumed by `CNT-API-INDEX`, `CNT-WORKER-INDEXER`, and optionally `CNT-SVC-EMBED` (zero PostgreSQL dependency).
+Persistence-tier object-storage library implementing `SnapshotStore` for immutable content-addressed `.zst`/`.gz` Eidos SQLite snapshots (`snapshots/repo-{repo_id}/{commit_sha}/{schema_version}_{emb_ver}/{uncompressed_sha256[:16]}/index.db.{zst|gz}`), static Eidos Portal bundles (`portals/repo-{repo_id}/{commit_sha}/...`), and optional Harrier ONNX model-cache synchronization (`sync_prefix_to_dir`). Consumed by `CNT-API-INDEX`, `CNT-WORKER-INDEXER`, and optionally `CNT-SVC-EMBED` (zero PostgreSQL dependency).
 
 ## Public Surface
 - `EMPTY_PAYLOAD_SHA256`
+- `PORTAL_CONTENT_TYPES`
 - `UNSIGNED_PAYLOAD`
 - `FilesystemSnapshotStore`
 - `ObjectNotFoundError`
@@ -39,8 +40,12 @@ Persistence-tier object-storage library implementing `SnapshotStore` for immutab
 - `StorageError`
 - `StoredObjectMeta`
 - `create_snapshot_store_from_env`
+- `is_immutable_portal_asset`
+- `portal_object_key`
+- `portal_object_prefix`
 - `presign_s3_get_url`
 - `sign_s3_request`
 - `snapshot_object_key`
 - `validate_object_key`
+- `validate_portal_asset_path`
 - `validate_prefix`

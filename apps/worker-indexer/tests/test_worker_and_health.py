@@ -517,6 +517,7 @@ def test_config_cli_entrypoint_and_dockerfile(tmp_path: Path) -> None:
             "INDEXER_ORPHAN_MIN_AGE_SECONDS": "60",
             "INDEXER_POLLER_ENABLED": "false",
             "INDEXER_POLL_CONCURRENCY": "12",
+            "INDEXER_MAX_MATCHED_BRANCHES_PER_REPO": "75",
             "ALLOWED_SECRET_ENVS": "GITHUB_TOKEN, GITLAB_TOKEN",
             "EMBED_SERVICE_URL": "http://svc-embed:8082",
             "EMBED_INTERNAL_TOKEN": "tok-abc",
@@ -528,10 +529,15 @@ def test_config_cli_entrypoint_and_dockerfile(tmp_path: Path) -> None:
     assert cfg.orphan_min_age_seconds == 4800
     assert cfg.poller_enabled is False
     assert cfg.poll_concurrency == 12
+    assert cfg.max_matched_branches_per_repo == 75
     assert cfg.allowed_secret_envs == frozenset({"GITHUB_TOKEN", "GITLAB_TOKEN"})
 
     with pytest.raises(ValueError, match="INDEXER_MAX_CONCURRENCY"):
         load_worker_config_from_env({"INDEXER_MAX_CONCURRENCY": "0"})
+    with pytest.raises(ValueError, match="INDEXER_MAX_MATCHED_BRANCHES_PER_REPO"):
+        load_worker_config_from_env({"INDEXER_MAX_MATCHED_BRANCHES_PER_REPO": "0"})
+    with pytest.raises(ValueError, match="INDEXER_MAX_MATCHED_BRANCHES_PER_REPO"):
+        load_worker_config_from_env({"INDEXER_MAX_MATCHED_BRANCHES_PER_REPO": "501"})
     with pytest.raises(ValueError, match="INDEXER_MAX_CONCURRENCY"):
         load_worker_config_from_env({"INDEXER_MAX_CONCURRENCY": "abc"})
     with pytest.raises(ValueError, match="INDEXER_CLAIM_POLL_SECONDS"):
@@ -624,5 +630,83 @@ def test_config_cli_entrypoint_and_dockerfile(tmp_path: Path) -> None:
         "INDEXER_ORPHAN_MIN_AGE_SECONDS=",
         "INDEXER_POLLER_ENABLED=",
         "INDEXER_POLL_CONCURRENCY=",
+        "INDEXER_MAX_MATCHED_BRANCHES_PER_REPO=",
     ):
         assert required_var in env_text
+
+
+def test_worker_post_commit_pruning_holds_repo_lock_and_uses_published_branch(tmp_path: Path) -> None:
+    """Post-commit pruning acquires repo_lock(repo.id) across prune_old_snapshots + S3 delete to block concurrent claims."""
+    from dataclasses import replace
+
+    async def _run() -> None:
+        state_store = _new_fake_store()
+        snapshot_store = FilesystemSnapshotStore(tmp_path / "bucket")
+        mirror_cache = MirrorCache(tmp_path / "work", allow_local_paths=True)
+        repo = await state_store.create_repo(
+            forge="github",
+            slug="acme/lock-prune",
+            default_branch="main",
+            tracked_branches=["main", "release/*"],
+            max_snapshots=1,
+        )
+        # Seed an older snapshot on release/2.x so completing a new release/2.x job triggers S3 delete
+        old_snap = _dummy_artifacts(tmp_path, repo.id, "0" * 40).snapshot
+        old_snap = replace(old_snap, branch="release/2.x")
+        await snapshot_store.put_object_bytes(old_snap.zstd_object_key, b"old-zst")
+        await snapshot_store.put_object_bytes(old_snap.gzip_object_key, b"old-gz")
+        await state_store.commit_snapshot(old_snap, update_latest=True)
+
+        await state_store.enqueue_job(repo.id, branch="release/2.x", trigger_source="admin", priority=10)
+        await state_store.enqueue_job(repo.id, branch="main", trigger_source="admin", priority=20)
+
+        builder = IncrementalSnapshotBuilder(
+            state_store=state_store,
+            snapshot_store=snapshot_store,
+            mirror_cache=mirror_cache,
+        )
+
+        async def _build_release(
+            repo: RepoRecord,
+            *,
+            export_dir: Path,
+            requested_sha: str | None = None,
+            branch: str | None = None,
+            settings: ServerSettingsRecord | None = None,
+        ) -> BuildArtifacts:
+            del requested_sha, settings
+            art = _dummy_artifacts(export_dir, repo.id, "1" * 40)
+            return replace(
+                art,
+                snapshot=replace(art.snapshot, branch=branch or "main"),
+                is_default_head=False,
+                is_branch_head=True,
+            )
+
+        builder.build_artifacts = _build_release
+
+        # Intercept snapshot_store.delete_object to prove repo_lock blocks a concurrent claim_next_job for the SAME repo!
+        claim_during_delete: list[Any] = []
+        orig_delete = snapshot_store.delete_object
+
+        async def _spy_delete(key: str) -> bool:
+            claim_during_delete.append(await state_store.claim_next_job("concurrent-worker", lease_seconds=60))
+            return await orig_delete(key)
+
+        snapshot_store.delete_object = _spy_delete  # type: ignore[method-assign]
+
+        worker = IndexerWorker(
+            state_store=state_store,
+            snapshot_store=snapshot_store,
+            builder=builder,
+            worker_id="w-lock-prune",
+        )
+        outcome = await worker.claim_and_process_one()
+        assert outcome is not None and outcome.status == "succeeded"
+        assert len(claim_during_delete) == 2
+        assert all(c is None for c in claim_during_delete)
+        # Once repo_lock is released, the queued 'main' job is immediately claimable!
+        next_claimed = await state_store.claim_next_job("concurrent-worker", lease_seconds=60)
+        assert next_claimed is not None and next_claimed.branch == "main"
+
+    asyncio.run(_run())

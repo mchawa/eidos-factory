@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Cpu,
   Database,
+  ExternalLink,
   FileUp,
   Loader2,
   Pencil,
@@ -73,9 +74,10 @@ import {
 } from "~/lib/bulk-import";
 import { formatBytes, formatNumber, formatRelativeAge, shortHash } from "~/lib/format";
 import { requireAdminSession } from "~/lib/session.server";
-import type { AdminRepoItem, RepoForge, ServerSettingsRecord } from "~/lib/types";
+import type { AdminRepoItem, IndexJobRecord, RepoForge, ServerSettingsRecord } from "~/lib/types";
 import {
   parseIntStrict,
+  parseTrackedBranchesInput,
   validateBranchName,
   validateEnvVarRef,
   validateHttpsCloneUrl,
@@ -215,14 +217,23 @@ export async function action({ request }: Route.ActionArgs) {
         return Response.json({ error: "Invalid repo_id." }, { status: 400 });
       }
       const sha = String(formData.get("sha") ?? "").trim() || undefined;
-      const branch = String(formData.get("branch") ?? "").trim() || undefined;
+      const rawBranch = String(formData.get("branch") ?? "").trim();
+      let branch: string | undefined;
+      if (rawBranch) {
+        const branchRes = validateBranchName(rawBranch);
+        if (!branchRes.ok) {
+          return Response.json({ error: branchRes.error }, { status: 400 });
+        }
+        branch = branchRes.value;
+      }
       const res = await client.rebuildRepo(repoId, {
         ...(sha ? { sha } : {}),
         ...(branch ? { branch } : {}),
       });
+      const branchNote = branch ? ` on branch '${branch}'` : "";
       return {
         ok: true,
-        message: `Queued rebuild job #${res.job.id} (${res.job.status}) for repository #${repoId}.`,
+        message: `Queued rebuild job #${res.job.id} (${res.job.status}) for repository #${repoId}${branchNote}.`,
       } satisfies ReposActionResult;
     }
 
@@ -244,6 +255,14 @@ export async function action({ request }: Route.ActionArgs) {
         return Response.json({ error: branchRes.error }, { status: 400 });
       }
 
+      const trackedRaw = formData.has("tracked_branches")
+        ? String(formData.get("tracked_branches") ?? "")
+        : null;
+      const trackedRes = parseTrackedBranchesInput(trackedRaw, branchRes.value);
+      if (!trackedRes.ok) {
+        return Response.json({ error: trackedRes.error }, { status: 400 });
+      }
+
       const cloneUrlRes = validateHttpsCloneUrl(String(formData.get("clone_url") ?? ""), {
         required: forge === "bare_git",
       });
@@ -251,12 +270,17 @@ export async function action({ request }: Route.ActionArgs) {
         return Response.json({ error: cloneUrlRes.error }, { status: 400 });
       }
 
-      const tokenEnvRes = validateEnvVarRef(
-        String(formData.get("token_env") ?? ""),
-        "token_env",
-      );
-      if (!tokenEnvRes.ok) {
-        return Response.json({ error: tokenEnvRes.error }, { status: 400 });
+      const hasTokenEnvField = formData.has("token_env");
+      let tokenEnvValue: string | null = null;
+      if (!isEdit || hasTokenEnvField) {
+        const tokenEnvRes = validateEnvVarRef(
+          String(formData.get("token_env") ?? ""),
+          "token_env",
+        );
+        if (!tokenEnvRes.ok) {
+          return Response.json({ error: tokenEnvRes.error }, { status: 400 });
+        }
+        tokenEnvValue = tokenEnvRes.value;
       }
 
       const webhookEnvRes = validateEnvVarRef(
@@ -302,6 +326,20 @@ export async function action({ request }: Route.ActionArgs) {
 
       const enabled = formData.get("enabled") === "on";
       const indexEnabled = formData.get("index_enabled") === "on";
+      const portalEnabledRaw = String(formData.get("portal_enabled") ?? "").trim().toLowerCase();
+      let portalEnabled: boolean | null;
+      if (portalEnabledRaw === "" || portalEnabledRaw === "inherit") {
+        portalEnabled = null;
+      } else if (portalEnabledRaw === "true") {
+        portalEnabled = true;
+      } else if (portalEnabledRaw === "false") {
+        portalEnabled = false;
+      } else {
+        return Response.json(
+          { error: "portal_enabled must be blank (inherit), true, or false." },
+          { status: 400 },
+        );
+      }
 
       if (isEdit) {
         const rid = parseIntStrict(idRaw, { min: 1 });
@@ -311,11 +349,13 @@ export async function action({ request }: Route.ActionArgs) {
         await client.updateRepo(rid, {
           forge,
           default_branch: branchRes.value,
+          ...(trackedRaw !== null ? { tracked_branches: trackedRes.value } : {}),
           clone_url: cloneUrlRes.value,
-          token_env: tokenEnvRes.value,
+          ...(hasTokenEnvField ? { token_env: tokenEnvValue } : {}),
           webhook_secret_env: webhookEnvRes.value,
           enabled,
           index_enabled: indexEnabled,
+          portal_enabled: portalEnabled,
           history_depth: depthRes.value,
           max_snapshots: maxSnapRes.value,
           poll_interval_seconds: pollRes.value,
@@ -336,11 +376,13 @@ export async function action({ request }: Route.ActionArgs) {
         slug: slugRes.value,
         forge,
         default_branch: branchRes.value,
+        tracked_branches: trackedRes.value,
         clone_url: cloneUrlRes.value,
-        token_env: tokenEnvRes.value,
+        token_env: tokenEnvValue,
         webhook_secret_env: webhookEnvRes.value,
         enabled,
         index_enabled: indexEnabled,
+        portal_enabled: portalEnabled,
         history_depth: depthRes.value,
         max_snapshots: maxSnapRes.value,
         poll_interval_seconds: pollRes.value,
@@ -411,11 +453,25 @@ function RepoEditorSheet({
 }) {
   const fetcher = useFetcher<ReposActionResult>();
   const isEdit = repo !== null;
+  const initialDefaultBranch = repo?.default_branch ?? "main";
+  const initialTrackedList =
+    repo?.tracked_branches && repo.tracked_branches.length > 0
+      ? repo.tracked_branches
+      : [initialDefaultBranch];
+  const isSingleDefaultTracked =
+    initialTrackedList.length === 1 && initialTrackedList[0] === initialDefaultBranch;
+
+  const isGitHubAppRepo = Boolean(repo && repo.github_app_id != null);
+  const initialTokenEnv = repo ? (repo.token_env ?? "") : "GITHUB_TOKEN";
   const [forge, setForge] = useState<RepoForge>(repo?.forge ?? "github");
-  const [tokenEnv, setTokenEnv] = useState(repo ? (repo.token_env ?? "") : "GITHUB_TOKEN");
+  const [defaultBranch, setDefaultBranch] = useState(initialDefaultBranch);
+  const [trackedBranches, setTrackedBranches] = useState(initialTrackedList.join(", "));
+  const [trackedEdited, setTrackedEdited] = useState(false);
+  const [tokenEnv, setTokenEnv] = useState(initialTokenEnv);
   const [webhookSecretEnv, setWebhookSecretEnv] = useState(
     repo ? (repo.webhook_secret_env ?? "") : "GITHUB_WEBHOOK_SECRET",
   );
+  const tokenEnvChanged = tokenEnv.trim() !== initialTokenEnv.trim();
 
   const busy = fetcher.state !== "idle";
 
@@ -443,6 +499,29 @@ function RepoEditorSheet({
           {fetcher.data?.error && (
             <Alert variant="danger" role="alert">
               <AlertDescription>{fetcher.data.error}</AlertDescription>
+            </Alert>
+          )}
+          {isGitHubAppRepo && repo && (
+            <Alert id="repo-github-app-notice" variant="info" role="status">
+              <Shield aria-hidden="true" />
+              <AlertDescription>
+                <span>
+                  Authenticated via{" "}
+                  <strong className="mono font-semibold">
+                    GitHub App #{repo.github_app_id}
+                    {repo.github_app_installation_id != null
+                      ? ` (inst #${repo.github_app_installation_id})`
+                      : ""}
+                  </strong>
+                  {repo.github_app_private_key_env
+                    ? ` (key env: ${repo.github_app_private_key_env})`
+                    : repo.github_app_private_key_file
+                      ? ` (key file: ${repo.github_app_private_key_file})`
+                      : ""}
+                  . Manage GitHub App settings via Bulk Import or the Admin API;{" "}
+                  <code className="mono">token_env</code> is omitted unless explicitly changed.
+                </span>
+              </AlertDescription>
             </Alert>
           )}
           <fetcher.Form method="post" action="/?index" className="flex flex-col gap-4">
@@ -501,10 +580,41 @@ function RepoEditorSheet({
                     autoCorrect="off"
                     autoCapitalize="none"
                     spellCheck={false}
-                    defaultValue={repo?.default_branch ?? "main"}
+                    value={defaultBranch}
+                    onChange={(e) => {
+                      const nextDefault = e.target.value;
+                      setDefaultBranch(nextDefault);
+                      if (!trackedEdited && isSingleDefaultTracked) {
+                        setTrackedBranches(nextDefault.trim() || "main");
+                      }
+                    }}
                   />
                 </Field>
               </div>
+              <Field>
+                <FieldLabel htmlFor="repo-tracked-branches">
+                  Tracked Branches &amp; Glob Patterns
+                </FieldLabel>
+                <Input
+                  id="repo-tracked-branches"
+                  name="tracked_branches"
+                  className="font-mono text-xs"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  value={trackedBranches}
+                  onChange={(e) => {
+                    setTrackedEdited(true);
+                    setTrackedBranches(e.target.value);
+                  }}
+                  placeholder="main, release/*"
+                />
+                <FieldDescription>
+                  Comma-separated exact branch names or case-sensitive globs (e.g.{" "}
+                  <code className="mono">main, release/*</code>; <code className="mono">*</code>{" "}
+                  matches one segment, <code className="mono">**</code> spans slashes).
+                </FieldDescription>
+              </Field>
               <Field>
                 <FieldLabel htmlFor="repo-clone-url">
                   Clone URL (HTTPS{forge === "bare_git" ? ", required" : ", optional"})
@@ -530,14 +640,14 @@ function RepoEditorSheet({
                   <FieldLabel htmlFor="repo-token-env">Git Token Env Var</FieldLabel>
                   <Input
                     id="repo-token-env"
-                    name="token_env"
+                    name={!isEdit || tokenEnvChanged ? "token_env" : undefined}
                     className="font-mono text-xs"
                     autoCorrect="off"
                     autoCapitalize="none"
                     spellCheck={false}
                     value={tokenEnv}
                     onChange={(e) => setTokenEnv(e.target.value)}
-                    placeholder="GITHUB_TOKEN"
+                    placeholder={isGitHubAppRepo ? "Managed by GitHub App" : "GITHUB_TOKEN"}
                   />
                 </Field>
                 <Field>
@@ -596,6 +706,27 @@ function RepoEditorSheet({
                   />
                 </Field>
               </div>
+              <Field>
+                <FieldLabel htmlFor="repo-portal-enabled">Living Portal Hosting</FieldLabel>
+                <NativeSelect
+                  id="repo-portal-enabled"
+                  name="portal_enabled"
+                  defaultValue={
+                    repo?.portal_enabled === true
+                      ? "true"
+                      : repo?.portal_enabled === false
+                        ? "false"
+                        : ""
+                  }
+                >
+                  <option value="">Inherit global setting</option>
+                  <option value="true">Enabled for this repository</option>
+                  <option value="false">Disabled for this repository</option>
+                </NativeSelect>
+                <FieldDescription>
+                  Builds static Eidos Portal HTML bundles to RustFS alongside snapshots.
+                </FieldDescription>
+              </Field>
               <div className="flex flex-wrap gap-4 pt-1">
                 <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-foreground">
                   <input
@@ -698,8 +829,8 @@ function BulkImportSheet({
           </SheetTitle>
           <SheetDescription>
             Upsert up to {MAX_BULK_REPOS} repositories in one atomic{" "}
-            <code className="mono">POST /v1/admin/repos/bulk</code> request. HTTPS clone URLs and
-            env-var references only.
+            <code className="mono">POST /v1/admin/repos/bulk</code> request. HTTPS clone URLs,
+            env-var references, and allowed GitHub App secret-file references only.
           </SheetDescription>
         </SheetHeader>
         <SheetBody>
@@ -853,9 +984,6 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
       }
     }
   }, [deleteFetcher.state, deleteFetcher.data]);
-
-  const rebuildingRepoId =
-    rebuildFetcher.state !== "idle" ? String(rebuildFetcher.formData?.get("repo_id") ?? "") : "";
 
   const effectiveSettings = settings ?? overview?.settings ?? null;
   const publicBaseUrl = resolvePublicApiBaseUrl(effectiveSettings?.public_api_url);
@@ -1151,11 +1279,47 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
               <TableBody>
                 {repos.map((repo) => {
                   const snap = repo.latest_snapshot ?? null;
-                  const activeJob = repo.active_job ?? null;
-                  const isRebuildingThis =
-                    rebuildingRepoId === String(repo.id) ||
-                    activeJob?.status === "running" ||
-                    activeJob?.status === "queued";
+                  const activeJobs =
+                    repo.active_jobs && repo.active_jobs.length > 0
+                      ? repo.active_jobs
+                      : repo.active_job
+                        ? [repo.active_job]
+                        : [];
+                  const activeJobByBranch = new Map<string, IndexJobRecord>();
+                  for (const job of activeJobs) {
+                    const jobBranch = job.branch || repo.default_branch;
+                    const existing = activeJobByBranch.get(jobBranch);
+                    if (!existing || (job.status === "running" && existing.status !== "running")) {
+                      activeJobByBranch.set(jobBranch, job);
+                    }
+                  }
+                  const branchSnaps =
+                    repo.branch_snapshots && repo.branch_snapshots.length > 0
+                      ? repo.branch_snapshots
+                      : snap
+                        ? [snap]
+                        : [];
+                  const trackedList =
+                    repo.tracked_branches && repo.tracked_branches.length > 0
+                      ? repo.tracked_branches
+                      : [repo.default_branch];
+                  const showTrackedSummary =
+                    trackedList.length > 1 || trackedList[0] !== repo.default_branch;
+                  const rebuildingBranch =
+                    rebuildFetcher.state !== "idle" &&
+                    String(rebuildFetcher.formData?.get("repo_id") ?? "") === String(repo.id)
+                      ? String(rebuildFetcher.formData?.get("branch") ?? "")
+                      : null;
+                  const defaultActiveJob = activeJobByBranch.get(repo.default_branch) ?? null;
+                  const isRebuildingDefault =
+                    (rebuildingBranch !== null &&
+                      (rebuildingBranch === "" || rebuildingBranch === repo.default_branch)) ||
+                    (defaultActiveJob !== null &&
+                      (defaultActiveJob.status === "running" ||
+                        defaultActiveJob.status === "queued"));
+                  const extraActiveJobs = activeJobs.filter(
+                    (job) => !branchSnaps.some((s) => s.branch === (job.branch || repo.default_branch)),
+                  );
 
                   const effDepth =
                     repo.history_depth ?? effectiveSettings?.default_history_depth ?? 500;
@@ -1165,6 +1329,9 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                     repo.poll_interval_seconds ??
                     effectiveSettings?.default_poll_interval_seconds ??
                     300;
+                  const effPortalEnabled =
+                    repo.portal_enabled ?? effectiveSettings?.portal_enabled ?? false;
+                  const portalLive = Boolean(repo.enabled && effPortalEnabled && snap?.portal_prefix);
 
                   return (
                     <TableRow key={repo.id}>
@@ -1180,16 +1347,31 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                           <span className="mono text-xs text-muted-foreground">
                             {repo.forge} · {repo.default_branch}
                           </span>
+                          {showTrackedSummary && (
+                            <span
+                              className="mono text-[11px] text-ink-secondary"
+                              title={`Tracked branches: ${trackedList.join(", ")}`}
+                            >
+                              tracks: {trackedList.join(", ")}
+                            </span>
+                          )}
                         </div>
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-col gap-1">
-                          <Badge
-                            variant={repo.index_enabled ? "success" : "neutral"}
-                            className="w-fit"
-                          >
-                            {repo.index_enabled ? "enabled" : "paused"}
-                          </Badge>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <Badge
+                              variant={repo.index_enabled ? "success" : "neutral"}
+                              className="w-fit"
+                            >
+                              {repo.index_enabled ? "enabled" : "paused"}
+                            </Badge>
+                            {effPortalEnabled && (
+                              <Badge variant={portalLive ? "info" : "neutral"} className="w-fit">
+                                {portalLive ? "portal live" : !repo.enabled ? "portal paused" : "portal pending"}
+                              </Badge>
+                            )}
+                          </div>
                           <span className="mono text-[11px] text-muted-foreground">
                             depth {effDepth} · max {effMaxSnaps} · poll {effPoll}s
                           </span>
@@ -1197,82 +1379,212 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-col gap-0.5 font-mono text-[11.5px] text-ink-secondary">
-                          <span>token: {repo.token_env ?? "—"}</span>
+                          {repo.github_app_id != null ? (
+                            <>
+                              <Badge variant="info" className="w-fit font-mono text-[11px]">
+                                GitHub App #{repo.github_app_id}
+                                {repo.github_app_installation_id != null
+                                  ? ` (inst #${repo.github_app_installation_id})`
+                                  : ""}
+                              </Badge>
+                              {(repo.github_app_private_key_env ||
+                                repo.github_app_private_key_file) && (
+                                <span
+                                  className="max-w-[240px] truncate text-[11px] text-muted-foreground"
+                                  title={
+                                    repo.github_app_private_key_env ??
+                                    repo.github_app_private_key_file ??
+                                    undefined
+                                  }
+                                >
+                                  {repo.github_app_private_key_env
+                                    ? `key env: ${repo.github_app_private_key_env}`
+                                    : `key file: ${repo.github_app_private_key_file}`}
+                                </span>
+                              )}
+                            </>
+                          ) : (
+                            <span>token: {repo.token_env ?? "—"}</span>
+                          )}
                           <span>webhook: {repo.webhook_secret_env ?? "—"}</span>
                         </div>
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-col gap-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {snap?.commit_sha ? (
-                              <code
-                                className="mono rounded-sm bg-secondary px-1.5 py-0.5 text-xs font-semibold text-foreground"
-                                title={snap.commit_sha}
-                              >
-                                {shortHash(snap.commit_sha, 8)}
-                              </code>
-                            ) : (
+                          {branchSnaps.length === 0 ? (
+                            <div className="flex flex-wrap items-center gap-1.5">
                               <span className="mono text-xs text-muted-foreground">
                                 No snapshot
                               </span>
-                            )}
-                            {typeof repo.snapshot_count === "number" && (
-                              <Badge variant="neutral">
-                                {repo.snapshot_count} snap{repo.snapshot_count === 1 ? "" : "s"}
-                              </Badge>
-                            )}
-                            {snap?.has_embeddings && (
-                              <Badge variant="info">
-                                <Cpu />
-                                embeddings
-                              </Badge>
-                            )}
-                            {activeJob && (
-                              <StatusBadge
-                                value={activeJob.status}
-                                label={
-                                  activeJob.status === "running"
-                                    ? "building"
-                                    : activeJob.status
-                                }
-                              />
-                            )}
-                          </div>
-                          {snap && (
-                            <span className="mono text-[11px] text-muted-foreground">
-                              Built {formatRelativeAge(snap.built_at, serverNowMs)} ·{" "}
-                              {formatBytes(snap.zstd_bytes)} zstd
-                              {snap.schema_version ? ` · schema ${snap.schema_version}` : ""}
-                            </span>
+                              {typeof repo.snapshot_count === "number" && (
+                                <Badge variant="neutral">
+                                  {repo.snapshot_count} snap{repo.snapshot_count === 1 ? "" : "s"}
+                                </Badge>
+                              )}
+                              {activeJobs.map((job) => {
+                                const jobBranch = job.branch ?? "";
+                                const showBranchInLabel =
+                                  Boolean(jobBranch) &&
+                                  (activeJobs.length > 1 || jobBranch !== repo.default_branch);
+                                const baseLabel =
+                                  job.status === "running" ? "building" : job.status;
+                                return (
+                                  <StatusBadge
+                                    key={job.id}
+                                    value={job.status}
+                                    label={
+                                      showBranchInLabel ? `${baseLabel} ${jobBranch}` : baseLabel
+                                    }
+                                  />
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            branchSnaps.map((brSnap, idx) => {
+                              const isDefaultRow = brSnap.branch === repo.default_branch;
+                              const branchActiveJob = activeJobByBranch.get(brSnap.branch) ?? null;
+                              const isRebuildingThisBranch =
+                                rebuildingBranch === brSnap.branch ||
+                                (branchActiveJob !== null &&
+                                  (branchActiveJob.status === "running" ||
+                                    branchActiveJob.status === "queued"));
+                              return (
+                                <div key={`${repo.id}:${brSnap.branch}`} className="flex flex-col gap-0.5">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {(branchSnaps.length > 1 || !isDefaultRow) && (
+                                      <Badge variant="neutral" className="mono text-[10.5px]">
+                                        {brSnap.branch}
+                                      </Badge>
+                                    )}
+                                    <code
+                                      className="mono rounded-sm bg-secondary px-1.5 py-0.5 text-xs font-semibold text-foreground"
+                                      title={`${brSnap.branch} @ ${brSnap.commit_sha}`}
+                                    >
+                                      {shortHash(brSnap.commit_sha, 8)}
+                                    </code>
+                                    {idx === 0 && typeof repo.snapshot_count === "number" && (
+                                      <Badge variant="neutral">
+                                        {repo.snapshot_count} snap{repo.snapshot_count === 1 ? "" : "s"}
+                                      </Badge>
+                                    )}
+                                    {brSnap.has_embeddings && (
+                                      <Badge variant="info">
+                                        <Cpu />
+                                        embeddings
+                                      </Badge>
+                                    )}
+                                    {branchActiveJob && (
+                                      <StatusBadge
+                                        value={branchActiveJob.status}
+                                        label={
+                                          branchActiveJob.status === "running"
+                                            ? "building"
+                                            : branchActiveJob.status
+                                        }
+                                      />
+                                    )}
+                                    {!isDefaultRow && (
+                                      <Button
+                                        type="button"
+                                        variant="ghost"
+                                        size="icon-sm"
+                                        aria-label={`Rebuild ${repo.slug} branch ${brSnap.branch}`}
+                                        title={`Rebuild ${brSnap.branch}`}
+                                        disabled={!repo.enabled || !repo.index_enabled || isRebuildingThisBranch}
+                                        onClick={() => {
+                                          const fd = new FormData();
+                                          fd.set("intent", "rebuild_repo");
+                                          fd.set("repo_id", String(repo.id));
+                                          fd.set("branch", brSnap.branch);
+                                          rebuildFetcher.submit(fd, { method: "post", action: "/?index" });
+                                        }}
+                                      >
+                                        {isRebuildingThisBranch ? (
+                                          <Loader2 className="size-3 animate-spin" />
+                                        ) : (
+                                          <RefreshCw className="size-3" />
+                                        )}
+                                      </Button>
+                                    )}
+                                  </div>
+                                  <span className="mono text-[11px] text-muted-foreground">
+                                    Built {formatRelativeAge(brSnap.built_at, serverNowMs)} ·{" "}
+                                    {formatBytes(brSnap.zstd_bytes)} zstd
+                                    {brSnap.schema_version ? ` · schema ${brSnap.schema_version}` : ""}
+                                  </span>
+                                  {brSnap.embedding_warning && (
+                                    <span
+                                      className="inline-flex items-center gap-1 text-[11.5px] text-warning"
+                                      role="status"
+                                    >
+                                      <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />
+                                      {brSnap.embedding_warning}
+                                    </span>
+                                  )}
+                                  {brSnap.portal_warning && (
+                                    <span
+                                      className="inline-flex items-center gap-1 text-[11.5px] text-warning"
+                                      role="status"
+                                    >
+                                      <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />
+                                      {brSnap.portal_warning}
+                                    </span>
+                                  )}
+                                </div>
+                              );
+                            })
                           )}
-                          {snap?.embedding_warning && (
-                            <span
-                              className="inline-flex items-center gap-1 text-[11.5px] text-warning"
-                              role="status"
-                            >
-                              <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />
-                              {snap.embedding_warning}
-                            </span>
+                          {branchSnaps.length > 0 && extraActiveJobs.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {extraActiveJobs.map((job) => {
+                                const jobBranch = job.branch || repo.default_branch;
+                                const baseLabel =
+                                  job.status === "running" ? "building" : job.status;
+                                return (
+                                  <StatusBadge
+                                    key={job.id}
+                                    value={job.status}
+                                    label={`${baseLabel} ${jobBranch}`}
+                                  />
+                                );
+                              })}
+                            </div>
                           )}
-                          {activeJob?.error_message && (
-                            <span
-                              className="inline-flex items-center gap-1 text-[11.5px] font-medium text-destructive"
-                              role="alert"
-                            >
-                              <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />
-                              {activeJob.error_message}
-                            </span>
-                          )}
+                          {activeJobs
+                            .filter((job) => Boolean(job.error_message))
+                            .map((job) => (
+                              <span
+                                key={`err-${job.id}`}
+                                className="inline-flex items-center gap-1 text-[11.5px] font-medium text-destructive"
+                                role="alert"
+                              >
+                                <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />
+                                {job.error_message}
+                              </span>
+                            ))}
                         </div>
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-wrap items-center gap-1.5">
+                          {portalLive && (
+                            <Button asChild variant="outline" size="sm">
+                              <a
+                                id={`open-portal-${repo.id}-link`}
+                                href={`/repos/${repo.id}/portal`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                <ExternalLink data-icon="inline-start" />
+                                Open Portal
+                              </a>
+                            </Button>
+                          )}
                           <Button
                             id={`rebuild-repo-${repo.id}-btn`}
                             type="button"
                             variant="outline"
                             size="sm"
-                            disabled={!repo.enabled || !repo.index_enabled || isRebuildingThis}
+                            disabled={!repo.enabled || !repo.index_enabled || isRebuildingDefault}
                             onClick={() => {
                               const fd = new FormData();
                               fd.set("intent", "rebuild_repo");
@@ -1280,12 +1592,12 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                               rebuildFetcher.submit(fd, { method: "post", action: "/?index" });
                             }}
                           >
-                            {isRebuildingThis ? (
+                            {isRebuildingDefault ? (
                               <Loader2 data-icon="inline-start" className="animate-spin" />
                             ) : (
                               <RefreshCw data-icon="inline-start" />
                             )}
-                            {isRebuildingThis ? "Queued…" : "Rebuild Now"}
+                            {isRebuildingDefault ? "Queued…" : "Rebuild Now"}
                           </Button>
                           <Button
                             type="button"
@@ -1479,6 +1791,7 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
 
       {repoDialog !== null && (
         <RepoEditorSheet
+          key={repoDialog === "new" ? "new" : repoDialog.id}
           repo={repoDialog === "new" ? null : repoDialog}
           onSuccess={(message) => setBanner({ kind: "success", text: message })}
           onClose={() => setRepoDialog(null)}

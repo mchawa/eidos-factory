@@ -134,6 +134,11 @@ spec:
                 configMapKeyRef:
                   name: eidos-factory-config
                   key: ALLOWED_SECRET_ENVS
+            - name: ALLOWED_SECRET_FILE_DIRS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: ALLOWED_SECRET_FILE_DIRS
             - name: INDEXER_WORK_DIR
               value: /work
             - name: INDEXER_MAX_CONCURRENCY
@@ -151,6 +156,11 @@ spec:
                 configMapKeyRef:
                   name: eidos-factory-config
                   key: INDEXER_LEASE_SECONDS
+            - name: INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS
             - name: INDEXER_ORPHAN_GC_INTERVAL_SECONDS
               valueFrom:
                 configMapKeyRef:
@@ -171,6 +181,11 @@ spec:
                 configMapKeyRef:
                   name: eidos-factory-config
                   key: INDEXER_POLL_CONCURRENCY
+            - name: INDEXER_MAX_MATCHED_BRANCHES_PER_REPO
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: INDEXER_MAX_MATCHED_BRANCHES_PER_REPO
             - name: INDEXER_DISCOVERY_ENABLED
               valueFrom:
                 configMapKeyRef:
@@ -254,6 +269,9 @@ spec:
               mountPath: /tmp
             - name: home
               mountPath: /home/factory
+            - name: github-app-key
+              mountPath: /var/run/secrets/eidos-factory/github-app
+              readOnly: true
       volumes:
         - name: work
           emptyDir:
@@ -264,6 +282,11 @@ spec:
         - name: home
           emptyDir:
             sizeLimit: 128Mi
+        - name: github-app-key
+          secret:
+            secretName: eidos-factory-github-app-secrets
+            defaultMode: 292 # 0444
+            optional: true
 ---
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler

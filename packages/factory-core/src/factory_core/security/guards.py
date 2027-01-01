@@ -36,6 +36,7 @@ DEFAULT_FORBIDDEN_SECRET_ENVS: frozenset[str] = frozenset(
         "ADMIN_API_TOKEN",
         "EMBED_INTERNAL_TOKEN",
         "CONSOLE_SESSION_SECRET",
+        "PORTAL_SIGNING_SECRET",
         "PATH",
         "HOME",
         "TMPDIR",
@@ -56,12 +57,31 @@ FORBIDDEN_SECRET_ENV_PREFIXES: tuple[str, ...] = (
     "POSTGRES_",
     "EIDOS_",
     "INDEXER_",
+    "PORTAL_",
     "KUBERNETES_",
 )
 
 _ENV_VAR_NAME_RE = re.compile(r"\A[A-Z][A-Z0-9_]{0,127}\Z")
 _SLUG_SEGMENT_RE = re.compile(r"\A[a-z0-9._][a-z0-9._-]{0,127}\Z")
-_FORBIDDEN_BRANCH_CHARS = frozenset({"~", "^", ":", "?", "*", "[", "\\"})
+_FORBIDDEN_BRANCH_CHARS = frozenset({"~", "^", ":", "?", "*", "[", "]", "\\"})
+_FORBIDDEN_BRANCH_PATTERN_CHARS = frozenset({"~", "^", ":", "[", "]", "\\"})
+MAX_TRACKED_BRANCHES = 50
+_PEM_MARKERS: tuple[str, ...] = (
+    "-----begin",
+    "-----end",
+    "private key",
+    "rsa private",
+    "ec private",
+    "openssh private",
+    "proc-type:",
+    "dek-info:",
+)
+
+
+def contains_pem_material(value: str) -> bool:
+    """Return True if value appears to contain raw PEM headers or private key material."""
+    lowered = value.lower()
+    return any(marker in lowered for marker in _PEM_MARKERS)
 
 
 def _parse_ip_including_non_canonical(hostname: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -287,6 +307,8 @@ def validate_secret_env_ref(
     cleaned = value.strip()
     if not cleaned:
         return None
+    if contains_pem_material(cleaned):
+        raise ValueError(f"'{label}' must not contain raw private key or PEM material.")
     if not _ENV_VAR_NAME_RE.fullmatch(cleaned):
         raise ValueError(
             f"'{label}' must be an uppercase POSIX environment variable name (e.g. GITHUB_TOKEN), not a raw secret."
@@ -300,8 +322,15 @@ def validate_secret_env_ref(
     return cleaned
 
 
+def _validate_branch_segments(cleaned: str, *, label: str, original: str) -> None:
+    """Validate every '/'-separated Git ref path segment (no empty, leading '.', or '.lock' segments)."""
+    for seg in cleaned.split("/"):
+        if not seg or seg.startswith(".") or seg.endswith(".lock"):
+            raise ValueError(f"Invalid Git {label}: {original!r}")
+
+
 def validate_branch_name(branch: str) -> str:
-    """Validate a Git branch name against option injection, traversal, and illegal Git ref characters."""
+    """Validate a Git branch name against option injection, traversal, non-ASCII, and illegal Git ref characters."""
     if not isinstance(branch, str):
         raise ValueError("Branch name must be a string.")
     cleaned = branch.strip()
@@ -311,9 +340,181 @@ def validate_branch_name(branch: str) -> str:
         raise ValueError(f"Invalid Git branch name: {branch!r}")
     if ".." in cleaned or "@{" in cleaned or "//" in cleaned:
         raise ValueError(f"Invalid Git branch name: {branch!r}")
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _FORBIDDEN_BRANCH_CHARS for ch in cleaned):
+    if any(not (0x21 <= ord(ch) <= 0x7E) or ch in _FORBIDDEN_BRANCH_CHARS for ch in cleaned):
         raise ValueError(f"Invalid characters in Git branch name: {branch!r}")
+    _validate_branch_segments(cleaned, label="branch name", original=branch)
     return cleaned
+
+
+def validate_branch_pattern(pattern: str) -> str:
+    """Validate a Git branch name or glob pattern (supports *, **, ?; rejects non-ASCII, traversal, and illegal ref chars)."""
+    if not isinstance(pattern, str):
+        raise ValueError("Branch pattern must be a string.")
+    cleaned = pattern.strip()
+    if not cleaned or len(cleaned) > 255:
+        raise ValueError("Branch pattern must be between 1 and 255 characters.")
+    if cleaned.startswith(("-", "/", ".")) or cleaned.endswith(("/", ".", ".lock")):
+        raise ValueError(f"Invalid Git branch pattern: {pattern!r}")
+    if ".." in cleaned or "@{" in cleaned or "//" in cleaned or "***" in cleaned:
+        raise ValueError(f"Invalid Git branch pattern: {pattern!r}")
+    if any(not (0x21 <= ord(ch) <= 0x7E) or ch in _FORBIDDEN_BRANCH_PATTERN_CHARS for ch in cleaned):
+        raise ValueError(f"Invalid characters in Git branch pattern: {pattern!r}")
+    _validate_branch_segments(cleaned, label="branch pattern", original=pattern)
+    return cleaned
+
+
+def validate_tracked_branches(
+    patterns: Collection[str] | None,
+    *,
+    default_branch: str = "main",
+) -> tuple[str, ...]:
+    """Validate and deduplicate tracked branch patterns, defaulting empty/None input to (default_branch,)."""
+    safe_default = validate_branch_name(default_branch)
+    if patterns is None:
+        return (safe_default,)
+    if isinstance(patterns, (str, bytes)):
+        raise ValueError("tracked_branches must be a list of branch names or glob patterns.")
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw in patterns:
+        if not isinstance(raw, str):
+            raise ValueError("Each tracked_branches entry must be a string.")
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        validated = validate_branch_pattern(cleaned)
+        if validated not in seen:
+            seen.add(validated)
+            deduped.append(validated)
+    if not deduped:
+        return (safe_default,)
+    if len(deduped) > MAX_TRACKED_BRANCHES:
+        raise ValueError(f"tracked_branches supports at most {MAX_TRACKED_BRANCHES} patterns per repository.")
+    return tuple(deduped)
+
+
+def _match_glob_nfa(branch: str, pattern: str) -> bool:
+    """Polynomial-time O(|B|*|P|) Thompson NFA handling segment '**' (leading/middle/trailing) and inline '**'."""
+    collapsed: list[str] = []
+    for seg in pattern.split("/"):
+        if seg == "**" and collapsed and collapsed[-1] == "**":
+            continue
+        collapsed.append(seg)
+    if collapsed == ["**"]:
+        return True
+
+    # Forward-only epsilon adjacency list and character transitions: (kind, literal_char, target_state).
+    eps: list[list[int]] = [[]]
+    trans: list[list[tuple[str, str, int]]] = [[]]
+
+    def _new_state() -> int:
+        eps.append([])
+        trans.append([])
+        return len(eps) - 1
+
+    cur = 0
+    num_segs = len(collapsed)
+    for seg_idx, seg in enumerate(collapsed):
+        is_last = seg_idx == num_segs - 1
+        if seg == "**" and not is_last:
+            # Leading '**/' or middle '/**/' matches zero segments (bypass) OR 1+ prefix chars + '/'.
+            loop_s = _new_state()
+            after_s = _new_state()
+            eps[cur].append(loop_s)
+            eps[cur].append(after_s)
+            trans[loop_s].append(("any", "", loop_s))
+            trans[loop_s].append(("lit", "/", after_s))
+            cur = after_s
+            continue
+        if seg == "**":
+            # Trailing '/**' (after the preceding segment's literal '/') requires at least one character.
+            end_s = _new_state()
+            trans[cur].append(("any", "", end_s))
+            trans[end_s].append(("any", "", end_s))
+            cur = end_s
+            continue
+
+        idx = 0
+        seg_len = len(seg)
+        while idx < seg_len:
+            if seg[idx : idx + 2] == "**":
+                edge = ("any", "", cur)
+                if edge not in trans[cur]:
+                    trans[cur].append(edge)
+                idx += 2
+            elif seg[idx] == "*":
+                edge = ("non_slash", "", cur)
+                if ("any", "", cur) not in trans[cur] and edge not in trans[cur]:
+                    trans[cur].append(edge)
+                idx += 1
+            elif seg[idx] == "?":
+                nxt = _new_state()
+                trans[cur].append(("non_slash", "", nxt))
+                cur = nxt
+                idx += 1
+            else:
+                nxt = _new_state()
+                trans[cur].append(("lit", seg[idx], nxt))
+                cur = nxt
+                idx += 1
+
+        if not is_last:
+            nxt = _new_state()
+            trans[cur].append(("lit", "/", nxt))
+            cur = nxt
+
+    accept = cur
+
+    def _closure(seed: set[int]) -> set[int]:
+        out = set(seed)
+        stack = list(seed)
+        while stack:
+            state = stack.pop()
+            for target in eps[state]:
+                if target not in out:
+                    out.add(target)
+                    stack.append(target)
+        return out
+
+    states = _closure({0})
+    for ch in branch:
+        next_states: set[int] = set()
+        for state in states:
+            for kind, val, target in trans[state]:
+                if kind == "any":
+                    next_states.add(target)
+                elif kind == "non_slash":
+                    if ch != "/":
+                        next_states.add(target)
+                elif ch == val:
+                    next_states.add(target)
+        if not next_states:
+            return False
+        states = _closure(next_states)
+    return accept in states
+
+
+def match_branch_pattern(branch: str, pattern: str) -> bool:
+    """Case-sensitive, slash-aware, ReDoS-safe Git branch glob matcher.
+
+    - Exact patterns match strictly via string equality.
+    - ``*`` matches zero or more non-``/`` characters (single path segment).
+    - ``?`` matches exactly one non-``/`` character.
+    - ``**`` as a path segment matches zero or more segments (except trailing ``prefix/**``, which requires
+      at least one segment after ``prefix/``). Inline ``**`` matches zero or more characters including ``/``.
+    """
+    if not branch or not pattern:
+        return False
+    if "*" not in pattern and "?" not in pattern:
+        return branch == pattern
+    return _match_glob_nfa(branch, pattern)
+
+
+def match_tracked_branches(branch: str, patterns: Collection[str]) -> bool:
+    """Return True if branch matches any configured tracked branch name or glob pattern (case-sensitive)."""
+    if not branch or not patterns:
+        return False
+    return any(match_branch_pattern(branch, pat) for pat in patterns)
 
 
 def validate_repo_slug(slug: str) -> str:
@@ -366,6 +567,21 @@ def redact_secret(text: str, secret: str) -> str:
     return out
 
 
+_JWT_LIKE_RE = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*)?")
+_GITHUB_TOKEN_RE = re.compile(r"gh[spou]_[A-Za-z0-9_]+")
+
+
+def redact_secrets(text: str, secrets_to_scrub: Collection[str]) -> str:
+    """Scrub multiple secret values (longest-first) plus JWT-like and GitHub token patterns from logs or errors."""
+    out = text
+    unique = sorted({item for item in secrets_to_scrub if item}, key=len, reverse=True)
+    for secret in unique:
+        out = redact_secret(out, secret)
+    out = _JWT_LIKE_RE.sub("[REDACTED]", out)
+    out = _GITHUB_TOKEN_RE.sub("[REDACTED]", out)
+    return out
+
+
 def resolve_secret_env(
     env_var_name: str,
     *,
@@ -390,12 +606,19 @@ __all__ = [
     "DEFAULT_FORBIDDEN_SECRET_ENVS",
     "FORBIDDEN_SECRET_ENV_NAMES",
     "FORBIDDEN_SECRET_ENV_PREFIXES",
+    "MAX_TRACKED_BRANCHES",
+    "contains_pem_material",
     "default_clone_url_for_repo",
+    "match_branch_pattern",
+    "match_tracked_branches",
     "parse_allowed_secret_envs",
     "redact_secret",
+    "redact_secrets",
     "resolve_secret_env",
     "validate_branch_name",
+    "validate_branch_pattern",
     "validate_clone_url",
     "validate_repo_slug",
     "validate_secret_env_ref",
+    "validate_tracked_branches",
 ]

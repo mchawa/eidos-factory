@@ -9,6 +9,7 @@ import {
   isSessionSecretConfigured,
   loadWebConsoleEnvConfig,
   resolveApiIndexUrl,
+  resolveConsolePublicOrigin,
   resolvePort,
   SessionConfigError,
 } from "../app/config/env.server";
@@ -21,6 +22,7 @@ describe("Web Console server environment configuration (app/config/env.server.ts
       NODE_ENV: "production",
       API_INDEX_URL: "https://api-index.internal:8081///",
       CONSOLE_SESSION_SECRET: VALID_SECRET,
+      CONSOLE_PUBLIC_ORIGIN: "https://console.acme.example/",
       PORT: "4000",
     });
 
@@ -28,6 +30,7 @@ describe("Web Console server environment configuration (app/config/env.server.ts
       apiIndexUrl: "https://api-index.internal:8081",
       sessionSecret: VALID_SECRET,
       cookieSecure: true,
+      publicOrigin: "https://console.acme.example",
       port: 4000,
     });
 
@@ -37,10 +40,11 @@ describe("Web Console server environment configuration (app/config/env.server.ts
     });
     expect(defaults.apiIndexUrl).toBe(DEFAULT_API_INDEX_URL);
     expect(defaults.cookieSecure).toBe(false);
+    expect(defaults.publicOrigin).toBeNull();
     expect(defaults.port).toBe(DEFAULT_PORT);
   });
 
-  it("enforces fail-closed validation for CONSOLE_SESSION_SECRET, API_INDEX_URL, and PORT", () => {
+  it("enforces fail-closed validation for CONSOLE_SESSION_SECRET, API_INDEX_URL, CONSOLE_PUBLIC_ORIGIN, and PORT", () => {
     expect(isSessionSecretConfigured({})).toBe(false);
     expect(isSessionSecretConfigured({ CONSOLE_SESSION_SECRET: "short" })).toBe(false);
     expect(() => assertSessionSecretConfigured({})).toThrow(SessionConfigError);
@@ -51,6 +55,24 @@ describe("Web Console server environment configuration (app/config/env.server.ts
       SessionConfigError,
     );
     expect(resolveApiIndexUrl("")).toBe(DEFAULT_API_INDEX_URL);
+
+    expect(resolveConsolePublicOrigin({})).toBeNull();
+    expect(resolveConsolePublicOrigin({ CONSOLE_PUBLIC_ORIGIN: "   " })).toBeNull();
+    expect(
+      resolveConsolePublicOrigin({ CONSOLE_PUBLIC_ORIGIN: "https://console.acme.example:8443" }),
+    ).toBe("https://console.acme.example:8443");
+    expect(() =>
+      resolveConsolePublicOrigin({ CONSOLE_PUBLIC_ORIGIN: "javascript:alert(1)" }),
+    ).toThrow(SessionConfigError);
+    expect(() =>
+      resolveConsolePublicOrigin({ CONSOLE_PUBLIC_ORIGIN: "https://user:pass@console.acme.example" }),
+    ).toThrow(SessionConfigError);
+    expect(() =>
+      resolveConsolePublicOrigin({ CONSOLE_PUBLIC_ORIGIN: "https://console.acme.example/prefix" }),
+    ).toThrow(SessionConfigError);
+    expect(() =>
+      resolveConsolePublicOrigin({ CONSOLE_PUBLIC_ORIGIN: "https://console.acme.example; script-src *" }),
+    ).toThrow(SessionConfigError);
 
     expect(() => resolvePort({ PORT: "0" })).toThrow(SessionConfigError);
     expect(() => resolvePort({ PORT: "70000" })).toThrow(SessionConfigError);
