@@ -1,6 +1,6 @@
 import { type LoaderFunctionArgs, redirect } from "react-router";
 
-import { resolveApiIndexUrl } from "~/config/env.server";
+import { resolveApiIndexUrl, resolvePortalProxyOrigin } from "~/config/env.server";
 
 const PORTAL_TICKET_RE = /^v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 const MAX_PORTAL_TICKET_LEN = 2048;
@@ -51,18 +51,6 @@ export function buildSandboxedPortalCsp(origin: string | null): string {
   );
 }
 
-function validateSafeOrigin(requestUrl: string): string | null {
-  try {
-    const parsed = new URL(requestUrl);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return null;
-    }
-    return SAFE_ORIGIN_RE.test(parsed.origin) ? parsed.origin : null;
-  } catch {
-    return null;
-  }
-}
-
 function validateProxyAssetTail(rawPathname: string, ticket: string, splat: string): string | null {
   const prefix = `/portal/${ticket}`;
   if (!rawPathname.startsWith(prefix)) {
@@ -109,7 +97,11 @@ function validateProxyAssetTail(rawPathname: string, ticket: string, splat: stri
   return effective;
 }
 
-function textError(message: string, status: number): Response {
+function textError(
+  message: string,
+  status: number,
+  extraHeaders?: Record<string, string>,
+): Response {
   return new Response(message, {
     status,
     headers: {
@@ -117,8 +109,16 @@ function textError(message: string, status: number): Response {
       "Cache-Control": "no-store",
       "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
+      ...extraHeaders,
     },
   });
+}
+
+/**
+ * Reject non-GET/HEAD requests routed by React Router to `action()` with defensive 405 headers.
+ */
+export async function action(): Promise<Response> {
+  return textError("Method not allowed.", 405, { Allow: "GET, HEAD" });
 }
 
 /**
@@ -128,7 +128,7 @@ function textError(message: string, status: number): Response {
  */
 export async function loader({ request, params }: LoaderFunctionArgs): Promise<Response> {
   if (request.method !== "GET" && request.method !== "HEAD") {
-    return textError("Method not allowed.", 405);
+    return textError("Method not allowed.", 405, { Allow: "GET, HEAD" });
   }
 
   const ticket = (params.ticket ?? "").trim();
@@ -190,8 +190,12 @@ export async function loader({ request, params }: LoaderFunctionArgs): Promise<R
     return textError("Unexpected upstream redirect.", 502);
   }
 
+  const hasContentEncoding = Boolean(upstream.headers.get("content-encoding"));
   const headers = new Headers();
   for (const name of FORWARDED_RESPONSE_HEADERS) {
+    if (name === "content-length" && hasContentEncoding) {
+      continue;
+    }
     const val = upstream.headers.get(name);
     if (val) {
       headers.set(name, val);
@@ -203,7 +207,7 @@ export async function loader({ request, params }: LoaderFunctionArgs): Promise<R
 
   const contentType = (headers.get("content-type") ?? "").toLowerCase();
   if (contentType.startsWith("text/html")) {
-    headers.set("Content-Security-Policy", buildSandboxedPortalCsp(validateSafeOrigin(request.url)));
+    headers.set("Content-Security-Policy", buildSandboxedPortalCsp(resolvePortalProxyOrigin(request)));
     headers.set("X-Frame-Options", "DENY");
     headers.set("Cache-Control", "private, no-store");
     headers.set("Pragma", "no-cache");
@@ -213,6 +217,10 @@ export async function loader({ request, params }: LoaderFunctionArgs): Promise<R
       "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'; frame-ancestors 'none'",
     );
     headers.set("X-Frame-Options", "DENY");
+  }
+
+  if (request.method === "HEAD") {
+    upstream.body?.cancel().catch(() => {});
   }
 
   return new Response(request.method === "HEAD" ? null : upstream.body, {

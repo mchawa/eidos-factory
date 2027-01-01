@@ -24,13 +24,29 @@ Every boundary in `eidos-factory` follows fail-closed least-privilege defaults v
 
 - HTTP admin APIs reject `file://` URLs and local filesystem paths (`allow_local_paths=False`), enforce `https://`, and block cloud metadata hosts, AWS IMDSv2 IPv6 (`fd00:ec2::/64`), `0.0.0.0/8`, CGNAT (`100.64.0.0/10`), deprecated site-local IPv6 (`fec0::/10`), mixed Teredo IPv6 addresses, link-local, loopback, and private/cluster-internal hosts.
 - Repositories never store raw Forge tokens or webhook secrets in PostgreSQL — only env-var names (`token_env`, `webhook_secret_env`).
-- `validate_secret_env_ref` enforces a hard built-in denylist (`DATABASE_URL`, `ADMIN_API_TOKEN`, `EMBED_INTERNAL_TOKEN`, `CONSOLE_SESSION_SECRET`, `S3_*`, `RUSTFS_*`, `POSTGRES_*`, `EIDOS_*`, `INDEXER_*`, `KUBERNETES_*`, `LD_*`, `PYTHON*`, `UV_*`, `PATH`, etc.) plus an optional strict operator allowlist (`ALLOWED_SECRET_ENVS`).
+- `validate_secret_env_ref` enforces a hard built-in denylist (`DATABASE_URL`, `ADMIN_API_TOKEN`, `EMBED_INTERNAL_TOKEN`, `CONSOLE_SESSION_SECRET`, `PORTAL_SIGNING_SECRET`, `PORTAL_*`, `S3_*`, `RUSTFS_*`, `POSTGRES_*`, `EIDOS_*`, `INDEXER_*`, `KUBERNETES_*`, `LD_*`, `PYTHON*`, `UV_*`, `PATH`, etc.) plus an optional strict operator allowlist (`ALLOWED_SECRET_ENVS`).
 
 ## 5. Container & Kubernetes Network Isolation
 
-- **Secrets partitioning**: `eidos-factory-db-secrets` is never mounted into `svc-embed` or `web-console`; `eidos-factory-indexer-secrets` (Forge clone PATs) is mounted strictly into `worker-indexer`.
+- **Secrets partitioning**: `eidos-factory-db-secrets` is never mounted into `svc-embed` or `web-console`; `eidos-factory-indexer-secrets` (Forge clone PATs) is mounted strictly into `worker-indexer`; `PORTAL_SIGNING_SECRET` lives strictly in `eidos-factory-api-secrets` (mounted ONLY on `api-index`, never on `web-console`, `worker-indexer`, or `svc-embed`).
 - **NetworkPolicies**:
   - `postgres` (`5432`) accepts connections **only** from `api-index`, `worker-indexer`, and `migration`.
   - `svc-embed` (`8082`) accepts connections **only** from `api-index` and `worker-indexer`, and its egress policy blocks TCP `5432` and all private/CGNAT/metadata CIDRs.
   - `web-console` (`3000`) egress is locked strictly to CoreDNS and `api-index:8081`.
 - **Hardened runtimes**: Every container runs non-root (`UID 70` Postgres, `10001` RustFS, `1000` apps), `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`, `automountServiceAccountToken: false`, and bounded `emptyDir.sizeLimit`.
+
+## 6. Static Eidos Portal Isolation, Access-Log Redaction & Stateless Ticket Revocation
+
+- **Strict origin & cookie isolation**:
+  - Portal HTML responses enforce `Content-Security-Policy: sandbox allow-scripts; ...` (strictly omitting `allow-same-origin`, `allow-forms`, `allow-top-navigation`, and `allow-popups`) plus `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: private, no-store`. Scripts execute in an opaque `null` origin and cannot access Web Console cookies or origin storage.
+  - SVG responses (`image/svg+xml`) enforce `Content-Security-Policy: sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'; frame-ancestors 'none'` (zero script execution) and `X-Frame-Options: DENY`.
+  - `web-console` serves portals strictly through its cookie-free `/portal/:ticket/*` proxy (`routes/portal-proxy.ts`), stripping `Cookie` and `Authorization` upstream and `Set-Cookie` downstream, and rejecting non-`GET`/`HEAD` requests with `405` and defensive headers.
+  - Behind TLS-terminating reverse proxies, set `server_settings.public_api_url` (for `api-index`) and `CONSOLE_PUBLIC_ORIGIN` (or `CONSOLE_COOKIE_SECURE=true` / `X-Forwarded-Proto: https`) so CSP `script-src`/`style-src`/`connect-src` directives match the browser's external HTTPS origin.
+- **Builder filesystem & traversal hardening**: `worker-indexer` rejects symlinked `eidos/` directories before spawning `eidos portal build -p eidos -o <dir> --no-single-file`, rejects symlinked files/directories, non-regular files, unsupported extensions, and bundles exceeding size/file-count caps, and uploads non-HTML assets before `index.html`.
+- **Access-log redaction for bearer portal tickets**:
+  - Because `/v1/portal/{ticket}/...` and `/portal/{ticket}/...` carry short-lived bearer capability tickets in the URL path, `api-index` automatically installs `PortalTicketLogFilter` on `uvicorn.access` to replace `/v1/portal/<ticket>` with `/v1/portal/[REDACTED]` while preserving trailing asset paths.
+  - **Ingress & `web-console` reverse-proxy guidance**: Configure external Ingress controllers (NGINX, Envoy, Traefik, Cloud Load Balancers) and any `web-console` HTTP access loggers to mask or redact path segments matching `/portal/[^/]+` and `/v1/portal/[^/]+` before shipping logs to central log aggregation systems.
+- **Stateless ticket revocation semantics**:
+  - Portal tickets are stateless HMAC-SHA256 capabilities scoped to `(repo_id, portal_prefix, expires_at)` (TTL bounded by `PORTAL_TICKET_TTL_SECONDS`, default `3600s`) with zero per-ticket database table.
+  - **Immediate revocation triggers**: Disabling a repository (`repos.enabled = false`), disabling portal hosting on the repository (`repos.portal_enabled = false`), or disabling global portal hosting (`server_settings.portal_enabled = false` for inheriting repos) revokes active tickets immediately on the next request (`404`). Rotating `PORTAL_SIGNING_SECRET` (or `ADMIN_API_TOKEN` when using the fallback subkey) invalidates all outstanding tickets across every repository immediately (`401`).
+  - **API token revocation scope**: Revoking an individual `api_tokens` row prevents minting any new portal tickets immediately, while already-minted tickets remain valid until their short expiry unless portal hosting is disabled for the repo/server or `PORTAL_SIGNING_SECRET` is rotated. Keep `PORTAL_TICKET_TTL_SECONDS` short for sensitive repositories.

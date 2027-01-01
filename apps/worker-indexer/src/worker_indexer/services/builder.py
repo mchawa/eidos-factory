@@ -64,6 +64,7 @@ DEFAULT_SEMANTIC_TIMEOUT_SECONDS = 300
 MAX_PORTAL_FILES = 5000
 MAX_PORTAL_FILE_BYTES = 25 * 1024 * 1024
 MAX_PORTAL_TOTAL_BYTES = 100 * 1024 * 1024
+PORTAL_TRANSFER_CONCURRENCY = 16
 
 SeedOutcome = Literal["hit", "miss", "corrupt"]
 
@@ -488,12 +489,17 @@ class IncrementalSnapshotBuilder:
         """Build and validate static Eidos Portal bundle fail-open to portal_warning."""
         if not portal_enabled:
             return None, (), None
-        if not (worktree_dir / "eidos").is_dir():
+        eidos_dir = worktree_dir / "eidos"
+        if eidos_dir.is_symlink():
+            warning = "portal build skipped: eidos/ must not be a symlink"
+            _logger.warning("Portal build rejected symlink eidos/ for %s@%s", repo.slug, commit_sha[:12])
+            return None, (), warning
+        if not eidos_dir.is_dir():
             return None, (), "portal build skipped: eidos/ directory not found"
         prefix = portal_object_prefix(repo_id=repo.id, commit_sha=commit_sha)
         try:
             rc, stdout_text, stderr_text = await self._run_eidos_cli(
-                ["portal", "build", "-p", "eidos", "-o", str(portal_out_dir)],
+                ["portal", "build", "-p", "eidos", "-o", str(portal_out_dir), "--no-single-file"],
                 cwd=worktree_dir,
                 timeout=self.portal_build_timeout_seconds,
             )
@@ -719,32 +725,65 @@ class IncrementalSnapshotBuilder:
         )
 
     async def upload_portal_artifacts(self, artifacts: BuildArtifacts) -> SnapshotCreate:
-        """Upload validated portal static assets (non-HTML first, index.html last), failing open to portal_warning."""
+        """Upload validated portal static assets (non-HTML concurrently, index.html strictly last), failing open."""
         if not artifacts.portal_files:
             return artifacts.snapshot
-        try:
-            for obj_key, local_path, content_type in artifacts.portal_files:
+        non_html_entries = [entry for entry in artifacts.portal_files if not entry[2].lower().startswith("text/html")]
+        other_html_entries = [
+            entry
+            for entry in artifacts.portal_files
+            if entry[2].lower().startswith("text/html") and not entry[0].endswith("/index.html")
+        ]
+        index_entries = [
+            entry
+            for entry in artifacts.portal_files
+            if entry[2].lower().startswith("text/html") and entry[0].endswith("/index.html")
+        ]
+        sem = asyncio.Semaphore(PORTAL_TRANSFER_CONCURRENCY)
+
+        async def _upload_one(obj_key: str, local_path: Path, content_type: str) -> None:
+            async with sem:
                 await self.snapshot_store.put_object_file(
                     obj_key,
                     local_path,
                     content_type=content_type,
                 )
-            return artifacts.snapshot
-        except (StorageError, OSError) as exc:
-            detail = redact_secret(str(exc), self.embed_internal_token or "")[:260]
-            warning = f"portal upload failed: {detail}"[:300]
+
+        upload_warning: str | None = None
+        try:
+            if non_html_entries:
+                async with asyncio.TaskGroup() as tg:
+                    for obj_key, local_path, content_type in non_html_entries:
+                        tg.create_task(_upload_one(obj_key, local_path, content_type))
+            if other_html_entries:
+                async with asyncio.TaskGroup() as tg:
+                    for obj_key, local_path, content_type in other_html_entries:
+                        tg.create_task(_upload_one(obj_key, local_path, content_type))
+            for obj_key, local_path, content_type in index_entries:
+                await self.snapshot_store.put_object_file(
+                    obj_key,
+                    local_path,
+                    content_type=content_type,
+                )
+        except* (StorageError, OSError) as exc_group:
+            first_exc = exc_group.exceptions[0]
+            detail = redact_secret(str(first_exc), self.embed_internal_token or "")[:260]
+            upload_warning = f"portal upload failed: {detail}"[:300]
             _logger.warning(
                 "Portal upload failed open for repo %s@%s: %s",
                 artifacts.snapshot.repo_id,
                 artifacts.snapshot.commit_sha[:12],
-                warning,
+                upload_warning,
             )
+
+        if upload_warning is not None:
             return replace(
                 artifacts.snapshot,
                 portal_prefix=None,
                 portal_built_at=None,
-                portal_warning=warning,
+                portal_warning=upload_warning,
             )
+        return artifacts.snapshot
 
     async def build_and_publish(
         self,
@@ -803,6 +842,14 @@ class IncrementalSnapshotBuilder:
             )
 
 
+def _extract_portal_bundle_prefix(object_key: str) -> str | None:
+    """Extract the 3-segment ``portals/repo-{id}/{sha}/`` prefix from a portal object key in O(1)."""
+    parts = object_key.split("/", 3)
+    if len(parts) < 4 or parts[0] != "portals" or not parts[1] or not parts[2]:
+        return None
+    return f"{parts[0]}/{parts[1]}/{parts[2]}/"
+
+
 class OrphanGarbageCollector:
     """Leader-elected periodic garbage collector for unreferenced grace-aged snapshot and portal objects."""
 
@@ -857,12 +904,10 @@ class OrphanGarbageCollector:
                 obj for obj in raw_portal_objects if self.portal_prefix and obj.key.startswith(self.portal_prefix)
             ]
             referenced_keys = await self.state_store.list_all_snapshot_object_keys()
-            active_portal_prefixes = (
-                tuple(
-                    f"{p.strip().rstrip('/')}/" for p in await self.state_store.list_all_portal_prefixes() if p.strip()
-                )
+            active_portal_prefixes: set[str] = (
+                {f"{p.strip().rstrip('/')}/" for p in await self.state_store.list_all_portal_prefixes() if p.strip()}
                 if self.portal_prefix
-                else ()
+                else set()
             )
 
             deleted = 0
@@ -876,6 +921,7 @@ class OrphanGarbageCollector:
                 normalized = mtime.replace(tzinfo=UTC) if mtime.tzinfo is None else mtime.astimezone(UTC)
                 return normalized >= cutoff
 
+            to_delete: list[tuple[str, str]] = []
             for obj in snapshot_objects:
                 if obj.key in referenced_keys:
                     skipped_referenced += 1
@@ -883,28 +929,36 @@ class OrphanGarbageCollector:
                 if _is_too_recent(obj.last_modified):
                     skipped_recent += 1
                     continue
-                try:
-                    removed = await self.snapshot_store.delete_object(obj.key)
-                    if removed:
-                        deleted += 1
-                except (StorageError, OSError) as exc:
-                    errors += 1
-                    _logger.warning("Orphan GC failed to delete '%s': %s", obj.key, exc)
+                to_delete.append((obj.key, "snapshot"))
 
             for obj in portal_objects:
-                if any(obj.key.startswith(active_pfx) for active_pfx in active_portal_prefixes):
+                bundle_prefix = _extract_portal_bundle_prefix(obj.key)
+                if bundle_prefix is not None and bundle_prefix in active_portal_prefixes:
                     skipped_referenced += 1
                     continue
                 if _is_too_recent(obj.last_modified):
                     skipped_recent += 1
                     continue
-                try:
-                    removed = await self.snapshot_store.delete_object(obj.key)
-                    if removed:
+                to_delete.append((obj.key, "portal"))
+
+            if to_delete:
+                sem = asyncio.Semaphore(PORTAL_TRANSFER_CONCURRENCY)
+
+                async def _delete_candidate(obj_key: str, label: str) -> Literal["deleted", "absent", "error"]:
+                    async with sem:
+                        try:
+                            removed = await self.snapshot_store.delete_object(obj_key)
+                            return "deleted" if removed else "absent"
+                        except (StorageError, OSError) as exc:
+                            _logger.warning("Orphan GC failed to delete %s object '%s': %s", label, obj_key, exc)
+                            return "error"
+
+                outcomes = await asyncio.gather(*(_delete_candidate(k, lbl) for k, lbl in to_delete))
+                for outcome in outcomes:
+                    if outcome == "deleted":
                         deleted += 1
-                except (StorageError, OSError) as exc:
-                    errors += 1
-                    _logger.warning("Orphan GC failed to delete portal object '%s': %s", obj.key, exc)
+                    elif outcome == "error":
+                        errors += 1
 
             return OrphanGCResult(
                 acquired_lock=True,
@@ -924,6 +978,7 @@ __all__ = [
     "MAX_PORTAL_FILE_BYTES",
     "MAX_PORTAL_TOTAL_BYTES",
     "MIN_ORPHAN_GC_AGE_SECONDS",
+    "PORTAL_TRANSFER_CONCURRENCY",
     "BuildArtifacts",
     "IncrementalSnapshotBuilder",
     "LeaseLostError",

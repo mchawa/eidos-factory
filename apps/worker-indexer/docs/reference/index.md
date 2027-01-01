@@ -13,9 +13,9 @@
 | `src/worker_indexer/repositories/protocol.py` | `CMP-INDEXER-DAEMON` | `WorkerIndexerRepository` protocol scoping worker-indexer persistence operations |
 | `src/worker_indexer/repositories/postgres.py` | `CMP-INDEXER-DAEMON` | `PostgresWorkerIndexerRepository` built on `worker_indexer.db.models` + `factory_core.db.engine` (`FOR UPDATE SKIP LOCKED`, `repo_poll_state` upsert, fenced commits, leader lock) |
 | `src/worker_indexer/services/mirror_cache.py` | `CMP-INDEXER-PIPELINE` | `MirrorCache`, hardened Git flags, validated ephemeral `0o700` `GIT_ASKPASS`, LRU mirror eviction, and ephemeral detached worktree checkout |
-| `src/worker_indexer/services/builder.py` | `CMP-INDEXER-PIPELINE` | `IncrementalSnapshotBuilder` (prior-snapshot seeding, `eidos index sync`, fail-open remote semantic sync, SQLite `backup()`, `.zst`/`.gz` upload) and `OrphanGarbageCollector` |
+| `src/worker_indexer/services/builder.py` | `CMP-INDEXER-PIPELINE` | `IncrementalSnapshotBuilder` (prior-snapshot seeding, `eidos index sync`, fail-open remote semantic sync, fail-open `eidos portal build -p eidos -o <dir> --no-single-file` with symlink `eidos/` & bundle caps, SQLite `backup()`, `.zst`/`.gz` & bounded-concurrent portal uploads with `index.html` last) and `OrphanGarbageCollector` (`snapshots/` + `O(1)` 3-segment `portals/` GC) |
 | `src/worker_indexer/services/poller.py` | `CMP-INDEXER-DAEMON` | `RepoPoller`, leader-elected bounded-parallel `git ls-remote` poller with jitter and exponential failure backoff |
-| `src/worker_indexer/services/worker.py` | `CMP-INDEXER-DAEMON` | `IndexerWorker`, `build_worker_runtime`, `serve_worker_indexer`, concurrency slots, lease heartbeats, fencing, crash recovery, and retention pruning |
+| `src/worker_indexer/services/worker.py` | `CMP-INDEXER-DAEMON` | `IndexerWorker`, `build_worker_runtime`, `serve_worker_indexer`, concurrency slots, lease heartbeats, fencing, crash recovery, and bounded-concurrent snapshot & `portals/` retention pruning |
 | `src/worker_indexer/__main__.py` | `CNT-WORKER-INDEXER` | `python -m worker_indexer` stdlib `argparse` CLI entrypoint (`--host`, `--port`) |
 | `config/.env.example` | `CNT-WORKER-INDEXER` | Documented per-service environment variable template (safe placeholders only) |
 
@@ -32,8 +32,9 @@
 | `INDEXER_MAX_CONCURRENCY` | `2` | Maximum concurrent job slots per worker replica |
 | `INDEXER_MAX_MIRROR_DISK_MB` | `4096` | LRU disk budget for cached bare mirrors (`mirrors/repo-{repo_id}.git`) |
 | `INDEXER_LEASE_SECONDS` | `300` | Job lease duration; heartbeats fire every `lease_seconds / 3` |
+| `INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS` | `120` | Subprocess timeout for fail-open `eidos portal build -p eidos -o <dir> --no-single-file` |
 | `INDEXER_ORPHAN_GC_INTERVAL_SECONDS` | `3600` | Interval between leader-locked orphan GC sweeps (`0` disables) |
-| `INDEXER_ORPHAN_MIN_AGE_SECONDS` | `3600` | Grace period before unreferenced `snapshots/` deletion (clamped `>= max(3600, 2 * lease_seconds)`) |
+| `INDEXER_ORPHAN_MIN_AGE_SECONDS` | `3600` | Grace period before unreferenced `snapshots/` and `portals/` deletion (clamped `>= max(3600, 2 * lease_seconds)`) |
 | `INDEXER_POLLER_ENABLED` | `true` | Enable leader-elected `git ls-remote` repository polling |
 | `INDEXER_POLL_CONCURRENCY` | `8` | Bounded parallel `git ls-remote` requests per poll pass |
 | `LOG_LEVEL` | `INFO` | Structured JSON log level |

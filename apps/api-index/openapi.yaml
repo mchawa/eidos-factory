@@ -464,6 +464,8 @@ paths:
           description: Unauthorized
         "403":
           description: Token not scoped to requested repository
+        "404":
+          description: Repository or portal hosting disabled
   /v1/repos/{repo_id}/portal/{asset_path}:
     get:
       summary: Stream static Eidos Portal bundle assets for an authorized repository with CSP sandbox isolation

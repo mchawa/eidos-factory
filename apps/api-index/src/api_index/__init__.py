@@ -36,7 +36,13 @@ from api_index.services.auth import (
     hash_api_token,
 )
 from api_index.services.embed_proxy import EmbedHealthStatus, EmbedProxyClient, EmbedProxyError
-from api_index.services.portal import PortalTicket, PortalTicketError, PortalTicketSigner
+from api_index.services.portal import (
+    PortalTicket,
+    PortalTicketError,
+    PortalTicketLogFilter,
+    PortalTicketSigner,
+    install_portal_access_log_filter,
+)
 from api_index.services.webhooks import (
     ForgeConfigurationError,
     ForgeWebhookAuthError,
@@ -66,6 +72,7 @@ __all__ = [
     "OrjsonResponse",
     "PortalTicket",
     "PortalTicketError",
+    "PortalTicketLogFilter",
     "PortalTicketRequest",
     "PortalTicketSigner",
     "PostgresApiIndexRepository",
@@ -84,6 +91,7 @@ __all__ = [
     "build_api_index_runtime_from_env",
     "generate_api_token",
     "hash_api_token",
+    "install_portal_access_log_filter",
     "load_api_index_settings_from_env",
     "serve_api_index",
     "verify_and_parse_github_push",

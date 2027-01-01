@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { createRoutesStub } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { resolvePortalProxyOrigin } from "../app/config/env.server";
 import { createSessionCookie } from "../app/lib/session.server";
 import type {
   AdminOverviewPayload,
@@ -20,8 +21,14 @@ import JobsQueuePage, {
   loader as jobsLoader,
   meta as jobsMeta,
 } from "../app/routes/jobs";
-import { loader as portalProxyLoader } from "../app/routes/portal-proxy";
-import { loader as repoPortalOpenLoader } from "../app/routes/repo-portal-open";
+import {
+  action as portalProxyAction,
+  loader as portalProxyLoader,
+} from "../app/routes/portal-proxy";
+import {
+  action as repoPortalOpenAction,
+  loader as repoPortalOpenLoader,
+} from "../app/routes/repo-portal-open";
 import ReposOverviewPage, {
   action as reposAction,
   loader as reposLoader,
@@ -822,8 +829,12 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
     const origFetch = globalThis.fetch;
     const origSecret = process.env.CONSOLE_SESSION_SECRET;
     const origApiUrl = process.env.API_INDEX_URL;
+    const origPublicOrigin = process.env.CONSOLE_PUBLIC_ORIGIN;
+    const origCookieSecure = process.env.CONSOLE_COOKIE_SECURE;
     process.env.CONSOLE_SESSION_SECRET = VALID_SECRET;
     process.env.API_INDEX_URL = "http://api-index.test:8081";
+    delete process.env.CONSOLE_PUBLIC_ORIGIN;
+    delete process.env.CONSOLE_COOKIE_SECURE;
 
     const capturedCalls: Array<{ url: string; headers: Headers }> = [];
     vi.stubGlobal(
@@ -861,9 +872,21 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
             status: 200,
             headers: {
               "Content-Type": "text/javascript; charset=utf-8",
+              "Content-Length": "18",
               "Cache-Control": "private, max-age=31536000, immutable",
               "Cross-Origin-Resource-Policy": "cross-origin",
               "Access-Control-Allow-Origin": "*",
+            },
+          });
+        }
+        if (url.endsWith(`/v1/portal/${sampleTicket}/assets/compressed-a09faa7e733a.js`)) {
+          return new Response("console.log('decompressed-longer-payload');", {
+            status: 200,
+            headers: {
+              "Content-Type": "text/javascript; charset=utf-8",
+              "Content-Encoding": "gzip",
+              "Content-Length": "12",
+              "Cache-Control": "private, max-age=31536000, immutable",
             },
           });
         }
@@ -895,10 +918,20 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
     });
 
     try {
-      // 1. /repos/:repoId/portal requires admin session and redirects to /portal/:ticket/ without exposing bearer token
+      // 1. /repos/:repoId/portal requires admin session, rejects invalid repoId with nosniff 400, and redirects cleanly
       await expect(
         repoPortalOpenLoader(makeArgs("http://console.test:3000/repos/1/portal", { repoId: "1" }, "/repos/:repoId/portal")),
       ).rejects.toSatisfy((res: unknown) => res instanceof Response && res.status === 302);
+
+      const badRepoIdResp = await repoPortalOpenLoader(
+        makeArgs("http://console.test:3000/repos/abc/portal", { repoId: "abc" }, "/repos/:repoId/portal", {
+          headers: { Cookie: cookieHeader },
+        }),
+      );
+      expect(badRepoIdResp.status).toBe(400);
+      expect(badRepoIdResp.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(badRepoIdResp.headers.get("Referrer-Policy")).toBe("no-referrer");
+      expect(badRepoIdResp.headers.get("Cache-Control")).toBe("no-store");
 
       const openResp = await repoPortalOpenLoader(
         makeArgs("http://console.test:3000/repos/1/portal", { repoId: "1" }, "/repos/:repoId/portal", {
@@ -910,6 +943,17 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
       expect(openResp.headers.get("Location")).not.toContain(TEST_ADMIN_TOKEN);
       expect(openResp.headers.get("Cache-Control")).toBe("no-store");
       expect(openResp.headers.get("Referrer-Policy")).toBe("no-referrer");
+      expect(openResp.headers.get("X-Content-Type-Options")).toBe("nosniff");
+
+      // Exported action() handlers return 405 with defensive headers on both portal-proxy and repo-portal-open
+      for (const actionFn of [portalProxyAction, repoPortalOpenAction]) {
+        const action405 = await actionFn();
+        expect(action405.status).toBe(405);
+        expect(action405.headers.get("X-Content-Type-Options")).toBe("nosniff");
+        expect(action405.headers.get("Referrer-Policy")).toBe("no-referrer");
+        expect(action405.headers.get("Cache-Control")).toBe("no-store");
+        expect(action405.headers.get("Allow")).toBe("GET, HEAD");
+      }
 
       // 2. Cookie-free /portal/:ticket/* proxy strips Cookie/Authorization upstream and Set-Cookie downstream
       capturedCalls.length = 0;
@@ -936,7 +980,79 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
       expect(capturedCalls[0]!.headers.get("cookie")).toBeNull();
       expect(capturedCalls[0]!.headers.get("authorization")).toBeNull();
 
-      // Hashed asset keeps immutable Cache-Control
+      // Reverse-proxy / TLS-termination HTTPS CSP origin derivation
+      const fwdHttpsResp = await portalProxyLoader(
+        makeArgs(
+          `http://web-console:3000/portal/${sampleTicket}/`,
+          { ticket: sampleTicket, "*": "" },
+          "/portal/:ticket/*",
+          {
+            headers: {
+              "X-Forwarded-Proto": "https",
+              "X-Forwarded-Host": "console.acme.example",
+            },
+          },
+        ),
+      );
+      expect(fwdHttpsResp.status).toBe(200);
+      const fwdHttpsCsp = fwdHttpsResp.headers.get("Content-Security-Policy") ?? "";
+      expect(fwdHttpsCsp).toContain("script-src 'unsafe-inline' https://console.acme.example;");
+      expect(fwdHttpsCsp).toContain("style-src 'unsafe-inline' https://console.acme.example;");
+      expect(fwdHttpsCsp).toContain("connect-src https://console.acme.example;");
+      expect(fwdHttpsCsp).not.toContain("http://web-console:3000");
+
+      // CONSOLE_COOKIE_SECURE=true upgrades scheme to https: even without X-Forwarded-Proto
+      process.env.CONSOLE_COOKIE_SECURE = "true";
+      const cookieSecureResp = await portalProxyLoader(
+        makeArgs(
+          `http://console.acme.example/portal/${sampleTicket}/`,
+          { ticket: sampleTicket, "*": "" },
+          "/portal/:ticket/*",
+        ),
+      );
+      const cookieSecureCsp = cookieSecureResp.headers.get("Content-Security-Policy") ?? "";
+      expect(cookieSecureCsp).toContain("script-src 'unsafe-inline' https://console.acme.example;");
+      expect(cookieSecureCsp).toContain("connect-src https://console.acme.example;");
+      delete process.env.CONSOLE_COOKIE_SECURE;
+
+      // CONSOLE_PUBLIC_ORIGIN takes precedence over internal request host and forwarded headers
+      process.env.CONSOLE_PUBLIC_ORIGIN = "https://portal.acme.example";
+      const publicOriginResp = await portalProxyLoader(
+        makeArgs(
+          `http://web-console:3000/portal/${sampleTicket}/`,
+          { ticket: sampleTicket, "*": "" },
+          "/portal/:ticket/*",
+          { headers: { "X-Forwarded-Host": "spoofed.internal" } },
+        ),
+      );
+      const publicOriginCsp = publicOriginResp.headers.get("Content-Security-Policy") ?? "";
+      expect(publicOriginCsp).toContain("script-src 'unsafe-inline' https://portal.acme.example;");
+      expect(publicOriginCsp).toContain("connect-src https://portal.acme.example;");
+      expect(publicOriginCsp).not.toContain("spoofed.internal");
+      delete process.env.CONSOLE_PUBLIC_ORIGIN;
+
+      // Host-header injection in X-Forwarded-Host fails closed to origin-less CSP
+      expect(
+        resolvePortalProxyOrigin(
+          new Request("http://web-console:3000/portal/v1.a.b/", {
+            headers: {
+              "X-Forwarded-Proto": "https",
+              "X-Forwarded-Host": "evil.example; script-src *",
+            },
+          }),
+          {},
+        ),
+      ).toBeNull();
+      expect(
+        resolvePortalProxyOrigin(
+          new Request("http://web-console:3000/portal/v1.a.b/", {
+            headers: { "X-Forwarded-Proto": "https", Host: "console.host.example" },
+          }),
+          {},
+        ),
+      ).toBe("https://console.host.example");
+
+      // Hashed asset keeps immutable Cache-Control and Content-Length when uncompressed
       const assetResp = await portalProxyLoader(
         makeArgs(
           `http://console.test:3000/portal/${sampleTicket}/assets/portal-a09faa7e733a.js`,
@@ -946,6 +1062,19 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
       );
       expect(assetResp.status).toBe(200);
       expect(assetResp.headers.get("Cache-Control")).toBe("private, max-age=31536000, immutable");
+      expect(assetResp.headers.get("Content-Length")).toBe("18");
+
+      // Compressed upstream (Content-Encoding present) drops Content-Length to prevent ERR_CONTENT_LENGTH_MISMATCH
+      const compressedResp = await portalProxyLoader(
+        makeArgs(
+          `http://console.test:3000/portal/${sampleTicket}/assets/compressed-a09faa7e733a.js`,
+          { ticket: sampleTicket, "*": "assets/compressed-a09faa7e733a.js" },
+          "/portal/:ticket/*",
+        ),
+      );
+      expect(compressedResp.status).toBe(200);
+      expect(compressedResp.headers.get("Content-Length")).toBeNull();
+      expect(compressedResp.headers.get("Content-Encoding")).toBeNull();
 
       // SVG responses enforce strict sandbox CSP (no allow-scripts or allow-same-origin) and X-Frame-Options: DENY
       const svgResp = await portalProxyLoader(
@@ -998,7 +1127,7 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
         expect(badResp.status).toBe(400);
       }
 
-      // 3. Repos UI shows Open Portal link for repo #1, hides for repo #2, renders portal_warning, and Settings shows portal toggle
+      // 3. Repos UI shows Open Portal link for repo #1, portal_warning for repo #2, portal paused (NOT pending) for disabled repo #3, and Settings portal toggle
       const warnRepos: AdminRepoItem[] = [
         SAMPLE_REPOS[0]!,
         {
@@ -1011,6 +1140,21 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
             portal_prefix: null,
             portal_built_at: null,
             portal_warning: "portal build failed (exit 2): syntax error",
+          },
+        },
+        {
+          ...SAMPLE_REPOS[1]!,
+          id: 3,
+          slug: "acme/archived",
+          enabled: false,
+          portal_enabled: true,
+          latest_snapshot: {
+            ...SAMPLE_REPOS[0]!.latest_snapshot!,
+            id: 13,
+            repo_id: 3,
+            portal_prefix: "portals/repo-3/abcdef1234567890abcdef1234567890abcdef12",
+            portal_built_at: "2026-12-30T11:55:00Z",
+            portal_warning: null,
           },
         },
       ];
@@ -1064,6 +1208,9 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
       expect(openLink).toHaveAttribute("rel", "noopener noreferrer");
       expect(screen.getAllByRole("link", { name: /Open Portal/i })).toHaveLength(1);
       expect(screen.getByText("portal build failed (exit 2): syntax error")).toBeInTheDocument();
+      // Disabled repo #3 displays "portal paused" instead of misleading "portal pending"
+      expect(screen.getByText("portal paused")).toBeInTheDocument();
+      expect(screen.getAllByText("portal pending")).toHaveLength(1);
 
       await user.click(screen.getByRole("link", { name: /Settings & Audit/i }));
       const portalToggle = await screen.findByLabelText(/Enable Eidos Living Portal Hosting/i);
@@ -1074,6 +1221,10 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
       else process.env.CONSOLE_SESSION_SECRET = origSecret;
       if (origApiUrl === undefined) delete process.env.API_INDEX_URL;
       else process.env.API_INDEX_URL = origApiUrl;
+      if (origPublicOrigin === undefined) delete process.env.CONSOLE_PUBLIC_ORIGIN;
+      else process.env.CONSOLE_PUBLIC_ORIGIN = origPublicOrigin;
+      if (origCookieSecure === undefined) delete process.env.CONSOLE_COOKIE_SECURE;
+      else process.env.CONSOLE_COOKIE_SECURE = origCookieSecure;
     }
   });
 });

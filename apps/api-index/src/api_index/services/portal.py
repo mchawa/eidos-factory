@@ -9,9 +9,11 @@ import logging
 import re
 import secrets
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import orjson
 from fastapi import Request
@@ -32,6 +34,8 @@ _TICKET_MAX_LEN = 2048
 _TICKET_SUBKEY_INFO = b"eidos-factory-portal-ticket-v1"
 _B64URL_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 _SAFE_ORIGIN_RE = re.compile(r"\Ahttps?://[A-Za-z0-9.\[\]:-]{1,255}\Z")
+_SAFE_HOST_RE = re.compile(r"\A[A-Za-z0-9.\[\]:-]{1,255}\Z")
+_PORTAL_TICKET_PATH_RE = re.compile(r"(/v1/portal/)([^/?#\s\"']+)")
 _MAX_TICKET_TTL_SECONDS = 86_400
 _MIN_TICKET_TTL_SECONDS = 60
 
@@ -226,18 +230,106 @@ def resolve_portal_asset(raw_asset_path: str) -> tuple[str, str]:
     return rel_path, content_type
 
 
+def _canonicalize_origin(scheme: str, netloc: str) -> str | None:
+    """Validate and canonicalize an HTTP(S) origin string safe for CSP directives."""
+    clean_scheme = scheme.strip().lower()
+    clean_netloc = netloc.strip()
+    if clean_scheme not in ("http", "https") or not clean_netloc or not _SAFE_HOST_RE.fullmatch(clean_netloc):
+        return None
+    try:
+        parsed = urlsplit(f"{clean_scheme}://{clean_netloc}")
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.username is not None or parsed.password is not None or not parsed.hostname:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    hostname = parsed.hostname.lower()
+    formatted_host = f"[{hostname}]" if ":" in hostname else hostname
+    default_port = 443 if clean_scheme == "https" else 80
+    if port is not None and port != default_port:
+        candidate = f"{clean_scheme}://{formatted_host}:{port}"
+    else:
+        candidate = f"{clean_scheme}://{formatted_host}"
+    return candidate if _SAFE_ORIGIN_RE.fullmatch(candidate) else None
+
+
+def resolve_safe_origin_from_url(raw_url: str | None) -> str | None:
+    """Extract a strictly validated ``http(s)://host[:port]`` CSP origin from a configured URL, or None."""
+    if not raw_url:
+        return None
+    cleaned = raw_url.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return None
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    return _canonicalize_origin(parsed.scheme, parsed.netloc)
+
+
 def resolve_safe_request_origin(request: Request) -> str | None:
-    """Build a strictly validated http(s)://host[:port] origin string safe for CSP directives."""
+    """Build a strictly validated http(s)://host[:port] origin string safe for CSP directives.
+
+    Honors TLS-terminating reverse-proxy headers (``X-Forwarded-Proto: https`` and validated
+    ``X-Forwarded-Host``) while failing closed to ``None`` on malformed or injected host headers.
+    """
     scheme = request.url.scheme.lower()
     if scheme not in ("http", "https"):
         return None
-    netloc = request.url.netloc
-    if not netloc:
-        return None
-    candidate = f"{scheme}://{netloc}"
-    if not _SAFE_ORIGIN_RE.fullmatch(candidate):
-        return None
-    return candidate
+    fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+    if fwd_proto == "https":
+        scheme = "https"
+    raw_fwd_host = request.headers.get("x-forwarded-host")
+    if raw_fwd_host is not None and raw_fwd_host.strip():
+        netloc = raw_fwd_host.split(",", 1)[0].strip()
+    else:
+        netloc = request.url.netloc
+    return _canonicalize_origin(scheme, netloc)
+
+
+def resolve_portal_csp_origin(request: Request, *, public_api_url: str | None = None) -> str | None:
+    """Resolve the CSP origin for api-index portal HTML, preferring server_settings.public_api_url."""
+    configured = resolve_safe_origin_from_url(public_api_url)
+    if configured is not None:
+        return configured
+    return resolve_safe_request_origin(request)
+
+
+def redact_portal_ticket_in_text(text: str) -> str:
+    """Replace signed bearer ticket segments in ``/v1/portal/<ticket>`` paths while preserving trailing asset paths."""
+    if "/v1/portal/" not in text:
+        return text
+    return _PORTAL_TICKET_PATH_RE.sub(r"\1[REDACTED]", text)
+
+
+class PortalTicketLogFilter(logging.Filter):
+    """Logging filter redacting signed ``/v1/portal/<ticket>`` segments from uvicorn access logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str) and "/v1/portal/" in record.msg:
+            record.msg = redact_portal_ticket_in_text(record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                redact_portal_ticket_in_text(arg) if isinstance(arg, str) else arg for arg in record.args
+            )
+        elif isinstance(record.args, Mapping):
+            record.args = {
+                key: redact_portal_ticket_in_text(val) if isinstance(val, str) else val
+                for key, val in record.args.items()
+            }
+        return True
+
+
+def install_portal_access_log_filter(logger_name: str = "uvicorn.access") -> logging.Logger:
+    """Idempotently attach ``PortalTicketLogFilter`` to ``uvicorn.access`` so signed tickets never hit access logs."""
+    target_logger = logging.getLogger(logger_name)
+    if not any(isinstance(existing, PortalTicketLogFilter) for existing in target_logger.filters):
+        target_logger.addFilter(PortalTicketLogFilter())
+    return target_logger
 
 
 def build_portal_csp(origin: str | None) -> str:
@@ -322,11 +414,16 @@ def build_portal_headers(
 __all__ = [
     "PortalTicket",
     "PortalTicketError",
+    "PortalTicketLogFilter",
     "PortalTicketSigner",
     "build_portal_csp",
     "build_portal_headers",
     "check_raw_portal_path",
     "effective_portal_enabled",
+    "install_portal_access_log_filter",
+    "redact_portal_ticket_in_text",
     "resolve_portal_asset",
+    "resolve_portal_csp_origin",
+    "resolve_safe_origin_from_url",
     "resolve_safe_request_origin",
 ]

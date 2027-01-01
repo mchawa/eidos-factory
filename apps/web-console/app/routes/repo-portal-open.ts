@@ -5,6 +5,22 @@ import { requireAdminSession } from "~/lib/session.server";
 import { parseIntStrict } from "~/lib/validation";
 
 /**
+ * Reject non-GET/HEAD requests routed by React Router to `action()` with defensive 405 headers.
+ */
+export async function action(): Promise<Response> {
+  return new Response("Method not allowed.", {
+    status: 405,
+    headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
+      Allow: "GET, HEAD",
+    },
+  });
+}
+
+/**
  * Authenticated launcher route (`GET /repos/:repoId/portal`).
  * Exchanges the operator's admin session for a short-lived HMAC-signed capability ticket
  * (zero API tokens in URLs) and redirects 302 to the cookie-free `/portal/:ticket/` proxy.
@@ -19,6 +35,7 @@ export async function loader({ request, params }: LoaderFunctionArgs): Promise<R
         "Content-Type": "text/plain; charset=utf-8",
         "Cache-Control": "no-store",
         "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
       },
     });
   }
@@ -35,6 +52,7 @@ export async function loader({ request, params }: LoaderFunctionArgs): Promise<R
       headers: {
         "Cache-Control": "no-store",
         "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
       },
     });
   } catch (err) {

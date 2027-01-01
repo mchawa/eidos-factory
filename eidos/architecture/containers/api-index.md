@@ -25,7 +25,7 @@ Stateless, horizontally scalable HTTP service (`python -m api_index`, default po
 Owns its FastAPI routes & embed proxy (`CMP-API-INDEX-APP`), DB-managed SHA-256 scoped token auth & rate limiter (`CMP-API-INDEX-AUTH`), GitHub/GitLab push webhook verifier (`CMP-API-INDEX-WEBHOOKS`), 5-table SQLModel schema/seed/Alembic migrations (`CMP-API-INDEX-DB`), and PostgreSQL 18 query repository (`CMP-API-INDEX-REPOSITORY`).
 
 Serves four route groups:
-1. **Client Read, Static Portal & Embed Proxy**: Repo-scoped `GET /v1/repos`, read-only `GET /v1/repos/{repo_id}/index-snapshot` (`If-None-Match` -> `304`, streaming `200` or optional `302` presigned S3/RustFS redirect, `ETag` + all 9 `X-Eidos-*` headers), static Eidos Portal serving (`POST /v1/repos/{repo_id}/portal/ticket`, `GET /v1/repos/{repo_id}/portal*`, cookie-free `GET /v1/portal/{ticket}*` with CSP `sandbox allow-scripts` isolation), and authenticated rate-limited `POST /v1/embed` proxying to internal `CNT-SVC-EMBED` with `EMBED_INTERNAL_TOKEN`.
+1. **Client Read, Static Portal & Embed Proxy**: Repo-scoped `GET /v1/repos`, read-only `GET /v1/repos/{repo_id}/index-snapshot` (`If-None-Match` -> `304`, streaming `200` or optional `302` presigned S3/RustFS redirect, `ETag` + all 9 `X-Eidos-*` headers), static Eidos Portal serving (`POST /v1/repos/{repo_id}/portal/ticket`, `GET/HEAD /v1/repos/{repo_id}/portal*`, cookie-free `GET/HEAD /v1/portal/{ticket}*` with CSP `sandbox allow-scripts` isolation using `public_api_url`/proxy-aware origins, `HEAD` metadata short-circuit, and `uvicorn.access` ticket redaction), and authenticated rate-limited `POST /v1/embed` proxying to internal `CNT-SVC-EMBED` with `EMBED_INTERNAL_TOKEN`.
 2. **Forge Push Webhooks**: Bounded (`1 MiB`) `POST /webhooks/github` and `POST /webhooks/gitlab` coalescing verified default-branch pushes into PostgreSQL `index_jobs`.
 3. **Operator Admin API (`/v1/admin/*`)**: Strictly `admin`-role endpoints for overview, repo CRUD + bulk upsert (up to 500 repos), rebuild triggers, jobs list/detail/retry/cancel, scoped SHA-256 token CRUD (reveal-once) / revoke, global `server_settings`, and append-only `audit_events`.
 4. **Probes & Telemetry**: Unauthenticated DB-fault-tolerant `GET /healthz`, `GET /readyz` (`200` when PG + Storage healthy), and Prometheus `GET /metrics`.
@@ -50,6 +50,7 @@ Serves four route groups:
 - `OrjsonResponse`
 - `PortalTicket`
 - `PortalTicketError`
+- `PortalTicketLogFilter`
 - `PortalTicketRequest`
 - `PortalTicketSigner`
 - `PostgresApiIndexRepository`
@@ -68,6 +69,7 @@ Serves four route groups:
 - `build_api_index_runtime_from_env`
 - `generate_api_token`
 - `hash_api_token`
+- `install_portal_access_log_filter`
 - `load_api_index_settings_from_env`
 - `serve_api_index`
 - `verify_and_parse_github_push`

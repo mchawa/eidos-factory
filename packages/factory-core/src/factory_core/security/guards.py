@@ -36,6 +36,7 @@ DEFAULT_FORBIDDEN_SECRET_ENVS: frozenset[str] = frozenset(
         "ADMIN_API_TOKEN",
         "EMBED_INTERNAL_TOKEN",
         "CONSOLE_SESSION_SECRET",
+        "PORTAL_SIGNING_SECRET",
         "PATH",
         "HOME",
         "TMPDIR",
@@ -56,6 +57,7 @@ FORBIDDEN_SECRET_ENV_PREFIXES: tuple[str, ...] = (
     "POSTGRES_",
     "EIDOS_",
     "INDEXER_",
+    "PORTAL_",
     "KUBERNETES_",
 )
 

@@ -34,7 +34,7 @@ from api_index.config.settings import (
 from api_index.repositories import ApiIndexRepository, PostgresApiIndexRepository
 from api_index.services.auth import AuthenticatedPrincipal, AuthError, TokenAuthenticator, TokenRateLimiter
 from api_index.services.embed_proxy import EmbedProxyClient
-from api_index.services.portal import PortalTicketSigner
+from api_index.services.portal import PortalTicketSigner, install_portal_access_log_filter
 from factory_core.db.engine import create_async_db_engine
 from factory_core.db.types import (
     ApiTokenRecord,
@@ -717,6 +717,7 @@ def build_api_index_app(
         body = runtime.metrics_registry.render_prometheus()
         return PlainTextResponse(content=body, status_code=200, media_type=CONTENT_TYPE_PROMETHEUS)
 
+    install_portal_access_log_filter()
     app.include_router(build_client_router(runtime))
     app.include_router(build_webhook_router(runtime))
     app.include_router(build_admin_router(runtime))
@@ -727,6 +728,7 @@ def build_api_index_app(
 def serve_api_index(*, host: str = "127.0.0.1", port: int = 8081) -> None:
     """Configure JSON logging, build the api-index FastAPI app from env, and launch uvicorn."""
     configure_json_logging("api-index")
+    install_portal_access_log_filter()
     runtime = build_api_index_runtime_from_env()
     app = build_api_index_app(runtime=runtime)
     uvicorn.run(app, host=host, port=port, log_config=None)

@@ -1234,7 +1234,7 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                             </Badge>
                             {effPortalEnabled && (
                               <Badge variant={portalLive ? "info" : "neutral"} className="w-fit">
-                                {portalLive ? "portal live" : "portal pending"}
+                                {portalLive ? "portal live" : !repo.enabled ? "portal paused" : "portal pending"}
                               </Badge>
                             )}
                           </div>

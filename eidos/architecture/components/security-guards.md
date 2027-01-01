@@ -10,7 +10,7 @@ domain: DOM-REMOTE-INDEXING
 # Component: SSRF URL Validator, Secret-Env Guard & Redactor
 
 ## Responsibility
-Implements fail-closed SSRF clone URL validation (`validate_clone_url`, covering CGNAT `100.64.0.0/10`, deprecated site-local `fec0::/10`, mixed Teredo IPv6, IMDSv2, loopback, and rejecting `file://`/local paths unless explicitly opted in for unit tests), secret environment variable allowlist/denylist guards (`validate_secret_env_ref`, `parse_allowed_secret_envs`, `resolve_secret_env`), Git ref/slug validators (`validate_branch_name`, `validate_repo_slug`, `default_clone_url_for_repo`), and raw/URL-encoded credential scrubbing (`redact_secret`).
+Implements fail-closed SSRF clone URL validation (`validate_clone_url`, covering CGNAT `100.64.0.0/10`, deprecated site-local `fec0::/10`, mixed Teredo IPv6, IMDSv2, loopback, and rejecting `file://`/local paths unless explicitly opted in for unit tests), secret environment variable allowlist/denylist guards (`validate_secret_env_ref`, `parse_allowed_secret_envs`, `resolve_secret_env`, blocking control-plane secrets including `PORTAL_SIGNING_SECRET` and the `PORTAL_` prefix), Git ref/slug validators (`validate_branch_name`, `validate_repo_slug`, `default_clone_url_for_repo`), and raw/URL-encoded credential scrubbing (`redact_secret`).
 
 ## Public Surface
 - `DEFAULT_FORBIDDEN_SECRET_ENVS`

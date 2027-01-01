@@ -35,6 +35,7 @@ from worker_indexer.config.settings import (
 )
 from worker_indexer.repositories import PostgresWorkerIndexerRepository, WorkerIndexerRepository
 from worker_indexer.services.builder import (
+    PORTAL_TRANSFER_CONCURRENCY,
     IncrementalSnapshotBuilder,
     LeaseLostError,
     OrphanGarbageCollector,
@@ -118,6 +119,17 @@ class IndexerWorker:
         return min(self.max_retry_backoff_seconds, self.base_retry_backoff_seconds * (2**exponent))
 
     async def _delete_pruned_keys(self, keys: list[str]) -> None:
+        sem = asyncio.Semaphore(PORTAL_TRANSFER_CONCURRENCY)
+
+        async def _delete_one(obj_key: str, *, label: str) -> None:
+            async with sem:
+                try:
+                    await self.snapshot_store.delete_object(obj_key)
+                except (StorageError, OSError) as exc:
+                    _logger.warning("Failed to delete pruned %s object '%s': %s", label, obj_key, exc)
+
+        direct_keys: list[str] = []
+        portal_keys: list[str] = []
         for key in keys:
             if key.endswith("/"):
                 try:
@@ -130,17 +142,16 @@ class IndexerWorker:
                     _logger.warning("Failed to list pruned portal prefix '%s': %s", key, exc)
                     continue
                 for obj in objects:
-                    if not obj.key.startswith(clean_prefix):
-                        continue
-                    try:
-                        await self.snapshot_store.delete_object(obj.key)
-                    except (StorageError, OSError) as exc:
-                        _logger.warning("Failed to delete pruned portal object '%s': %s", obj.key, exc)
+                    if obj.key.startswith(clean_prefix):
+                        portal_keys.append(obj.key)
                 continue
-            try:
-                await self.snapshot_store.delete_object(key)
-            except (StorageError, OSError) as exc:
-                _logger.warning("Failed to delete pruned snapshot object '%s': %s", key, exc)
+            direct_keys.append(key)
+
+        tasks = [_delete_one(k, label="snapshot") for k in direct_keys] + [
+            _delete_one(k, label="portal") for k in portal_keys
+        ]
+        if tasks:
+            await asyncio.gather(*tasks)
 
     async def process_job(self, job: IndexJobRecord) -> JobOutcome:
         """Execute a single claimed job with background lease heartbeats, fencing, and retention pruning."""

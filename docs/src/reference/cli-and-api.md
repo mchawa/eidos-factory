@@ -38,8 +38,13 @@ Built with **FastAPI**, **Pydantic v2**, and **`orjson`**. Canonical OpenAPI 3.1
 
 | Method & Path | Description |
 | :--- | :--- |
-| `GET /v1/repos` | List repositories authorized for the calling token with latest snapshot summary |
+| `GET /v1/repos` | List repositories authorized for the calling token with latest snapshot summary (`portal_enabled`, `effective_portal_enabled`, `has_portal`, `portal_url`, `portal_warning`) |
 | `GET /v1/repos/{repo_id}/index-snapshot` | Pull immutable SQLite snapshot (`?sha=latest\|<hex>&encoding=zstd\|gzip`); supports `If-None-Match` (`304`), `200` stream, or `302` presigned redirect + `ETag` & `X-Eidos-*` headers |
+| `POST /v1/repos/{repo_id}/portal/ticket` | Mint short-lived HMAC-SHA256 signed portal ticket (`ttl_seconds`, optional explicit `sha`) for authorized repository with portal enabled (`404` when missing/disabled/unbuilt, `403` when unauthorized) |
+| `GET /v1/repos/{repo_id}/portal` (`HEAD`) | Check repository existence and `effective_portal_enabled` (`404` if missing/disabled), then redirect (`302`) to `/v1/repos/{repo_id}/portal/` |
+| `GET /v1/repos/{repo_id}/portal/{asset_path}` (`HEAD`) | Stream static portal asset from the latest built portal bundle with strict CSP/security and caching headers; `HEAD` short-circuits via storage `head_object` metadata (`ETag` + `Content-Length`) without streaming body |
+| `GET /v1/portal/{ticket}` (`HEAD`) | Validate signed bearer ticket (no `Authorization` header required) and redirect (`302`) to `/v1/portal/{ticket}/` (`401` invalid/expired, `404` disabled) |
+| `GET /v1/portal/{ticket}/{asset_path}` (`HEAD`) | Validate signed ticket and stream static portal asset with strict CSP/security and caching headers; `HEAD` uses storage `head_object` metadata only; ticket path segment is redacted in `uvicorn.access` logs |
 | `POST /v1/embed` | Proxy query/doc embedding batches (`256 KiB` cap, per-token rate limit) to `svc-embed` using `EMBED_INTERNAL_TOKEN` |
 
 ### Push Webhooks (`1 MiB` Cap)
@@ -55,10 +60,10 @@ Built with **FastAPI**, **Pydantic v2**, and **`orjson`**. Canonical OpenAPI 3.1
 | :--- | :--- |
 | `GET /v1/admin/overview` | Platform KPIs, settings, and live PostgreSQL + Storage + `svc-embed` health |
 | `GET /v1/admin/repos` | Paginated, searchable repository catalog (`q`, `forge`, `enabled`, `limit`, `offset`) |
-| `POST /v1/admin/repos` | Register a single repository (HTTPS-only `clone_url`, env-ref-only secret validation) |
-| `POST /v1/admin/repos/bulk` | Bulk upsert up to 500 repositories with optional `trigger_rebuild` |
-| `GET /v1/admin/repos/{repo_id}` | Fetch single repository detail, latest snapshot, and active job |
-| `PATCH /v1/admin/repos/{repo_id}` | Update repository metadata or per-repo indexing overrides |
+| `POST /v1/admin/repos` | Register a single repository (HTTPS-only `clone_url`, env-ref-only secret validation, optional `portal_enabled` override) |
+| `POST /v1/admin/repos/bulk` | Bulk upsert up to 500 repositories with optional `trigger_rebuild` and `portal_enabled` override |
+| `GET /v1/admin/repos/{repo_id}` | Fetch single repository detail, latest snapshot (including portal metadata), and active job |
+| `PATCH /v1/admin/repos/{repo_id}` | Update repository metadata or per-repo indexing/portal overrides (`portal_enabled: true\|false\|null`) |
 | `DELETE /v1/admin/repos/{repo_id}` | Remove repository (cascades snapshots, jobs, and token-repo grants) |
 | `POST /v1/admin/repos/{repo_id}/rebuild` | Enqueue coalesced indexing job (`202 Accepted`) |
 | `GET /v1/admin/jobs` | List `index_jobs` filtered by `status`, `repo_id`, `limit`, `offset` |
@@ -68,8 +73,8 @@ Built with **FastAPI**, **Pydantic v2**, and **`orjson`**. Canonical OpenAPI 3.1
 | `GET /v1/admin/tokens` | List API token metadata (never returns hashes or plaintext) |
 | `POST /v1/admin/tokens` | Mint `read` or `admin` token (`201`, reveal-once `plaintext_token`; rejects `admin` + `selected_repos` with `400`) |
 | `DELETE /v1/admin/tokens/{token_id}` | Immediately revoke a token |
-| `GET /v1/admin/settings` | Read singleton `server_settings` |
-| `PUT /v1/admin/settings` | Update singleton `server_settings` |
+| `GET /v1/admin/settings` | Read singleton `server_settings` (including global `portal_enabled` toggle) |
+| `PUT /v1/admin/settings` | Update singleton `server_settings` (including global `portal_enabled` toggle) |
 | `GET /v1/admin/audit` | Query append-only `audit_events` (`actor`, `action`, `target_type`, `limit`, `offset`) |
 
 ### Probes & Telemetry (Unauthenticated)

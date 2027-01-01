@@ -14,7 +14,7 @@ import subprocess
 import sys
 import textwrap
 import threading
-from collections.abc import Generator
+from collections.abc import Generator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -23,7 +23,7 @@ import orjson
 import pytest
 from compression import zstd
 
-from factory_core.db.types import POLLER_LEADER_LOCK_KEY
+from factory_core.db.types import POLLER_LEADER_LOCK_KEY, SnapshotCreate
 from factory_core.storage import FilesystemSnapshotStore, StorageError, StoredObjectMeta
 from worker_indexer.services.builder import (
     IncrementalSnapshotBuilder,
@@ -653,8 +653,13 @@ def test_portal_build_upload_fail_open_prune_and_gc(tmp_path: Path) -> None:
                 sys.exit(0)
 
             if args[:2] == ["portal", "build"]:
+                assert "--no-single-file" in args, f"Expected --no-single-file in portal build args: {{args}}"
                 out_idx = args.index("-o") + 1
                 out_dir = Path(args[out_idx])
+                if mode == "portal_timeout":
+                    import time
+                    time.sleep(5)
+                    sys.exit(0)
                 if mode == "portal_fail":
                     tok = os.environ.get("EIDOS_INDEX_REMOTE_TOKEN", "")
                     sys.stderr.write(f"portal crash leak={{tok}}\\n")
@@ -786,6 +791,7 @@ def test_portal_build_upload_fail_open_prune_and_gc(tmp_path: Path) -> None:
 
         mode_file.write_text("ok", encoding="utf-8")
         fail_portal_upload[0] = True
+        upload_order.clear()
         await state_store.enqueue_job(repo.id, trigger_source="admin")
         res_up = await worker.claim_and_process_one()
         fail_portal_upload[0] = False
@@ -793,6 +799,7 @@ def test_portal_build_upload_fail_open_prune_and_gc(tmp_path: Path) -> None:
         snap_up_fail = await state_store.get_latest_snapshot(repo.id)
         assert snap_up_fail is not None and snap_up_fail.portal_prefix is None
         assert snap_up_fail.portal_warning is not None and "portal upload failed" in snap_up_fail.portal_warning
+        assert not any(k.endswith("/index.html") for k in upload_order)
 
         # 4. Build sha_2 with portal enabled; max_snapshots=1 prunes sha_1 portal objects without touching collider
         # Restore sha_1 portal first so pruning actually deletes it
@@ -807,13 +814,15 @@ def test_portal_build_upload_fail_open_prune_and_gc(tmp_path: Path) -> None:
         assert await snapshot_store.head_object(f"portals/repo-{repo.id}/{sha_2}/index.html") is not None
         assert await snapshot_store.head_object(collider_key) is not None
 
-        # 5. OrphanGarbageCollector sweeps aged unreferenced portal objects while keeping active bundle & recent orphans
+        # 5. OrphanGarbageCollector sweeps aged unreferenced portal objects (O(1) 3-segment lookup) + stray keys
         recent_orphan = f"portals/repo-{repo.id}/99999999/index.html"
+        stray_orphan = "portals/stray-top-level.txt"
         await snapshot_store.put_object_bytes(recent_orphan, b"recent")
-        # Also verify prefix boundary: short active sha_2[:8] must NOT shield sha_2extra/
+        await snapshot_store.put_object_bytes(stray_orphan, b"stray")
+        # Also verify prefix boundary: active sha_2 must NOT shield sha_2extra/
         stale_collider = f"portals/repo-{repo.id}/{sha_2}extra/index.html"
         await snapshot_store.put_object_bytes(stale_collider, b"stale-collider")
-        for aged_key in (collider_key, stale_collider):
+        for aged_key in (collider_key, stale_collider, stray_orphan):
             aged_path = snapshot_store.root_dir / aged_key
             old_ts = (now_holder[0] - timedelta(hours=3)).timestamp()
             os.utime(aged_path, (old_ts, old_ts))
@@ -827,10 +836,187 @@ def test_portal_build_upload_fail_open_prune_and_gc(tmp_path: Path) -> None:
         )
         gc_res = await gc.run_once()
         assert gc_res.acquired_lock is True
-        assert gc_res.deleted >= 2
+        assert gc_res.deleted >= 3
         assert await snapshot_store.head_object(collider_key) is None
         assert await snapshot_store.head_object(stale_collider) is None
+        assert await snapshot_store.head_object(stray_orphan) is None
         assert await snapshot_store.head_object(recent_orphan) is not None
         assert await snapshot_store.head_object(f"portals/repo-{repo.id}/{sha_2}/index.html") is not None
 
     asyncio.run(_run())
+
+
+def test_portal_builder_timeout_missing_eidos_symlink_eidos_and_bundle_caps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify portal build timeout, missing eidos/, symlink eidos/ pre-subprocess rejection, and bundle size/count caps."""
+    from worker_indexer.services import builder as builder_mod
+
+    state_store = _new_fake_store()
+    snapshot_store = FilesystemSnapshotStore(tmp_path / "s3")
+    mirror_cache = MirrorCache(tmp_path / "work", max_mirror_disk_mb=64, allow_local_paths=True)
+
+    cli_invocations: list[list[str]] = []
+    slow_script = tmp_path / "slow-eidos"
+    slow_script.write_text(
+        textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import sys, time
+            time.sleep(5)
+            sys.exit(0)
+            """
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(slow_script, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP)
+
+    builder = IncrementalSnapshotBuilder(
+        state_store=state_store,
+        snapshot_store=snapshot_store,
+        mirror_cache=mirror_cache,
+        eidos_binary=str(slow_script),
+        portal_build_timeout_seconds=1,
+    )
+
+    async def _run() -> None:
+        repo = await state_store.create_repo(forge="github", slug="acme/edge-portal")
+        sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+        # 1. Missing eidos/ directory fails open cleanly without launching subprocess
+        wt_missing = tmp_path / "wt-missing"
+        wt_missing.mkdir()
+        pfx, files, warn = await builder._run_optional_portal_build(
+            repo, wt_missing, tmp_path / "out-missing", commit_sha=sha, portal_enabled=True
+        )
+        assert pfx is None and files == ()
+        assert warn is not None and "eidos/ directory not found" in warn
+
+        # 2. Symlink eidos/ directory is rejected BEFORE spawning eidos portal build
+        wt_sym = tmp_path / "wt-sym"
+        wt_sym.mkdir()
+        outside_dir = tmp_path / "outside-target"
+        outside_dir.mkdir()
+        os.symlink(outside_dir, wt_sym / "eidos")
+
+        orig_run = builder._run_eidos_cli
+
+        async def _spy_run(
+            args: Sequence[str],
+            *,
+            cwd: Path,
+            extra_env: Mapping[str, str] | None = None,
+            timeout: int,
+        ) -> tuple[int, str, str]:
+            cli_invocations.append(list(args))
+            return await orig_run(args, cwd=cwd, extra_env=extra_env, timeout=timeout)
+
+        builder._run_eidos_cli = _spy_run  # type: ignore[method-assign]
+        pfx_s, files_s, warn_s = await builder._run_optional_portal_build(
+            repo, wt_sym, tmp_path / "out-sym", commit_sha=sha, portal_enabled=True
+        )
+        assert pfx_s is None and files_s == ()
+        assert warn_s is not None and "must not be a symlink" in warn_s
+        assert cli_invocations == []
+
+        # 3. Portal build subprocess timeout fails open to portal_warning
+        wt_ok = tmp_path / "wt-timeout"
+        (wt_ok / "eidos").mkdir(parents=True)
+        pfx_t, files_t, warn_t = await builder._run_optional_portal_build(
+            repo, wt_ok, tmp_path / "out-timeout", commit_sha=sha, portal_enabled=True
+        )
+        assert pfx_t is None and files_t == ()
+        assert warn_t is not None and "timed out" in warn_t
+        assert len(cli_invocations) == 1
+        assert "--no-single-file" in cli_invocations[0]
+
+        # 4. Concurrent upload ordering: non-HTML assets upload concurrently and fail-before-index prevents index.html upload
+        partial_fail_uploads: list[str] = []
+
+        class _PartialFailStore(FilesystemSnapshotStore):
+            async def put_object_file(
+                self,
+                key: str,
+                source_path: Path,
+                *,
+                content_type: str = "application/octet-stream",
+                content_sha256: str | None = None,
+            ) -> StoredObjectMeta:
+                partial_fail_uploads.append(key)
+                if key.endswith("bad.js"):
+                    raise StorageError("boom on asset")
+                return await super().put_object_file(
+                    key,
+                    source_path,
+                    content_type=content_type,
+                    content_sha256=content_sha256,
+                )
+
+        bundle_dir = tmp_path / "bundle-partial"
+        bundle_dir.mkdir()
+        (bundle_dir / "good.js").write_text("console.log(1);", encoding="utf-8")
+        (bundle_dir / "bad.js").write_text("console.log(2);", encoding="utf-8")
+        (bundle_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+        collected = builder_mod._collect_portal_files(bundle_dir, repo_id=repo.id, commit_sha=sha)
+        assert collected[-1][0].endswith("/index.html")
+
+        pf_builder = IncrementalSnapshotBuilder(
+            state_store=state_store,
+            snapshot_store=_PartialFailStore(tmp_path / "s3-pf"),
+            mirror_cache=mirror_cache,
+        )
+        dummy_snap = SnapshotCreate(
+            repo_id=repo.id,
+            commit_sha=sha,
+            branch="main",
+            schema_version="2.0",
+            embedding_schema_version="",
+            uncompressed_sha256="a" * 64,
+            uncompressed_bytes=1,
+            zstd_object_key="snapshots/a.zst",
+            zstd_sha256="a" * 64,
+            zstd_bytes=1,
+            gzip_object_key="snapshots/a.gz",
+            gzip_sha256="a" * 64,
+            gzip_bytes=1,
+            portal_prefix=f"portals/repo-{repo.id}/{sha}",
+            portal_built_at=datetime.now(UTC),
+        )
+        artifacts = builder_mod.BuildArtifacts(
+            snapshot=dummy_snap,
+            zstd_path=bundle_dir / "good.js",
+            gzip_path=bundle_dir / "good.js",
+            is_default_head=True,
+            seeded_from_snapshot_id=None,
+            seed_outcome="miss",
+            embedding_warning=None,
+            portal_files=collected,
+        )
+        res_snap = await pf_builder.upload_portal_artifacts(artifacts)
+        assert res_snap.portal_prefix is None
+        assert res_snap.portal_warning is not None and "portal upload failed" in res_snap.portal_warning
+        assert not any(k.endswith("/index.html") for k in partial_fail_uploads)
+
+    asyncio.run(_run())
+
+    # 5. Bundle size & file count caps in _collect_portal_files
+    cap_dir = tmp_path / "bundle-caps"
+    cap_dir.mkdir()
+    (cap_dir / "index.html").write_text("<html>ok</html>", encoding="utf-8")
+    (cap_dir / "a.js").write_bytes(b"x" * 64)
+    (cap_dir / "b.js").write_bytes(b"y" * 64)
+
+    monkeypatch.setattr(builder_mod, "MAX_PORTAL_FILE_BYTES", 32)
+    with pytest.raises(StorageError, match="exceeds maximum size"):
+        builder_mod._collect_portal_files(cap_dir, repo_id=1, commit_sha="a" * 40)
+
+    monkeypatch.setattr(builder_mod, "MAX_PORTAL_FILE_BYTES", 1024)
+    monkeypatch.setattr(builder_mod, "MAX_PORTAL_TOTAL_BYTES", 100)
+    with pytest.raises(StorageError, match="exceeds maximum total size"):
+        builder_mod._collect_portal_files(cap_dir, repo_id=1, commit_sha="a" * 40)
+
+    monkeypatch.setattr(builder_mod, "MAX_PORTAL_TOTAL_BYTES", 10_000)
+    monkeypatch.setattr(builder_mod, "MAX_PORTAL_FILES", 2)
+    with pytest.raises(StorageError, match="exceeds maximum file count"):
+        builder_mod._collect_portal_files(cap_dir, repo_id=1, commit_sha="a" * 40)

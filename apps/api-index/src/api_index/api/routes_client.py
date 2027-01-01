@@ -37,7 +37,7 @@ from api_index.services.portal import (
     check_raw_portal_path,
     effective_portal_enabled,
     resolve_portal_asset,
-    resolve_safe_request_origin,
+    resolve_portal_csp_origin,
 )
 from factory_core.storage import ObjectNotFoundError, StorageError, validate_portal_asset_path
 
@@ -82,8 +82,9 @@ async def _stream_portal_asset(
     *,
     portal_prefix: str,
     raw_asset_path: str,
+    public_api_url: str | None = None,
 ) -> Response:
-    """Validate asset path and MIME allowlist, then stream the portal file from SnapshotStore with CSP sandbox headers."""
+    """Validate asset path and MIME allowlist, then stream (or HEAD) the portal file with CSP sandbox headers."""
     try:
         rel_path, content_type = resolve_portal_asset(raw_asset_path)
         validate_portal_asset_path(rel_path)
@@ -94,6 +95,24 @@ async def _stream_portal_asset(
 
     clean_prefix = portal_prefix.strip().rstrip("/")
     object_key = f"{clean_prefix}/{rel_path}"
+    origin = resolve_portal_csp_origin(request, public_api_url=public_api_url)
+
+    if request.method == "HEAD":
+        try:
+            meta = await runtime.snapshot_store.head_object(object_key)
+        except StorageError:
+            return error_response("Portal object storage is temporarily unavailable.", status_code=503)
+        if meta is None:
+            return error_response("Portal asset not found.", status_code=404)
+        headers = build_portal_headers(
+            rel_path=rel_path,
+            content_type=content_type,
+            origin=origin,
+            etag=meta.etag,
+            content_length=meta.size_bytes,
+        )
+        return Response(status_code=200, headers=headers)
+
     stream = runtime.snapshot_store.get_object_stream(object_key)
     try:
         first_chunk = await anext(stream, None)
@@ -102,7 +121,6 @@ async def _stream_portal_asset(
     except StorageError:
         return error_response("Portal object storage is temporarily unavailable.", status_code=503)
 
-    origin = resolve_safe_request_origin(request)
     headers = build_portal_headers(rel_path=rel_path, content_type=content_type, origin=origin)
     return StreamingResponse(
         _chain_stream(first_chunk, stream),
@@ -333,6 +351,13 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
         except AuthError as exc:
             return error_response(exc.message, status_code=exc.status_code)
 
+        repo = await runtime.store.get_repo(parsed_repo_id)
+        if repo is None or not repo.enabled:
+            return error_response("Repository not found.", status_code=404)
+        settings = await get_effective_settings(runtime.store)
+        if not effective_portal_enabled(repo, settings):
+            return error_response("Portal hosting is disabled for this repository.", status_code=404)
+
         return RedirectResponse(
             url=f"/v1/repos/{parsed_repo_id}/portal/",
             status_code=302,
@@ -376,6 +401,7 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
             runtime,
             portal_prefix=snapshot.portal_prefix,
             raw_asset_path=asset_path,
+            public_api_url=settings.public_api_url,
         )
 
     @router.get("/v1/portal/{ticket}")
@@ -419,6 +445,7 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
             runtime,
             portal_prefix=verified.portal_prefix,
             raw_asset_path=asset_path,
+            public_api_url=settings.public_api_url,
         )
 
     @router.post("/v1/embed")

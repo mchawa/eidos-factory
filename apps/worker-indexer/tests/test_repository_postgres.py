@@ -42,22 +42,34 @@ def _new_fake_store(*, clock: Any = None) -> InMemoryWorkerIndexerRepository:
 _TEST_DB_URL = os.environ.get("EIDOS_FACTORY_TEST_DATABASE_URL", "").strip()
 
 
-def _make_snapshot(repo_id: int, sha: str, *, suffix: str = "1") -> SnapshotCreate:
+def _make_snapshot(
+    repo_id: int,
+    sha: str,
+    *,
+    suffix: str = "1",
+    schema_version: str = "v3",
+    portal_prefix: str | None = None,
+    portal_built_at: datetime | None = None,
+    portal_warning: str | None = None,
+) -> SnapshotCreate:
     return SnapshotCreate(
         repo_id=repo_id,
         commit_sha=sha,
         branch="main",
-        schema_version="v3",
+        schema_version=schema_version,
         embedding_schema_version="harrier-v1",
         uncompressed_sha256=(suffix * 64)[:64],
         uncompressed_bytes=4096,
-        zstd_object_key=f"snapshots/repo-{repo_id}/{sha}/v3_harrier-v1/{(suffix * 16)[:16]}/index.db.zst",
+        zstd_object_key=f"snapshots/repo-{repo_id}/{sha}/{schema_version}_harrier-v1/{(suffix * 16)[:16]}/index.db.zst",
         zstd_sha256="b" * 64,
         zstd_bytes=1024,
-        gzip_object_key=f"snapshots/repo-{repo_id}/{sha}/v3_harrier-v1/{(suffix * 16)[:16]}/index.db.gz",
+        gzip_object_key=f"snapshots/repo-{repo_id}/{sha}/{schema_version}_harrier-v1/{(suffix * 16)[:16]}/index.db.gz",
         gzip_sha256="c" * 64,
         gzip_bytes=1536,
         has_embeddings=True,
+        portal_prefix=portal_prefix,
+        portal_built_at=portal_built_at,
+        portal_warning=portal_warning,
         build_duration_ms=250,
     )
 
@@ -329,6 +341,7 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
             "default_rate_limit_rpm": 120,
             "presigned_redirect_enabled": False,
             "presigned_ttl_seconds": 300,
+            "portal_enabled": True,
             "updated_at": now,
         }
         repo_map: dict[str, Any] = {
@@ -341,6 +354,7 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
             "webhook_secret_env": None,
             "enabled": True,
             "index_enabled": True,
+            "portal_enabled": False,
             "history_depth": None,
             "max_snapshots": None,
             "poll_interval_seconds": None,
@@ -371,8 +385,10 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
                 _FakeResult(mapping=None),
             ]
         )
-        assert (await pg_basic.get_server_settings()) is not None
-        assert (await pg_basic.get_repo(1)) is not None
+        got_settings = await pg_basic.get_server_settings()
+        assert got_settings is not None and got_settings.portal_enabled is True
+        got_repo = await pg_basic.get_repo(1)
+        assert got_repo is not None and got_repo.portal_enabled is False
         assert len(await pg_basic.list_repos_due_for_poll(now=now)) == 1
         assert "LEFT OUTER JOIN repo_poll_state" in basic_sessions[2].executed_sql[0]
 
@@ -392,7 +408,7 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
         assert "pg_advisory_xact_lock" in basic_sessions[4].executed_sql[0]
         assert "INSERT INTO repo_poll_state" not in "\n".join(basic_sessions[4].executed_sql)
 
-        # Snapshots: get_latest, commit_snapshot, list_all_snapshot_object_keys, prune_old_snapshots
+        # Snapshots: get_latest, commit_snapshot, list_all_snapshot_object_keys, list_all_portal_prefixes, prune_old_snapshots + keep_portals dedup
         snap_new = Snapshot(
             id=10,
             repo_id=1,
@@ -409,12 +425,38 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
             gzip_sha256="b" * 64,
             gzip_bytes=768,
             has_embeddings=True,
+            portal_prefix=f"portals/repo-1/{'a' * 40}",
+            portal_built_at=now,
+            portal_warning=None,
             is_latest=True,
             built_at=now,
             build_duration_ms=100,
         )
-        snap_old = Snapshot(
+        snap_shared_portal = Snapshot(
             id=9,
+            repo_id=1,
+            commit_sha="a" * 40,
+            branch="main",
+            schema_version="v2",
+            embedding_schema_version="harrier-v1",
+            uncompressed_sha256="2" * 64,
+            uncompressed_bytes=1500,
+            zstd_object_key="snapshots/repo-1/a-v2/index.db.zst",
+            zstd_sha256="e" * 64,
+            zstd_bytes=400,
+            gzip_object_key="snapshots/repo-1/a-v2/index.db.gz",
+            gzip_sha256="f" * 64,
+            gzip_bytes=500,
+            has_embeddings=True,
+            portal_prefix=f"portals/repo-1/{'a' * 40}",
+            portal_built_at=now - timedelta(minutes=30),
+            portal_warning=None,
+            is_latest=False,
+            built_at=now - timedelta(minutes=30),
+            build_duration_ms=90,
+        )
+        snap_old = Snapshot(
+            id=8,
             repo_id=1,
             commit_sha="0" * 40,
             branch="main",
@@ -429,6 +471,9 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
             gzip_sha256="d" * 64,
             gzip_bytes=384,
             has_embeddings=False,
+            portal_prefix=f"portals/repo-1/{'0' * 40}",
+            portal_built_at=now - timedelta(hours=1),
+            portal_warning="minor warn",
             is_latest=False,
             built_at=now - timedelta(hours=1),
             build_duration_ms=50,
@@ -443,24 +488,48 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
                 _FakeResult(scalar=None),  # commit_snapshot missing repo advisory lock
                 _FakeResult(scalar=None),  # repo missing -> KeyError
                 _FakeResult(rows=[("snapshots/repo-1/a/index.db.zst", "snapshots/repo-1/a/index.db.gz")]),
+                _FakeResult(scalars=[f"portals/repo-1/{'a' * 40}/", "  ", f"portals/repo-1/{'0' * 40}"]),
                 _FakeResult(scalar=None),  # prune advisory lock
-                _FakeResult(scalars=[snap_new, snap_old]),  # prune select
-                _FakeResult(rowcount=1),  # prune delete
+                _FakeResult(scalars=[snap_new, snap_shared_portal, snap_old]),  # prune select
+                _FakeResult(rowcount=2),  # prune delete
                 _FakeResult(scalar=None),  # prune empty advisory lock
                 _FakeResult(scalars=[snap_new]),  # prune nothing to drop
             ]
         )
-        assert (await pg_snaps.get_latest_snapshot(1)) is not None
-        assert (await pg_snaps.commit_snapshot(_make_snapshot(1, "a" * 40), update_latest=True)).id == 10
+        latest_snap = await pg_snaps.get_latest_snapshot(1)
+        assert latest_snap is not None and latest_snap.portal_prefix == f"portals/repo-1/{'a' * 40}"
+        committed_snap = await pg_snaps.commit_snapshot(
+            _make_snapshot(
+                1,
+                "a" * 40,
+                portal_prefix=f"portals/repo-1/{'a' * 40}",
+                portal_built_at=now,
+            ),
+            update_latest=True,
+        )
+        assert committed_snap.id == 10 and committed_snap.portal_prefix == f"portals/repo-1/{'a' * 40}"
         assert "pg_advisory_xact_lock" in snap_sessions[1].executed_sql[0]
         assert "FROM repos" in snap_sessions[1].executed_sql[1]
+        assert "portal_prefix" in snap_sessions[1].executed_sql[3]
         with pytest.raises(KeyError, match="not found"):
             await pg_snaps.commit_snapshot(_make_snapshot(999, "a" * 40))
         assert "pg_advisory_xact_lock" in snap_sessions[2].executed_sql[0]
         assert "INSERT INTO snapshots" not in "\n".join(snap_sessions[2].executed_sql)
         assert len(await pg_snaps.list_all_snapshot_object_keys()) == 2
+        active_prefixes = await pg_snaps.list_all_portal_prefixes()
+        assert active_prefixes == {f"portals/repo-1/{'a' * 40}", f"portals/repo-1/{'0' * 40}"}
+        assert "portal_prefix IS NOT NULL" in snap_sessions[4].executed_sql[0]
+
+        # prune_old_snapshots prunes unshared snap_old portal prefix, but keeps shared snap_new portal prefix!
         pruned = await pg_snaps.prune_old_snapshots(1, max_snapshots=1)
-        assert pruned == ["snapshots/repo-1/0/index.db.gz", "snapshots/repo-1/0/index.db.zst"]
+        assert pruned == [
+            f"portals/repo-1/{'0' * 40}/",
+            "snapshots/repo-1/0/index.db.gz",
+            "snapshots/repo-1/0/index.db.zst",
+            "snapshots/repo-1/a-v2/index.db.gz",
+            "snapshots/repo-1/a-v2/index.db.zst",
+        ]
+        assert f"portals/repo-1/{'a' * 40}/" not in pruned
         assert await pg_snaps.prune_old_snapshots(1, max_snapshots=2) == []
         with pytest.raises(ValueError, match="max_snapshots"):
             await pg_snaps.prune_old_snapshots(1, max_snapshots=0)
@@ -729,11 +798,78 @@ def test_live_postgres_worker_indexer_queue_and_fencing() -> None:
             j0 = next(j for j in non_null if j.repo_id == repo_ids[0])
             assert await repo_store.heartbeat_job(j0.id, j0.worker_id or "", j0.attempts, lease_seconds=120) is True
             assert await repo_store.heartbeat_job(j0.id, "wrong", j0.attempts, lease_seconds=120) is False
+            now_portal = datetime.now(UTC)
+            sha_old = "1" * 40
+            sha_cur = "2" * 40
+            pfx_old = f"portals/repo-{repo_ids[0]}/{sha_old}"
+            pfx_cur = f"portals/repo-{repo_ids[0]}/{sha_cur}"
+
+            # Commit an older snapshot with its own portal bundle + warning, and an older schema variant sharing pfx_cur
+            snap_old = await repo_store.commit_snapshot(
+                _make_snapshot(
+                    repo_ids[0],
+                    sha_old,
+                    suffix="1",
+                    schema_version="v3",
+                    portal_prefix=pfx_old,
+                    portal_built_at=now_portal - timedelta(minutes=10),
+                    portal_warning="stale warn",
+                ),
+                update_latest=False,
+            )
+            assert snap_old.portal_prefix == pfx_old
+            assert snap_old.portal_built_at is not None
+            assert snap_old.portal_warning == "stale warn"
+
+            snap_shared = await repo_store.commit_snapshot(
+                _make_snapshot(
+                    repo_ids[0],
+                    sha_cur,
+                    suffix="2",
+                    schema_version="v2",
+                    portal_prefix=pfx_cur,
+                    portal_built_at=now_portal - timedelta(minutes=5),
+                    portal_warning=None,
+                ),
+                update_latest=False,
+            )
+            assert snap_shared.portal_prefix == pfx_cur
+
             snap = await repo_store.commit_snapshot_and_complete_job(
-                j0.id, j0.worker_id or "", j0.attempts, _make_snapshot(repo_ids[0], "2" * 40), update_latest=True
+                j0.id,
+                j0.worker_id or "",
+                j0.attempts,
+                _make_snapshot(
+                    repo_ids[0],
+                    sha_cur,
+                    suffix="3",
+                    schema_version="v3",
+                    portal_prefix=pfx_cur,
+                    portal_built_at=now_portal,
+                    portal_warning=None,
+                ),
+                update_latest=True,
             )
             assert snap is not None and snap.is_latest is True
+            assert snap.portal_prefix == pfx_cur
+            assert snap.portal_built_at is not None
+            assert snap.portal_warning is None
             assert snap.zstd_object_key in await repo_store.list_all_snapshot_object_keys()
+
+            prefixes_before = await repo_store.list_all_portal_prefixes()
+            assert {pfx_old, pfx_cur} <= prefixes_before
+
+            # Prune down to max_snapshots=1: pfx_old/ MUST be pruned, while pfx_cur/ MUST be preserved (keep_portals dedup)
+            pruned = await repo_store.prune_old_snapshots(repo_ids[0], max_snapshots=1)
+            assert f"{pfx_old}/" in pruned
+            assert f"{pfx_cur}/" not in pruned
+            assert snap_old.zstd_object_key in pruned
+            assert snap_shared.zstd_object_key in pruned
+            assert snap.zstd_object_key not in pruned
+
+            prefixes_after = await repo_store.list_all_portal_prefixes()
+            assert pfx_cur in prefixes_after
+            assert pfx_old not in prefixes_after
 
             async with repo_store.leader_lock() as got_1:
                 assert got_1 is True
