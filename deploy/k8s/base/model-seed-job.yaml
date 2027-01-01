@@ -117,7 +117,7 @@ spec:
       volumes:
         - name: staging
           emptyDir:
-            sizeLimit: 4Gi
+            sizeLimit: 6Gi
         - name: tmp
           emptyDir:
             sizeLimit: 256Mi

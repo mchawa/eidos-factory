@@ -84,11 +84,12 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert "COPY apps/api-index/scripts apps/api-index/scripts" in api_df
     assert "COPY apps/api-index/openapi.yaml apps/api-index/openapi.yaml" in api_df
 
-    # svc-embed Dockerfile: installs eidos-ai[semantic]==1.4.0 in /opt/eidos AFTER USER 1000:1000; copies openapi.yaml, ZERO alembic.
+    # svc-embed Dockerfile: installs eidos-ai[semantic]==1.4.0 in /opt/eidos AFTER USER 1000:1000; pre-creates /staging; copies openapi.yaml, ZERO alembic.
     embed_df = _strip_dockerfile_comments((REPO_ROOT / "apps/svc-embed/Dockerfile").read_text(encoding="utf-8"))
     embed_install = re.search(r'uv tool install\s+"?eidos-ai\[semantic\]==1\.4\.0"?', embed_df)
     assert embed_install is not None
     assert "/opt/eidos/bin" in embed_df
+    assert "/staging" in embed_df
     assert embed_df.index("USER 1000:1000") < embed_install.start()
     assert "COPY apps/svc-embed/openapi.yaml apps/svc-embed/openapi.yaml" in embed_df
     assert "alembic" not in embed_df.lower()
@@ -231,7 +232,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         "web-console",
     }
     assert set(compose_apps["services"]) == expected_app_services
-    assert set(compose_apps["volumes"]) == {"embed_models"}
+    assert set(compose_apps["volumes"]) == {"embed_models", "embed_seed_staging"}
     assert compose_apps["networks"] == {"eidos-factory": {"name": "eidos-factory"}}
 
     # Zero cross-file depends_on: every depends_on target inside docker-compose.apps.yml must exist in apps.yml.
@@ -291,11 +292,13 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     seed_svc = compose_apps["services"]["model-seed"]
     assert seed_svc["profiles"] == ["model-seed"]
     assert seed_svc["restart"] == "no"
-    assert seed_svc["command"] == ["python", "-m", "svc_embed.services.model_seed"]
+    assert seed_svc["entrypoint"] == ["python", "-m", "svc_embed.services.model_seed"]
+    assert seed_svc["command"] == []
     assert "DATABASE_URL" not in seed_svc["environment"]
     assert "ADMIN_API_TOKEN" not in seed_svc["environment"]
     assert "EMBED_INTERNAL_TOKEN" not in seed_svc["environment"]
-    assert any(str(t).startswith("/staging") for t in seed_svc.get("tmpfs", []))
+    assert "embed_seed_staging:/staging" in seed_svc["volumes"]
+    assert not any(str(t).startswith("/staging") for t in seed_svc.get("tmpfs", []))
 
     indexer_svc = compose_apps["services"]["worker-indexer"]
     assert indexer_svc["command"][:3] == ["python", "-m", "worker_indexer"]
@@ -458,6 +461,8 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     }
     assert seed_secret_names == {"eidos-factory-storage-secrets"}
     assert any(m["mountPath"] == "/staging" for m in seed_c["volumeMounts"])
+    seed_vols = {v["name"]: v for v in seed_spec["volumes"]}
+    assert seed_vols["staging"]["emptyDir"]["sizeLimit"] == "6Gi"
 
     # api-index: Deployment (replicas>=2, /healthz + /readyz, zero Forge PATs), HPA, PDB
     api_docs = {doc["kind"]: doc for doc in parsed["deploy/k8s/base/api-index.yaml"]}
@@ -505,6 +510,8 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     }
     assert "eidos-factory-db-secrets" not in embed_secret_names
     assert any(m["mountPath"] == "/models" for m in embed_c["volumeMounts"])
+    embed_vols = {v["name"]: v for v in embed_pod["volumes"]}
+    assert embed_vols["models"]["emptyDir"]["sizeLimit"] == "6Gi"
 
     # worker-indexer: Deployment (/healthz + /readyz, /work mount), HPA, PDB
     indexer_docs = {doc["kind"]: doc for doc in parsed["deploy/k8s/base/worker-indexer.yaml"]}
@@ -659,6 +666,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert isinstance(raw_ext_np_patch, list) and len(raw_ext_np_patch) == 1
     ext_np_op = cast(dict[str, Any], raw_ext_np_patch[0])
     assert ext_np_op["op"] == "add"
+    assert ext_np_op["path"] == "/spec/egress/-"
     ext_np_val = cast(dict[str, Any], ext_np_op["value"])
     assert ext_np_val["ports"] == [{"protocol": "TCP", "port": 443}]
     assert "169.254.0.0/16" in ext_np_val["to"][0]["ipBlock"]["except"]

@@ -179,7 +179,7 @@ spec:
       volumes:
         - name: models
           emptyDir:
-            sizeLimit: 4Gi
+            sizeLimit: 6Gi
         - name: tmp
           emptyDir:
             sizeLimit: 256Mi

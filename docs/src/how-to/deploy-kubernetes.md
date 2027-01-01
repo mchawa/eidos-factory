@@ -40,7 +40,20 @@ kubectl -n eidos-factory wait --for=condition=complete job/eidos-factory-model-s
 kubectl -n eidos-factory get pods,hpa,pdb
 ```
 
-For clusters where even the one-shot `model-seed` Job has no internet egress, pre-populate a read-only PVC with the Harrier ONNX directory, mount it at `/staging`, remove TCP `443` from `model-seed-egress`, and override container `args` to `["python", "-m", "svc_embed.services.model_seed", "--local-dir", "/staging"]`.
+On a fresh apply, `eidos-factory-model-seed` retries object storage readiness for up to `EMBED_SEED_STORAGE_WAIT_SECONDS` (default `120s`) while RustFS binds its PVC, and `svc-embed` pods hold `/readyz` at `503` while retrying sync every `EMBED_MODEL_SYNC_RETRY_SECONDS` (default `5s`) until `model-manifest.json` appears and passes SHA-256 verification—automatically warming workers without manual pod restarts.
+
+### Upgrading or Re-running `model-seed`
+
+- **Immutable Job template**: Kubernetes forbids mutating a `Job`'s `spec.template` in place. Before re-applying manifests during image or model upgrades, remove the finished Job first:
+
+  ```bash
+  kubectl -n eidos-factory delete job eidos-factory-model-seed --ignore-not-found
+  kubectl apply -k deploy/k8s/base
+  ```
+
+- **GitOps (Argo CD / Flux)**: Annotate `eidos-factory-model-seed` in your cluster overlay as a PreSync hook (`argocd.argoproj.io/hook: PreSync` with `argocd.argoproj.io/hook-delete-policy: BeforeHookCreation`) or enable Flux `force: true` so the Job recreates cleanly on every sync.
+- **Zero-downtime model upgrades**: Prefer an immutable versioned `EMBED_MODEL_S3_PREFIX` (for example `models/harrier-oss-v1-0.6b/quantized-v2`) rather than overwriting an active prefix in place so running `svc-embed` replicas keep serving cleanly while the new prefix is seeded and rolled out.
+- **Fully offline clusters (no internet egress on `model-seed`)**: Pre-populate a read-only PVC with the Harrier ONNX directory, mount it at `/staging`, remove TCP `443` from `model-seed-egress`, and override container `args` to `["python", "-m", "svc_embed.services.model_seed", "--local-dir", "/staging"]`.
 
 ## 3. Or Apply External S3 Overlay (AWS S3 / GCS / R2)
 

@@ -34,17 +34,19 @@
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `EMBED_INTERNAL_TOKEN` | *(required; fail-closed)* | Shared internal Bearer token checked in constant time on `POST /v1/embed` |
-| `EMBED_ENABLED` | `true` | Enable or disable warm Harrier ONNX workers (`false` returns `200` on `/readyz` and `503` on `/v1/embed`) |
+| `EMBED_ENABLED` | `true` | Enable or disable warm Harrier ONNX workers (`false` skips model sync, returns `200` on `/readyz`, and `503` on `/v1/embed`) |
 | `EMBED_WORKERS` | `2` | Number `K` of warm persistent `eidos index embed-worker` subprocesses |
 | `EMBED_MAX_QUEUE_DEPTH` | `32` | Maximum pending requests waiting for an idle worker before fail-fast `503` + `Retry-After: 1` |
 | `EMBED_STARTUP_TIMEOUT_SECONDS` | `120` | Subprocess launch and JSON readiness handshake timeout |
 | `EMBED_REQUEST_TIMEOUT_SECONDS` | `30` | Per-request embed timeout (`504` + kill and background respawn) |
+| `EMBED_MODEL_SYNC_RETRY_SECONDS` | `5` | Background retry interval while awaiting `model-manifest.json` seeding or RustFS readiness |
 | `EIDOS_SEMANTIC_MODEL_DIR` | `/models` | Local directory containing Harrier ONNX model artifacts |
-| `EIDOS_SEMANTIC_VARIANT` | `quantized` | Model precision variant passed via `--variant` and `model_seed` |
+| `EIDOS_SEMANTIC_VARIANT` | `quantized` | Model precision variant passed via `--variant` and `model_seed` (validated against `model-manifest.json`) |
 | `HF_HUB_OFFLINE` | `1` (Compose/K8s) | When `1`, runs air-gapped and requires SHA-256 `model-manifest.json` verification when `EMBED_MODEL_S3_PREFIX` is set |
 | `EMBED_MODEL_S3_PREFIX` | *(unset)* | Optional RustFS/S3 object prefix seeded by `model_seed` and synced into `EIDOS_SEMANTIC_MODEL_DIR` on startup |
 | `EMBED_SEED_LOCAL_DIR` | *(unset)* | Optional pre-staged local directory for `model_seed` offline imports |
 | `EMBED_SEED_STAGING_DIR` | temp dir | Optional working directory for `eidos index semantic setup` during `model_seed` |
+| `EMBED_SEED_STORAGE_WAIT_SECONDS` | `120` | Max seconds `model_seed` retries `ensure_bucket()` while object storage boots (`0` fails immediately) |
 | `LOG_LEVEL` | `INFO` | Structured JSON log level |
 
 ## Prometheus metrics

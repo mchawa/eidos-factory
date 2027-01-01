@@ -208,7 +208,7 @@ def test_model_seed_atomic_idempotent_and_integrity_verification(tmp_path: Path)
         assert f"{prefix}/{MODEL_MANIFEST_FILENAME}" not in failing_store.put_keys
         assert await failing_store.head_object(f"{prefix}/{MODEL_MANIFEST_FILENAME}") is None
 
-        # 5. Partial upload fails integrity verification under HF_HUB_OFFLINE=1 (missing manifest).
+        # 5. Partial upload (no manifest) under HF_HUB_OFFLINE=1 enters awaiting_seed=True (fail-closed, retryable).
         partial_models = tmp_path / "models-partial"
         sync_partial = await sync_model_cache_from_store(
             model_dir=partial_models,
@@ -219,7 +219,8 @@ def test_model_seed_atomic_idempotent_and_integrity_verification(tmp_path: Path)
         assert sync_partial.attempted is True
         assert sync_partial.succeeded is False
         assert sync_partial.manifest_verified is False
-        assert sync_partial.integrity_error is True
+        assert sync_partial.awaiting_seed is True
+        assert sync_partial.integrity_error is False
 
         # 6. Full air-gapped svc-embed boot (HF_HUB_OFFLINE=1) syncs, verifies SHA-256, and passes /readyz + /v1/embed.
         synced_models = tmp_path / "models-ok"
@@ -244,6 +245,7 @@ def test_model_seed_atomic_idempotent_and_integrity_verification(tmp_path: Path)
             assert sr is not None and sr.succeeded is True
             assert sr.manifest_verified is True
             assert sr.integrity_error is False
+            assert sr.awaiting_seed is False
             assert sr.files_downloaded == len(expected_payload_rels)
             assert not (synced_models / "unrelated.bin").exists()
             assert (synced_models / MODEL_MANIFEST_FILENAME).is_file()
@@ -273,7 +275,8 @@ def test_model_seed_atomic_idempotent_and_integrity_verification(tmp_path: Path)
         assert res_resync.files_downloaded == 0
 
         # 7. Corrupted payload in RustFS (same byte length, flipped byte) fails closed:
-        #    worker pool is NOT warmed, /readyz returns 503, /v1/embed returns 503, corrupt local file is deleted.
+        #    worker pool is NOT warmed, /readyz returns 503, /v1/embed returns 503,
+        #    temp files are cleaned up, and pre-existing local cache is left untouched (never torn).
         corrupt_root = tmp_path / "rustfs-corrupt"
         corrupt_store = FilesystemSnapshotStore(corrupt_root)
         await seed_model_to_store(s3_prefix=prefix, variant="quantized", local_dir=src_dir, store=corrupt_store)
@@ -284,7 +287,7 @@ def test_model_seed_atomic_idempotent_and_integrity_verification(tmp_path: Path)
 
         corrupt_models = tmp_path / "models-corrupt"
         (corrupt_models / "config.json").parent.mkdir(parents=True, exist_ok=True)
-        (corrupt_models / "config.json").write_bytes(flipped_cfg)
+        (corrupt_models / "config.json").write_bytes(b"preexisting-local-bytes")
         pool_bad = EmbeddingWorkerPool(enabled=True, num_workers=1, model_dir=corrupt_models, worker_argv=worker_argv)
         app_bad = build_svc_embed_app(
             pool=pool_bad,
@@ -299,8 +302,10 @@ def test_model_seed_atomic_idempotent_and_integrity_verification(tmp_path: Path)
             assert sr_bad is not None and sr_bad.succeeded is False
             assert sr_bad.manifest_verified is False
             assert sr_bad.integrity_error is True
+            assert sr_bad.awaiting_seed is False
             assert "SHA-256 mismatch" in (sr_bad.warning or "")
-            assert not (corrupt_models / "config.json").exists()
+            assert (corrupt_models / "config.json").read_bytes() == b"preexisting-local-bytes"
+            assert not list(corrupt_models.rglob(".verify-*"))
             assert pool_bad.workers_ready == 0
 
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_bad), base_url="http://test") as client:
@@ -330,14 +335,16 @@ def test_model_seed_atomic_idempotent_and_integrity_verification(tmp_path: Path)
             app_unman.router.lifespan_context(app_unman),
             httpx.AsyncClient(transport=httpx.ASGITransport(app=app_unman), base_url="http://test") as client,
         ):
+            assert app_unman.state.model_sync_result is not None
+            assert app_unman.state.model_sync_result.awaiting_seed is True
             assert (await client.get("/readyz")).status_code == 503
-            assert (
-                await client.post(
-                    "/v1/embed",
-                    headers={"Authorization": "Bearer airgap-tok"},
-                    json={"texts": ["no manifest"]},
-                )
-            ).status_code == 503
+            emb_unman = await client.post(
+                "/v1/embed",
+                headers={"Authorization": "Bearer airgap-tok"},
+                json={"texts": ["no manifest"]},
+            )
+            assert emb_unman.status_code == 503
+            assert "not yet seeded" in emb_unman.json()["error"]
 
     asyncio.run(_run())
 
@@ -480,7 +487,7 @@ def test_model_manifest_and_path_traversal_guards(tmp_path: Path) -> None:
 
         out_err_dir = tmp_path / "out-err"
         (out_err_dir / "config.json").parent.mkdir(parents=True, exist_ok=True)
-        (out_err_dir / "config.json").write_bytes(b"bad")
+        (out_err_dir / "config.json").write_bytes(b"preserved-existing")
         res_dl_err = await sync_model_cache_from_store(
             model_dir=out_err_dir,
             s3_prefix=prefix,
@@ -488,7 +495,8 @@ def test_model_manifest_and_path_traversal_guards(tmp_path: Path) -> None:
             env={"HF_HUB_OFFLINE": "1"},
         )
         assert res_dl_err.integrity_error is True
-        assert not (out_err_dir / "config.json").exists()
+        assert (out_err_dir / "config.json").read_bytes() == b"preserved-existing"
+        assert not list(out_err_dir.rglob(".verify-*"))
 
         # Symlink target file, symlink manifest file, and directory-instead-of-file target are rejected.
         outside = tmp_path / "outside-secret.txt"
@@ -812,7 +820,7 @@ def test_post_manifest_errors_fail_closed_and_fifo_rejected(tmp_path: Path, monk
     worker_argv = _write_fake_embed_worker(tmp_path / "worker.py")
 
     async def _run() -> None:
-        # 1. Pre-manifest StorageError on head_object remains fail-open (integrity_error=False).
+        # 1. Pre-manifest StorageError on head_object under HF_HUB_OFFLINE=1 sets awaiting_seed=True (integrity_error=False).
         class _HeadFailStore(FilesystemSnapshotStore):
             async def head_object(self, key: str) -> StoredObjectMeta | None:
                 del key
@@ -827,6 +835,7 @@ def test_post_manifest_errors_fail_closed_and_fifo_rejected(tmp_path: Path, monk
         assert res_pre.attempted is True
         assert res_pre.succeeded is False
         assert res_pre.integrity_error is False
+        assert res_pre.awaiting_seed is True
         assert "RustFS transiently down" in (res_pre.warning or "")
 
         # 2. Post-manifest list_objects StorageError fails closed (integrity_error=True, /readyz=503, /v1/embed=503).
@@ -892,3 +901,637 @@ def test_post_manifest_errors_fail_closed_and_fifo_rejected(tmp_path: Path, monk
             ).status_code == 503
 
     asyncio.run(_run())
+
+
+def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Path) -> None:
+    """Verify EMBED_ENABLED=false skips model sync completely, awaiting_seed auto-recovers 503->200, and corruption latches 503."""
+    worker_argv = _write_fake_embed_worker(tmp_path / "worker.py", echo_offline=True)
+    src_dir = tmp_path / "src"
+    _populate_harrier_dir(src_dir, variant="quantized")
+    prefix = "models/harrier-oss-v1-0.6b/quantized"
+
+    async def _run() -> None:
+        # 1. EMBED_ENABLED=false skips sync_model_cache_from_store completely (never touches store, /readyz=200).
+        class _FailIfTouchedStore(FilesystemSnapshotStore):
+            async def head_object(self, key: str) -> StoredObjectMeta | None:
+                raise AssertionError(f"Store must not be contacted when EMBED_ENABLED=false (got {key!r})")
+
+        pool_disabled = EmbeddingWorkerPool(
+            enabled=False, num_workers=1, model_dir=tmp_path / "m-disabled", worker_argv=worker_argv
+        )
+        app_disabled = build_svc_embed_app(
+            pool=pool_disabled,
+            internal_token="tok",
+            host_env={"HF_HUB_OFFLINE": "1", "EIDOS_SEMANTIC_VARIANT": "quantized"},
+            model_store=_FailIfTouchedStore(tmp_path / "untouched-store"),
+            model_s3_prefix=prefix,
+            warm_on_startup=True,
+        )
+        async with (
+            app_disabled.router.lifespan_context(app_disabled),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app_disabled), base_url="http://test") as client,
+        ):
+            sr = app_disabled.state.model_sync_result
+            assert sr is not None
+            assert sr.attempted is False
+            assert sr.succeeded is True
+            assert sr.awaiting_seed is False
+            assert sr.integrity_error is False
+            rz = await client.get("/readyz")
+            assert rz.status_code == 200
+            assert rz.json()["enabled"] is False
+            assert rz.json()["ready"] is True
+
+        # 2. Fresh-apply race: svc-embed boots before model-seed publishes manifest -> /readyz=503, then auto-recovers -> 200!
+        store_race = FilesystemSnapshotStore(tmp_path / "race-store")
+        models_race = tmp_path / "models-race"
+        pool_race = EmbeddingWorkerPool(
+            enabled=True,
+            num_workers=1,
+            model_dir=models_race,
+            variant="quantized",
+            worker_argv=worker_argv,
+            host_env={"HF_HUB_OFFLINE": "1"},
+        )
+        app_race = build_svc_embed_app(
+            pool=pool_race,
+            internal_token="tok",
+            host_env={"HF_HUB_OFFLINE": "1", "EIDOS_SEMANTIC_VARIANT": "quantized"},
+            model_store=store_race,
+            model_s3_prefix=prefix,
+            model_sync_retry_seconds=0.05,
+            warm_on_startup=True,
+        )
+        async with (
+            app_race.router.lifespan_context(app_race),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app_race), base_url="http://test") as client,
+        ):
+            assert app_race.state.model_sync_result is not None
+            assert app_race.state.model_sync_result.awaiting_seed is True
+            assert app_race.state.model_sync_result.integrity_error is False
+            assert pool_race.workers_ready == 0
+            assert (await client.get("/readyz")).status_code == 503
+            assert (
+                await client.post("/v1/embed", headers={"Authorization": "Bearer tok"}, json={"texts": ["wait"]})
+            ).status_code == 503
+
+            # Seed completes in RustFS while svc-embed is already running.
+            await seed_model_to_store(s3_prefix=prefix, variant="quantized", local_dir=src_dir, store=store_race)
+
+            recovered = False
+            for _ in range(80):
+                rz = await client.get("/readyz")
+                if rz.status_code == 200 and rz.json()["workers_ready"] == 1:
+                    recovered = True
+                    break
+                await asyncio.sleep(0.05)
+            assert recovered, "svc-embed failed to auto-recover /readyz 503->200 after model-seed completed"
+            assert app_race.state.model_sync_result.manifest_verified is True
+            assert app_race.state.model_sync_result.awaiting_seed is False
+            emb = await client.post("/v1/embed", headers={"Authorization": "Bearer tok"}, json={"texts": ["ready now"]})
+            assert emb.status_code == 200
+
+        # 3. Pre-manifest transient StorageError (RustFS booting) also auto-recovers once RustFS is reachable & seeded.
+        class _BootingStore(FilesystemSnapshotStore):
+            def __init__(self, root_dir: Path) -> None:
+                super().__init__(root_dir)
+                self.booted = False
+
+            async def head_object(self, key: str) -> StoredObjectMeta | None:
+                if not self.booted:
+                    raise StorageError("Connection refused: RustFS booting")
+                return await super().head_object(key)
+
+        booting_store = _BootingStore(tmp_path / "booting-store")
+        booting_store.booted = True
+        await seed_model_to_store(s3_prefix=prefix, variant="quantized", local_dir=src_dir, store=booting_store)
+        booting_store.booted = False
+        pool_boot = EmbeddingWorkerPool(
+            enabled=True,
+            num_workers=1,
+            model_dir=tmp_path / "models-boot",
+            variant="quantized",
+            worker_argv=worker_argv,
+        )
+        app_boot = build_svc_embed_app(
+            pool=pool_boot,
+            internal_token="tok",
+            host_env={"HF_HUB_OFFLINE": "1"},
+            model_store=booting_store,
+            model_s3_prefix=prefix,
+            model_sync_retry_seconds=0.05,
+            warm_on_startup=True,
+        )
+        async with (
+            app_boot.router.lifespan_context(app_boot),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app_boot), base_url="http://test") as client,
+        ):
+            assert app_boot.state.model_sync_result.awaiting_seed is True
+            assert (await client.get("/readyz")).status_code == 503
+            booting_store.booted = True
+            recovered_boot = False
+            for _ in range(80):
+                if (await client.get("/readyz")).status_code == 200:
+                    recovered_boot = True
+                    break
+                await asyncio.sleep(0.05)
+            assert recovered_boot
+
+        # 4. Corrupt manifest appearing during background retry latches integrity_error=True permanently (no worker start).
+        corrupt_retry_store = FilesystemSnapshotStore(tmp_path / "corrupt-retry-store")
+        pool_cr = EmbeddingWorkerPool(
+            enabled=True, num_workers=1, model_dir=tmp_path / "models-cr", variant="quantized", worker_argv=worker_argv
+        )
+        app_cr = build_svc_embed_app(
+            pool=pool_cr,
+            internal_token="tok",
+            host_env={"HF_HUB_OFFLINE": "1"},
+            model_store=corrupt_retry_store,
+            model_s3_prefix=prefix,
+            model_sync_retry_seconds=0.05,
+            warm_on_startup=True,
+        )
+        async with (
+            app_cr.router.lifespan_context(app_cr),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app_cr), base_url="http://test") as client,
+        ):
+            assert app_cr.state.model_sync_result.awaiting_seed is True
+            await corrupt_retry_store.put_object_bytes(f"{prefix}/{MODEL_MANIFEST_FILENAME}", b"{corrupt")
+            latched = False
+            for _ in range(60):
+                sr_cr = app_cr.state.model_sync_result
+                if sr_cr is not None and sr_cr.integrity_error:
+                    latched = True
+                    break
+                await asyncio.sleep(0.03)
+            assert latched
+            assert app_cr.state.model_sync_result.awaiting_seed is False
+            assert pool_cr.workers_ready == 0
+            assert (await client.get("/readyz")).status_code == 503
+            emb_cr = await client.post("/v1/embed", headers={"Authorization": "Bearer tok"}, json={"texts": ["x"]})
+            assert emb_cr.status_code == 503
+            assert "integrity verification failed" in emb_cr.json()["error"]
+
+        # 5. Invalid model_sync_retry_seconds rejected cleanly.
+        with pytest.raises(ValueError, match="model_sync_retry_seconds"):
+            build_svc_embed_app(model_sync_retry_seconds=0)
+        with pytest.raises(ValueError, match="EMBED_MODEL_SYNC_RETRY_SECONDS"):
+            build_svc_embed_app(host_env={"EMBED_MODEL_SYNC_RETRY_SECONDS": "nan"})
+
+    asyncio.run(_run())
+
+
+def test_atomic_mid_sync_preserves_v1_cache_variant_mismatch_stale_pruning_and_prefix_isolation(
+    tmp_path: Path,
+) -> None:
+    """Verify atomic multi-file staging preserves v1 cache on mid-sync failure, rejects variant mismatch, prunes stale files, and isolates unmanifested prefixes."""
+    prefix = "models/harrier"
+
+    async def _run() -> None:
+        # 1. Seed v1 and sync into local cache.
+        v1_src = tmp_path / "v1-src"
+        v1_files = _populate_harrier_dir(v1_src, variant="quantized")
+        store = FilesystemSnapshotStore(tmp_path / "store")
+        await seed_model_to_store(s3_prefix=prefix, variant="quantized", local_dir=v1_src, store=store)
+
+        models_dir = tmp_path / "models-cache"
+        # Plant stale files (.manifest.json, *.pruned.onnx, old fp16 weights, obsolete dir) before sync.
+        (models_dir / "onnx").mkdir(parents=True, exist_ok=True)
+        (models_dir / ".manifest.json").write_bytes(b'{"eidos_sidecar": true}')
+        (models_dir / "onnx" / "model_quantized.pruned.onnx").write_bytes(b"stale-pruned")
+        (models_dir / "onnx" / "model_fp16.onnx_data").write_bytes(b"stale-fp16-weights")
+        (models_dir / "obsolete" / "junk.bin").parent.mkdir(parents=True, exist_ok=True)
+        (models_dir / "obsolete" / "junk.bin").write_bytes(b"junk")
+
+        res_v1 = await sync_model_cache_from_store(
+            model_dir=models_dir,
+            s3_prefix=prefix,
+            store=store,
+            env={"HF_HUB_OFFLINE": "1", "EIDOS_SEMANTIC_VARIANT": "quantized"},
+        )
+        assert res_v1.succeeded is True
+        assert res_v1.manifest_verified is True
+        # Stale local files and obsolete directory must be pruned after atomic commit.
+        assert not (models_dir / ".manifest.json").exists()
+        assert not (models_dir / "onnx" / "model_quantized.pruned.onnx").exists()
+        assert not (models_dir / "onnx" / "model_fp16.onnx_data").exists()
+        assert not (models_dir / "obsolete").exists()
+        v1_manifest_bytes = (models_dir / MODEL_MANIFEST_FILENAME).read_bytes()
+
+        # 2. Publish v2 where config.json changes cleanly, but onnx/model_quantized.onnx is corrupted after manifest write.
+        v2_src = tmp_path / "v2-src"
+        _populate_harrier_dir(
+            v2_src,
+            variant="quantized",
+            extra={
+                "config.json": b'{"architectures":["Qwen3Model"],"hidden_size":2048,"ver":2}',
+                "onnx/model_quantized.onnx": b"onnx-graph-bytes-v2-valid",
+            },
+        )
+        await seed_model_to_store(s3_prefix=prefix, variant="quantized", local_dir=v2_src, force=True, store=store)
+        orig_v2_onnx = (v2_src / "onnx" / "model_quantized.onnx").read_bytes()
+        corrupt_v2_onnx = bytes([orig_v2_onnx[0] ^ 0xFF]) + orig_v2_onnx[1:]
+        await store.put_object_bytes(f"{prefix}/onnx/model_quantized.onnx", corrupt_v2_onnx)
+
+        # Mid-sync failure on file #2 must NOT overwrite config.json from v1 or leave temp files behind!
+        res_v2_fail = await sync_model_cache_from_store(
+            model_dir=models_dir,
+            s3_prefix=prefix,
+            store=store,
+            env={"HF_HUB_OFFLINE": "1", "EIDOS_SEMANTIC_VARIANT": "quantized"},
+        )
+        assert res_v2_fail.succeeded is False
+        assert res_v2_fail.integrity_error is True
+        assert "SHA-256 mismatch" in (res_v2_fail.warning or "")
+        assert not list(models_dir.rglob(".verify-*"))
+        for rel, content in v1_files.items():
+            assert (models_dir / rel).read_bytes() == content, f"v1 cache file {rel} was torn on failed v2 sync!"
+        assert (models_dir / MODEL_MANIFEST_FILENAME).read_bytes() == v1_manifest_bytes
+
+        # 3. Variant mismatch fails closed (integrity_error=True) both via expected_variant arg and EIDOS_SEMANTIC_VARIANT env.
+        fp16_src = tmp_path / "fp16-src"
+        _populate_harrier_dir(fp16_src, variant="fp16")
+        fp16_store = FilesystemSnapshotStore(tmp_path / "fp16-store")
+        await seed_model_to_store(s3_prefix=prefix, variant="fp16", local_dir=fp16_src, store=fp16_store)
+
+        res_mismatch_env = await sync_model_cache_from_store(
+            model_dir=tmp_path / "out-mismatch-env",
+            s3_prefix=prefix,
+            store=fp16_store,
+            env={"HF_HUB_OFFLINE": "1", "EIDOS_SEMANTIC_VARIANT": "quantized"},
+        )
+        assert res_mismatch_env.succeeded is False
+        assert res_mismatch_env.integrity_error is True
+        assert "does not match expected" in (res_mismatch_env.warning or "")
+
+        res_mismatch_arg = await sync_model_cache_from_store(
+            model_dir=tmp_path / "out-mismatch-arg",
+            s3_prefix=prefix,
+            store=fp16_store,
+            env={"HF_HUB_OFFLINE": "1"},
+            expected_variant="fp32",
+        )
+        assert res_mismatch_arg.succeeded is False
+        assert res_mismatch_arg.integrity_error is True
+        assert "does not match expected" in (res_mismatch_arg.warning or "")
+
+        # 4. Unmanifested fallback (HF_HUB_OFFLINE != 1) appends trailing slash so sibling prefix cannot leak.
+        unman_store = FilesystemSnapshotStore(tmp_path / "unman-store")
+        await unman_store.put_object_bytes("models/harrier/config.json", b'{"ok":true}')
+        await unman_store.put_object_bytes("models/harrier-other/leak.bin", b"must-not-leak")
+        unman_out = tmp_path / "unman-out"
+        res_unman = await sync_model_cache_from_store(
+            model_dir=unman_out,
+            s3_prefix="models/harrier",
+            store=unman_store,
+            env={},
+        )
+        assert res_unman.succeeded is True
+        assert res_unman.files_downloaded == 1
+        assert (unman_out / "config.json").is_file()
+        assert not (unman_out / "leak.bin").exists()
+        assert not list(unman_out.rglob("*leak*"))
+
+    asyncio.run(_run())
+
+
+def test_manifest_hardening_and_model_seed_resilience_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Cover hardened ModelManifest checks, storage wait retries, Git-root escape, payload filtering, variant checks, SSL_CERT_DIR, empty env vars, and remote orphan pruning."""
+    sha = "b" * 64
+    base_files = [
+        ModelManifestFile(path="config.json", size_bytes=2, sha256=sha),
+        ModelManifestFile(path="tokenizer.json", size_bytes=2, sha256=sha),
+        ModelManifestFile(path="onnx/model_quantized.onnx", size_bytes=4, sha256=sha),
+    ]
+
+    # 1. ModelManifest hardening: blank fields, unsupported variant, >128 files, NFC duplicate, ancestor collision, missing required files, *.tmp/*.pruned.onnx/nested metadata.
+    for bad_rel in (
+        "onnx/model.tmp",
+        "onnx/model_quantized.pruned.onnx",
+        "onnx/.manifest.json",
+        "onnx/model-manifest.json",
+    ):
+        with pytest.raises(ModelIntegrityError):
+            validate_manifest_rel_path(bad_rel)
+
+    with pytest.raises(ValidationError, match="blank"):
+        ModelManifest(model_id="   ", variant="quantized", created_at="2027-01-01T00:00:00Z", files=base_files)
+    with pytest.raises(ValidationError, match="blank"):
+        ModelManifest(model_id="m", variant="quantized", created_at="   ", files=base_files)
+    with pytest.raises(ValidationError, match="Unsupported variant"):
+        ModelManifest(model_id="m", variant="int4", created_at="2027-01-01T00:00:00Z", files=base_files)
+    with pytest.raises(ValidationError, match="blank"):
+        ModelManifest(model_id="m", variant="  ", created_at="2027-01-01T00:00:00Z", files=base_files)
+
+    # >128 files rejected.
+    too_many = list(base_files) + [
+        ModelManifestFile(path=f"extra/f{i}.bin", size_bytes=1, sha256=sha) for i in range(126)
+    ]
+    with pytest.raises(ValidationError):
+        ModelManifest(model_id="m", variant="quantized", created_at="2027-01-01T00:00:00Z", files=too_many)
+
+    # Unicode NFC casefold duplicate rejected (NFD vs NFC).
+    with pytest.raises(ValidationError, match="Duplicate artifact path"):
+        ModelManifest(
+            model_id="m",
+            variant="quantized",
+            created_at="2027-01-01T00:00:00Z",
+            files=[
+                *base_files,
+                ModelManifestFile(path="onnx/e\u0301.bin", size_bytes=1, sha256=sha),
+                ModelManifestFile(path="onnx/\u00e9.bin", size_bytes=1, sha256=sha),
+            ],
+        )
+
+    # File-vs-directory ancestor collision rejected (including casefold).
+    with pytest.raises(ValidationError, match="ancestor collision"):
+        ModelManifest(
+            model_id="m",
+            variant="quantized",
+            created_at="2027-01-01T00:00:00Z",
+            files=[*base_files, ModelManifestFile(path="onnx", size_bytes=1, sha256=sha)],
+        )
+    with pytest.raises(ValidationError, match="ancestor collision"):
+        ModelManifest(
+            model_id="m",
+            variant="quantized",
+            created_at="2027-01-01T00:00:00Z",
+            files=[*base_files, ModelManifestFile(path="ONNX", size_bytes=1, sha256=sha)],
+        )
+
+    # Missing config.json / tokenizer.json / .onnx rejected in ModelManifest.
+    with pytest.raises(ValidationError, match=r"config\.json"):
+        ModelManifest(
+            model_id="m",
+            variant="quantized",
+            created_at="2027-01-01T00:00:00Z",
+            files=[base_files[1], base_files[2]],
+        )
+    with pytest.raises(ValidationError, match=r"\.onnx"):
+        ModelManifest(
+            model_id="m",
+            variant="quantized",
+            created_at="2027-01-01T00:00:00Z",
+            files=[base_files[0], base_files[1]],
+        )
+
+    async def _run() -> None:
+        prefix = "models/hardened"
+        src_q = tmp_path / "src-q"
+        _populate_harrier_dir(
+            src_q,
+            variant="quantized",
+            extra={
+                "onnx/model_quantized.pruned.onnx": b"pruned-ignore",
+                "onnx/download.tmp": b"tmp-ignore",
+                "onnx/.manifest.json": b'{"ignore": true}',
+            },
+        )
+
+        # 2. Bounded RustFS readiness retry loop on ensure_bucket() + storage_wait_seconds=0 immediate fail.
+        monkeypatch.setattr("svc_embed.services.model_seed._STORAGE_RETRY_INITIAL_DELAY_SECONDS", 0.01)
+        monkeypatch.setattr("svc_embed.services.model_seed._STORAGE_RETRY_MAX_DELAY_SECONDS", 0.02)
+
+        class _FlakyBucketStore(FilesystemSnapshotStore):
+            def __init__(self, root_dir: Path, *, fail_times: int) -> None:
+                super().__init__(root_dir)
+                self.fail_times = fail_times
+                self.ensure_calls = 0
+
+            async def ensure_bucket(self) -> None:
+                self.ensure_calls += 1
+                if self.ensure_calls <= self.fail_times:
+                    raise StorageError(f"RustFS starting (attempt {self.ensure_calls})")
+                await super().ensure_bucket()
+
+        flaky_ok = _FlakyBucketStore(tmp_path / "flaky-ok-store", fail_times=2)
+        res_retry = await seed_model_to_store(
+            s3_prefix=prefix,
+            variant="quantized",
+            local_dir=src_q,
+            storage_wait_seconds=2.0,
+            store=flaky_ok,
+        )
+        assert res_retry.action == "seeded"
+        assert flaky_ok.ensure_calls == 3
+        # Ignored files (.pruned.onnx, .tmp, nested .manifest.json) must not be uploaded.
+        uploaded_rels = {entry.path for entry in res_retry.manifest.files}
+        assert "onnx/model_quantized.pruned.onnx" not in uploaded_rels
+        assert "onnx/download.tmp" not in uploaded_rels
+        assert "onnx/.manifest.json" not in uploaded_rels
+
+        flaky_zero = _FlakyBucketStore(tmp_path / "flaky-zero-store", fail_times=5)
+        with pytest.raises(StorageError, match="RustFS starting"):
+            await seed_model_to_store(
+                s3_prefix=prefix,
+                variant="quantized",
+                local_dir=src_q,
+                storage_wait_seconds=0.0,
+                store=flaky_zero,
+            )
+        assert flaky_zero.ensure_calls == 1
+
+        with pytest.raises(ValueError, match="storage_wait_seconds"):
+            await seed_model_to_store(s3_prefix=prefix, storage_wait_seconds=-1, store=flaky_ok)
+
+        # 3. --force and variant switch prune stale remote objects under <prefix>/ without touching sibling prefix!
+        await flaky_ok.put_object_bytes(f"{prefix}-sibling/keep.bin", b"keep-me")
+        src_fp16 = tmp_path / "src-fp16"
+        _populate_harrier_dir(src_fp16, variant="fp16")
+        res_switch = await seed_model_to_store(
+            s3_prefix=prefix,
+            variant="fp16",
+            local_dir=src_fp16,
+            force=True,
+            store=flaky_ok,
+        )
+        assert res_switch.action == "seeded"
+        remaining_keys = {obj.key for obj in await flaky_ok.list_objects(f"{prefix}/")}
+        assert f"{prefix}/onnx/model_quantized.onnx" not in remaining_keys
+        assert f"{prefix}/onnx/model_quantized.onnx_data" not in remaining_keys
+        assert f"{prefix}/onnx/model_fp16.onnx" in remaining_keys
+        assert f"{prefix}/onnx/model_fp16.onnx_data" in remaining_keys
+        assert await flaky_ok.head_object(f"{prefix}-sibling/keep.bin") is not None
+
+        # 4. --local-dir guards: 0-byte artifact rejection, cross-variant ONNX rejection, os.walk onerror -> ModelSeedError.
+        zero_dir = tmp_path / "zero-byte-src"
+        _populate_harrier_dir(zero_dir, variant="quantized")
+        (zero_dir / "onnx" / "model_quantized.onnx").write_bytes(b"")
+        with pytest.raises(ModelSeedError, match=r"0-byte"):
+            await seed_model_to_store(
+                s3_prefix=prefix, variant="quantized", local_dir=zero_dir, force=True, store=flaky_ok
+            )
+
+        wrong_var_dir = tmp_path / "wrong-var-src"
+        _populate_harrier_dir(wrong_var_dir, variant="fp16")
+        with pytest.raises(ModelSeedError, match="conflict with requested variant"):
+            await seed_model_to_store(
+                s3_prefix=prefix, variant="quantized", local_dir=wrong_var_dir, force=True, store=flaky_ok
+            )
+
+        mixed_var_dir = tmp_path / "mixed-var-src"
+        _populate_harrier_dir(
+            mixed_var_dir,
+            variant="quantized",
+            extra={"onnx/model_fp16.onnx": b"other-variant-graph"},
+        )
+        with pytest.raises(ModelSeedError, match="conflict with requested variant"):
+            await seed_model_to_store(
+                s3_prefix=prefix, variant="quantized", local_dir=mixed_var_dir, force=True, store=flaky_ok
+            )
+
+        def _fake_walk_error(*_args: Any, **kwargs: Any) -> Any:
+            onerror = kwargs.get("onerror")
+            assert callable(onerror)
+            onerror(PermissionError("unreadable subdir"))
+            return iter(())
+
+        with monkeypatch.context() as mp:
+            mp.setattr("svc_embed.services.model_seed.os.walk", _fake_walk_error)
+            with pytest.raises(ModelSeedError, match="Failed to read model directory"):
+                await seed_model_to_store(
+                    s3_prefix=prefix, variant="quantized", local_dir=src_q, force=True, store=flaky_ok
+                )
+
+        # 5. CLI-staged mode: Git-root escape rejection, downloaded/skipped filtering, SSL_CERT_DIR, stderr+stdout error detail.
+        escaped_model_dir = tmp_path / "enclosing-git-root" / "eidos" / ".cache" / "models" / "harrier"
+        _populate_harrier_dir(escaped_model_dir, variant="quantized")
+
+        cli_captured = tmp_path / "cli_captured.json"
+        fake_cli = tmp_path / "fake_eidos_hardened.py"
+        fake_cli.write_text(
+            f"""#!/usr/bin/env python3
+import os, pathlib, sys, orjson
+argv = sys.argv[1:]
+mode = os.environ.get("FAKE_CLI_MODE", "filter")
+pathlib.Path({str(cli_captured)!r}).write_bytes(orjson.dumps({{"env": dict(os.environ)}}))
+if mode == "both_streams_fail":
+    sys.stderr.write("stderr-warning-line\\n")
+    sys.stdout.write('{{"error": "stdout-root-cause"}}\\n')
+    raise SystemExit(1)
+if mode == "escape_git_root":
+    sys.stdout.write(orjson.dumps({{"model_dir": {str(escaped_model_dir)!r}}}).decode() + "\\n")
+    raise SystemExit(0)
+eidos_dir = pathlib.Path(argv[argv.index("--path") + 1])
+model_dir = eidos_dir / ".cache" / "models" / "harrier-oss-v1-0.6b"
+(model_dir / "onnx").mkdir(parents=True, exist_ok=True)
+(model_dir / "config.json").write_bytes(b'{{"ok":true}}')
+(model_dir / "tokenizer.json").write_bytes(b'{{"v":1}}')
+(model_dir / "onnx" / "model_quantized.onnx").write_bytes(b"q-graph")
+(model_dir / "onnx" / "model_quantized.onnx_data").write_bytes(b"q-weights")
+(model_dir / "onnx" / "model_quantized.pruned.onnx").write_bytes(b"pruned-junk")
+(model_dir / "onnx" / "model_fp16.onnx").write_bytes(b"stale-fp16-in-staging")
+payload = {{
+    "model_dir": str(model_dir),
+    "model_id": "onnx-community/harrier-oss-v1-0.6b-ONNX",
+    "downloaded": [
+        "onnx/model_quantized.onnx",
+        str(model_dir / "onnx" / "model_quantized.onnx_data"),
+        "onnx/model_quantized.pruned.onnx",
+    ],
+    "skipped": ["config.json", str(model_dir / "tokenizer.json")],
+}}
+sys.stdout.write(orjson.dumps(payload).decode() + "\\n")
+""",
+            encoding="utf-8",
+        )
+        fake_cli.chmod(0o755)
+
+        def _make_wrapper(mode_name: str) -> str:
+            w = tmp_path / f"wrap_{mode_name}.sh"
+            w.write_text(
+                f'#!/bin/sh\nFAKE_CLI_MODE={mode_name} exec {sys.executable} {fake_cli} "$@"\n',
+                encoding="utf-8",
+            )
+            w.chmod(0o755)
+            return str(w)
+
+        # Git-root escape rejected with actionable message.
+        with pytest.raises(ModelSeedError, match=r"outside staging directory.*Git"):
+            await seed_model_to_store(
+                s3_prefix=prefix,
+                variant="quantized",
+                staging_dir=tmp_path / "stage-escape",
+                eidos_binary=_make_wrapper("escape_git_root"),
+                force=True,
+                store=flaky_ok,
+                env={"PATH": os.environ.get("PATH", "/usr/bin")},
+            )
+
+        # Non-zero exit includes BOTH stderr and stdout details.
+        with pytest.raises(ModelSeedError) as exc_both:
+            await seed_model_to_store(
+                s3_prefix=prefix,
+                variant="quantized",
+                staging_dir=tmp_path / "stage-err",
+                eidos_binary=_make_wrapper("both_streams_fail"),
+                force=True,
+                store=flaky_ok,
+                env={"PATH": os.environ.get("PATH", "/usr/bin")},
+            )
+        assert "stderr-warning-line" in str(exc_both.value)
+        assert "stdout-root-cause" in str(exc_both.value)
+
+        # downloaded + skipped restricts uploads (ignoring stale fp16 & pruned ONNX in staging) + forwards SSL_CERT_DIR.
+        res_filtered = await seed_model_to_store(
+            s3_prefix=prefix,
+            variant="quantized",
+            staging_dir=tmp_path / "stage-filter",
+            eidos_binary=_make_wrapper("filter"),
+            force=True,
+            store=flaky_ok,
+            env={
+                "PATH": os.environ.get("PATH", "/usr/bin"),
+                "SSL_CERT_DIR": "/etc/ssl/certs",
+                "S3_SECRET_ACCESS_KEY": "must-not-leak",
+            },
+        )
+        assert res_filtered.action == "seeded"
+        filtered_rels = {entry.path for entry in res_filtered.manifest.files}
+        assert filtered_rels == {
+            "config.json",
+            "tokenizer.json",
+            "onnx/model_quantized.onnx",
+            "onnx/model_quantized.onnx_data",
+        }
+        captured_env = orjson.loads(cli_captured.read_bytes())["env"]
+        assert captured_env.get("SSL_CERT_DIR") == "/etc/ssl/certs"
+        assert "S3_SECRET_ACCESS_KEY" not in captured_env
+
+    asyncio.run(_run())
+
+    # 6. CLI main(): empty EIDOS_SEMANTIC_VARIANT="" / EIDOS_BINARY="" / LOG_LEVEL="" fall back cleanly to defaults,
+    #    and invalid EMBED_SEED_STORAGE_WAIT_SECONDS exits 1.
+    empty_env_store = tmp_path / "empty-env-store"
+    empty_env_local = tmp_path / "empty-env-local"
+    _populate_harrier_dir(empty_env_local, variant="quantized")
+    monkeypatch.setenv("STORAGE_BACKEND", "filesystem")
+    monkeypatch.setenv("SNAPSHOT_LOCAL_DIR", str(empty_env_store))
+    monkeypatch.setenv("EMBED_MODEL_S3_PREFIX", "models/empty-env")
+    monkeypatch.setenv("EMBED_SEED_LOCAL_DIR", str(empty_env_local))
+    monkeypatch.setenv("EIDOS_SEMANTIC_VARIANT", "")
+    monkeypatch.setenv("EIDOS_BINARY", "")
+    monkeypatch.setenv("LOG_LEVEL", "")
+    monkeypatch.setenv("EMBED_SEED_STORAGE_WAIT_SECONDS", "0")
+
+    model_seed_main([])
+    out_empty = orjson.loads(capsys.readouterr().out)
+    assert out_empty["action"] == "seeded"
+    assert out_empty["variant"] == "quantized"
+
+    monkeypatch.setenv("EMBED_SEED_STORAGE_WAIT_SECONDS", "not-a-number")
+    with pytest.raises(SystemExit) as exc_bad_wait:
+        model_seed_main([])
+    assert exc_bad_wait.value.code == 1
+    monkeypatch.delenv("EMBED_SEED_STORAGE_WAIT_SECONDS", raising=False)
+
+    help_proc = subprocess.run(
+        [sys.executable, "-m", "svc_embed.services.model_seed", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_proc.returncode == 0, help_proc.stderr
+    assert "--storage-wait-seconds" in help_proc.stdout

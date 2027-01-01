@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import logging
@@ -10,6 +11,7 @@ import os
 import re
 import secrets
 import tempfile
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,9 +34,12 @@ _logger = logging.getLogger(__name__)
 MODEL_MANIFEST_FILENAME = "model-manifest.json"
 MODEL_MANIFEST_SCHEMA_VERSION = 1
 MAX_MANIFEST_BYTES = 1024 * 1024  # 1 MiB safety cap on model-manifest.json
+MAX_MANIFEST_FILES = 128
+SUPPORTED_VARIANTS: tuple[str, ...] = ("quantized", "fp32", "fp16")
 _HASH_CHUNK_SIZE = 65_536
 _SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _TRANSIENT_PREFIXES = (".s3-dl-", ".fs-", ".verify-")
+_TRANSIENT_SUFFIXES = (".part", ".lock", ".tmp", ".pruned.onnx")
 _IGNORED_MANIFEST_NAMES = frozenset({MODEL_MANIFEST_FILENAME, ".manifest.json"})
 
 
@@ -42,16 +47,25 @@ class ModelIntegrityError(RuntimeError):
     """Raised when a model manifest or downloaded artifact fails integrity or path-safety verification."""
 
 
+def is_ignored_model_rel_path(rel_path: str) -> bool:
+    """Return True when a relative POSIX path targets metadata, transient, temp, or pruned sidecar files."""
+    segments = rel_path.split("/")
+    if segments[-1] in _IGNORED_MANIFEST_NAMES:
+        return True
+    return any(seg.startswith(_TRANSIENT_PREFIXES) or seg.endswith(_TRANSIENT_SUFFIXES) for seg in segments)
+
+
 def validate_manifest_rel_path(rel_path: str) -> str:
     """Validate a manifest-relative POSIX artifact path, blocking traversal, drives, symlinks, and temp names."""
     norm = validate_object_key(rel_path)
     if ":" in norm:
         raise ModelIntegrityError(f"Model manifest path must not contain ':': {rel_path!r}")
-    if norm in _IGNORED_MANIFEST_NAMES:
+    segments = norm.split("/")
+    if segments[-1] in _IGNORED_MANIFEST_NAMES:
         raise ModelIntegrityError(f"Model manifest must not reference metadata file: {rel_path!r}")
-    for seg in norm.split("/"):
-        if seg.startswith(_TRANSIENT_PREFIXES) or seg.endswith((".part", ".lock")):
-            raise ModelIntegrityError(f"Model manifest path references transient file segment: {rel_path!r}")
+    for seg in segments:
+        if seg.startswith(_TRANSIENT_PREFIXES) or seg.endswith(_TRANSIENT_SUFFIXES):
+            raise ModelIntegrityError(f"Model manifest path references transient or pruned file segment: {rel_path!r}")
     return norm
 
 
@@ -95,16 +109,57 @@ class ModelManifest(BaseModel):
     revision: str | None = None
     variant: str = Field(min_length=1)
     created_at: str = Field(min_length=1)
-    files: list[ModelManifestFile] = Field(min_length=1)
+    files: list[ModelManifestFile] = Field(min_length=1, max_length=MAX_MANIFEST_FILES)
+
+    @field_validator("model_id", "created_at")
+    @classmethod
+    def _validate_non_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Field must not be blank.")
+        return cleaned
+
+    @field_validator("revision")
+    @classmethod
+    def _validate_revision(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("variant")
+    @classmethod
+    def _validate_variant(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if not cleaned:
+            raise ValueError("variant must not be blank.")
+        if cleaned not in SUPPORTED_VARIANTS:
+            raise ValueError(f"Unsupported variant {value!r}; expected one of {', '.join(SUPPORTED_VARIANTS)}.")
+        return cleaned
 
     @model_validator(mode="after")
-    def _validate_unique_paths(self) -> ModelManifest:
-        seen: set[str] = set()
+    def _validate_files(self) -> ModelManifest:
+        seen_folded: set[str] = set()
         for entry in self.files:
-            key = entry.path.lower()
-            if key in seen:
+            folded = unicodedata.normalize("NFC", entry.path).casefold()
+            if folded in seen_folded:
                 raise ValueError(f"Duplicate artifact path in model manifest: {entry.path!r}")
-            seen.add(key)
+            seen_folded.add(folded)
+
+        for entry in self.files:
+            folded_parts = unicodedata.normalize("NFC", entry.path).casefold().split("/")
+            for depth in range(1, len(folded_parts)):
+                ancestor = "/".join(folded_parts[:depth])
+                if ancestor in seen_folded:
+                    raise ValueError(
+                        f"File-vs-directory ancestor collision in model manifest: {entry.path!r} collides with {ancestor!r}"
+                    )
+
+        rel_paths = {entry.path for entry in self.files}
+        if "config.json" not in rel_paths or "tokenizer.json" not in rel_paths:
+            raise ValueError("Model manifest must include required metadata files ('config.json', 'tokenizer.json').")
+        if not any(path.endswith(".onnx") for path in rel_paths):
+            raise ValueError("Model manifest must include at least one '.onnx' model graph file.")
         return self
 
 
@@ -120,6 +175,7 @@ class ModelSyncResult:
     warning: str | None = None
     manifest_verified: bool = False
     integrity_error: bool = False
+    awaiting_seed: bool = False
 
 
 def compute_file_sha256(path: Path) -> str:
@@ -151,6 +207,40 @@ def _safe_target_path(target_root: Path, rel_path: str) -> Path:
     if not resolved.is_relative_to(target_root) or resolved == target_root:
         raise ModelIntegrityError(f"Model artifact path escapes target directory: {norm!r}")
     return resolved
+
+
+def _ensure_parent_dirs(parent: Path, root: Path, created_dirs: list[Path]) -> None:
+    """Create missing directories between ``root`` and ``parent``, recording newly created paths for rollback."""
+    missing: list[Path] = []
+    cur = parent
+    while cur != root and not cur.exists():
+        missing.append(cur)
+        cur = cur.parent
+    for directory in reversed(missing):
+        directory.mkdir(exist_ok=True)
+        created_dirs.append(directory)
+
+
+def _prune_stale_local_files(target_root: Path, keep_rel_paths: set[str]) -> int:
+    """Remove non-manifest files (stale sidecars, old variants, pruned ONNX graphs) and empty dirs in ``target_root``."""
+    pruned = 0
+    for dirpath, dirnames, filenames in os.walk(target_root, topdown=False, followlinks=False):
+        current = Path(dirpath)
+        for filename in filenames:
+            file_path = current / filename
+            rel_posix = file_path.relative_to(target_root).as_posix()
+            if rel_posix not in keep_rel_paths:
+                file_path.unlink(missing_ok=True)
+                pruned += 1
+        for dirname in dirnames:
+            dir_path = current / dirname
+            if dir_path.is_symlink():
+                dir_path.unlink(missing_ok=True)
+                pruned += 1
+            else:
+                with contextlib.suppress(OSError):
+                    dir_path.rmdir()
+    return pruned
 
 
 def _write_bytes_atomically(dest: Path, data: bytes) -> None:
@@ -226,10 +316,17 @@ async def _verify_and_sync_manifest(
     manifest: ModelManifest,
     manifest_bytes: bytes,
 ) -> int:
-    """Verify remote presence/sizes and sync every manifest artifact atomically with SHA-256 verification."""
+    """Verify remote presence/sizes and stage ALL manifest downloads before atomically committing them."""
     remote_objects = await store.list_objects(f"{norm_prefix}/")
     remote_map = {obj.key: obj for obj in remote_objects}
 
+    local_manifest_path = target_root / MODEL_MANIFEST_FILENAME
+    if local_manifest_path.is_symlink():
+        raise ModelIntegrityError(f"Refusing to overwrite symlink manifest path: '{local_manifest_path}'.")
+    if local_manifest_path.exists() and not local_manifest_path.is_file():
+        raise ModelIntegrityError(f"Target model manifest path is not a regular file: '{local_manifest_path}'.")
+
+    resolved_entries: list[tuple[ModelManifestFile, Path]] = []
     for entry in manifest.files:
         remote_key = f"{norm_prefix}/{entry.path}"
         meta = remote_map.get(remote_key)
@@ -240,53 +337,63 @@ async def _verify_and_sync_manifest(
                 f"Remote size mismatch for '{remote_key}': manifest expects {entry.size_bytes} bytes, "
                 f"storage has {meta.size_bytes} bytes."
             )
-
-    downloaded = 0
-    for entry in manifest.files:
-        remote_key = f"{norm_prefix}/{entry.path}"
         dest = _safe_target_path(target_root, entry.path)
         if dest.exists() and not dest.is_file():
             raise ModelIntegrityError(f"Target model artifact path is not a regular file: {entry.path!r}")
-        if dest.is_file() and dest.stat().st_size == entry.size_bytes:
-            local_sha = await asyncio.to_thread(compute_file_sha256, dest)
-            if hmac.compare_digest(local_sha, entry.sha256):
-                continue
+        resolved_entries.append((entry, dest))
 
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp_dest = dest.parent / f".verify-{secrets.token_hex(6)}.part"
-        try:
+    staged_moves: list[tuple[Path, Path]] = []
+    staged_temps: list[Path] = []
+    created_dirs: list[Path] = []
+    committed = False
+    try:
+        # Phase 1: Download and verify EVERY missing/outdated artifact into temp files without mutating target files.
+        for entry, dest in resolved_entries:
+            if dest.is_file() and dest.stat().st_size == entry.size_bytes:
+                local_sha = await asyncio.to_thread(compute_file_sha256, dest)
+                if hmac.compare_digest(local_sha, entry.sha256):
+                    continue
+
+            remote_key = f"{norm_prefix}/{entry.path}"
+            _ensure_parent_dirs(dest.parent, target_root, created_dirs)
+            tmp_dest = dest.parent / f".verify-{secrets.token_hex(8)}.part"
+            staged_temps.append(tmp_dest)
             try:
                 await store.get_object_to_file(remote_key, tmp_dest)
             except (ObjectNotFoundError, StorageError, OSError) as exc:
-                if dest.exists() and not dest.is_symlink():
-                    dest.unlink(missing_ok=True)
                 raise ModelIntegrityError(f"Failed to download model artifact '{remote_key}': {exc}") from exc
 
             actual_size = tmp_dest.stat().st_size
             if actual_size != entry.size_bytes:
-                if dest.exists() and not dest.is_symlink():
-                    dest.unlink(missing_ok=True)
                 raise ModelIntegrityError(
                     f"Downloaded size mismatch for '{entry.path}': expected {entry.size_bytes} bytes, "
                     f"received {actual_size} bytes."
                 )
             actual_sha = await asyncio.to_thread(compute_file_sha256, tmp_dest)
             if not hmac.compare_digest(actual_sha, entry.sha256):
-                if dest.exists() and not dest.is_symlink():
-                    dest.unlink(missing_ok=True)
                 raise ModelIntegrityError(
                     f"SHA-256 mismatch for '{entry.path}': expected {entry.sha256}, got {actual_sha}."
                 )
-            os.replace(tmp_dest, dest)
-            downloaded += 1
-        finally:
-            tmp_dest.unlink(missing_ok=True)
+            staged_moves.append((tmp_dest, dest))
 
-    local_manifest_path = target_root / MODEL_MANIFEST_FILENAME
-    if local_manifest_path.is_symlink():
-        raise ModelIntegrityError(f"Refusing to overwrite symlink manifest path: '{local_manifest_path}'.")
-    await asyncio.to_thread(_write_bytes_atomically, local_manifest_path, manifest_bytes)
-    return downloaded
+        # Phase 2: All downloads passed size + SHA-256 verification; atomically replace target files and manifest.
+        for tmp_dest, dest in staged_moves:
+            os.replace(tmp_dest, dest)
+        committed = True
+        await asyncio.to_thread(_write_bytes_atomically, local_manifest_path, manifest_bytes)
+    finally:
+        for tmp_path in staged_temps:
+            tmp_path.unlink(missing_ok=True)
+        if not committed:
+            for directory in reversed(created_dirs):
+                with contextlib.suppress(OSError):
+                    directory.rmdir()
+
+    keep_rel_paths = {entry.path for entry in manifest.files} | {MODEL_MANIFEST_FILENAME}
+    pruned = await asyncio.to_thread(_prune_stale_local_files, target_root, keep_rel_paths)
+    if pruned > 0:
+        _logger.info("Pruned %d stale non-manifest file(s) from '%s'.", pruned, target_root)
+    return len(staged_moves)
 
 
 async def sync_model_cache_from_store(
@@ -296,17 +403,20 @@ async def sync_model_cache_from_store(
     store: SnapshotStore | None = None,
     env: Mapping[str, str] | None = None,
     require_manifest: bool | None = None,
+    expected_variant: str | None = None,
 ) -> ModelSyncResult:
     """Download Harrier ONNX artifacts from RustFS/S3 to ``EIDOS_SEMANTIC_MODEL_DIR`` with manifest verification.
 
     - When ``EMBED_MODEL_S3_PREFIX`` (or ``s3_prefix``) is unset/empty, returns immediately without touching storage.
-    - Whenever ``model-manifest.json`` exists in storage, strictly verifies path safety, remote presence, sizes,
-      and SHA-256 checksums using temp-file download + atomic ``os.replace``. Any failure returns
-      ``succeeded=False, manifest_verified=False, integrity_error=True`` so ``svc-embed`` refuses to serve broken weights.
-    - In air-gapped mode (``HF_HUB_OFFLINE=1`` or ``require_manifest=True``), a missing manifest also fails closed
-      with ``integrity_error=True``.
-    - Transient storage outages before manifest validation remain fail-open so pre-mounted ``/models`` volumes continue
-      working when object storage is temporarily unreachable.
+    - Whenever ``model-manifest.json`` exists in storage, strictly verifies variant parity (when configured),
+      path safety, remote presence, sizes, and SHA-256 checksums across ALL files before committing via atomic
+      ``os.replace`` and pruning stale local files. Any failure returns ``succeeded=False, manifest_verified=False,
+      integrity_error=True`` so ``svc-embed`` refuses to serve broken weights without tearing existing caches.
+    - In air-gapped mode (``HF_HUB_OFFLINE=1`` or ``require_manifest=True``), a missing manifest or pre-manifest
+      transient storage outage returns ``awaiting_seed=True, integrity_error=False`` so ``svc-embed`` keeps
+      ``/readyz`` and ``/v1/embed`` fail-closed (``503``) while retrying until ``model-seed`` completes.
+    - When ``HF_HUB_OFFLINE`` is not ``1`` and ``require_manifest`` is not ``True``, pre-manifest storage outages
+      remain fail-open so pre-mounted ``/models`` volumes continue working.
     """
     source = os.environ if env is None else env
     resolved_prefix = s3_prefix.strip() if s3_prefix is not None else source.get("EMBED_MODEL_S3_PREFIX", "").strip()
@@ -336,6 +446,14 @@ async def sync_model_cache_from_store(
     effective_require_manifest = (
         require_manifest if require_manifest is not None else source.get("HF_HUB_OFFLINE", "").strip() == "1"
     )
+    raw_expected_variant = (
+        expected_variant if expected_variant is not None else source.get("EIDOS_SEMANTIC_VARIANT", "")
+    )
+    resolved_expected_variant = (
+        raw_expected_variant.strip().lower()
+        if isinstance(raw_expected_variant, str) and raw_expected_variant.strip()
+        else None
+    )
     target_dir = Path(resolved_dir_raw)
 
     try:
@@ -352,6 +470,7 @@ async def sync_model_cache_from_store(
             warning=warning,
             manifest_verified=False,
             integrity_error=True,
+            awaiting_seed=False,
         )
 
     owned_store: SnapshotStore | None = None
@@ -395,9 +514,9 @@ async def sync_model_cache_from_store(
             if effective_require_manifest:
                 warning = (
                     f"Missing '{MODEL_MANIFEST_FILENAME}' under storage prefix '{norm_prefix}' "
-                    "(required when HF_HUB_OFFLINE=1). Run 'python -m svc_embed.services.model_seed' first."
+                    "(awaiting 'python -m svc_embed.services.model_seed' under HF_HUB_OFFLINE=1)."
                 )
-                _logger.error(warning)
+                _logger.warning(warning)
                 return ModelSyncResult(
                     attempted=True,
                     succeeded=False,
@@ -406,14 +525,15 @@ async def sync_model_cache_from_store(
                     target_dir=str(target_dir),
                     warning=warning,
                     manifest_verified=False,
-                    integrity_error=True,
+                    integrity_error=False,
+                    awaiting_seed=True,
                 )
             warning = (
                 f"Model manifest '{MODEL_MANIFEST_FILENAME}' not found under '{norm_prefix}'; "
                 "syncing without SHA-256 verification because HF_HUB_OFFLINE is not '1'."
             )
             _logger.warning(warning)
-            downloaded = await active_store.sync_prefix_to_dir(resolved_prefix, target_root)
+            downloaded = await active_store.sync_prefix_to_dir(f"{norm_prefix}/", target_root)
             return ModelSyncResult(
                 attempted=True,
                 succeeded=True,
@@ -423,10 +543,17 @@ async def sync_model_cache_from_store(
                 warning=warning,
                 manifest_verified=False,
                 integrity_error=False,
+                awaiting_seed=False,
             )
 
         manifest_present = True
         manifest, manifest_bytes = manifest_bundle
+        if resolved_expected_variant is not None and manifest.variant != resolved_expected_variant:
+            raise ModelIntegrityError(
+                f"Model manifest variant '{manifest.variant}' under '{norm_prefix}' does not match "
+                f"expected EIDOS_SEMANTIC_VARIANT '{resolved_expected_variant}'."
+            )
+
         downloaded = await _verify_and_sync_manifest(
             store=active_store,
             norm_prefix=norm_prefix,
@@ -435,9 +562,10 @@ async def sync_model_cache_from_store(
             manifest_bytes=manifest_bytes,
         )
         _logger.info(
-            "Verified and synced %d Harrier model artifact(s) (%d total) from storage prefix '%s' into '%s'.",
+            "Verified and synced %d Harrier model artifact(s) (%d total, variant=%s) from storage prefix '%s' into '%s'.",
             downloaded,
             len(manifest.files),
+            manifest.variant,
             norm_prefix,
             target_root,
         )
@@ -449,6 +577,7 @@ async def sync_model_cache_from_store(
             target_dir=str(target_dir),
             manifest_verified=True,
             integrity_error=False,
+            awaiting_seed=False,
         )
     except ModelIntegrityError as exc:
         warning = f"Model integrity verification failed for prefix '{norm_prefix}': {exc}"
@@ -462,6 +591,7 @@ async def sync_model_cache_from_store(
             warning=warning,
             manifest_verified=False,
             integrity_error=True,
+            awaiting_seed=False,
         )
     except Exception as exc:
         if manifest_present:
@@ -476,6 +606,24 @@ async def sync_model_cache_from_store(
                 warning=warning,
                 manifest_verified=False,
                 integrity_error=True,
+                awaiting_seed=False,
+            )
+        if effective_require_manifest and isinstance(exc, StorageError):
+            warning = (
+                f"Transient storage error while checking '{MODEL_MANIFEST_FILENAME}' under prefix "
+                f"'{norm_prefix}' (awaiting storage/seed readiness): {exc}"
+            )
+            _logger.warning(warning)
+            return ModelSyncResult(
+                attempted=True,
+                succeeded=False,
+                files_downloaded=0,
+                prefix=resolved_prefix,
+                target_dir=str(target_dir),
+                warning=warning,
+                manifest_verified=False,
+                integrity_error=False,
+                awaiting_seed=True,
             )
         warning = f"Model cache sync from prefix '{resolved_prefix}' failed (falling back to local models): {exc}"
         _logger.warning(warning)
@@ -488,6 +636,7 @@ async def sync_model_cache_from_store(
             warning=warning,
             manifest_verified=False,
             integrity_error=False,
+            awaiting_seed=False,
         )
     finally:
         if owned_store is not None:
@@ -496,13 +645,16 @@ async def sync_model_cache_from_store(
 
 __all__ = [
     "MAX_MANIFEST_BYTES",
+    "MAX_MANIFEST_FILES",
     "MODEL_MANIFEST_FILENAME",
     "MODEL_MANIFEST_SCHEMA_VERSION",
+    "SUPPORTED_VARIANTS",
     "ModelIntegrityError",
     "ModelManifest",
     "ModelManifestFile",
     "ModelSyncResult",
     "compute_file_sha256",
+    "is_ignored_model_rel_path",
     "normalize_model_prefix",
     "read_model_manifest",
     "sync_model_cache_from_store",

@@ -43,7 +43,7 @@ python -m svc_embed.services.model_seed
 python -m svc_embed.services.model_seed --local-dir /path/to/harrier-model
 ```
 
-With `HF_HUB_OFFLINE=1`, `svc-embed` requires `model-manifest.json` under `EMBED_MODEL_S3_PREFIX`, verifies every artifact's path safety, size, and SHA-256 digest via temp-file download + atomic replace, and fails closed (`/readyz` and `/v1/embed` return `503` without warming workers) on corrupted, partial, or missing manifests. Transient storage outages prior to manifest validation remain fail-open so pre-mounted `/models` volumes continue working.
+With `HF_HUB_OFFLINE=1`, `svc-embed` requires `model-manifest.json` under `EMBED_MODEL_S3_PREFIX`, checks `EIDOS_SEMANTIC_VARIANT` parity, stages and verifies every artifact's path safety, size, and SHA-256 digest before atomically committing files and pruning stale local artifacts. Corrupted manifests or mismatched digests fail closed permanently (`/readyz` and `/v1/embed` return `503` without warming workers or tearing existing `/models` caches); missing manifests or transient pre-manifest RustFS outages stay fail-closed (`503`) while retrying every `EMBED_MODEL_SYNC_RETRY_SECONDS` (default `5s`) until `model-seed` finishes and workers warm automatically. When `EMBED_ENABLED=false`, model sync is skipped completely.
 
 ## Encode texts via `/v1/embed`
 

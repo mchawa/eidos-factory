@@ -158,15 +158,17 @@ services:
       context: ../..
       dockerfile: apps/svc-embed/Dockerfile
     restart: "no"
-    command:
+    entrypoint:
       - python
       - -m
       - svc_embed.services.model_seed
+    command: []
     environment:
       # One-shot CPU/ONNX model seeder: NEVER pass DATABASE_URL, ADMIN_API_TOKEN, or EMBED_INTERNAL_TOKEN here.
       EMBED_MODEL_S3_PREFIX: ${EMBED_MODEL_S3_PREFIX:-models/harrier-oss-v1-0.6b/quantized}
       EIDOS_SEMANTIC_VARIANT: ${EIDOS_SEMANTIC_VARIANT:-quantized}
       EMBED_SEED_STAGING_DIR: /staging
+      EMBED_SEED_STORAGE_WAIT_SECONDS: ${EMBED_SEED_STORAGE_WAIT_SECONDS:-120}
       STORAGE_BACKEND: ${STORAGE_BACKEND:-s3}
       S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-http://rustfs:9000}
       S3_BUCKET: ${S3_BUCKET:-eidos-snapshots}
@@ -175,13 +177,14 @@ services:
       S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?Set S3_SECRET_ACCESS_KEY in .env.apps}
       S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - embed_seed_staging:/staging
     networks:
       - eidos-factory
     read_only: true
     tmpfs:
       - /tmp
       - /home/factory
-      - /staging:rw,nosuid,nodev,uid=1000,gid=1000
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -273,6 +276,7 @@ services:
 
 volumes:
   embed_models:
+  embed_seed_staging:
 
 networks:
   eidos-factory:

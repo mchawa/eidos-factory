@@ -3,7 +3,7 @@
 Run `eidos-factory` locally or on a single VPS using two cleanly separated Compose stacks connected by the shared `eidos-factory` Docker network:
 
 - **Infrastructure (`deploy/compose/docker-compose.infra.yml` + `.env.infra.example`)** — stateful backing stores (`postgres` and `rustfs`).
-- **Applications (`deploy/compose/docker-compose.apps.yml` + `.env.apps.example`)** — stateless application services (`migrate-api-index`, `migrate-worker-indexer`, `api-index`, `svc-embed`, `worker-indexer`, and `web-console`).
+- **Applications (`deploy/compose/docker-compose.apps.yml` + `.env.apps.example`)** — stateless application services (`migrate-api-index`, `migrate-worker-indexer`, `api-index`, `svc-embed`, `worker-indexer`, and `web-console`) plus the optional one-shot `model-seed` profile (`--profile model-seed`).
 
 For running a single service directly on your host during development, each service also maintains its own environment template at `apps/<service>/config/.env.example`.
 
@@ -24,7 +24,7 @@ For running a single service directly on your host during development, each serv
 | `migrate-worker-indexer` | one-shot | Runs `/app/apps/worker-indexer/scripts/migrate.sh` (retries PostgreSQL and runs `python -m worker_indexer.db.migrate`) |
 | `api-index` | `127.0.0.1:8081` | Stateless client, webhook, embed-proxy, and `/v1/admin/*` HTTP API |
 | `svc-embed` | `127.0.0.1:8082` | DB-free warm Harrier ONNX embedding pool (`/models` volume, `HF_HUB_OFFLINE=1` default) |
-| `model-seed` | optional profile (`model-seed`) | One-shot CPU/ONNX seeder (`python -m svc_embed.services.model_seed`) uploading pinned Harrier artifacts + `model-manifest.json` last into RustFS/S3 |
+| `model-seed` | optional profile (`model-seed`) | One-shot CPU/ONNX seeder (`python -m svc_embed.services.model_seed`, disk-backed `embed_seed_staging:/staging` volume) uploading pinned Harrier artifacts + `model-manifest.json` last into RustFS/S3 |
 | `worker-indexer` | `127.0.0.1:8083` | Stateless Git + Eidos incremental snapshot builder, poller, and GC |
 | `web-console` | `127.0.0.1:3000` | React Router v8 SSR Operator Web Console |
 
@@ -81,7 +81,15 @@ docker compose --env-file deploy/compose/.env.apps \
   --profile model-seed run --rm model-seed
 ```
 
-To import from a pre-staged host directory instead of downloading via `/opt/eidos`, bind-mount it at `/staging` and pass `--local-dir /staging`.
+Extra flags (such as `--force`) can be appended directly after `model-seed`. To import from a pre-staged offline host directory instead of downloading via `/opt/eidos`, bind-mount it read-only at `/import:ro` (avoiding collision with the `embed_seed_staging:/staging` volume) and pass `--local-dir /import`:
+
+```bash
+docker compose --env-file deploy/compose/.env.apps \
+  -f deploy/compose/docker-compose.apps.yml \
+  --profile model-seed run --rm \
+  -v /path/to/harrier-model:/import:ro \
+  model-seed --local-dir /import
+```
 
 ## 3. Verify Health & Endpoints
 

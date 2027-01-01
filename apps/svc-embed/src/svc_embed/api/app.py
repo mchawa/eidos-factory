@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hmac
+import logging
+import math
 import os
 import time
 from collections.abc import AsyncGenerator, Mapping
@@ -22,8 +25,10 @@ from factory_core.version import __version__
 from svc_embed.api.schemas import EmbedRequest, EmbedResponse, HealthResponse, ReadyResponse
 from svc_embed.config.settings import (
     DEFAULT_MAX_EMBED_BODY_BYTES,
+    DEFAULT_MODEL_SYNC_RETRY_SECONDS,
     INTERNAL_TOKEN_ENV,
     SERVICE_NAME,
+    _parse_float_env,
     load_svc_embed_settings,
 )
 from svc_embed.services.model_sync import ModelSyncResult, sync_model_cache_from_store
@@ -32,6 +37,8 @@ from svc_embed.services.pool import (
     EmbeddingWorkerPool,
     create_pool_from_env,
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class _OrjsonResponse(Response):
@@ -110,6 +117,7 @@ def build_svc_embed_app(
     max_body_bytes: int = DEFAULT_MAX_EMBED_BODY_BYTES,
     model_store: SnapshotStore | None = None,
     model_s3_prefix: str | None = None,
+    model_sync_retry_seconds: float | None = None,
     warm_on_startup: bool = True,
 ) -> FastAPI:
     """Construct the DB-free FastAPI ASGI application implementing CTR-SVC-EMBED."""
@@ -117,6 +125,17 @@ def build_svc_embed_app(
         raise ValueError("max_body_bytes must be >= 1.")
 
     env_source = os.environ if host_env is None else host_env
+    if model_sync_retry_seconds is not None:
+        if not math.isfinite(model_sync_retry_seconds) or model_sync_retry_seconds <= 0:
+            raise ValueError("model_sync_retry_seconds must be a finite positive number.")
+        resolved_retry_seconds = float(model_sync_retry_seconds)
+    else:
+        resolved_retry_seconds = _parse_float_env(
+            env_source.get("EMBED_MODEL_SYNC_RETRY_SECONDS"),
+            default=DEFAULT_MODEL_SYNC_RETRY_SECONDS,
+            name="EMBED_MODEL_SYNC_RETRY_SECONDS",
+        )
+
     registry = metrics if metrics is not None else MetricsRegistry()
 
     requests_total = registry.counter(
@@ -175,6 +194,7 @@ def build_svc_embed_app(
     workers_total_gauge.set(resolved_pool.num_workers)
     workers_ready_gauge.set(resolved_pool.workers_ready)
     queue_depth_gauge.set(resolved_pool.queue_depth)
+    resolved_expected_variant = resolved_pool.variant or env_source.get("EIDOS_SEMANTIC_VARIANT", "").strip() or None
 
     def _resolve_expected_token() -> str:
         if internal_token is not None:
@@ -183,19 +203,70 @@ def build_svc_embed_app(
 
     @contextlib.asynccontextmanager
     async def _lifespan(fastapi_app: FastAPI) -> AsyncGenerator[None]:
-        sync_result: ModelSyncResult = await sync_model_cache_from_store(
-            model_dir=resolved_pool.model_dir,
-            s3_prefix=model_s3_prefix,
-            store=model_store,
-            env=env_source,
-        )
-        fastapi_app.state.model_sync_result = sync_result
-        if warm_on_startup and not (resolved_pool.enabled and sync_result.integrity_error):
-            await resolved_pool.start()
+        sync_retry_task: asyncio.Task[None] | None = None
+        if not resolved_pool.enabled:
+            fastapi_app.state.model_sync_result = ModelSyncResult(attempted=False, succeeded=True)
+            if warm_on_startup:
+                await resolved_pool.start()
+        else:
+            sync_result: ModelSyncResult = await sync_model_cache_from_store(
+                model_dir=resolved_pool.model_dir,
+                s3_prefix=model_s3_prefix,
+                store=model_store,
+                env=env_source,
+                expected_variant=resolved_expected_variant,
+            )
+            fastapi_app.state.model_sync_result = sync_result
+            sync_blocked = sync_result.integrity_error or sync_result.awaiting_seed
+            if warm_on_startup and not sync_blocked:
+                await resolved_pool.start()
+
+            should_retry = (sync_result.awaiting_seed and not sync_result.integrity_error) or (
+                sync_result.attempted
+                and not sync_result.succeeded
+                and not sync_result.integrity_error
+                and resolved_pool.workers_ready == 0
+            )
+            if should_retry:
+
+                async def _retry_model_sync() -> None:
+                    while True:
+                        await asyncio.sleep(resolved_retry_seconds)
+                        retry_result = await sync_model_cache_from_store(
+                            model_dir=resolved_pool.model_dir,
+                            s3_prefix=model_s3_prefix,
+                            store=model_store,
+                            env=env_source,
+                            expected_variant=resolved_expected_variant,
+                        )
+                        fastapi_app.state.model_sync_result = retry_result
+                        if retry_result.integrity_error:
+                            _logger.error(
+                                "Model integrity verification failed during background sync retry; "
+                                "keeping svc-embed fail-closed."
+                            )
+                            return
+                        if retry_result.succeeded and not retry_result.awaiting_seed:
+                            if warm_on_startup:
+                                await resolved_pool.start()
+                            workers_ready_gauge.set(resolved_pool.workers_ready)
+                            return
+                        if not retry_result.awaiting_seed and not (
+                            retry_result.attempted and not retry_result.succeeded
+                        ):
+                            return
+
+                sync_retry_task = asyncio.create_task(_retry_model_sync())
+
         workers_ready_gauge.set(resolved_pool.workers_ready)
         try:
             yield
         finally:
+            if sync_retry_task is not None:
+                if not sync_retry_task.done():
+                    sync_retry_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await sync_retry_task
             await resolved_pool.aclose()
 
     app = FastAPI(
@@ -222,8 +293,12 @@ def build_svc_embed_app(
     @app.get("/readyz", response_model=ReadyResponse)
     async def readyz(response: Response) -> ReadyResponse:
         sync_result: ModelSyncResult | None = app.state.model_sync_result
-        integrity_failed = bool(resolved_pool.enabled and sync_result is not None and sync_result.integrity_error)
-        if integrity_failed:
+        sync_blocked = bool(
+            resolved_pool.enabled
+            and sync_result is not None
+            and (sync_result.integrity_error or sync_result.awaiting_seed)
+        )
+        if sync_blocked:
             status_info = resolved_pool.status
             workers_ready_gauge.set(0)
             queue_depth_gauge.set(status_info["queue_depth"])
@@ -306,8 +381,14 @@ def build_svc_embed_app(
             return _finish({"error": _format_validation_error(exc)}, status_code=400)
 
         sync_result: ModelSyncResult | None = app.state.model_sync_result
-        if resolved_pool.enabled and sync_result is not None and sync_result.integrity_error:
-            return _finish({"error": "Embedding model integrity verification failed."}, status_code=503)
+        if resolved_pool.enabled and sync_result is not None:
+            if sync_result.integrity_error:
+                return _finish({"error": "Embedding model integrity verification failed."}, status_code=503)
+            if sync_result.awaiting_seed:
+                return _finish(
+                    {"error": "Embedding model artifacts are not yet seeded in object storage."},
+                    status_code=503,
+                )
 
         try:
             result = await resolved_pool.embed(embed_req.texts, is_query=embed_req.is_query)

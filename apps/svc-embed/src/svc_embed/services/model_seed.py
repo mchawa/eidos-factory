@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -28,10 +29,12 @@ from svc_embed.config.settings import DEFAULT_EIDOS_BINARY, DEFAULT_LOG_LEVEL, D
 from svc_embed.services.model_sync import (
     MODEL_MANIFEST_FILENAME,
     MODEL_MANIFEST_SCHEMA_VERSION,
+    SUPPORTED_VARIANTS,
     ModelIntegrityError,
     ModelManifest,
     ModelManifestFile,
     compute_file_sha256,
+    is_ignored_model_rel_path,
     normalize_model_prefix,
     read_model_manifest,
     validate_manifest_rel_path,
@@ -39,11 +42,16 @@ from svc_embed.services.model_sync import (
 
 _logger = logging.getLogger(__name__)
 
-SUPPORTED_VARIANTS: tuple[str, ...] = ("quantized", "fp32", "fp16")
 DEFAULT_HARRIER_MODEL_ID = "onnx-community/harrier-oss-v1-0.6b-ONNX"
 DEFAULT_SEED_TIMEOUT_SECONDS = 1800.0
-_IGNORED_FILENAMES = frozenset({MODEL_MANIFEST_FILENAME, ".manifest.json"})
-_TRANSIENT_PREFIXES = (".s3-dl-", ".fs-", ".verify-")
+DEFAULT_STORAGE_WAIT_SECONDS = 120.0
+_STORAGE_RETRY_INITIAL_DELAY_SECONDS = 2.0
+_STORAGE_RETRY_MAX_DELAY_SECONDS = 5.0
+_VARIANT_ONNX_FILENAMES: dict[str, str] = {
+    "quantized": "model_quantized.onnx",
+    "fp16": "model_fp16.onnx",
+    "fp32": "model.onnx",
+}
 _SETUP_ALLOWLISTED_ENV_KEYS = (
     "PATH",
     "HOME",
@@ -57,6 +65,7 @@ _SETUP_ALLOWLISTED_ENV_KEYS = (
     "https_proxy",
     "no_proxy",
     "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
     "REQUESTS_CA_BUNDLE",
 )
 
@@ -89,43 +98,103 @@ def _content_type_for_path(rel_path: str) -> str:
 
 
 def _should_skip_local_file(rel_path: str) -> bool:
-    name = rel_path.rsplit("/", 1)[-1]
-    if name in _IGNORED_FILENAMES:
-        return True
-    return name.startswith(_TRANSIENT_PREFIXES) or name.endswith((".part", ".lock"))
+    return is_ignored_model_rel_path(rel_path)
 
 
-def _collect_local_model_files(model_dir: Path) -> list[tuple[str, Path]]:
-    """Collect regular non-transient artifact files under ``model_dir``, rejecting symlinks and escapes."""
+def _validate_variant_onnx_artifacts(
+    collected: Sequence[tuple[str, Path]],
+    *,
+    variant: str,
+    model_dir: Path,
+) -> None:
+    """Reject cross-variant or mixed-variant ONNX/weights files for the requested ``variant``."""
+    expected_onnx = _VARIANT_ONNX_FILENAMES[variant]
+    forbidden_other_names: set[str] = set()
+    for other_variant, onnx_name in _VARIANT_ONNX_FILENAMES.items():
+        if other_variant != variant:
+            forbidden_other_names.add(onnx_name)
+            forbidden_other_names.add(f"{onnx_name}_data")
+
+    basenames = {rel.rsplit("/", 1)[-1] for rel, _ in collected}
+    mismatched = sorted(basenames & forbidden_other_names)
+    if mismatched:
+        raise ModelSeedError(
+            f"Model directory '{model_dir}' contains ONNX artifact(s) {mismatched} that conflict with "
+            f"requested variant '{variant}' (expected '{expected_onnx}')."
+        )
+
+
+def _collect_local_model_files(
+    model_dir: Path,
+    *,
+    variant: str,
+    allowed_rel_paths: frozenset[str] | None = None,
+) -> list[tuple[str, Path]]:
+    """Collect regular non-empty, non-transient artifact files under ``model_dir``, rejecting symlinks and escapes."""
     if not model_dir.is_dir():
         raise ModelSeedError(f"Model directory does not exist or is not a directory: '{model_dir}'.")
     root = model_dir.resolve()
     collected: list[tuple[str, Path]] = []
 
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        current = Path(dirpath)
-        for dirname in list(dirnames):
-            dir_entry = current / dirname
-            if dir_entry.is_symlink():
-                raise ModelSeedError(f"Refusing to traverse symlink directory in model path: '{dir_entry}'.")
-        for filename in filenames:
-            file_path = current / filename
-            file_stat = file_path.lstat()
-            if stat.S_ISLNK(file_stat.st_mode):
-                raise ModelSeedError(f"Refusing to seed symlink file from model directory: '{file_path}'.")
-            if not stat.S_ISREG(file_stat.st_mode):
-                raise ModelSeedError(f"Refusing to seed non-regular file from model directory: '{file_path}'.")
-            rel_posix = file_path.relative_to(root).as_posix()
-            if _should_skip_local_file(rel_posix):
-                continue
+    if allowed_rel_paths is not None:
+        for norm_rel in sorted(allowed_rel_paths):
+            candidate = root
+            for segment in norm_rel.split("/"):
+                candidate = candidate / segment
+                if candidate.is_symlink():
+                    raise ModelSeedError(f"Refusing to seed symlink path from model directory: '{candidate}'.")
             try:
-                norm_rel = validate_manifest_rel_path(rel_posix)
-            except (StorageError, ModelIntegrityError) as exc:
-                raise ModelSeedError(f"Invalid artifact path '{rel_posix}': {exc}") from exc
-            resolved = file_path.resolve()
+                file_stat = candidate.lstat()
+            except OSError as exc:
+                raise ModelSeedError(
+                    f"Reported model artifact '{norm_rel}' is missing or unreadable under '{model_dir}': {exc}"
+                ) from exc
+            if stat.S_ISLNK(file_stat.st_mode):
+                raise ModelSeedError(f"Refusing to seed symlink file from model directory: '{candidate}'.")
+            if not stat.S_ISREG(file_stat.st_mode):
+                raise ModelSeedError(f"Refusing to seed non-regular file from model directory: '{candidate}'.")
+            if file_stat.st_size == 0:
+                raise ModelSeedError(f"Refusing to seed empty (0-byte) model artifact: '{norm_rel}'.")
+            resolved = candidate.resolve()
             if not resolved.is_relative_to(root):
-                raise ModelSeedError(f"Model artifact escapes model directory: '{rel_posix}'.")
+                raise ModelSeedError(f"Model artifact escapes model directory: '{norm_rel}'.")
             collected.append((norm_rel, resolved))
+    else:
+
+        def _on_walk_error(exc: OSError) -> None:
+            raise ModelSeedError(f"Failed to read model directory '{model_dir}': {exc}") from exc
+
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_on_walk_error):
+            dirnames.sort()
+            filenames.sort()
+            current = Path(dirpath)
+            for dirname in list(dirnames):
+                dir_entry = current / dirname
+                if dir_entry.is_symlink():
+                    raise ModelSeedError(f"Refusing to traverse symlink directory in model path: '{dir_entry}'.")
+            for filename in filenames:
+                file_path = current / filename
+                try:
+                    file_stat = file_path.lstat()
+                except OSError as exc:
+                    raise ModelSeedError(f"Failed to stat model file '{file_path}': {exc}") from exc
+                if stat.S_ISLNK(file_stat.st_mode):
+                    raise ModelSeedError(f"Refusing to seed symlink file from model directory: '{file_path}'.")
+                if not stat.S_ISREG(file_stat.st_mode):
+                    raise ModelSeedError(f"Refusing to seed non-regular file from model directory: '{file_path}'.")
+                rel_posix = file_path.relative_to(root).as_posix()
+                if _should_skip_local_file(rel_posix):
+                    continue
+                if file_stat.st_size == 0:
+                    raise ModelSeedError(f"Refusing to seed empty (0-byte) model artifact: '{rel_posix}'.")
+                try:
+                    norm_rel = validate_manifest_rel_path(rel_posix)
+                except (StorageError, ModelIntegrityError) as exc:
+                    raise ModelSeedError(f"Invalid artifact path '{rel_posix}': {exc}") from exc
+                resolved = file_path.resolve()
+                if not resolved.is_relative_to(root):
+                    raise ModelSeedError(f"Model artifact escapes model directory: '{rel_posix}'.")
+                collected.append((norm_rel, resolved))
 
     if not collected:
         raise ModelSeedError(f"Model directory contains no seedable artifacts: '{model_dir}'.")
@@ -138,6 +207,7 @@ def _collect_local_model_files(model_dir: Path) -> list[tuple[str, Path]]:
         )
     if not any(rel.endswith(".onnx") for rel in rel_names):
         raise ModelSeedError(f"Model directory '{model_dir}' contains no '.onnx' model graph file.")
+    _validate_variant_onnx_artifacts(collected, variant=variant, model_dir=model_dir)
     return collected
 
 
@@ -164,6 +234,53 @@ def _build_manifest_for_files(
     )
 
 
+def _extract_setup_allowed_rel_paths(
+    payload: Mapping[str, object],
+    *,
+    resolved_model_dir: Path,
+    eidos_binary: str,
+) -> frozenset[str] | None:
+    """Extract normalized relative artifact paths from ``downloaded`` / ``skipped`` setup JSON fields when present."""
+    raw_downloaded = payload.get("downloaded")
+    raw_skipped = payload.get("skipped")
+    if not isinstance(raw_downloaded, list) and not isinstance(raw_skipped, list):
+        return None
+
+    candidates: list[object] = []
+    if isinstance(raw_downloaded, list):
+        candidates.extend(raw_downloaded)
+    if isinstance(raw_skipped, list):
+        candidates.extend(raw_skipped)
+    if not candidates:
+        return None
+
+    allowed: set[str] = set()
+    for item in candidates:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        raw_item = item.strip()
+        item_path = Path(raw_item)
+        if item_path.is_absolute():
+            resolved_item = item_path.resolve()
+            if not resolved_item.is_relative_to(resolved_model_dir):
+                raise ModelSeedError(
+                    f"'{eidos_binary} index semantic setup' reported artifact outside model_dir: {raw_item!r}"
+                )
+            rel_posix = resolved_item.relative_to(resolved_model_dir).as_posix()
+        else:
+            rel_posix = raw_item.replace("\\", "/")
+        if _should_skip_local_file(rel_posix):
+            continue
+        try:
+            norm_rel = validate_manifest_rel_path(rel_posix)
+        except (StorageError, ModelIntegrityError) as exc:
+            raise ModelSeedError(
+                f"'{eidos_binary} index semantic setup' reported invalid artifact path {raw_item!r}: {exc}"
+            ) from exc
+        allowed.add(norm_rel)
+    return frozenset(allowed)
+
+
 def _run_eidos_semantic_setup(
     *,
     eidos_binary: str,
@@ -172,13 +289,14 @@ def _run_eidos_semantic_setup(
     eidos_dir: Path,
     host_env: Mapping[str, str],
     timeout_seconds: float,
-) -> tuple[Path, str, str | None]:
+) -> tuple[Path, str, str | None, frozenset[str] | None]:
     """Invoke ``eidos index semantic setup`` (eidos-ai==1.4.0 CLI) into an isolated staging directory."""
     eidos_dir.mkdir(parents=True, exist_ok=True)
+    resolved_eidos_dir = eidos_dir.resolve()
     argv = [eidos_binary, "index", "semantic", "setup", "--model", variant]
     if force:
         argv.append("--force")
-    argv.extend(["--path", str(eidos_dir.resolve()), "--json"])
+    argv.extend(["--path", str(resolved_eidos_dir), "--json"])
 
     try:
         proc = subprocess.run(
@@ -195,7 +313,14 @@ def _run_eidos_semantic_setup(
         raise ModelSeedError(f"'{eidos_binary} index semantic setup' timed out after {timeout_seconds}s.") from exc
 
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()[:400]
+        detail_parts: list[str] = []
+        stderr_text = (proc.stderr or "").strip()
+        stdout_text = (proc.stdout or "").strip()
+        if stderr_text:
+            detail_parts.append(f"stderr={stderr_text[:400]}")
+        if stdout_text:
+            detail_parts.append(f"stdout={stdout_text[:400]}")
+        detail = "; ".join(detail_parts) if detail_parts else "no output"
         raise ModelSeedError(f"'{eidos_binary} index semantic setup' failed (exit {proc.returncode}): {detail}")
 
     try:
@@ -209,17 +334,81 @@ def _run_eidos_semantic_setup(
     if isinstance(raw_model_dir, str) and raw_model_dir.strip():
         resolved_model_dir = Path(raw_model_dir.strip()).resolve()
     else:
-        resolved_model_dir = (eidos_dir / ".cache" / "models" / "harrier-oss-v1-0.6b").resolve()
+        resolved_model_dir = (resolved_eidos_dir / ".cache" / "models" / "harrier-oss-v1-0.6b").resolve()
     if not resolved_model_dir.is_dir():
         raise ModelSeedError(f"Model setup completed but model_dir does not exist: '{resolved_model_dir}'.")
+    if not resolved_model_dir.is_relative_to(resolved_eidos_dir):
+        raise ModelSeedError(
+            f"'{eidos_binary} index semantic setup' resolved model_dir '{resolved_model_dir}' outside "
+            f"staging directory '{resolved_eidos_dir}'. Pass a --staging-dir / EMBED_SEED_STAGING_DIR outside "
+            "any Git repository (eidos 1.4.0 may resolve cache paths relative to an enclosing Git root)."
+        )
 
+    allowed_rel_paths = _extract_setup_allowed_rel_paths(
+        payload,
+        resolved_model_dir=resolved_model_dir,
+        eidos_binary=eidos_binary,
+    )
     raw_model_id = payload.get("model_id")
     model_id = (
         raw_model_id.strip() if isinstance(raw_model_id, str) and raw_model_id.strip() else DEFAULT_HARRIER_MODEL_ID
     )
     raw_revision = payload.get("revision")
     revision = raw_revision.strip() if isinstance(raw_revision, str) and raw_revision.strip() else None
-    return resolved_model_dir, model_id, revision
+    return resolved_model_dir, model_id, revision, allowed_rel_paths
+
+
+async def _ensure_bucket_with_retry(
+    store: SnapshotStore,
+    *,
+    storage_wait_seconds: float,
+) -> None:
+    """Call ``store.ensure_bucket()`` with bounded retry/backoff while RustFS/S3 finishes booting."""
+    deadline = time.monotonic() + storage_wait_seconds
+    attempt = 0
+    delay = min(_STORAGE_RETRY_INITIAL_DELAY_SECONDS, _STORAGE_RETRY_MAX_DELAY_SECONDS)
+    while True:
+        attempt += 1
+        try:
+            await store.ensure_bucket()
+            return
+        except StorageError as exc:
+            remaining = deadline - time.monotonic()
+            if storage_wait_seconds <= 0 or remaining <= 0:
+                raise
+            sleep_for = min(delay, remaining)
+            _logger.warning(
+                "Object storage not ready yet on attempt %d (%s); retrying in %.1fs (%.1fs remaining).",
+                attempt,
+                exc,
+                sleep_for,
+                remaining,
+            )
+            await asyncio.sleep(sleep_for)
+            delay = min(delay * 1.5, _STORAGE_RETRY_MAX_DELAY_SECONDS)
+
+
+async def _prune_stale_remote_objects(
+    *,
+    store: SnapshotStore,
+    norm_prefix: str,
+    keep_keys: set[str],
+) -> int:
+    """Delete orphan non-manifest remote objects under ``<norm_prefix>/`` after publishing a new manifest."""
+    prefix_slash = f"{norm_prefix}/"
+    remote_objects = await store.list_objects(prefix_slash)
+    pruned = 0
+    for obj in remote_objects:
+        if not obj.key.startswith(prefix_slash) or obj.key in keep_keys:
+            continue
+        try:
+            if await store.delete_object(obj.key):
+                pruned += 1
+        except StorageError as exc:
+            _logger.warning("Failed to prune stale remote model object '%s': %s", obj.key, exc)
+    if pruned > 0:
+        _logger.info("Pruned %d stale remote model object(s) under prefix '%s'.", pruned, norm_prefix)
+    return pruned
 
 
 async def _check_existing_seed(
@@ -292,15 +481,19 @@ async def seed_model_to_store(
     force: bool = False,
     skip_ensure_bucket: bool = False,
     timeout_seconds: float = DEFAULT_SEED_TIMEOUT_SECONDS,
+    storage_wait_seconds: float = DEFAULT_STORAGE_WAIT_SECONDS,
     store: SnapshotStore | None = None,
     env: Mapping[str, str] | None = None,
 ) -> ModelSeedResult:
     """Idempotently seed pinned Harrier ONNX artifacts into ``store`` with payload-first, manifest-last ordering."""
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be a finite positive number.")
+    if not math.isfinite(storage_wait_seconds) or storage_wait_seconds < 0:
+        raise ValueError("storage_wait_seconds must be a finite non-negative number.")
     norm_variant = variant.strip().lower()
     if norm_variant not in SUPPORTED_VARIANTS:
         raise ValueError(f"Unsupported variant '{variant}'; expected one of {', '.join(SUPPORTED_VARIANTS)}.")
+    norm_eidos_binary = eidos_binary.strip() or DEFAULT_EIDOS_BINARY
     try:
         norm_prefix = normalize_model_prefix(s3_prefix)
     except StorageError as exc:
@@ -322,7 +515,7 @@ async def seed_model_to_store(
 
     try:
         if not skip_ensure_bucket:
-            await active_store.ensure_bucket()
+            await _ensure_bucket_with_retry(active_store, storage_wait_seconds=storage_wait_seconds)
 
         if not force:
             existing = await _check_existing_seed(
@@ -334,7 +527,9 @@ async def seed_model_to_store(
             )
             if existing is not None:
                 _logger.info(
-                    "Model prefix '%s' already seeded with verified manifest (%d files, variant=%s); skipping.",
+                    "Model prefix '%s' already has valid manifest with matching remote object presence and sizes "
+                    "(%d files, variant=%s; content digests not re-downloaded); skipping. "
+                    "Pass --force to repair or upgrade in place.",
                     norm_prefix,
                     len(existing.files),
                     existing.variant,
@@ -352,8 +547,14 @@ async def seed_model_to_store(
             source_model_dir: Path,
             resolved_model_id: str,
             resolved_revision: str | None,
+            allowed_rel_paths: frozenset[str] | None = None,
         ) -> ModelSeedResult:
-            files = await asyncio.to_thread(_collect_local_model_files, source_model_dir)
+            files = await asyncio.to_thread(
+                _collect_local_model_files,
+                source_model_dir,
+                variant=norm_variant,
+                allowed_rel_paths=allowed_rel_paths,
+            )
             manifest = await asyncio.to_thread(
                 _build_manifest_for_files,
                 files,
@@ -385,6 +586,11 @@ async def seed_model_to_store(
                 len(manifest.files),
                 manifest.variant,
             )
+
+            # Prune stale non-manifest remote objects under <norm_prefix>/ AFTER publishing the new manifest.
+            keep_keys = {f"{norm_prefix}/{entry.path}" for entry in manifest.files} | {manifest_key}
+            await _prune_stale_remote_objects(store=active_store, norm_prefix=norm_prefix, keep_keys=keep_keys)
+
             return ModelSeedResult(
                 action="seeded",
                 prefix=norm_prefix,
@@ -404,28 +610,28 @@ async def seed_model_to_store(
         if staging_dir is not None:
             staging_root = Path(staging_dir).resolve()
             staging_root.mkdir(parents=True, exist_ok=True)
-            model_dir, detected_id, detected_rev = await asyncio.to_thread(
+            model_dir, detected_id, detected_rev, allowed_rels = await asyncio.to_thread(
                 _run_eidos_semantic_setup,
-                eidos_binary=eidos_binary,
+                eidos_binary=norm_eidos_binary,
                 variant=norm_variant,
                 force=force,
                 eidos_dir=staging_root / "eidos",
                 host_env=source,
                 timeout_seconds=timeout_seconds,
             )
-            return await _upload_from_dir(model_dir, detected_id, detected_rev)
+            return await _upload_from_dir(model_dir, detected_id, detected_rev, allowed_rel_paths=allowed_rels)
 
         with tempfile.TemporaryDirectory(prefix="eidos-model-seed-") as tmp_dir:
-            model_dir, detected_id, detected_rev = await asyncio.to_thread(
+            model_dir, detected_id, detected_rev, allowed_rels = await asyncio.to_thread(
                 _run_eidos_semantic_setup,
-                eidos_binary=eidos_binary,
+                eidos_binary=norm_eidos_binary,
                 variant=norm_variant,
                 force=force,
                 eidos_dir=Path(tmp_dir) / "eidos",
                 host_env=source,
                 timeout_seconds=timeout_seconds,
             )
-            return await _upload_from_dir(model_dir, detected_id, detected_rev)
+            return await _upload_from_dir(model_dir, detected_id, detected_rev, allowed_rel_paths=allowed_rels)
     finally:
         if owned_store is not None:
             await owned_store.aclose()
@@ -482,20 +688,34 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=DEFAULT_SEED_TIMEOUT_SECONDS,
         help="Timeout in seconds for 'eidos index semantic setup' (default: 1800).",
     )
+    parser.add_argument(
+        "--storage-wait-seconds",
+        type=float,
+        default=None,
+        help=(
+            "Max seconds to wait for object storage readiness before failing "
+            "(defaults to EMBED_SEED_STORAGE_WAIT_SECONDS or 120; 0 fails immediately)."
+        ),
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     """CLI entrypoint for ``python -m svc_embed.services.model_seed``."""
     args = _parse_args(argv)
-    configure_json_logging(SERVICE_NAME, level=os.environ.get("LOG_LEVEL", DEFAULT_LOG_LEVEL), stream=sys.stderr)
+    log_level = os.environ.get("LOG_LEVEL", DEFAULT_LOG_LEVEL).strip() or DEFAULT_LOG_LEVEL
+    configure_json_logging(SERVICE_NAME, level=log_level, stream=sys.stderr)
 
-    s3_prefix = args.s3_prefix if args.s3_prefix is not None else os.environ.get("EMBED_MODEL_S3_PREFIX", "")
+    s3_prefix = (args.s3_prefix if args.s3_prefix is not None else os.environ.get("EMBED_MODEL_S3_PREFIX", "")).strip()
     variant = (
-        args.variant if args.variant is not None else os.environ.get("EIDOS_SEMANTIC_VARIANT", DEFAULT_SEMANTIC_VARIANT)
+        args.variant
+        if args.variant is not None
+        else (os.environ.get("EIDOS_SEMANTIC_VARIANT", "").strip() or DEFAULT_SEMANTIC_VARIANT)
     )
     eidos_binary = (
-        args.eidos_binary if args.eidos_binary is not None else os.environ.get("EIDOS_BINARY", DEFAULT_EIDOS_BINARY)
+        (args.eidos_binary.strip() or DEFAULT_EIDOS_BINARY)
+        if args.eidos_binary is not None
+        else (os.environ.get("EIDOS_BINARY", "").strip() or DEFAULT_EIDOS_BINARY)
     )
     raw_local_dir = (
         args.local_dir
@@ -507,8 +727,20 @@ def main(argv: Sequence[str] | None = None) -> None:
         if args.staging_dir is not None
         else (Path(val) if (val := os.environ.get("EMBED_SEED_STAGING_DIR", "").strip()) else None)
     )
+    if args.storage_wait_seconds is not None:
+        storage_wait_seconds = args.storage_wait_seconds
+    else:
+        raw_wait = os.environ.get("EMBED_SEED_STORAGE_WAIT_SECONDS", "").strip()
+        if raw_wait:
+            try:
+                storage_wait_seconds = float(raw_wait)
+            except ValueError as exc:
+                _logger.error("EMBED_SEED_STORAGE_WAIT_SECONDS must be a finite non-negative number, got %r.", raw_wait)
+                raise SystemExit(1) from exc
+        else:
+            storage_wait_seconds = DEFAULT_STORAGE_WAIT_SECONDS
 
-    if not s3_prefix.strip():
+    if not s3_prefix:
         _logger.error("EMBED_MODEL_S3_PREFIX or --s3-prefix is required.")
         raise SystemExit(1)
 
@@ -525,6 +757,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 force=bool(args.force),
                 skip_ensure_bucket=bool(args.skip_ensure_bucket),
                 timeout_seconds=args.timeout_seconds,
+                storage_wait_seconds=storage_wait_seconds,
             )
         )
     except (ModelSeedError, StorageError, ValueError) as exc:
@@ -552,6 +785,7 @@ if __name__ == "__main__":
 __all__ = [
     "DEFAULT_HARRIER_MODEL_ID",
     "DEFAULT_SEED_TIMEOUT_SECONDS",
+    "DEFAULT_STORAGE_WAIT_SECONDS",
     "SUPPORTED_VARIANTS",
     "ModelSeedError",
     "ModelSeedResult",
