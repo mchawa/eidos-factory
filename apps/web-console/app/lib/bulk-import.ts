@@ -289,6 +289,20 @@ function validateRepoEntry(entry: unknown, index: number): { ok: true; repo: Rep
   const indexEnabled = parseBool(obj.index_enabled, true, "index_enabled");
   if (typeof indexEnabled === "string") return { ok: false, error: indexEnabled };
 
+  let portalEnabled: boolean | null | undefined;
+  if (obj.portal_enabled === undefined) {
+    portalEnabled = undefined;
+  } else if (obj.portal_enabled === null || obj.portal_enabled === "") {
+    portalEnabled = null;
+  } else if (typeof obj.portal_enabled === "boolean") {
+    portalEnabled = obj.portal_enabled;
+  } else {
+    return {
+      ok: false,
+      error: `${prefix} (${slugRes.value}): 'portal_enabled' must be a boolean or null.`,
+    };
+  }
+
   const parseOptionalInt = (
     val: unknown,
     field: string,
@@ -323,6 +337,7 @@ function validateRepoEntry(entry: unknown, index: number): { ok: true; repo: Rep
       webhook_secret_env: webhookEnvRes.value,
       enabled,
       index_enabled: indexEnabled,
+      ...(portalEnabled !== undefined ? { portal_enabled: portalEnabled } : {}),
       history_depth: depthRes.value,
       max_snapshots: maxSnapsRes.value,
       poll_interval_seconds: pollRes.value,

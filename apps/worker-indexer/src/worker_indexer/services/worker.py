@@ -17,7 +17,7 @@ from factory_core.db.engine import create_async_db_engine
 from factory_core.db.types import IndexJobRecord, SnapshotCreate, SnapshotRecord
 from factory_core.observability import configure_json_logging
 from factory_core.security import redact_secret
-from factory_core.storage import SnapshotStore, StorageError, create_snapshot_store_from_env
+from factory_core.storage import SnapshotStore, StorageError, create_snapshot_store_from_env, validate_prefix
 from worker_indexer.api.health import IndexerMetrics, build_indexer_health_app
 from worker_indexer.config.settings import (
     DEFAULT_BASE_RETRY_BACKOFF_SECONDS,
@@ -119,6 +119,24 @@ class IndexerWorker:
 
     async def _delete_pruned_keys(self, keys: list[str]) -> None:
         for key in keys:
+            if key.endswith("/"):
+                try:
+                    clean_prefix = validate_prefix(key)
+                    if not clean_prefix.startswith("portals/"):
+                        _logger.warning("Refusing to prune unexpected prefix '%s'", clean_prefix)
+                        continue
+                    objects = await self.snapshot_store.list_objects(clean_prefix)
+                except (StorageError, OSError) as exc:
+                    _logger.warning("Failed to list pruned portal prefix '%s': %s", key, exc)
+                    continue
+                for obj in objects:
+                    if not obj.key.startswith(clean_prefix):
+                        continue
+                    try:
+                        await self.snapshot_store.delete_object(obj.key)
+                    except (StorageError, OSError) as exc:
+                        _logger.warning("Failed to delete pruned portal object '%s': %s", obj.key, exc)
+                continue
             try:
                 await self.snapshot_store.delete_object(key)
             except (StorageError, OSError) as exc:
@@ -393,6 +411,7 @@ def build_worker_runtime(
         embed_service_url=config.embed_service_url,
         embed_internal_token=config.embed_internal_token,
         build_timeout_seconds=config.build_timeout_seconds,
+        portal_build_timeout_seconds=config.portal_build_timeout_seconds,
         host_env=host_env,
     )
     poller = RepoPoller(

@@ -164,6 +164,7 @@ class ServerSettingsRecord:
     presigned_redirect_enabled: bool
     presigned_ttl_seconds: int
     updated_at: datetime
+    portal_enabled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +201,7 @@ class RepoRecord:
     next_poll_at: datetime | None = None
     created_at: datetime = field(default_factory=_utc_now)
     updated_at: datetime = field(default_factory=_utc_now)
+    portal_enabled: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,6 +219,7 @@ class RepoUpsertInput:
     history_depth: int | None = None
     max_snapshots: int | None = None
     poll_interval_seconds: int | None = None
+    portal_enabled: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,6 +241,9 @@ class SnapshotCreate:
     gzip_bytes: int
     has_embeddings: bool = False
     embedding_warning: str | None = None
+    portal_prefix: str | None = None
+    portal_built_at: datetime | None = None
+    portal_warning: str | None = None
     build_duration_ms: int = 0
     built_at: datetime | None = None
 
@@ -265,6 +271,9 @@ class SnapshotRecord:
     is_latest: bool
     built_at: datetime
     build_duration_ms: int
+    portal_prefix: str | None = None
+    portal_built_at: datetime | None = None
+    portal_warning: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,6 +359,7 @@ def _settings_model_to_record(model: Any) -> ServerSettingsRecord:
         presigned_redirect_enabled=bool(_field(model, "presigned_redirect_enabled", False)),
         presigned_ttl_seconds=int(_field(model, "presigned_ttl_seconds", 300)),
         updated_at=ensure_utc(_field(model, "updated_at")) or _utc_now(),
+        portal_enabled=bool(_field(model, "portal_enabled", False)),
     )
 
 
@@ -375,6 +385,7 @@ def _repo_model_to_record(model: Any, *, poll_state: RepoPollStateRecord | None 
         poll_state.poll_failure_count if poll_state is not None else int(_field(model, "poll_failure_count", 0) or 0)
     )
     next_poll_at = poll_state.next_poll_at if poll_state is not None else ensure_utc(_field(model, "next_poll_at"))
+    raw_portal_enabled = _field(model, "portal_enabled")
     return RepoRecord(
         id=int(raw_id),
         forge=cast(ForgeKind, _field(model, "forge")),
@@ -394,6 +405,7 @@ def _repo_model_to_record(model: Any, *, poll_state: RepoPollStateRecord | None 
         next_poll_at=next_poll_at,
         created_at=ensure_utc(_field(model, "created_at")) or _utc_now(),
         updated_at=ensure_utc(_field(model, "updated_at")) or _utc_now(),
+        portal_enabled=None if raw_portal_enabled is None else bool(raw_portal_enabled),
     )
 
 
@@ -420,6 +432,9 @@ def _snapshot_model_to_record(model: Any) -> SnapshotRecord:
         is_latest=bool(_field(model, "is_latest", False)),
         built_at=ensure_utc(_field(model, "built_at")) or _utc_now(),
         build_duration_ms=int(_field(model, "build_duration_ms", 0)),
+        portal_prefix=_field(model, "portal_prefix"),
+        portal_built_at=ensure_utc(_field(model, "portal_built_at")),
+        portal_warning=_field(model, "portal_warning"),
     )
 
 

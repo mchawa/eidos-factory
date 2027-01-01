@@ -145,6 +145,7 @@ class PostgresApiIndexRepository:
         default_rate_limit_rpm: int | None = None,
         presigned_redirect_enabled: bool | None = None,
         presigned_ttl_seconds: int | None = None,
+        portal_enabled: bool | None = None,
     ) -> ServerSettingsRecord:
         validate_server_settings_bounds(
             default_history_depth=default_history_depth,
@@ -173,6 +174,8 @@ class PostgresApiIndexRepository:
             set_cols["presigned_redirect_enabled"] = presigned_redirect_enabled
         if presigned_ttl_seconds is not None:
             set_cols["presigned_ttl_seconds"] = presigned_ttl_seconds
+        if portal_enabled is not None:
+            set_cols["portal_enabled"] = portal_enabled
 
         stmt = (
             pg_insert(ServerSettings)
@@ -190,6 +193,7 @@ class PostgresApiIndexRepository:
                     False if presigned_redirect_enabled is None else presigned_redirect_enabled
                 ),
                 presigned_ttl_seconds=300 if presigned_ttl_seconds is None else presigned_ttl_seconds,
+                portal_enabled=False if portal_enabled is None else portal_enabled,
                 updated_at=now,
             )
             .on_conflict_do_update(
@@ -227,6 +231,7 @@ class PostgresApiIndexRepository:
         webhook_secret_env: str | None = None,
         enabled: bool = True,
         index_enabled: bool = True,
+        portal_enabled: bool | None = None,
         history_depth: int | None = None,
         max_snapshots: int | None = None,
         poll_interval_seconds: int | None = None,
@@ -250,6 +255,7 @@ class PostgresApiIndexRepository:
                     webhook_secret_env=webhook_secret_env,
                     enabled=enabled,
                     index_enabled=index_enabled,
+                    portal_enabled=portal_enabled,
                     history_depth=history_depth,
                     max_snapshots=max_snapshots,
                     poll_interval_seconds=poll_interval_seconds,
@@ -286,6 +292,7 @@ class PostgresApiIndexRepository:
                 "webhook_secret_env": item.webhook_secret_env,
                 "enabled": item.enabled,
                 "index_enabled": item.index_enabled,
+                "portal_enabled": item.portal_enabled,
                 "history_depth": item.history_depth,
                 "max_snapshots": item.max_snapshots,
                 "poll_interval_seconds": item.poll_interval_seconds,
@@ -308,6 +315,7 @@ class PostgresApiIndexRepository:
                         "webhook_secret_env": stmt.excluded.webhook_secret_env,
                         "enabled": stmt.excluded.enabled,
                         "index_enabled": stmt.excluded.index_enabled,
+                        "portal_enabled": stmt.excluded.portal_enabled,
                         "history_depth": stmt.excluded.history_depth,
                         "max_snapshots": stmt.excluded.max_snapshots,
                         "poll_interval_seconds": stmt.excluded.poll_interval_seconds,
@@ -419,6 +427,8 @@ class PostgresApiIndexRepository:
         clear_webhook_secret_env: bool = False,
         enabled: bool | None = None,
         index_enabled: bool | None = None,
+        portal_enabled: bool | None = None,
+        clear_portal_enabled: bool = False,
         history_depth: int | None = None,
         clear_history_depth: bool = False,
         max_snapshots: int | None = None,
@@ -455,6 +465,10 @@ class PostgresApiIndexRepository:
                 row.enabled = enabled
             if index_enabled is not None:
                 row.index_enabled = index_enabled
+            if clear_portal_enabled:
+                row.portal_enabled = None
+            elif portal_enabled is not None:
+                row.portal_enabled = portal_enabled
             if clear_history_depth:
                 row.history_depth = None
             elif history_depth is not None:

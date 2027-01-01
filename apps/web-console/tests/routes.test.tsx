@@ -20,6 +20,8 @@ import JobsQueuePage, {
   loader as jobsLoader,
   meta as jobsMeta,
 } from "../app/routes/jobs";
+import { loader as portalProxyLoader } from "../app/routes/portal-proxy";
+import { loader as repoPortalOpenLoader } from "../app/routes/repo-portal-open";
 import ReposOverviewPage, {
   action as reposAction,
   loader as reposLoader,
@@ -48,6 +50,7 @@ const SAMPLE_SETTINGS: ServerSettingsRecord = {
   default_rate_limit_rpm: 120,
   presigned_redirect_enabled: true,
   presigned_ttl_seconds: 300,
+  portal_enabled: true,
   updated_at: "2026-12-30T11:55:00Z",
 };
 
@@ -93,6 +96,7 @@ const SAMPLE_REPOS: AdminRepoItem[] = [
     webhook_secret_env: "GITHUB_WEBHOOK_SECRET",
     enabled: true,
     index_enabled: true,
+    portal_enabled: true,
     history_depth: 250,
     max_snapshots: 5,
     poll_interval_seconds: 120,
@@ -120,6 +124,9 @@ const SAMPLE_REPOS: AdminRepoItem[] = [
       gzip_bytes: 655_360,
       has_embeddings: true,
       embedding_warning: null,
+      portal_prefix: "portals/repo-1/abcdef1234567890abcdef1234567890abcdef12",
+      portal_built_at: "2026-12-30T11:50:00Z",
+      portal_warning: null,
       is_latest: true,
       built_at: "2026-12-30T11:50:00Z",
       build_duration_ms: 4200,
@@ -802,5 +809,243 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
     render(<LoginStub initialEntries={["/login"]} />);
     expect(await screen.findByText(/Fail-Closed:/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Sign In/i })).toBeDisabled();
+  });
+
+  it("test_portal_open_proxy_isolation_and_ui_controls", async () => {
+    // INV-WEB-CONSOLE-PORTAL-PROXY-ISOLATION
+    const cookieHeader = createSessionCookie(
+      { token: TEST_ADMIN_TOKEN, actor: "ops-portal" },
+      { CONSOLE_SESSION_SECRET: VALID_SECRET },
+    ).split(";")[0]!;
+    const sampleTicket = "v1.eyJ2IjoxLCJyIjoxfQ.dGVzdHNpZ25hdHVyZQ";
+
+    const origFetch = globalThis.fetch;
+    const origSecret = process.env.CONSOLE_SESSION_SECRET;
+    const origApiUrl = process.env.API_INDEX_URL;
+    process.env.CONSOLE_SESSION_SECRET = VALID_SECRET;
+    process.env.API_INDEX_URL = "http://api-index.test:8081";
+
+    const capturedCalls: Array<{ url: string; headers: Headers }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const headers = new Headers(init?.headers);
+        capturedCalls.push({ url, headers });
+
+        if (url.endsWith("/v1/repos/1/portal/ticket")) {
+          return new Response(
+            JSON.stringify({
+              ticket: sampleTicket,
+              repo_id: 1,
+              commit_sha: "abcdef1234567890abcdef1234567890abcdef12",
+              portal_prefix: "portals/repo-1/abcdef1234567890abcdef1234567890abcdef12",
+              expires_at: "2027-01-01T18:00:00Z",
+              portal_path: `/v1/portal/${sampleTicket}/`,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.endsWith(`/v1/portal/${sampleTicket}/`)) {
+          return new Response("<!doctype html><html>Portal</html>", {
+            status: 200,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              "Set-Cookie": "evil=1; Path=/",
+              "Content-Security-Policy": "default-src *",
+            },
+          });
+        }
+        if (url.endsWith(`/v1/portal/${sampleTicket}/assets/portal-a09faa7e733a.js`)) {
+          return new Response("console.log('ok');", {
+            status: 200,
+            headers: {
+              "Content-Type": "text/javascript; charset=utf-8",
+              "Cache-Control": "private, max-age=31536000, immutable",
+              "Cross-Origin-Resource-Policy": "cross-origin",
+              "Access-Control-Allow-Origin": "*",
+            },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      }),
+    );
+
+    const makeArgs = (
+      url: string,
+      params: Record<string, string | undefined>,
+      pattern: string,
+      init?: RequestInit,
+    ) => ({
+      request: new Request(url, init),
+      params,
+      context: {} as never,
+      url: new URL(url),
+      pattern,
+    });
+
+    try {
+      // 1. /repos/:repoId/portal requires admin session and redirects to /portal/:ticket/ without exposing bearer token
+      await expect(
+        repoPortalOpenLoader(makeArgs("http://console.test:3000/repos/1/portal", { repoId: "1" }, "/repos/:repoId/portal")),
+      ).rejects.toSatisfy((res: unknown) => res instanceof Response && res.status === 302);
+
+      const openResp = await repoPortalOpenLoader(
+        makeArgs("http://console.test:3000/repos/1/portal", { repoId: "1" }, "/repos/:repoId/portal", {
+          headers: { Cookie: cookieHeader },
+        }),
+      );
+      expect(openResp.status).toBe(302);
+      expect(openResp.headers.get("Location")).toBe(`/portal/${sampleTicket}/`);
+      expect(openResp.headers.get("Location")).not.toContain(TEST_ADMIN_TOKEN);
+      expect(openResp.headers.get("Cache-Control")).toBe("no-store");
+      expect(openResp.headers.get("Referrer-Policy")).toBe("no-referrer");
+
+      // 2. Cookie-free /portal/:ticket/* proxy strips Cookie/Authorization upstream and Set-Cookie downstream
+      capturedCalls.length = 0;
+      const htmlResp = await portalProxyLoader(
+        makeArgs(
+          `http://console.test:3000/portal/${sampleTicket}/`,
+          { ticket: sampleTicket, "*": "" },
+          "/portal/:ticket/*",
+          { headers: { Cookie: cookieHeader, Authorization: `Bearer ${TEST_ADMIN_TOKEN}` } },
+        ),
+      );
+      expect(htmlResp.status).toBe(200);
+      expect(htmlResp.headers.get("Set-Cookie")).toBeNull();
+      expect(htmlResp.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(htmlResp.headers.get("Referrer-Policy")).toBe("no-referrer");
+      expect(htmlResp.headers.get("X-Frame-Options")).toBe("DENY");
+      const csp = htmlResp.headers.get("Content-Security-Policy") ?? "";
+      expect(csp).toContain("sandbox allow-scripts;");
+      expect(csp).not.toContain("allow-same-origin");
+      expect(csp).not.toContain("allow-forms");
+      expect(csp).not.toContain("allow-top-navigation");
+      expect(csp).not.toContain("allow-popups");
+      expect(csp).toContain("http://console.test:3000");
+      expect(capturedCalls[0]!.headers.get("cookie")).toBeNull();
+      expect(capturedCalls[0]!.headers.get("authorization")).toBeNull();
+
+      // Hashed asset keeps immutable Cache-Control
+      const assetResp = await portalProxyLoader(
+        makeArgs(
+          `http://console.test:3000/portal/${sampleTicket}/assets/portal-a09faa7e733a.js`,
+          { ticket: sampleTicket, "*": "assets/portal-a09faa7e733a.js" },
+          "/portal/:ticket/*",
+        ),
+      );
+      expect(assetResp.status).toBe(200);
+      expect(assetResp.headers.get("Cache-Control")).toBe("private, max-age=31536000, immutable");
+
+      // Root redirect adds trailing slash; bad method, invalid ticket, and traversal are rejected
+      const redirRoot = await portalProxyLoader(
+        makeArgs(`http://console.test:3000/portal/${sampleTicket}`, { ticket: sampleTicket }, "/portal/:ticket"),
+      );
+      expect(redirRoot.status).toBe(302);
+      expect(redirRoot.headers.get("Location")).toBe(`/portal/${sampleTicket}/`);
+
+      const methodResp = await portalProxyLoader(
+        makeArgs(
+          `http://console.test:3000/portal/${sampleTicket}/`,
+          { ticket: sampleTicket, "*": "" },
+          "/portal/:ticket/*",
+          { method: "POST" },
+        ),
+      );
+      expect(methodResp.status).toBe(405);
+
+      const badTicketResp = await portalProxyLoader(
+        makeArgs("http://console.test:3000/portal/invalid/", { ticket: "invalid", "*": "" }, "/portal/:ticket/*"),
+      );
+      expect(badTicketResp.status).toBe(401);
+
+      for (const [badReqUrl, splat] of [
+        [`http://console.test:3000/portal/${sampleTicket}/%2e%2e/secret`, ""],
+        [`http://console.test:3000/portal/${sampleTicket}/assets%5cevil.js`, ""],
+        [`http://console.test:3000/portal/${sampleTicket}/.env`, ".env"],
+      ] as const) {
+        const badResp = await portalProxyLoader(
+          makeArgs(badReqUrl, { ticket: sampleTicket, "*": splat }, "/portal/:ticket/*"),
+        );
+        expect(badResp.status).toBe(400);
+      }
+
+      // 3. Repos UI shows Open Portal link for repo #1, hides for repo #2, renders portal_warning, and Settings shows portal toggle
+      const warnRepos: AdminRepoItem[] = [
+        SAMPLE_REPOS[0]!,
+        {
+          ...SAMPLE_REPOS[1]!,
+          portal_enabled: true,
+          latest_snapshot: {
+            ...SAMPLE_REPOS[0]!.latest_snapshot!,
+            id: 12,
+            repo_id: 2,
+            portal_prefix: null,
+            portal_built_at: null,
+            portal_warning: "portal build failed (exit 2): syntax error",
+          },
+        },
+      ];
+      const PortalUiStub = createRoutesStub([
+        {
+          path: "/",
+          Component: ConsoleLayout,
+          HydrateFallback: () => null,
+          loader: () => ({
+            session: { actor: "ops-portal", expiresAt: "2027-01-01T18:00:00Z" },
+            overview: SAMPLE_OVERVIEW,
+            overviewError: null,
+          }),
+          children: [
+            {
+              index: true,
+              Component: ReposOverviewPage,
+              HydrateFallback: () => null,
+              loader: () => ({
+                repos: warnRepos,
+                total: warnRepos.length,
+                page: 1,
+                pageSize: 50,
+                filters: { q: "", forge: "", enabled: "" },
+                settings: SAMPLE_SETTINGS,
+                serverNowMs: Date.parse("2026-12-30T12:00:00Z"),
+              }),
+            },
+            {
+              path: "settings",
+              Component: ServerSettingsPage,
+              HydrateFallback: () => null,
+              loader: () => ({
+                settings: SAMPLE_SETTINGS,
+                audit: [],
+                auditTotal: 0,
+                page: 1,
+                pageSize: 50,
+                filters: { actor: "", action: "", targetType: "" },
+                serverNowMs: Date.parse("2026-12-30T12:00:00Z"),
+              }),
+            },
+          ],
+        },
+      ]);
+      const user = userEvent.setup();
+      render(<PortalUiStub initialEntries={["/"]} />);
+      const openLink = await screen.findByRole("link", { name: /Open Portal/i });
+      expect(openLink).toHaveAttribute("href", "/repos/1/portal");
+      expect(openLink).toHaveAttribute("target", "_blank");
+      expect(openLink).toHaveAttribute("rel", "noopener noreferrer");
+      expect(screen.getAllByRole("link", { name: /Open Portal/i })).toHaveLength(1);
+      expect(screen.getByText("portal build failed (exit 2): syntax error")).toBeInTheDocument();
+
+      await user.click(screen.getByRole("link", { name: /Settings & Audit/i }));
+      const portalToggle = await screen.findByLabelText(/Enable Eidos Living Portal Hosting/i);
+      expect(portalToggle).toBeChecked();
+    } finally {
+      globalThis.fetch = origFetch;
+      if (origSecret === undefined) delete process.env.CONSOLE_SESSION_SECRET;
+      else process.env.CONSOLE_SESSION_SECRET = origSecret;
+      if (origApiUrl === undefined) delete process.env.API_INDEX_URL;
+      else process.env.API_INDEX_URL = origApiUrl;
+    }
   });
 });

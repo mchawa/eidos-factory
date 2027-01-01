@@ -77,6 +77,7 @@ class InMemoryWorkerIndexerRepository:
         default_rate_limit_rpm: int | None = None,
         presigned_redirect_enabled: bool | None = None,
         presigned_ttl_seconds: int | None = None,
+        portal_enabled: bool | None = None,
     ) -> ServerSettingsRecord:
         validate_server_settings_bounds(
             default_history_depth=default_history_depth,
@@ -97,6 +98,7 @@ class InMemoryWorkerIndexerRepository:
             presigned_redirect_enabled=False,
             presigned_ttl_seconds=300,
             updated_at=now,
+            portal_enabled=False,
         )
         self._settings = ServerSettingsRecord(
             id=1,
@@ -123,6 +125,7 @@ class InMemoryWorkerIndexerRepository:
                 base.presigned_ttl_seconds if presigned_ttl_seconds is None else presigned_ttl_seconds
             ),
             updated_at=now,
+            portal_enabled=base.portal_enabled if portal_enabled is None else portal_enabled,
         )
         return self._settings
 
@@ -137,6 +140,7 @@ class InMemoryWorkerIndexerRepository:
         webhook_secret_env: str | None = None,
         enabled: bool = True,
         index_enabled: bool = True,
+        portal_enabled: bool | None = None,
         history_depth: int | None = None,
         max_snapshots: int | None = None,
         poll_interval_seconds: int | None = None,
@@ -172,6 +176,7 @@ class InMemoryWorkerIndexerRepository:
             next_poll_at=None,
             created_at=now,
             updated_at=now,
+            portal_enabled=portal_enabled,
         )
         self._repos[rec.id] = rec
         self._repos_by_key[key] = rec.id
@@ -266,6 +271,9 @@ class InMemoryWorkerIndexerRepository:
                 is_latest=True if update_latest else existing_match.is_latest,
                 built_at=built_at,
                 build_duration_ms=snapshot.build_duration_ms,
+                portal_prefix=snapshot.portal_prefix,
+                portal_built_at=ensure_utc(snapshot.portal_built_at),
+                portal_warning=snapshot.portal_warning,
             )
             self._snapshots[rec.id] = rec
             return rec
@@ -291,6 +299,9 @@ class InMemoryWorkerIndexerRepository:
             is_latest=update_latest,
             built_at=built_at,
             build_duration_ms=snapshot.build_duration_ms,
+            portal_prefix=snapshot.portal_prefix,
+            portal_built_at=ensure_utc(snapshot.portal_built_at),
+            portal_warning=snapshot.portal_warning,
         )
         self._snapshots[rec.id] = rec
         return rec
@@ -316,6 +327,13 @@ class InMemoryWorkerIndexerRepository:
             keys.add(snap.gzip_object_key)
         return keys
 
+    async def list_all_portal_prefixes(self) -> set[str]:
+        return {
+            snap.portal_prefix.strip().rstrip("/")
+            for snap in self._snapshots.values()
+            if snap.portal_prefix and snap.portal_prefix.strip()
+        }
+
     async def prune_old_snapshots(self, repo_id: int, *, max_snapshots: int) -> list[str]:
         if max_snapshots < 1:
             raise ValueError("max_snapshots must be >= 1.")
@@ -326,6 +344,9 @@ class InMemoryWorkerIndexerRepository:
         if not prune:
             return []
         keep_keys = {k for s in keep for k in (s.zstd_object_key, s.gzip_object_key)}
+        keep_portals = {
+            s.portal_prefix.strip().rstrip("/") for s in keep if s.portal_prefix and s.portal_prefix.strip()
+        }
         pruned_ids = {s.id for s in prune}
         pruned_keys: set[str] = set()
         for snap in prune:
@@ -333,6 +354,10 @@ class InMemoryWorkerIndexerRepository:
             for key in (snap.zstd_object_key, snap.gzip_object_key):
                 if key not in keep_keys:
                     pruned_keys.add(key)
+            if snap.portal_prefix and snap.portal_prefix.strip():
+                norm_prefix = snap.portal_prefix.strip().rstrip("/")
+                if norm_prefix and norm_prefix not in keep_portals:
+                    pruned_keys.add(f"{norm_prefix}/")
         for jid, job in list(self._jobs.items()):
             if job.snapshot_id in pruned_ids:
                 self._jobs[jid] = replace(job, snapshot_id=None)

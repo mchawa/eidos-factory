@@ -26,11 +26,20 @@ from api_index.api.schemas import (
     MAX_EMBED_TEXT_CHARS,
     MAX_EMBED_TEXTS,
     EmbedRequest,
+    PortalTicketRequest,
     format_validation_error,
 )
 from api_index.services.auth import AuthError
 from api_index.services.embed_proxy import EmbedProxyError
-from factory_core.storage import ObjectNotFoundError, StorageError
+from api_index.services.portal import (
+    PortalTicketError,
+    build_portal_headers,
+    check_raw_portal_path,
+    effective_portal_enabled,
+    resolve_portal_asset,
+    resolve_safe_request_origin,
+)
+from factory_core.storage import ObjectNotFoundError, StorageError, validate_portal_asset_path
 
 _SNAPSHOT_SHA_QUERY_RE = re.compile(r"\A(?:latest|[0-9a-fA-F]{7,64})\Z")
 
@@ -67,8 +76,43 @@ async def _chain_stream(first_chunk: bytes | None, rest: AsyncIterator[bytes]) -
                 await aclose()
 
 
+async def _stream_portal_asset(
+    request: Request,
+    runtime: ApiIndexRuntime,
+    *,
+    portal_prefix: str,
+    raw_asset_path: str,
+) -> Response:
+    """Validate asset path and MIME allowlist, then stream the portal file from SnapshotStore with CSP sandbox headers."""
+    try:
+        rel_path, content_type = resolve_portal_asset(raw_asset_path)
+        validate_portal_asset_path(rel_path)
+    except StorageError:
+        return error_response("Invalid portal asset path.", status_code=400)
+    except KeyError:
+        return error_response("Portal asset not found.", status_code=404)
+
+    clean_prefix = portal_prefix.strip().rstrip("/")
+    object_key = f"{clean_prefix}/{rel_path}"
+    stream = runtime.snapshot_store.get_object_stream(object_key)
+    try:
+        first_chunk = await anext(stream, None)
+    except ObjectNotFoundError:
+        return error_response("Portal asset not found.", status_code=404)
+    except StorageError:
+        return error_response("Portal object storage is temporarily unavailable.", status_code=503)
+
+    origin = resolve_safe_request_origin(request)
+    headers = build_portal_headers(rel_path=rel_path, content_type=content_type, origin=origin)
+    return StreamingResponse(
+        _chain_stream(first_chunk, stream),
+        media_type=content_type.split(";", 1)[0],
+        headers=headers,
+    )
+
+
 def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
-    """Build FastAPI APIRouter for GET /v1/repos, GET /v1/repos/{repo_id}/index-snapshot, POST /v1/embed."""
+    """Build FastAPI APIRouter for snapshots, embeddings, and static Eidos Portal serving."""
     router = APIRouter()
 
     @router.get("/v1/repos")
@@ -213,6 +257,168 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
             _chain_stream(first_chunk, stream),
             media_type="application/octet-stream",
             headers=headers_200,
+        )
+
+    @router.post("/v1/repos/{repo_id}/portal/ticket")
+    async def create_portal_ticket(request: Request, repo_id: str) -> Response:
+        principal_or_err = await authenticate_request(request, runtime)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+        principal = principal_or_err
+
+        repo_id_or_err = parse_positive_int(repo_id, label="repo_id")
+        if isinstance(repo_id_or_err, Response):
+            return repo_id_or_err
+        parsed_repo_id = repo_id_or_err
+
+        try:
+            principal.require_repo_access(parsed_repo_id)
+        except AuthError as exc:
+            return error_response(exc.message, status_code=exc.status_code)
+
+        payload_or_err = await read_bounded_json(request, max_bytes=runtime.max_body_bytes, allow_empty=True)
+        if isinstance(payload_or_err, Response):
+            return payload_or_err
+        try:
+            ticket_req = PortalTicketRequest.model_validate(payload_or_err)
+        except ValidationError as exc:
+            return error_response(format_validation_error(exc), status_code=400)
+
+        repo = await runtime.store.get_repo(parsed_repo_id)
+        if repo is None or not repo.enabled:
+            return error_response("Repository not found.", status_code=404)
+        settings = await get_effective_settings(runtime.store)
+        if not effective_portal_enabled(repo, settings):
+            return error_response("Portal hosting is disabled for this repository.", status_code=404)
+
+        snapshot = (
+            await runtime.store.get_latest_snapshot(parsed_repo_id)
+            if ticket_req.sha is None
+            else await runtime.store.get_snapshot_by_sha(parsed_repo_id, ticket_req.sha)
+        )
+        if snapshot is None or not snapshot.portal_prefix:
+            return error_response("Portal bundle is not available for this repository.", status_code=404)
+
+        ticket, expires_at = runtime.get_portal_signer().sign(
+            repo_id=repo.id,
+            commit_sha=snapshot.commit_sha,
+            ttl_seconds=runtime.portal_ticket_ttl_seconds,
+        )
+        return orjson_response(
+            {
+                "ticket": ticket,
+                "repo_id": repo.id,
+                "commit_sha": snapshot.commit_sha,
+                "portal_prefix": snapshot.portal_prefix,
+                "expires_at": expires_at.isoformat(),
+                "portal_path": f"/v1/portal/{ticket}/",
+            },
+            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+        )
+
+    @router.get("/v1/repos/{repo_id}/portal")
+    async def redirect_repo_portal_root(request: Request, repo_id: str) -> Response:
+        principal_or_err = await authenticate_request(request, runtime)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+        principal = principal_or_err
+
+        repo_id_or_err = parse_positive_int(repo_id, label="repo_id")
+        if isinstance(repo_id_or_err, Response):
+            return repo_id_or_err
+        parsed_repo_id = repo_id_or_err
+
+        try:
+            principal.require_repo_access(parsed_repo_id)
+        except AuthError as exc:
+            return error_response(exc.message, status_code=exc.status_code)
+
+        return RedirectResponse(
+            url=f"/v1/repos/{parsed_repo_id}/portal/",
+            status_code=302,
+            headers={"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"},
+        )
+
+    @router.get("/v1/repos/{repo_id}/portal/{asset_path:path}")
+    async def get_repo_portal_asset(request: Request, repo_id: str, asset_path: str) -> Response:
+        principal_or_err = await authenticate_request(request, runtime)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+        principal = principal_or_err
+
+        repo_id_or_err = parse_positive_int(repo_id, label="repo_id")
+        if isinstance(repo_id_or_err, Response):
+            return repo_id_or_err
+        parsed_repo_id = repo_id_or_err
+
+        try:
+            principal.require_repo_access(parsed_repo_id)
+        except AuthError as exc:
+            return error_response(exc.message, status_code=exc.status_code)
+
+        raw_err = check_raw_portal_path(request, marker="/portal/")
+        if raw_err is not None:
+            return error_response(raw_err, status_code=400)
+
+        repo = await runtime.store.get_repo(parsed_repo_id)
+        if repo is None or not repo.enabled:
+            return error_response("Repository not found.", status_code=404)
+        settings = await get_effective_settings(runtime.store)
+        if not effective_portal_enabled(repo, settings):
+            return error_response("Portal hosting is disabled for this repository.", status_code=404)
+
+        snapshot = await runtime.store.get_latest_snapshot(parsed_repo_id)
+        if snapshot is None or not snapshot.portal_prefix:
+            return error_response("Portal bundle is not available for this repository.", status_code=404)
+
+        return await _stream_portal_asset(
+            request,
+            runtime,
+            portal_prefix=snapshot.portal_prefix,
+            raw_asset_path=asset_path,
+        )
+
+    @router.get("/v1/portal/{ticket}")
+    async def redirect_ticket_portal_root(ticket: str) -> Response:
+        try:
+            verified = runtime.get_portal_signer().verify(ticket)
+        except PortalTicketError:
+            return error_response("Invalid or expired portal ticket.", status_code=401)
+        repo = await runtime.store.get_repo(verified.repo_id)
+        if repo is None or not repo.enabled:
+            return error_response("Repository not found.", status_code=404)
+        settings = await get_effective_settings(runtime.store)
+        if not effective_portal_enabled(repo, settings):
+            return error_response("Portal hosting is disabled for this repository.", status_code=404)
+        return RedirectResponse(
+            url=f"/v1/portal/{ticket}/",
+            status_code=302,
+            headers={"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"},
+        )
+
+    @router.get("/v1/portal/{ticket}/{asset_path:path}")
+    async def get_ticket_portal_asset(request: Request, ticket: str, asset_path: str) -> Response:
+        try:
+            verified = runtime.get_portal_signer().verify(ticket)
+        except PortalTicketError:
+            return error_response("Invalid or expired portal ticket.", status_code=401)
+
+        raw_err = check_raw_portal_path(request, marker="/v1/portal/")
+        if raw_err is not None:
+            return error_response(raw_err, status_code=400)
+
+        repo = await runtime.store.get_repo(verified.repo_id)
+        if repo is None or not repo.enabled:
+            return error_response("Repository not found.", status_code=404)
+        settings = await get_effective_settings(runtime.store)
+        if not effective_portal_enabled(repo, settings):
+            return error_response("Portal hosting is disabled for this repository.", status_code=404)
+
+        return await _stream_portal_asset(
+            request,
+            runtime,
+            portal_prefix=verified.portal_prefix,
+            raw_asset_path=asset_path,
         )
 
     @router.post("/v1/embed")

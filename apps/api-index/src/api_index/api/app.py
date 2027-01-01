@@ -26,6 +26,7 @@ from api_index.config.settings import (
     DEFAULT_MAX_BULK_BODY_BYTES,
     DEFAULT_MAX_BULK_REPOS,
     DEFAULT_MAX_WEBHOOK_BYTES,
+    DEFAULT_PORTAL_TICKET_TTL_SECONDS,
     DEFAULT_READYZ_EMBED_TIMEOUT_SECONDS,
     DEFAULT_READYZ_PROBE_TIMEOUT_SECONDS,
     load_api_index_settings_from_env,
@@ -33,6 +34,7 @@ from api_index.config.settings import (
 from api_index.repositories import ApiIndexRepository, PostgresApiIndexRepository
 from api_index.services.auth import AuthenticatedPrincipal, AuthError, TokenAuthenticator, TokenRateLimiter
 from api_index.services.embed_proxy import EmbedProxyClient
+from api_index.services.portal import PortalTicketSigner
 from factory_core.db.engine import create_async_db_engine
 from factory_core.db.types import (
     ApiTokenRecord,
@@ -203,6 +205,7 @@ def default_server_settings() -> ServerSettingsRecord:
         default_rate_limit_rpm=120,
         presigned_redirect_enabled=False,
         presigned_ttl_seconds=300,
+        portal_enabled=False,
         updated_at=datetime.now(UTC),
     )
 
@@ -224,6 +227,7 @@ def serialize_settings(settings: ServerSettingsRecord) -> dict[str, Any]:
         "default_rate_limit_rpm": settings.default_rate_limit_rpm,
         "presigned_redirect_enabled": settings.presigned_redirect_enabled,
         "presigned_ttl_seconds": settings.presigned_ttl_seconds,
+        "portal_enabled": settings.portal_enabled,
         "updated_at": format_iso(settings.updated_at),
     }
 
@@ -247,6 +251,9 @@ def serialize_snapshot(snapshot: SnapshotRecord) -> dict[str, Any]:
         "gzip_bytes": snapshot.gzip_bytes,
         "has_embeddings": snapshot.has_embeddings,
         "embedding_warning": snapshot.embedding_warning,
+        "portal_prefix": snapshot.portal_prefix,
+        "portal_built_at": format_iso(snapshot.portal_built_at),
+        "portal_warning": snapshot.portal_warning,
         "is_latest": snapshot.is_latest,
         "built_at": format_iso(snapshot.built_at),
         "build_duration_ms": snapshot.build_duration_ms,
@@ -298,6 +305,7 @@ def serialize_admin_repo(
         "webhook_secret_env": repo.webhook_secret_env,
         "enabled": repo.enabled,
         "index_enabled": repo.index_enabled,
+        "portal_enabled": repo.portal_enabled,
         "history_depth": repo.history_depth,
         "max_snapshots": repo.max_snapshots,
         "poll_interval_seconds": repo.poll_interval_seconds,
@@ -425,9 +433,16 @@ class ApiIndexRuntime:
     max_bulk_repos: int = DEFAULT_MAX_BULK_REPOS
     readyz_probe_timeout_seconds: float = DEFAULT_READYZ_PROBE_TIMEOUT_SECONDS
     readyz_embed_timeout_seconds: float = DEFAULT_READYZ_EMBED_TIMEOUT_SECONDS
+    portal_signer: PortalTicketSigner | None = None
+    portal_ticket_ttl_seconds: int = DEFAULT_PORTAL_TICKET_TTL_SECONDS
     _engine: AsyncEngine | None = None
     _owns_snapshot_store: bool = False
     _owns_embed_proxy: bool = False
+
+    def get_portal_signer(self) -> PortalTicketSigner:
+        if self.portal_signer is None:
+            self.portal_signer = PortalTicketSigner(default_ttl_seconds=self.portal_ticket_ttl_seconds)
+        return self.portal_signer
 
     async def aclose(self) -> None:
         """Release owned HTTP pools and database engines on ASGI shutdown."""
@@ -499,6 +514,11 @@ def build_api_index_runtime_from_env(env: Mapping[str, str] | None = None) -> Ap
         timeout_seconds=settings.embed_proxy_timeout_seconds,
         health_timeout_seconds=settings.embed_health_timeout_seconds,
     )
+    portal_signer = PortalTicketSigner(
+        signing_secret=settings.portal_signing_secret,
+        fallback_secret=settings.admin_api_token,
+        default_ttl_seconds=settings.portal_ticket_ttl_seconds,
+    )
     registry = MetricsRegistry()
     metrics = create_api_index_metrics(registry)
 
@@ -520,6 +540,8 @@ def build_api_index_runtime_from_env(env: Mapping[str, str] | None = None) -> Ap
         max_bulk_repos=settings.max_bulk_repos,
         readyz_probe_timeout_seconds=settings.readyz_probe_timeout_seconds,
         readyz_embed_timeout_seconds=settings.readyz_embed_timeout_seconds,
+        portal_signer=portal_signer,
+        portal_ticket_ttl_seconds=settings.portal_ticket_ttl_seconds,
         _engine=engine,
         _owns_snapshot_store=True,
         _owns_embed_proxy=True,
@@ -538,6 +560,8 @@ def build_api_index_app(
     allowed_secret_envs: frozenset[str] | None = None,
     host_env: Mapping[str, str] | None = None,
     bootstrap_admin_token: str | None = None,
+    portal_signing_secret: str | None = None,
+    portal_ticket_ttl_seconds: int = DEFAULT_PORTAL_TICKET_TTL_SECONDS,
     allow_private_clone_hosts: bool = False,
     allow_loopback_clone_hosts: bool = False,
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
@@ -559,6 +583,11 @@ def build_api_index_app(
         )
         resolved_limiter = rate_limiter or TokenRateLimiter()
         resolved_embed = embed_proxy or EmbedProxyClient.from_env(host_env)
+        resolved_signer = PortalTicketSigner(
+            signing_secret=portal_signing_secret,
+            fallback_secret=bootstrap_admin_token,
+            default_ttl_seconds=portal_ticket_ttl_seconds,
+        )
         runtime = ApiIndexRuntime(
             store=store,
             snapshot_store=snapshot_store,
@@ -577,6 +606,8 @@ def build_api_index_app(
             max_bulk_repos=max_bulk_repos,
             readyz_probe_timeout_seconds=readyz_probe_timeout_seconds,
             readyz_embed_timeout_seconds=readyz_embed_timeout_seconds,
+            portal_signer=resolved_signer,
+            portal_ticket_ttl_seconds=portal_ticket_ttl_seconds,
             _owns_embed_proxy=embed_proxy is None,
         )
 

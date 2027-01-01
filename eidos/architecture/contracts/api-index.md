@@ -3,7 +3,7 @@ type: tech/contract
 id: CTR-API-INDEX
 title: "Eidos Factory API Index HTTP Contract"
 status: active
-version: "1.0.0"
+version: "1.1.0"
 container: CNT-API-INDEX
 specification_file: "apps/api-index/openapi.yaml"
 protocol: openapi
@@ -23,6 +23,9 @@ protocol: openapi
 ## Client Endpoints
 - `GET /v1/repos` — (`readOrAdminBearer`) lists enabled repositories authorized for the caller token (`all_repos` or `selected_repos`) with latest snapshot summary metadata.
 - `GET /v1/repos/{repo_id}/index-snapshot` — (`readOrAdminBearer`) downloads an immutable compressed SQLite `index.db` snapshot (`?sha=latest|<hex>&encoding=zstd|gzip`), enforcing repository scope (`403`), evaluating `If-None-Match` (`304`) prior to generating any `302` presigned S3/RustFS redirect (`Cache-Control: private, no-store`), and emitting `ETag` plus all 9 integrity/schema headers (`X-Eidos-Repo-Id`, `X-Eidos-Commit-Sha`, `X-Eidos-Snapshot-Sha256`, `X-Eidos-Snapshot-Wire-Sha256`, `X-Eidos-Snapshot-Encoding`, `X-Eidos-Snapshot-Uncompressed-Bytes`, `X-Eidos-Schema-Version`, `X-Eidos-Embedding-Schema-Version`, `X-Eidos-Has-Embeddings`) on `200`, `302`, and `304`. Strictly read-only (non-GET writes rejected `405`).
+- `POST /v1/repos/{repo_id}/portal/ticket` — (`readOrAdminBearer`) mints a short-lived HMAC-SHA256 capability ticket (optional `sha`, zero API tokens in URLs) strictly scoped to `(repo_id, portal_prefix, exp)`.
+- `GET /v1/repos/{repo_id}/portal` / `GET /v1/repos/{repo_id}/portal/{asset_path}` — (`readOrAdminBearer`) redirects to trailing slash (`302`) and streams static portal bundle assets from RustFS with raw-path traversal rejection (`400`), MIME allowlist (`404`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: cross-origin`, `Access-Control-Allow-Origin: *` (no credentials), `Cache-Control: private, max-age=31536000, immutable` on hashed assets (`private, no-store` otherwise), and HTML `Content-Security-Policy: sandbox allow-scripts; ...` (omitting `allow-same-origin`).
+- `GET /v1/portal/{ticket}` / `GET /v1/portal/{ticket}/{asset_path}` — cookie-free capability-authenticated portal endpoints enforcing live `repo.enabled` + effective `portal_enabled` revocation checks on every request with identical traversal, MIME, caching, and CSP sandbox headers.
 - `POST /v1/embed` — (`readOrAdminBearer`) enforces per-token rate limiting (`429` + `Retry-After`) and `256 KiB` body cap (`413`), validates `texts` (1..16 strings up to 16384 chars) and `is_query`, and proxies to internal `svc-embed` using `EMBED_INTERNAL_TOKEN` (never leaking client tokens), propagating `503`/`504` gracefully.
 
 ## Push Webhooks

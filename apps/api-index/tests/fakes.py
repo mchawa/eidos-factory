@@ -88,6 +88,7 @@ class InMemoryApiIndexRepository:
         default_rate_limit_rpm: int | None = None,
         presigned_redirect_enabled: bool | None = None,
         presigned_ttl_seconds: int | None = None,
+        portal_enabled: bool | None = None,
     ) -> ServerSettingsRecord:
         validate_server_settings_bounds(
             default_history_depth=default_history_depth,
@@ -108,6 +109,7 @@ class InMemoryApiIndexRepository:
             presigned_redirect_enabled=False,
             presigned_ttl_seconds=300,
             updated_at=now,
+            portal_enabled=False,
         )
         resolved_public_url = (
             None if clear_public_api_url else (public_api_url if public_api_url is not None else base.public_api_url)
@@ -137,6 +139,7 @@ class InMemoryApiIndexRepository:
                 base.presigned_ttl_seconds if presigned_ttl_seconds is None else presigned_ttl_seconds
             ),
             updated_at=now,
+            portal_enabled=base.portal_enabled if portal_enabled is None else portal_enabled,
         )
         return self._settings
 
@@ -153,6 +156,7 @@ class InMemoryApiIndexRepository:
         webhook_secret_env: str | None = None,
         enabled: bool = True,
         index_enabled: bool = True,
+        portal_enabled: bool | None = None,
         history_depth: int | None = None,
         max_snapshots: int | None = None,
         poll_interval_seconds: int | None = None,
@@ -188,6 +192,7 @@ class InMemoryApiIndexRepository:
             next_poll_at=None,
             created_at=now,
             updated_at=now,
+            portal_enabled=portal_enabled,
         )
         self._repos[record.id] = record
         self._repos_by_key[key] = record.id
@@ -213,6 +218,7 @@ class InMemoryApiIndexRepository:
                 webhook_secret_env=item.webhook_secret_env,
                 enabled=item.enabled,
                 index_enabled=item.index_enabled,
+                portal_enabled=item.portal_enabled,
                 history_depth=item.history_depth,
                 max_snapshots=item.max_snapshots,
                 poll_interval_seconds=item.poll_interval_seconds,
@@ -227,6 +233,7 @@ class InMemoryApiIndexRepository:
             webhook_secret_env=item.webhook_secret_env,
             enabled=item.enabled,
             index_enabled=item.index_enabled,
+            portal_enabled=item.portal_enabled,
             history_depth=item.history_depth,
             max_snapshots=item.max_snapshots,
             poll_interval_seconds=item.poll_interval_seconds,
@@ -317,6 +324,8 @@ class InMemoryApiIndexRepository:
         clear_webhook_secret_env: bool = False,
         enabled: bool | None = None,
         index_enabled: bool | None = None,
+        portal_enabled: bool | None = None,
+        clear_portal_enabled: bool = False,
         history_depth: int | None = None,
         clear_history_depth: bool = False,
         max_snapshots: int | None = None,
@@ -344,6 +353,11 @@ class InMemoryApiIndexRepository:
             ),
             enabled=existing.enabled if enabled is None else enabled,
             index_enabled=existing.index_enabled if index_enabled is None else index_enabled,
+            portal_enabled=(
+                None
+                if clear_portal_enabled
+                else (portal_enabled if portal_enabled is not None else existing.portal_enabled)
+            ),
             history_depth=(
                 None
                 if clear_history_depth
@@ -416,6 +430,9 @@ class InMemoryApiIndexRepository:
             is_latest=update_latest,
             built_at=built_at,
             build_duration_ms=snapshot.build_duration_ms,
+            portal_prefix=snapshot.portal_prefix,
+            portal_built_at=ensure_utc(snapshot.portal_built_at),
+            portal_warning=snapshot.portal_warning,
         )
         self._snapshots[record.id] = record
         return record

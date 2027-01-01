@@ -619,3 +619,218 @@ def test_cancel_during_worktree_enter_offloads_cleanup_off_event_loop(tmp_path: 
         assert len(builder._background_cleanup_tasks) == 0
 
     asyncio.run(_run())
+
+
+@pytest.mark.invariant
+def test_portal_build_upload_fail_open_prune_and_gc(tmp_path: Path) -> None:
+    """INV-INDEXER-PORTAL-BUILD-AND-GC: fail-open portal build, symlink/traversal rejection, assets-before-index upload order, pruning, and orphan GC."""
+
+    def _write_fake_portal_eidos(path: Path, mode_file: Path) -> Path:
+        script = textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import os
+            import sqlite3
+            import sys
+            from pathlib import Path
+
+            import orjson
+
+            args = sys.argv[1:]
+            cwd = Path.cwd()
+            mode_path = Path({str(mode_file)!r})
+            mode = mode_path.read_text(encoding="utf-8").strip() if mode_path.exists() else "ok"
+
+            if args[:2] == ["index", "sync"]:
+                db_path = cwd / "eidos" / ".cache" / "index.db"
+                db_path.parent.mkdir(parents=True, exist_ok=True)
+                conn = sqlite3.connect(str(db_path))
+                conn.execute("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT);")
+                conn.execute("INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_version', '2.1');")
+                conn.commit()
+                conn.close()
+                print(orjson.dumps({{"status": "ok"}}).decode("utf-8"))
+                sys.exit(0)
+
+            if args[:2] == ["portal", "build"]:
+                out_idx = args.index("-o") + 1
+                out_dir = Path(args[out_idx])
+                if mode == "portal_fail":
+                    tok = os.environ.get("EIDOS_INDEX_REMOTE_TOKEN", "")
+                    sys.stderr.write(f"portal crash leak={{tok}}\\n")
+                    sys.exit(3)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                if mode == "portal_missing_index":
+                    (out_dir / "data.json").write_text("{{}}", encoding="utf-8")
+                    sys.exit(0)
+                if mode == "portal_symlink_file":
+                    (out_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+                    secret = cwd / "eidos" / "system.md"
+                    os.symlink(secret, out_dir / "leak.txt")
+                    sys.exit(0)
+                if mode == "portal_symlink_dir":
+                    (out_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+                    os.symlink(cwd, out_dir / "escape")
+                    sys.exit(0)
+                (out_dir / "assets").mkdir(parents=True, exist_ok=True)
+                (out_dir / "assets" / "portal-a09faa7e733a.js").write_text("console.log('ok');", encoding="utf-8")
+                (out_dir / "assets" / "portal-f1417114220e.css").write_text("body{{}}", encoding="utf-8")
+                (out_dir / "assets" / "ignored.map").write_text("{{}}", encoding="utf-8")
+                (out_dir / "data.json").write_text("{{}}", encoding="utf-8")
+                (out_dir / "index.html").write_text("<html>Portal</html>", encoding="utf-8")
+                sys.exit(0)
+
+            sys.exit(1)
+            """
+        )
+        path.write_text(script, encoding="utf-8")
+        os.chmod(path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
+        return path
+
+    async def _run() -> None:
+        origin, shas = _create_bare_origin_with_commits(tmp_path / "origins", "portal-repo", count=2)
+        sha_1, sha_2 = shas
+        mode_file = tmp_path / "mode.txt"
+        fake_eidos = _write_fake_portal_eidos(tmp_path / "fake-portal-eidos", mode_file)
+        now_holder = [datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC)]
+        state_store = _new_fake_store(clock=lambda: now_holder[0])
+        await state_store.update_server_settings(enable_embeddings=False, portal_enabled=False, default_max_snapshots=1)
+        upload_order: list[str] = []
+        fail_portal_upload = [False]
+
+        class _RecordingStore(FilesystemSnapshotStore):
+            async def put_object_file(
+                self,
+                key: str,
+                source_path: Path,
+                *,
+                content_type: str = "application/octet-stream",
+                content_sha256: str | None = None,
+            ) -> StoredObjectMeta:
+                if fail_portal_upload[0] and key.startswith("portals/"):
+                    raise StorageError("simulated rustfs outage")
+                upload_order.append(key)
+                return await super().put_object_file(
+                    key,
+                    source_path,
+                    content_type=content_type,
+                    content_sha256=content_sha256,
+                )
+
+        snapshot_store = _RecordingStore(tmp_path / "s3")
+        mirror_cache = MirrorCache(tmp_path / "work", max_mirror_disk_mb=64, allow_local_paths=True)
+        builder = IncrementalSnapshotBuilder(
+            state_store=state_store,
+            snapshot_store=snapshot_store,
+            mirror_cache=mirror_cache,
+            eidos_binary=str(fake_eidos),
+            embed_internal_token="super-secret-embed-tok",
+            portal_build_timeout_seconds=30,
+        )
+        worker = IndexerWorker(
+            state_store=state_store,
+            snapshot_store=snapshot_store,
+            builder=builder,
+            worker_id="portal-worker-1",
+            lease_seconds=300,
+        )
+
+        # 1. Default portal_enabled=False skips portal build entirely
+        repo = await state_store.create_repo(
+            forge="bare_git", slug="acme/portal-app", clone_url=str(origin), max_snapshots=1
+        )
+        _run_git(["update-ref", "refs/heads/main", sha_1], cwd=origin)
+        await state_store.enqueue_job(repo.id, trigger_source="admin")
+        out_off = await worker.claim_and_process_one()
+        assert out_off is not None and out_off.status == "succeeded"
+        snap_off = await state_store.get_latest_snapshot(repo.id)
+        assert snap_off is not None and snap_off.portal_prefix is None and snap_off.portal_warning is None
+        assert not any(k.startswith("portals/") for k in upload_order)
+
+        # 2. Enable globally; sha_1 builds portal uploading non-HTML assets first and index.html LAST, skipping .map
+        upload_order.clear()
+        await state_store.update_server_settings(portal_enabled=True)
+        await state_store.enqueue_job(repo.id, trigger_source="admin")
+        out_1 = await worker.claim_and_process_one()
+        assert out_1 is not None and out_1.status == "succeeded"
+        snap_1 = await state_store.get_latest_snapshot(repo.id)
+        assert snap_1 is not None
+        assert snap_1.portal_prefix == f"portals/repo-{repo.id}/{sha_1}"
+        assert snap_1.portal_built_at is not None
+        assert snap_1.portal_warning is None
+        portal_uploads = [k for k in upload_order if k.startswith("portals/")]
+        assert portal_uploads[-1].endswith("/index.html")
+        assert not any(k.endswith(".map") for k in portal_uploads)
+        assert await snapshot_store.head_object(f"{snap_1.portal_prefix}/assets/portal-a09faa7e733a.js") is not None
+
+        # Plant a prefix-colliding sibling bundle (`{sha_1}extra/`) to verify trailing '/' boundary safety
+        collider_key = f"portals/repo-{repo.id}/{sha_1}extra/index.html"
+        await snapshot_store.put_object_bytes(collider_key, b"keep-me")
+
+        # 3. Fail-open scenarios: CLI error (with secret scrubbing), symlink file/dir, missing index, and upload failure
+        for bad_mode, expected_substr in (
+            ("portal_fail", "portal build failed"),
+            ("portal_symlink_file", "symlink"),
+            ("portal_symlink_dir", "symlink"),
+            ("portal_missing_index", "missing required index.html"),
+        ):
+            mode_file.write_text(bad_mode, encoding="utf-8")
+            await state_store.enqueue_job(repo.id, trigger_source="admin")
+            res = await worker.claim_and_process_one()
+            assert res is not None and res.status == "succeeded"
+            snap_warn = await state_store.get_latest_snapshot(repo.id)
+            assert snap_warn is not None
+            assert snap_warn.portal_prefix is None
+            assert snap_warn.portal_warning is not None and expected_substr in snap_warn.portal_warning
+            assert "super-secret-embed-tok" not in snap_warn.portal_warning
+
+        mode_file.write_text("ok", encoding="utf-8")
+        fail_portal_upload[0] = True
+        await state_store.enqueue_job(repo.id, trigger_source="admin")
+        res_up = await worker.claim_and_process_one()
+        fail_portal_upload[0] = False
+        assert res_up is not None and res_up.status == "succeeded"
+        snap_up_fail = await state_store.get_latest_snapshot(repo.id)
+        assert snap_up_fail is not None and snap_up_fail.portal_prefix is None
+        assert snap_up_fail.portal_warning is not None and "portal upload failed" in snap_up_fail.portal_warning
+
+        # 4. Build sha_2 with portal enabled; max_snapshots=1 prunes sha_1 portal objects without touching collider
+        # Restore sha_1 portal first so pruning actually deletes it
+        await state_store.enqueue_job(repo.id, trigger_source="admin")
+        res_restore = await worker.claim_and_process_one()
+        assert res_restore is not None and res_restore.status == "succeeded"
+        _run_git(["update-ref", "refs/heads/main", sha_2], cwd=origin)
+        await state_store.enqueue_job(repo.id, trigger_source="admin")
+        out_2 = await worker.claim_and_process_one()
+        assert out_2 is not None and out_2.status == "succeeded"
+        assert await snapshot_store.head_object(f"portals/repo-{repo.id}/{sha_1}/index.html") is None
+        assert await snapshot_store.head_object(f"portals/repo-{repo.id}/{sha_2}/index.html") is not None
+        assert await snapshot_store.head_object(collider_key) is not None
+
+        # 5. OrphanGarbageCollector sweeps aged unreferenced portal objects while keeping active bundle & recent orphans
+        recent_orphan = f"portals/repo-{repo.id}/99999999/index.html"
+        await snapshot_store.put_object_bytes(recent_orphan, b"recent")
+        # Also verify prefix boundary: short active sha_2[:8] must NOT shield sha_2extra/
+        stale_collider = f"portals/repo-{repo.id}/{sha_2}extra/index.html"
+        await snapshot_store.put_object_bytes(stale_collider, b"stale-collider")
+        for aged_key in (collider_key, stale_collider):
+            aged_path = snapshot_store.root_dir / aged_key
+            old_ts = (now_holder[0] - timedelta(hours=3)).timestamp()
+            os.utime(aged_path, (old_ts, old_ts))
+
+        gc = OrphanGarbageCollector(
+            state_store=state_store,
+            snapshot_store=snapshot_store,
+            lease_seconds=300,
+            orphan_min_age_seconds=3600,
+            clock=lambda: now_holder[0],
+        )
+        gc_res = await gc.run_once()
+        assert gc_res.acquired_lock is True
+        assert gc_res.deleted >= 2
+        assert await snapshot_store.head_object(collider_key) is None
+        assert await snapshot_store.head_object(stale_collider) is None
+        assert await snapshot_store.head_object(recent_orphan) is not None
+        assert await snapshot_store.head_object(f"portals/repo-{repo.id}/{sha_2}/index.html") is not None
+
+    asyncio.run(_run())

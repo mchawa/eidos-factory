@@ -136,10 +136,12 @@ def test_api_index_alembic_migrations_offline_sql_and_model_parity(
     assert "alembic_version_api_index" in up_out
     for table in _EXPECTED_TABLES:
         assert f"CREATE TABLE {table}" in up_out
+    assert "ADD COLUMN portal_enabled" in up_out
 
-    # 7. Offline downgrade SQL (`0001:base`) drops all 3 indexes and 5 tables cleanly
-    run_downgrade("0001:base", sql=True)
+    # 7. Offline downgrade SQL (`0002:base`) drops portal_enabled columns, all 3 indexes, and 5 tables cleanly
+    run_downgrade("0002:base", sql=True)
     down_out = capsys.readouterr().out
+    assert "DROP COLUMN portal_enabled" in down_out
     for idx_name in _EXPECTED_INDEXES:
         assert f"DROP INDEX {idx_name}" in down_out
     for table in _EXPECTED_TABLES:
@@ -191,7 +193,7 @@ def test_live_postgres_api_index_migrations_and_isolated_repo_lifecycle(monkeypa
         try:
             async with engine.connect() as conn:
                 ver = (await conn.execute(text("SELECT version_num FROM alembic_version_api_index"))).scalar_one()
-                assert ver == "0001"
+                assert ver == "0002"
 
                 def _check_zero_drift(sync_conn: Connection) -> list[object]:
                     from factory_core.db.alembic_helpers import _make_include_object

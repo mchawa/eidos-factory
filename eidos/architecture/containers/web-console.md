@@ -19,7 +19,7 @@ contracts:
 ## Architectural Boundary
 Standalone full-stack React Router v8 SSR web application (`apps/web-console/`, `@eidos-factory/web-console`, default port `3000`, with centralized typed server env parsing in `app/config/env.server.ts`, `config/.env.example`, and `scripts/.gitkeep`, packaged via `apps/web-console/Dockerfile` with Node 22 + pnpm `12.21.0`, `USER 1000:1000`, zero `DATABASE_URL` or Forge tokens) rendering `CLT-FACTORY-CONSOLE` (`SCR-LOGIN`, `SCR-REMOTE-INDEX`, `SCR-JOBS-QUEUE`, `SCR-API-TOKENS`, `SCR-SERVER-SETTINGS`) using Tailwind CSS v4 and Radix shadcn/ui mapped to `DS-FACTORY-CONSOLE` W3C design tokens.
 
-Communicates directly with `CNT-API-INDEX` `/v1/admin/*` over server-side loaders and actions (`ApiIndexClient`). Fails closed on startup and every request when `CONSOLE_SESSION_SECRET` is unset or shorter than 32 characters; seals validated admin tokens inside stateless HKDF-SHA256 + AES-256-GCM `HttpOnly; SameSite=Strict` cookies with fresh 12-byte IVs and authenticated `exp` timestamps so admin tokens never cross into browser JavaScript (`INV-WEB-CONSOLE-SESSION-NO-TOKEN-LEAK`). Enforces `POST`-only `/logout` (`Expires=Thu, 01 Jan 1970 00:00:00 GMT`), auto-clears cookies on upstream `401`/`403`, guards post-login redirects against `//` normalization bypasses, and exposes an unauthenticated `/healthz` liveness route.
+Communicates directly with `CNT-API-INDEX` `/v1/admin/*` over server-side loaders and actions (`ApiIndexClient`, including `createPortalTicket`). Fails closed on startup and every request when `CONSOLE_SESSION_SECRET` is unset or shorter than 32 characters; seals validated admin tokens inside stateless HKDF-SHA256 + AES-256-GCM `HttpOnly; SameSite=Strict` cookies with fresh 12-byte IVs and authenticated `exp` timestamps so admin tokens never cross into browser JavaScript (`INV-WEB-CONSOLE-SESSION-NO-TOKEN-LEAK`). Enforces `POST`-only `/logout` (`Expires=Thu, 01 Jan 1970 00:00:00 GMT`), auto-clears cookies on upstream `401`/`403`, guards post-login redirects against `//` normalization bypasses, serves authenticated `routes/repo-portal-open.ts` (`/repos/:repoId/portal`) ticket redirects and cookie-free `routes/portal-proxy.ts` (`/portal/:ticket/*`) proxying (stripping `Cookie`, `Authorization`, and `Set-Cookie` and rewriting HTML `Content-Security-Policy` to `sandbox allow-scripts` without `allow-same-origin`), and exposes an unauthenticated `/healthz` liveness route.
 
 ## Public Surface
 - `ApiIndexClient`
@@ -36,3 +36,4 @@ Communicates directly with `CNT-API-INDEX` `/v1/admin/*` over server-side loader
 - `resolveApiIndexUrl`
 - `WebConsoleEnvConfig`
 - `parseBulkReposInput`
+- `buildSandboxedPortalCsp`

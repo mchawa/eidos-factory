@@ -114,6 +114,7 @@ def _repo_model_to_upsert_input(
             webhook_secret_env=webhook_secret_env,
             enabled=model.enabled,
             index_enabled=model.index_enabled,
+            portal_enabled=model.portal_enabled,
             history_depth=model.history_depth,
             max_snapshots=model.max_snapshots,
             poll_interval_seconds=model.poll_interval_seconds,
@@ -330,6 +331,7 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 webhook_secret_env=item.webhook_secret_env,
                 enabled=item.enabled,
                 index_enabled=item.index_enabled,
+                portal_enabled=item.portal_enabled,
                 history_depth=item.history_depth,
                 max_snapshots=item.max_snapshots,
                 poll_interval_seconds=item.poll_interval_seconds,
@@ -572,6 +574,8 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             clear_webhook_secret_env=clear_webhook_secret_env,
             enabled=update_req.enabled,
             index_enabled=update_req.index_enabled,
+            portal_enabled=update_req.portal_enabled,
+            clear_portal_enabled="portal_enabled" in fields_set and update_req.portal_enabled is None,
             history_depth=update_req.history_depth,
             clear_history_depth="history_depth" in fields_set and update_req.history_depth is None,
             max_snapshots=update_req.max_snapshots,
@@ -978,6 +982,7 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             default_rate_limit_rpm=settings_req.default_rate_limit_rpm,
             presigned_redirect_enabled=settings_req.presigned_redirect_enabled,
             presigned_ttl_seconds=settings_req.presigned_ttl_seconds,
+            portal_enabled=settings_req.portal_enabled,
         )
         await runtime.store.append_audit_event(
             actor=actor,

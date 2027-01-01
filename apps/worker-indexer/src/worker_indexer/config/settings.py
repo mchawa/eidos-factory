@@ -24,6 +24,7 @@ DEFAULT_POLL_TICK_SECONDS = 15.0
 DEFAULT_CLAIM_POLL_SECONDS = 1.0
 DEFAULT_RECLAIM_INTERVAL_SECONDS = 30.0
 DEFAULT_BUILD_TIMEOUT_SECONDS = 600
+DEFAULT_PORTAL_BUILD_TIMEOUT_SECONDS = 120
 DEFAULT_BASE_RETRY_BACKOFF_SECONDS = 30
 DEFAULT_MAX_RETRY_BACKOFF_SECONDS = 3600
 
@@ -84,6 +85,7 @@ class IndexerWorkerConfig(BaseModel):
     claim_poll_seconds: float = Field(default=DEFAULT_CLAIM_POLL_SECONDS, ge=0.05)
     reclaim_interval_seconds: float = Field(default=DEFAULT_RECLAIM_INTERVAL_SECONDS, ge=0.1)
     build_timeout_seconds: int = Field(default=DEFAULT_BUILD_TIMEOUT_SECONDS, ge=10)
+    portal_build_timeout_seconds: int = Field(default=DEFAULT_PORTAL_BUILD_TIMEOUT_SECONDS, ge=5)
     base_retry_backoff_seconds: int = Field(default=DEFAULT_BASE_RETRY_BACKOFF_SECONDS, ge=0)
     max_retry_backoff_seconds: int = Field(default=DEFAULT_MAX_RETRY_BACKOFF_SECONDS, ge=1)
     embed_service_url: str | None = None
@@ -176,6 +178,12 @@ def load_worker_config_from_env(env: Mapping[str, str] | None = None) -> Indexer
             minimum=10,
             name="INDEXER_BUILD_TIMEOUT_SECONDS",
         ),
+        portal_build_timeout_seconds=_parse_int(
+            source.get("INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS"),
+            default=DEFAULT_PORTAL_BUILD_TIMEOUT_SECONDS,
+            minimum=5,
+            name="INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS",
+        ),
         base_retry_backoff_seconds=_parse_int(
             source.get("INDEXER_BASE_RETRY_BACKOFF_SECONDS"),
             default=DEFAULT_BASE_RETRY_BACKOFF_SECONDS,
@@ -207,6 +215,7 @@ __all__ = [
     "DEFAULT_ORPHAN_GC_INTERVAL_SECONDS",
     "DEFAULT_POLL_CONCURRENCY",
     "DEFAULT_POLL_TICK_SECONDS",
+    "DEFAULT_PORTAL_BUILD_TIMEOUT_SECONDS",
     "DEFAULT_RECLAIM_INTERVAL_SECONDS",
     "MIN_ORPHAN_GC_AGE_SECONDS",
     "IndexerWorkerConfig",

@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Cpu,
   Database,
+  ExternalLink,
   FileUp,
   Loader2,
   Pencil,
@@ -302,6 +303,20 @@ export async function action({ request }: Route.ActionArgs) {
 
       const enabled = formData.get("enabled") === "on";
       const indexEnabled = formData.get("index_enabled") === "on";
+      const portalEnabledRaw = String(formData.get("portal_enabled") ?? "").trim().toLowerCase();
+      let portalEnabled: boolean | null;
+      if (portalEnabledRaw === "" || portalEnabledRaw === "inherit") {
+        portalEnabled = null;
+      } else if (portalEnabledRaw === "true") {
+        portalEnabled = true;
+      } else if (portalEnabledRaw === "false") {
+        portalEnabled = false;
+      } else {
+        return Response.json(
+          { error: "portal_enabled must be blank (inherit), true, or false." },
+          { status: 400 },
+        );
+      }
 
       if (isEdit) {
         const rid = parseIntStrict(idRaw, { min: 1 });
@@ -316,6 +331,7 @@ export async function action({ request }: Route.ActionArgs) {
           webhook_secret_env: webhookEnvRes.value,
           enabled,
           index_enabled: indexEnabled,
+          portal_enabled: portalEnabled,
           history_depth: depthRes.value,
           max_snapshots: maxSnapRes.value,
           poll_interval_seconds: pollRes.value,
@@ -341,6 +357,7 @@ export async function action({ request }: Route.ActionArgs) {
         webhook_secret_env: webhookEnvRes.value,
         enabled,
         index_enabled: indexEnabled,
+        portal_enabled: portalEnabled,
         history_depth: depthRes.value,
         max_snapshots: maxSnapRes.value,
         poll_interval_seconds: pollRes.value,
@@ -596,6 +613,27 @@ function RepoEditorSheet({
                   />
                 </Field>
               </div>
+              <Field>
+                <FieldLabel htmlFor="repo-portal-enabled">Living Portal Hosting</FieldLabel>
+                <NativeSelect
+                  id="repo-portal-enabled"
+                  name="portal_enabled"
+                  defaultValue={
+                    repo?.portal_enabled === true
+                      ? "true"
+                      : repo?.portal_enabled === false
+                        ? "false"
+                        : ""
+                  }
+                >
+                  <option value="">Inherit global setting</option>
+                  <option value="true">Enabled for this repository</option>
+                  <option value="false">Disabled for this repository</option>
+                </NativeSelect>
+                <FieldDescription>
+                  Builds static Eidos Portal HTML bundles to RustFS alongside snapshots.
+                </FieldDescription>
+              </Field>
               <div className="flex flex-wrap gap-4 pt-1">
                 <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-foreground">
                   <input
@@ -1165,6 +1203,9 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                     repo.poll_interval_seconds ??
                     effectiveSettings?.default_poll_interval_seconds ??
                     300;
+                  const effPortalEnabled =
+                    repo.portal_enabled ?? effectiveSettings?.portal_enabled ?? false;
+                  const portalLive = Boolean(repo.enabled && effPortalEnabled && snap?.portal_prefix);
 
                   return (
                     <TableRow key={repo.id}>
@@ -1184,12 +1225,19 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-col gap-1">
-                          <Badge
-                            variant={repo.index_enabled ? "success" : "neutral"}
-                            className="w-fit"
-                          >
-                            {repo.index_enabled ? "enabled" : "paused"}
-                          </Badge>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <Badge
+                              variant={repo.index_enabled ? "success" : "neutral"}
+                              className="w-fit"
+                            >
+                              {repo.index_enabled ? "enabled" : "paused"}
+                            </Badge>
+                            {effPortalEnabled && (
+                              <Badge variant={portalLive ? "info" : "neutral"} className="w-fit">
+                                {portalLive ? "portal live" : "portal pending"}
+                              </Badge>
+                            )}
+                          </div>
                           <span className="mono text-[11px] text-muted-foreground">
                             depth {effDepth} · max {effMaxSnaps} · poll {effPoll}s
                           </span>
@@ -1254,6 +1302,15 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                               {snap.embedding_warning}
                             </span>
                           )}
+                          {snap?.portal_warning && (
+                            <span
+                              className="inline-flex items-center gap-1 text-[11.5px] text-warning"
+                              role="status"
+                            >
+                              <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />
+                              {snap.portal_warning}
+                            </span>
+                          )}
                           {activeJob?.error_message && (
                             <span
                               className="inline-flex items-center gap-1 text-[11.5px] font-medium text-destructive"
@@ -1267,6 +1324,19 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-wrap items-center gap-1.5">
+                          {portalLive && (
+                            <Button asChild variant="outline" size="sm">
+                              <a
+                                id={`open-portal-${repo.id}-link`}
+                                href={`/repos/${repo.id}/portal`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                <ExternalLink data-icon="inline-start" />
+                                Open Portal
+                              </a>
+                            </Button>
+                          )}
                           <Button
                             id={`rebuild-repo-${repo.id}-btn`}
                             type="button"

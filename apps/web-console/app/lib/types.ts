@@ -17,6 +17,7 @@ export interface ServerSettingsRecord {
   default_rate_limit_rpm: number;
   presigned_redirect_enabled: boolean;
   presigned_ttl_seconds: number;
+  portal_enabled?: boolean;
   updated_at: string;
 }
 
@@ -37,6 +38,9 @@ export interface SnapshotRecord {
   gzip_bytes: number;
   has_embeddings: boolean;
   embedding_warning: string | null;
+  portal_prefix?: string | null;
+  portal_built_at?: string | null;
+  portal_warning?: string | null;
   is_latest: boolean;
   built_at: string;
   build_duration_ms: number;
@@ -74,6 +78,7 @@ export interface AdminRepoItem {
   webhook_secret_env: string | null;
   enabled: boolean;
   index_enabled: boolean;
+  portal_enabled?: boolean | null;
   history_depth: number | null;
   max_snapshots: number | null;
   poll_interval_seconds: number | null;
@@ -169,6 +174,7 @@ export interface RepoCreateInput {
   webhook_secret_env?: string | null;
   enabled?: boolean;
   index_enabled?: boolean;
+  portal_enabled?: boolean | null;
   history_depth?: number | null;
   max_snapshots?: number | null;
   poll_interval_seconds?: number | null;
@@ -183,6 +189,7 @@ export interface RepoUpdateInput {
   webhook_secret_env?: string | null;
   enabled?: boolean;
   index_enabled?: boolean;
+  portal_enabled?: boolean | null;
   history_depth?: number | null;
   max_snapshots?: number | null;
   poll_interval_seconds?: number | null;
@@ -211,6 +218,15 @@ export interface RebuildRepoResult {
   job: IndexJobRecord;
 }
 
+export interface PortalTicketResult {
+  ticket: string;
+  repo_id: number;
+  commit_sha: string;
+  portal_prefix: string;
+  expires_at: string;
+  portal_path: string;
+}
+
 export interface CreateTokenInput {
   name: string;
   role: ApiTokenRole;
@@ -234,4 +250,5 @@ export interface UpdateSettingsInput {
   default_rate_limit_rpm?: number;
   presigned_redirect_enabled?: boolean;
   presigned_ttl_seconds?: number;
+  portal_enabled?: boolean;
 }

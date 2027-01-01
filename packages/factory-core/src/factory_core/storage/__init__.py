@@ -7,12 +7,17 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from factory_core.storage.base import (
+    PORTAL_CONTENT_TYPES,
     ObjectNotFoundError,
     SnapshotStore,
     StorageError,
     StoredObjectMeta,
+    is_immutable_portal_asset,
+    portal_object_key,
+    portal_object_prefix,
     snapshot_object_key,
     validate_object_key,
+    validate_portal_asset_path,
     validate_prefix,
 )
 from factory_core.storage.filesystem import FilesystemSnapshotStore
@@ -82,6 +87,7 @@ def create_snapshot_store_from_env(env: Mapping[str, str] | None = None) -> Snap
 
 __all__ = [
     "EMPTY_PAYLOAD_SHA256",
+    "PORTAL_CONTENT_TYPES",
     "UNSIGNED_PAYLOAD",
     "FilesystemSnapshotStore",
     "ObjectNotFoundError",
@@ -92,9 +98,13 @@ __all__ = [
     "StorageError",
     "StoredObjectMeta",
     "create_snapshot_store_from_env",
+    "is_immutable_portal_asset",
+    "portal_object_key",
+    "portal_object_prefix",
     "presign_s3_get_url",
     "sign_s3_request",
     "snapshot_object_key",
     "validate_object_key",
+    "validate_portal_asset_path",
     "validate_prefix",
 ]

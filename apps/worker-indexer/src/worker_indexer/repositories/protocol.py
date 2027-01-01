@@ -50,8 +50,12 @@ class WorkerIndexerRepository(Protocol):
         """Return all zstd_object_key and gzip_object_key values currently referenced by snapshots."""
         ...
 
+    async def list_all_portal_prefixes(self) -> set[str]:
+        """Return all normalized portal_prefix values currently referenced by snapshots (no trailing '/')."""
+        ...
+
     async def prune_old_snapshots(self, repo_id: int, *, max_snapshots: int) -> list[str]:
-        """Prune snapshots beyond max_snapshots (preserving is_latest=True), returning unreferenced S3 keys."""
+        """Prune snapshots beyond max_snapshots (preserving is_latest=True), returning unreferenced S3 keys and portal prefixes (ending with '/')."""
         ...
 
     async def enqueue_job(

@@ -4,7 +4,7 @@ id: CAP-DISTRIBUTED-INDEXING
 title: "Distributed PG Job Queue, Incremental Indexer & Poller"
 domain: DOM-REMOTE-INDEXING
 status: active
-version: "1.0.0"
+version: "1.1.0"
 
 business:
   personas:
@@ -38,6 +38,9 @@ technical:
     - id: INV-INDEXER-INCREMENTAL-ATOMIC-PUBLISH
       rule: "worker-indexer must seed prior snapshots from SnapshotStore (explicitly catching compression.zstd.ZstdError fail-open), run offline-safe eidos index sync --no-semantic --json and fail-open remote eidos index semantic sync --json (HF_HUB_OFFLINE=1), export SQLite via backup(), upload content-addressed .zst/.gz objects before fenced atomic PG commit with update_latest monotonicity, prune retained keys per job, and run leader-locked grace-aged orphan GC."
       test_binding: "apps/worker-indexer/tests/test_indexer_pipeline.py::test_incremental_seed_build_upload_atomic_commit_and_gc"
+    - id: INV-INDEXER-PORTAL-BUILD-AND-GC
+      rule: "When effective portal_enabled is true, worker-indexer must run eidos portal build -p eidos -o <export>/portal fail-open to portal_warning (scrubbing secrets), reject symlinks, special files, traversal paths, and oversized bundles, upload non-HTML assets before index.html, prune unreferenced trailing-'/' portal prefixes alongside expired snapshots, and sweep aged unreferenced portals/ objects in leader-locked OrphanGarbageCollector with trailing-'/' boundary matching."
+      test_binding: "apps/worker-indexer/tests/test_indexer_pipeline.py::test_portal_build_upload_fail_open_prune_and_gc"
     - id: INV-INDEXER-MIRROR-LRU-AND-POLLER
       rule: "MirrorCache must enforce bounded disk budgets via LRU eviction using hardened git flags and ephemeral 0o700 GIT_ASKPASS gated by validate_secret_env_ref + ALLOWED_SECRET_ENVS, and RepoPoller must acquire POLLER_LEADER_LOCK_KEY, poll concurrently with jitter and backoff, and enqueue only when remote default-branch HEAD changes."
       test_binding: "apps/worker-indexer/tests/test_poller_and_cache.py::test_mirror_lru_eviction_and_leader_elected_poller"
@@ -53,5 +56,6 @@ Continuously build and publish verified Eidos SQLite snapshots across 100+ repos
 ## Active Invariants
 - `INV-JOB-QUEUE-SKIP-LOCKED-AND-COALESCE`
 - `INV-INDEXER-INCREMENTAL-ATOMIC-PUBLISH`
+- `INV-INDEXER-PORTAL-BUILD-AND-GC`
 - `INV-INDEXER-MIRROR-LRU-AND-POLLER`
 - `INV-DB-WORKER-INDEXER-MIGRATIONS`

@@ -15,6 +15,7 @@ from api_index.api.schemas import (
     EmbedRequest,
     EmbedResponse,
     HealthResponse,
+    PortalTicketRequest,
     ReadyResponse,
     RebuildRequest,
     RepoBulkItem,
@@ -35,6 +36,7 @@ from api_index.services.auth import (
     hash_api_token,
 )
 from api_index.services.embed_proxy import EmbedHealthStatus, EmbedProxyClient, EmbedProxyError
+from api_index.services.portal import PortalTicket, PortalTicketError, PortalTicketSigner
 from api_index.services.webhooks import (
     ForgeConfigurationError,
     ForgeWebhookAuthError,
@@ -62,6 +64,10 @@ __all__ = [
     "ForgeWebhookError",
     "HealthResponse",
     "OrjsonResponse",
+    "PortalTicket",
+    "PortalTicketError",
+    "PortalTicketRequest",
+    "PortalTicketSigner",
     "PostgresApiIndexRepository",
     "PushEvent",
     "ReadyResponse",

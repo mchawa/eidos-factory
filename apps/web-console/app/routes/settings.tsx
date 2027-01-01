@@ -177,6 +177,7 @@ export async function action({ request }: Route.ActionArgs) {
   }
 
   const enableEmbeddings = formData.get("enable_embeddings") === "on";
+  const portalEnabled = formData.get("portal_enabled") === "on";
   const presignedRedirectEnabled = formData.get("presigned_redirect_enabled") === "on";
 
   const client = createApiIndexClient({
@@ -187,6 +188,7 @@ export async function action({ request }: Route.ActionArgs) {
   try {
     await client.updateSettings({
       enable_embeddings: enableEmbeddings,
+      portal_enabled: portalEnabled,
       default_history_depth: defaultHistoryDepth,
       default_max_snapshots: defaultMaxSnapshots,
       default_poll_interval_seconds: defaultPollInterval,
@@ -363,7 +365,7 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
           </CardHeader>
           <CardContent>
             <Form
-              key={`${settings.updated_at}-${settings.enable_embeddings}-${settings.presigned_redirect_enabled}`}
+              key={`${settings.updated_at}-${settings.enable_embeddings}-${Boolean(settings.portal_enabled)}-${settings.presigned_redirect_enabled}`}
               method="post"
               aria-labelledby={settingsHeadingId}
               className="flex flex-col gap-4"
@@ -382,6 +384,23 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
                     <span className="font-normal text-muted-foreground">
                       Enables semantic embedding sync during snapshot builds via{" "}
                       <code className="mono">svc-embed</code>.
+                    </span>
+                  </span>
+                </label>
+
+                <label className="inline-flex cursor-pointer items-start gap-2.5 rounded-sm border border-border bg-secondary px-3 py-2.5 text-xs font-medium text-foreground">
+                  <input
+                    id="settings-portal-enabled"
+                    type="checkbox"
+                    name="portal_enabled"
+                    defaultChecked={Boolean(settings.portal_enabled)}
+                    className="mt-0.5 accent-primary"
+                  />
+                  <span className="flex flex-col gap-0.5">
+                    <span>Enable Eidos Living Portal Hosting</span>
+                    <span className="font-normal text-muted-foreground">
+                      Builds static portal bundles alongside snapshots and serves them from RustFS
+                      in a sandboxed origin. Repositories may override this individually.
                     </span>
                   </span>
                 </label>
