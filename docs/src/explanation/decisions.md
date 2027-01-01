@@ -8,7 +8,7 @@ Splitting HTTP API serving (`api-index`), warm Harrier ONNX inference (`svc-embe
 
 ## 2. PostgreSQL 18 `FOR UPDATE SKIP LOCKED` Queue & Per-Service Migrations (`DEC-DLT-PG-SKIP-LOCKED-QUEUE`)
 
-Using PostgreSQL 18 directly as the durable job queue — reinforced by `uq_index_jobs_repo_queued`, `uq_index_jobs_repo_running`, per-repo transaction advisory locks, and fenced `(id, worker_id, attempts)` leases — provides exact at-most-one-build-per-repo semantics, commit coalescing, crash recovery, and leader-elected polling with zero extra workflow broker infrastructure. Each stateful service owns its own Alembic directory (`apps/api-index/alembic/` with `alembic_version_api_index` and `apps/worker-indexer/alembic/` with `alembic_version_worker_indexer`) with zero cross-service foreign keys so migrations evolve independently and run in any order.
+Using PostgreSQL 18 directly as the durable job queue — reinforced by per-branch `uq_index_jobs_repo_branch_queued`, per-repo `uq_index_jobs_repo_running`, per-repo transaction and prune advisory locks, and fenced `(id, worker_id, attempts)` leases — provides exact at-most-one-build-per-repo semantics, per-branch commit coalescing, crash recovery, and leader-elected polling with zero extra workflow broker infrastructure. Each stateful service owns its own Alembic directory (`apps/api-index/alembic/` with `alembic_version_api_index` and `apps/worker-indexer/alembic/` with `alembic_version_worker_indexer`) with zero cross-service foreign keys so migrations evolve independently and run in any order (`api-index` never reads `repo_poll_state.branch_heads`, preserving zero-downtime rolling upgrades).
 
 ## 3. RustFS / S3 via Pure Async `httpx` SigV4 (`DEC-DLT-RUSTFS-SIGV4-SNAPSHOTS`)
 
@@ -21,3 +21,7 @@ Organizations indexing 100+ repositories need least-privilege credentials scoped
 ## 5. Direct Web Console to `api-index` & Client-Side Queries (`DEC-DLT-DIRECT-WEB-CONSOLE-API`)
 
 Connecting `web-console` directly to `api-index` `/v1/admin/*` eliminates redundant BFF hops and duplicate CRUD/audit logic. Similarly, dropping remote server-side context and blast-radius execution keeps `api-index` completely free of Git worktrees and `eidos` binaries while developer machines query pulled local `index.db` snapshots at native SQLite speed.
+
+## 6. Per-Branch Snapshot Tracking with ReDoS-Safe Glob Matching & Shared Object Keys
+
+Repositories configure `tracked_branches` (exact branch names and case-sensitive globs `*`, `?`, `**`, evaluated via an `O(|B| * |P|)` NFA matcher) while keeping `snapshots` scoped per `(repo_id, branch)`. Branches sharing a commit SHA share immutable content-addressed S3 keys safely across retention pruning (`repo_lock` + cross-branch `keep_keys` protection), and `MirrorCache` fetches every branch into a single flat scratch ref (`refs/eidos/target`) to prevent Git directory/file ref conflicts.

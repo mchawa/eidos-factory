@@ -34,6 +34,8 @@ components:
   headers:
     X-Eidos-Repo-Id:
       schema: { type: string }
+    X-Eidos-Branch:
+      schema: { type: string }
     X-Eidos-Commit-Sha:
       schema: { type: string }
     X-Eidos-Snapshot-Sha256:
@@ -133,19 +135,25 @@ components:
         build_duration_ms: { type: integer }
     ClientRepoSummary:
       type: object
-      required: [id, repo_id, forge, slug, default_branch, enabled, index_enabled, latest_snapshot]
+      required: [id, repo_id, forge, slug, default_branch, tracked_branches, enabled, index_enabled, latest_snapshot, branch_snapshots]
       properties:
         id: { type: integer }
         repo_id: { type: integer }
         forge: { type: string, enum: [github, gitlab, bare_git] }
         slug: { type: string }
         default_branch: { type: string }
+        tracked_branches:
+          type: array
+          items: { type: string }
         enabled: { type: boolean }
         index_enabled: { type: boolean }
         latest_snapshot:
           anyOf:
             - $ref: "#/components/schemas/SnapshotSummary"
             - type: "null"
+        branch_snapshots:
+          type: array
+          items: { $ref: "#/components/schemas/SnapshotSummary" }
         available_snapshots:
           type: array
           description: >
@@ -188,12 +196,15 @@ components:
         updated_at: { type: string, format: date-time }
     AdminRepo:
       type: object
-      required: [id, forge, slug, default_branch, enabled, index_enabled, poll_failure_count, created_at, updated_at]
+      required: [id, forge, slug, default_branch, tracked_branches, enabled, index_enabled, poll_failure_count, created_at, updated_at]
       properties:
         id: { type: integer }
         forge: { type: string, enum: [github, gitlab, bare_git] }
         slug: { type: string }
         default_branch: { type: string }
+        tracked_branches:
+          type: array
+          items: { type: string }
         clone_url: { type: [string, "null"] }
         token_env: { type: [string, "null"] }
         webhook_secret_env: { type: [string, "null"] }
@@ -216,11 +227,17 @@ components:
           anyOf:
             - $ref: "#/components/schemas/SnapshotSummary"
             - type: "null"
+        branch_snapshots:
+          type: array
+          items: { $ref: "#/components/schemas/SnapshotSummary" }
         snapshot_count: { type: integer }
         active_job:
           anyOf:
             - $ref: "#/components/schemas/IndexJob"
             - type: "null"
+        active_jobs:
+          type: array
+          items: { $ref: "#/components/schemas/IndexJob" }
     RepoCreateRequest:
       type: object
       required: [forge, slug]
@@ -228,6 +245,10 @@ components:
         forge: { type: string, enum: [github, gitlab, bare_git] }
         slug: { type: string }
         default_branch: { type: string, default: main }
+        tracked_branches:
+          type: [array, "null"]
+          maxItems: 50
+          items: { type: string }
         clone_url: { type: [string, "null"] }
         token_env: { type: [string, "null"] }
         webhook_secret_env: { type: [string, "null"] }
@@ -246,6 +267,10 @@ components:
       properties:
         forge: { type: [string, "null"], enum: [github, gitlab, bare_git, null] }
         default_branch: { type: [string, "null"] }
+        tracked_branches:
+          type: [array, "null"]
+          maxItems: 50
+          items: { type: string }
         clone_url: { type: [string, "null"] }
         token_env: { type: [string, "null"] }
         webhook_secret_env: { type: [string, "null"] }
@@ -258,6 +283,12 @@ components:
         history_depth: { type: [integer, "null"], minimum: 1, maximum: 100000 }
         max_snapshots: { type: [integer, "null"], minimum: 1, maximum: 100 }
         poll_interval_seconds: { type: [integer, "null"], minimum: 0, maximum: 86400 }
+    RebuildRequest:
+      type: object
+      properties:
+        sha: { type: [string, "null"] }
+        branch: { type: [string, "null"] }
+        priority: { type: [integer, "null"], minimum: 0, maximum: 1000 }
     ApiToken:
       type: object
       required: [id, name, token_prefix, role, scope_mode, repo_ids, created_by, created_at]
@@ -407,6 +438,14 @@ paths:
           in: query
           required: false
           schema: { type: string, default: latest }
+        - name: branch
+          in: query
+          required: false
+          description: >
+            Optional tracked branch name. When sha=latest, omitted or blank defaults strictly to
+            repo.default_branch. When sha=<commit>, omitted or blank matches across branches
+            preferring repo.default_branch on ties, then newest built_at.
+          schema: { type: string }
         - name: encoding
           in: query
           required: false
@@ -435,6 +474,7 @@ paths:
             Cache-Control: { schema: { type: string } }
             Content-Length: { schema: { type: string } }
             X-Eidos-Repo-Id: { $ref: "#/components/headers/X-Eidos-Repo-Id" }
+            X-Eidos-Branch: { $ref: "#/components/headers/X-Eidos-Branch" }
             X-Eidos-Commit-Sha: { $ref: "#/components/headers/X-Eidos-Commit-Sha" }
             X-Eidos-Snapshot-Sha256: { $ref: "#/components/headers/X-Eidos-Snapshot-Sha256" }
             X-Eidos-Snapshot-Wire-Sha256: { $ref: "#/components/headers/X-Eidos-Snapshot-Wire-Sha256" }
@@ -453,6 +493,7 @@ paths:
             ETag: { schema: { type: string } }
             Cache-Control: { schema: { type: string } }
             X-Eidos-Repo-Id: { $ref: "#/components/headers/X-Eidos-Repo-Id" }
+            X-Eidos-Branch: { $ref: "#/components/headers/X-Eidos-Branch" }
             X-Eidos-Commit-Sha: { $ref: "#/components/headers/X-Eidos-Commit-Sha" }
             X-Eidos-Snapshot-Sha256: { $ref: "#/components/headers/X-Eidos-Snapshot-Sha256" }
             X-Eidos-Snapshot-Wire-Sha256: { $ref: "#/components/headers/X-Eidos-Snapshot-Wire-Sha256" }
@@ -464,7 +505,7 @@ paths:
         "304":
           description: Snapshot unchanged (evaluated prior to 302 redirect generation)
         "400":
-          description: Invalid repo_id, sha, encoding, or schema_version
+          description: Invalid repo_id, sha, branch, encoding, or schema_version
         "401":
           description: Unauthorized
         "403":
@@ -510,14 +551,14 @@ paths:
           description: Embedding service timed out
   /webhooks/github:
     post:
-      summary: GitHub push webhook receiver verifying HMAC-SHA256 and coalescing default-branch rebuild jobs
+      summary: GitHub push webhook receiver verifying HMAC-SHA256 and coalescing tracked-branch rebuild jobs
       security:
         - githubSignature: []
       responses:
         "200":
-          description: Valid webhook ignored (non-push, tag, deletion, non-default branch, or unregistered/disabled repo)
+          description: Valid webhook ignored (non-push, tag, deletion, untracked branch, or unregistered/disabled repo)
         "202":
-          description: Default-branch push coalesced into PostgreSQL index_jobs
+          description: Tracked-branch push coalesced into PostgreSQL index_jobs per (repo_id, branch)
         "400":
           description: Malformed webhook payload
         "401":
@@ -530,14 +571,14 @@ paths:
           description: Webhook secret environment variable not configured
   /webhooks/gitlab:
     post:
-      summary: GitLab push webhook receiver verifying X-Gitlab-Token and coalescing default-branch rebuild jobs
+      summary: GitLab push webhook receiver verifying X-Gitlab-Token and coalescing tracked-branch rebuild jobs
       security:
         - gitlabToken: []
       responses:
         "200":
-          description: Valid webhook ignored (non-push, tag, deletion, non-default branch, or unregistered/disabled repo)
+          description: Valid webhook ignored (non-push, tag, deletion, untracked branch, or unregistered/disabled repo)
         "202":
-          description: Default-branch push coalesced into PostgreSQL index_jobs
+          description: Tracked-branch push coalesced into PostgreSQL index_jobs per (repo_id, branch)
         "400":
           description: Malformed webhook payload
         "401":
@@ -722,6 +763,11 @@ paths:
           in: path
           required: true
           schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RebuildRequest" }
       responses:
         "202":
           description: Rebuild job queued or coalesced

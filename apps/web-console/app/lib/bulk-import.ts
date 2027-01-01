@@ -1,7 +1,9 @@
 import type { BulkReposInput, RepoCreateInput, RepoForge } from "./types";
 import {
+  MAX_TRACKED_BRANCHES,
   parseIntStrict,
   validateBranchName,
+  validateBranchPattern,
   validateEnvVarRef,
   validateHttpsCloneUrl,
   validateRepoSlug,
@@ -18,6 +20,7 @@ export const SAMPLE_BULK_JSON = JSON.stringify(
         slug: "acme/payments",
         forge: "github",
         default_branch: "main",
+        tracked_branches: ["main", "release/*"],
         clone_url: "https://github.com/acme/payments.git",
         token_env: "GITHUB_TOKEN",
         webhook_secret_env: "GITHUB_WEBHOOK_SECRET",
@@ -46,6 +49,7 @@ export const SAMPLE_BULK_YAML = [
   "  - slug: acme/payments",
   "    forge: github",
   "    default_branch: main",
+  '    tracked_branches: ["main", "release/*"]',
   "    clone_url: https://github.com/acme/payments.git",
   "    token_env: GITHUB_TOKEN",
   "    webhook_secret_env: GITHUB_WEBHOOK_SECRET",
@@ -113,6 +117,15 @@ function parseYamlScalar(rawValue: string): unknown {
   if (value === "false" || value === "False" || value === "FALSE") {
     return false;
   }
+  if (value.startsWith("[") && value.endsWith("]") && value.length >= 2) {
+    try {
+      return JSON.parse(value);
+    } catch {
+      const inner = value.slice(1, -1).trim();
+      if (!inner) return [];
+      return inner.split(",").map((item) => parseYamlScalar(item));
+    }
+  }
   if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
     try {
       return JSON.parse(value);
@@ -129,14 +142,17 @@ function parseYamlScalar(rawValue: string): unknown {
   return value;
 }
 
-function parseKeyValueLine(text: string, lineNo: number): { key: string; value: unknown } {
+function parseKeyValueLine(
+  text: string,
+  lineNo: number,
+): { key: string; value: unknown; isEmptyValue: boolean } {
   const match = /^([A-Za-z_][A-Za-z0-9_-]*)\s*:(?:\s+(.*))?$/.exec(text);
   if (!match) {
     throw new Error(`Line ${lineNo}: expected 'key: value' mapping entry.`);
   }
   const key = match[1] ?? "";
   const rawVal = match[2] ?? "";
-  return { key, value: parseYamlScalar(rawVal) };
+  return { key, value: parseYamlScalar(rawVal), isEmptyValue: rawVal.trim() === "" };
 }
 
 function parseYamlReposDocument(text: string): { repos: unknown[]; trigger_rebuild?: unknown } {
@@ -145,6 +161,8 @@ function parseYamlReposDocument(text: string): { repos: unknown[]; trigger_rebui
   let triggerRebuild: unknown;
   let current: Record<string, unknown> | null = null;
   let currentItemIndent = -1;
+  let activeListKey: string | null = null;
+  let activeListKeyIndent = -1;
   let seenReposKey = false;
 
   for (let idx = 0; idx < rawLines.length; idx += 1) {
@@ -158,6 +176,8 @@ function parseYamlReposDocument(text: string): { repos: unknown[]; trigger_rebui
     const indent = stripped.length - stripped.trimStart().length;
 
     if (indent === 0 && !trimmed.startsWith("-")) {
+      activeListKey = null;
+      activeListKeyIndent = -1;
       if (current) {
         repos.push(current);
         current = null;
@@ -185,6 +205,27 @@ function parseYamlReposDocument(text: string): { repos: unknown[]; trigger_rebui
     }
 
     if (trimmed.startsWith("- ") || trimmed === "-") {
+      if (
+        current &&
+        activeListKey !== null &&
+        indent >= activeListKeyIndent &&
+        indent > currentItemIndent
+      ) {
+        const itemRaw = trimmed.slice(1).trim();
+        if (!itemRaw) {
+          throw new Error(`Line ${lineNo}: expected a list value after '-' for '${activeListKey}'.`);
+        }
+        const existingVal = current[activeListKey];
+        const targetList = Array.isArray(existingVal) ? existingVal : [];
+        if (!Array.isArray(existingVal)) {
+          current[activeListKey] = targetList;
+        }
+        targetList.push(parseYamlScalar(itemRaw));
+        continue;
+      }
+
+      activeListKey = null;
+      activeListKeyIndent = -1;
       if (current) {
         repos.push(current);
       }
@@ -204,12 +245,22 @@ function parseYamlReposDocument(text: string): { repos: unknown[]; trigger_rebui
       }
       const kv = parseKeyValueLine(rest, lineNo);
       current = { [kv.key]: kv.value };
+      if (kv.isEmptyValue) {
+        activeListKey = kv.key;
+        activeListKeyIndent = indent + 2;
+      }
       continue;
     }
 
     if (current && indent > currentItemIndent) {
+      activeListKey = null;
+      activeListKeyIndent = -1;
       const kv = parseKeyValueLine(trimmed, lineNo);
       current[kv.key] = kv.value;
+      if (kv.isEmptyValue) {
+        activeListKey = kv.key;
+        activeListKeyIndent = indent;
+      }
       continue;
     }
 
@@ -381,12 +432,50 @@ function validateRepoEntry(entry: unknown, index: number): { ok: true; repo: Rep
   const pollRes = parseOptionalInt(obj.poll_interval_seconds, "poll_interval_seconds", 0, 86_400);
   if (!pollRes.ok) return pollRes;
 
+  let trackedBranches: string[] | undefined;
+  if (obj.tracked_branches !== undefined && obj.tracked_branches !== null) {
+    if (!Array.isArray(obj.tracked_branches)) {
+      return {
+        ok: false,
+        error: `${prefix} (${slugRes.value}): 'tracked_branches' must be a list of branch names or glob patterns.`,
+      };
+    }
+    const deduped: string[] = [];
+    const seen = new Set<string>();
+    for (const rawPattern of obj.tracked_branches) {
+      if (typeof rawPattern !== "string") {
+        return {
+          ok: false,
+          error: `${prefix} (${slugRes.value}): each 'tracked_branches' entry must be a string.`,
+        };
+      }
+      const trimmedPat = rawPattern.trim();
+      if (!trimmedPat) continue;
+      const patRes = validateBranchPattern(trimmedPat);
+      if (!patRes.ok) {
+        return { ok: false, error: `${prefix} (${slugRes.value}): ${patRes.error}` };
+      }
+      if (!seen.has(patRes.value)) {
+        seen.add(patRes.value);
+        deduped.push(patRes.value);
+      }
+    }
+    if (deduped.length > MAX_TRACKED_BRANCHES) {
+      return {
+        ok: false,
+        error: `${prefix} (${slugRes.value}): 'tracked_branches' supports at most ${MAX_TRACKED_BRANCHES} patterns.`,
+      };
+    }
+    trackedBranches = deduped;
+  }
+
   return {
     ok: true,
     repo: {
       slug: slugRes.value,
       forge,
       default_branch: branchRes.value,
+      ...(trackedBranches !== undefined ? { tracked_branches: trackedBranches } : {}),
       clone_url: cloneUrlRes.value,
       token_env: tokenEnvRes.value,
       webhook_secret_env: webhookEnvRes.value,

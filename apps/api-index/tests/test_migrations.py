@@ -67,6 +67,10 @@ def test_api_index_alembic_migrations_offline_sql_and_model_parity(
     assert _ENV_PY.is_file()
     assert _MAKO.is_file()
     assert _INIT_REVISION.is_file()
+    rev_0002 = _MIGRATIONS_DIR / "versions" / "0002_add_github_app_auth.py"
+    rev_0003 = _MIGRATIONS_DIR / "versions" / "0003_add_repo_tracked_branches.py"
+    assert rev_0002.is_file()
+    assert rev_0003.is_file()
     assert not (_ALEMBIC_DIR / "env.py").exists()
     assert not (_ALEMBIC_DIR / "script.py.mako").exists()
     assert not (_ALEMBIC_DIR / "versions").exists()
@@ -79,6 +83,16 @@ def test_api_index_alembic_migrations_offline_sql_and_model_parity(
     assert "op.create_index(" in rev_text
     assert "op.drop_index(" in rev_text
     assert "op.drop_table(" in rev_text
+    rev_0002_text = rev_0002.read_text(encoding="utf-8")
+    assert "github_app_id" in rev_0002_text
+    assert "op.add_column(" in rev_0002_text
+    assert "op.drop_column(" in rev_0002_text
+    rev_0003_text = rev_0003.read_text(encoding="utf-8")
+    assert "tracked_branches" in rev_0003_text
+    assert 'revision: str = "0003"' in rev_0003_text
+    assert 'down_revision: str | Sequence[str] | None = "0002"' in rev_0003_text
+    assert "op.add_column(" in rev_0003_text
+    assert "op.drop_column(" in rev_0003_text
 
     env_text = _ENV_PY.read_text(encoding="utf-8")
     assert "exclude_tables=" in env_text
@@ -98,6 +112,7 @@ def test_api_index_alembic_migrations_offline_sql_and_model_parity(
     # repos table owned by api-index has ZERO polling-state columns (moved to worker-indexer's repo_poll_state)
     repo_cols = set(API_INDEX_METADATA.tables["repos"].columns.keys())
     assert repo_cols.isdisjoint({"last_polled_at", "last_remote_sha", "poll_failure_count", "next_poll_at"})
+    assert "tracked_branches" in repo_cols
 
     # 4. Offline upgrade SQL via alembic CLI emits isolated alembic_version_api_index + exact 5 tables & 3 indexes
     cli_res = subprocess.run(
@@ -109,6 +124,8 @@ def test_api_index_alembic_migrations_offline_sql_and_model_parity(
     assert "alembic_version_api_index" in cli_res.stdout
     for table in _EXPECTED_TABLES:
         assert f"CREATE TABLE {table}" in cli_res.stdout
+    assert "ADD COLUMN tracked_branches JSONB" in cli_res.stdout
+    assert "UPDATE repos SET tracked_branches = jsonb_build_array(default_branch)" in cli_res.stdout
     for idx_name in _EXPECTED_INDEXES:
         assert f"CREATE INDEX {idx_name}" in cli_res.stdout
     assert "ON audit_events (created_at DESC)" in cli_res.stdout
@@ -137,7 +154,8 @@ def test_api_index_alembic_migrations_offline_sql_and_model_parity(
     for table in _EXPECTED_TABLES:
         assert f"CREATE TABLE {table}" in up_out
 
-    # 7. Offline upgrade includes revision 0002 GitHub App columns & checks; downgrade 0002:0001 drops them cleanly
+    # 7. Offline upgrade includes revision 0002 GitHub App columns & checks plus revision 0003 tracked_branches;
+    #    downgrades 0003:0002 and 0002:0001 drop them cleanly.
     assert "ADD COLUMN github_app_id" in up_out
     assert "ADD COLUMN github_app_installation_id" in up_out
     assert "ADD COLUMN github_app_private_key_env" in up_out
@@ -145,6 +163,11 @@ def test_api_index_alembic_migrations_offline_sql_and_model_parity(
     assert "repos_github_app_config_check" in up_out
     assert "btrim(github_app_private_key_env)" in up_out
     assert "btrim(github_app_private_key_file)" in up_out
+    assert "ADD COLUMN tracked_branches JSONB" in up_out
+
+    run_downgrade("0003:0002", sql=True)
+    down_0003 = capsys.readouterr().out
+    assert "DROP COLUMN tracked_branches" in down_0003
 
     run_downgrade("0002:0001", sql=True)
     down_0002 = capsys.readouterr().out
@@ -152,9 +175,10 @@ def test_api_index_alembic_migrations_offline_sql_and_model_parity(
     assert "DROP COLUMN github_app_private_key_file" in down_0002
     assert "DROP COLUMN github_app_id" in down_0002
 
-    # 8. Offline downgrade SQL (`0002:base`) drops all 3 indexes and 5 tables cleanly
-    run_downgrade("0002:base", sql=True)
+    # 8. Offline downgrade SQL (`0003:base`) drops tracked_branches, GitHub App columns, all 3 indexes, and 5 tables cleanly
+    run_downgrade("0003:base", sql=True)
     down_out = capsys.readouterr().out
+    assert "DROP COLUMN tracked_branches" in down_out
     for idx_name in _EXPECTED_INDEXES:
         assert f"DROP INDEX {idx_name}" in down_out
     for table in _EXPECTED_TABLES:
@@ -206,7 +230,7 @@ def test_live_postgres_api_index_migrations_and_isolated_repo_lifecycle(monkeypa
         try:
             async with engine.connect() as conn:
                 ver = (await conn.execute(text("SELECT version_num FROM alembic_version_api_index"))).scalar_one()
-                assert ver == "0002"
+                assert ver == "0003"
 
                 def _check_zero_drift(sync_conn: Connection) -> list[object]:
                     from factory_core.db.alembic_helpers import _make_include_object

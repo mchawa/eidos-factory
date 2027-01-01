@@ -15,18 +15,18 @@ Navigate to `/login` and authenticate with either:
 
 The root route `/` combines overview KPIs with the paginated, searchable repository catalog:
 
-- **Single Repo Registration**: Click **Add Repository**, select the forge (`github`, `gitlab`, or `bare_git`), enter `owner/repo` slug (lowercase), default branch, optional custom HTTPS `clone_url`, and optional env-var references (`token_env`, `webhook_secret_env` — raw credentials are never stored in PostgreSQL).
-- **Bulk JSON/YAML Import (100+ Repos)**: Click **Bulk Import** and paste a JSON or YAML list of up to 500 repositories (with optional `trigger_rebuild: true`). The Console posts to `POST /v1/admin/repos/bulk` and reports created/updated counts and enqueued jobs.
-- **Trigger Rebuilds**: Click **Rebuild Now** on any repository row to enqueue a coalesced `index_jobs` build (`POST /v1/admin/repos/{repo_id}/rebuild`).
-- **Developer Snippets**: Expand any repository to copy ready-to-paste `eidos/eidos.yaml` client configuration and GitHub/GitLab webhook URLs.
+- **Single Repo Registration**: Click **Add Repository**, select the forge (`github`, `gitlab`, or `bare_git`), enter `owner/repo` slug (lowercase), default branch, comma-separated `tracked_branches` (exact branch names or case-sensitive globs such as `main, release/*`, auto-synced when editing a single-branch repo's default branch), optional custom HTTPS `clone_url`, and optional env-var references (`token_env`, `webhook_secret_env` — raw credentials are never stored in PostgreSQL).
+- **Bulk JSON/YAML Import (100+ Repos)**: Click **Bulk Import** and paste a JSON or YAML list (including inline `[...]` or multi-line YAML block lists for `tracked_branches`) of up to 500 repositories (with optional `trigger_rebuild: true`). Omitting `tracked_branches` preserves existing branch patterns on update; explicit `[]` resets to `[default_branch]`. The Console posts to `POST /v1/admin/repos/bulk` and reports created/updated counts and enqueued jobs.
+- **Trigger Per-Branch Rebuilds & Monitor Active Jobs**: Click **Rebuild Now** for the default branch or the per-branch rebuild icon on any tracked branch row (`POST /v1/admin/repos/{repo_id}/rebuild` with optional `branch`). All concurrent queued/running branch jobs appear inline via `active_jobs`, disabling duplicate rebuild triggers per branch while active.
+- **Developer Snippets**: Select any repository to copy ready-to-paste `eidos/eidos.yaml` client configuration and GitHub/GitLab webhook URLs.
 
 ## 3. Monitor Indexing Jobs (`/jobs`)
 
 Inspect the durable PostgreSQL `index_jobs` queue across all 5 states (`queued`, `running`, `succeeded`, `failed`, `cancelled`):
 
-- Filter by job status or repository ID.
+- Filter by job status or repository ID and inspect each job's target `branch`.
 - Inspect active worker ID, attempt counter, lease expiration, build duration, and redacted error messages.
-- **Retry** failed or cancelled jobs (`POST /v1/admin/jobs/{job_id}/retry`, safely coalescing with any existing queued job for the same repo).
+- **Retry** failed or cancelled jobs (`POST /v1/admin/jobs/{job_id}/retry`, safely coalescing with any existing queued job for the same `(repo_id, branch)`).
 - **Cancel** queued or running jobs (`POST /v1/admin/jobs/{job_id}/cancel`; fenced workers detect cancellation on their next lease heartbeat and abort cleanly).
 
 ## 4. Provision Scoped API Tokens (`/tokens`)

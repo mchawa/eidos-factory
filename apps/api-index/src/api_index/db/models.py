@@ -138,6 +138,10 @@ class Repo(ApiIndexSQLModel, table=True):
     forge: str = Field(sa_column=Column(Text(), nullable=False))
     slug: str = Field(sa_column=Column(Text(), nullable=False))
     default_branch: str = Field(default="main", sa_column=Column(Text(), nullable=False, server_default=text("'main'")))
+    tracked_branches: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(JSONB(astext_type=Text()), nullable=False, server_default=text("'[]'::jsonb")),
+    )
     clone_url: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
     token_env: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
     webhook_secret_env: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))

@@ -85,8 +85,9 @@
 | `INDEXER_LEASE_SECONDS` | `300` | PostgreSQL job lease TTL (heartbeats renew every `lease_seconds / 3`) |
 | `INDEXER_ORPHAN_GC_INTERVAL_SECONDS` | `3600` | Interval between leader-elected unreferenced S3 object GC sweeps |
 | `INDEXER_ORPHAN_MIN_AGE_SECONDS` | `3600` | Minimum age before deleting unreferenced S3 objects (clamped to `>= max(3600, 2 * lease_seconds)`) |
-| `INDEXER_POLLER_ENABLED` | `true` | Enable leader-elected concurrent `git ls-remote` repository polling |
-| `INDEXER_POLL_CONCURRENCY` | `8` | Maximum concurrent `git ls-remote` checks on the leader replica |
+| `INDEXER_POLLER_ENABLED` | `true` | Enable leader-elected concurrent `git ls-remote --heads` repository polling |
+| `INDEXER_POLL_CONCURRENCY` | `8` | Maximum concurrent `git ls-remote --heads` checks on the leader replica |
+| `INDEXER_MAX_MATCHED_BRANCHES_PER_REPO` | `50` | Maximum matched remote branches per repository (`1..500`) before deterministic capping (always keeping `default_branch` if matched) |
 | `GITHUB_TOKEN` / `GITLAB_TOKEN` | `""` | Read-only Forge PATs referenced via repo `token_env` (ephemeral `0o700` `GIT_ASKPASS`); GitHub App repos use short-lived cached installation tokens instead |
 | `LOG_LEVEL` | `INFO` | Structured JSON log level |
 

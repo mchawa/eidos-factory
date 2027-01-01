@@ -212,6 +212,7 @@ def test_snapshot_scoped_auth_etag_headers_and_presign_redirect(tmp_path: Path) 
         assert snap_resp.headers["cache-control"] == "no-cache"
         assert snap_resp.headers["content-length"] == str(len(zstd_bytes))
         assert snap_resp.headers["x-eidos-repo-id"] == str(repo_a_id)
+        assert snap_resp.headers["x-eidos-branch"] == "main"
         assert snap_resp.headers["x-eidos-commit-sha"] == sha_latest
         assert snap_resp.headers["x-eidos-snapshot-encoding"] == "zstd"
         assert snap_resp.headers["x-eidos-snapshot-wire-sha256"] == hashlib.sha256(zstd_bytes).hexdigest()
@@ -370,13 +371,23 @@ class _CountingClientStore(InMemoryApiIndexRepository):
         self.settings_calls += 1
         return await super().get_server_settings()
 
-    async def get_latest_snapshot(self, repo_id: int, *, schema_version: str | None = None):  # type: ignore[override]
+    async def get_latest_snapshot(
+        self,
+        repo_id: int,
+        *,
+        branch: str | None = None,
+        schema_version: str | None = None,
+    ):  # type: ignore[override]
         self.single_latest_calls += 1
-        return await super().get_latest_snapshot(repo_id, schema_version=schema_version)
+        return await super().get_latest_snapshot(repo_id, branch=branch, schema_version=schema_version)
 
     async def get_latest_snapshots_for_repos(self, repo_ids):  # type: ignore[override]
         self.batch_latest_calls += 1
         return await super().get_latest_snapshots_for_repos(repo_ids)
+
+    async def get_branch_latest_snapshots_for_repos(self, repo_ids):  # type: ignore[override]
+        self.batch_latest_calls += 1
+        return await super().get_branch_latest_snapshots_for_repos(repo_ids)
 
     async def list_snapshots(self, repo_id: int, *, limit: int = 50):  # type: ignore[override]
         self.single_list_calls += 1
@@ -590,6 +601,192 @@ def test_client_list_repos_pagination_total_and_zero_n_plus_one(tmp_path: Path) 
     assert store.single_list_calls == 0
     assert store.batch_list_calls == 2
     assert store.settings_calls == 2
+
+
+def test_multibranch_snapshot_lookup_and_default_fallback(tmp_path: Path) -> None:
+    """GET /v1/repos/{id}/index-snapshot supports ?branch=, defaults omitted/blank to default_branch, and avoids cross-branch leak."""
+    store = InMemoryApiIndexRepository()
+    fs_store = FilesystemSnapshotStore(tmp_path / "snaps")
+
+    async def _seed() -> tuple[int, int, str, str]:
+        r_both = await store.create_repo(
+            forge="github",
+            slug="acme/multi",
+            default_branch="main",
+            tracked_branches=["main", "release/*"],
+        )
+        r_rel_only = await store.create_repo(
+            forge="github",
+            slug="acme/release-only",
+            default_branch="main",
+            tracked_branches=["main", "release/*"],
+        )
+        sha_main = "a" * 40
+        sha_rel = "b" * 40
+        for repo_id, branch, sha, payload in (
+            (r_both.id, "main", sha_main, b"MAIN_ZST"),
+            (r_both.id, "release/2.x", sha_rel, b"REL_ZST"),
+            (r_rel_only.id, "release/3.x", sha_rel, b"REL3_ZST"),
+        ):
+            uncomp_sha = hashlib.sha256(payload).hexdigest()
+            zkey = snapshot_object_key(
+                repo_id=repo_id,
+                commit_sha=sha,
+                schema_version="4",
+                embedding_schema_version="",
+                uncompressed_sha256=uncomp_sha,
+                encoding="zstd",
+            )
+            gkey = snapshot_object_key(
+                repo_id=repo_id,
+                commit_sha=sha,
+                schema_version="4",
+                embedding_schema_version="",
+                uncompressed_sha256=uncomp_sha,
+                encoding="gzip",
+            )
+            await fs_store.put_object_bytes(zkey, payload)
+            await fs_store.put_object_bytes(gkey, payload)
+            await store.commit_snapshot(
+                SnapshotCreate(
+                    repo_id=repo_id,
+                    commit_sha=sha,
+                    branch=branch,
+                    schema_version="4",
+                    embedding_schema_version="",
+                    uncompressed_sha256=uncomp_sha,
+                    uncompressed_bytes=len(payload),
+                    zstd_object_key=zkey,
+                    zstd_sha256=uncomp_sha,
+                    zstd_bytes=len(payload),
+                    gzip_object_key=gkey,
+                    gzip_sha256=uncomp_sha,
+                    gzip_bytes=len(payload),
+                ),
+                update_latest=True,
+            )
+        return r_both.id, r_rel_only.id, sha_main, sha_rel
+
+    both_id, rel_only_id, sha_main, sha_rel = asyncio.run(_seed())
+    app = build_api_index_app(store=store, snapshot_store=fs_store, bootstrap_admin_token="admin-tok")
+    headers = {"Authorization": "Bearer admin-tok"}
+    with TestClient(app) as client:
+        repos_resp = client.get("/v1/repos", headers=headers)
+        assert repos_resp.status_code == 200
+        by_id = {item["id"]: item for item in repos_resp.json()["items"]}
+        assert by_id[both_id]["tracked_branches"] == ["main", "release/*"]
+        assert by_id[both_id]["latest_snapshot"]["branch"] == "main"
+        assert [s["branch"] for s in by_id[both_id]["branch_snapshots"]] == ["main", "release/2.x"]
+        assert by_id[rel_only_id]["latest_snapshot"] is None
+        assert [s["branch"] for s in by_id[rel_only_id]["branch_snapshots"]] == ["release/3.x"]
+
+        # Omitted or blank ?branch= defaults strictly to default_branch ('main')
+        for query in ("", "?sha=latest", "?sha=latest&branch=", "?sha=latest&branch=%20%20"):
+            resp_main = client.get(f"/v1/repos/{both_id}/index-snapshot{query}", headers=headers)
+            assert resp_main.status_code == 200
+            assert resp_main.content == b"MAIN_ZST"
+            assert resp_main.headers["x-eidos-branch"] == "main"
+            assert resp_main.headers["x-eidos-commit-sha"] == sha_main
+
+        # Explicit ?branch=release/2.x serves release branch snapshot
+        resp_rel = client.get(
+            f"/v1/repos/{both_id}/index-snapshot?sha=latest&branch=release/2.x",
+            headers=headers,
+        )
+        assert resp_rel.status_code == 200
+        assert resp_rel.content == b"REL_ZST"
+        assert resp_rel.headers["x-eidos-branch"] == "release/2.x"
+        assert resp_rel.headers["x-eidos-commit-sha"] == sha_rel
+
+        # Never silently fall back to release/3.x when default_branch 'main' has no snapshot
+        assert client.get(f"/v1/repos/{rel_only_id}/index-snapshot?sha=latest", headers=headers).status_code == 404
+        assert (
+            client.get(
+                f"/v1/repos/{rel_only_id}/index-snapshot?sha=latest&branch=release/3.x",
+                headers=headers,
+            ).status_code
+            == 200
+        )
+
+        # Invalid / non-ASCII branch params rejected with 400 (never 500 UnicodeEncodeError in X-Eidos-Branch)
+        for bad_branch in ("bad..name", "release/%E6%97%A5%E6%9C%AC", "a/.hidden", "a.lock/b", "bad]name"):
+            assert (
+                client.get(f"/v1/repos/{both_id}/index-snapshot?branch={bad_branch}", headers=headers).status_code
+                == 400
+            )
+
+        # Pinned SHA scoped to wrong branch returns 404; right branch returns 200
+        assert (
+            client.get(
+                f"/v1/repos/{both_id}/index-snapshot?sha={sha_rel}&branch=main",
+                headers=headers,
+            ).status_code
+            == 404
+        )
+        assert (
+            client.get(
+                f"/v1/repos/{both_id}/index-snapshot?sha={sha_rel}&branch=release/2.x",
+                headers=headers,
+            ).status_code
+            == 200
+        )
+
+        # Pinned SHA with omitted branch prefers repo.default_branch on tie even when another branch was built later!
+        shared_sha = "c" * 40
+        for branch_name, payload in (("main", b"SHARED_MAIN_ZST"), ("release/2.x", b"SHARED_REL_ZST")):
+            uncomp_sha = hashlib.sha256(payload).hexdigest()
+            zkey = snapshot_object_key(
+                repo_id=both_id,
+                commit_sha=shared_sha,
+                schema_version="4",
+                embedding_schema_version="",
+                uncompressed_sha256=uncomp_sha,
+                encoding="zstd",
+            )
+            gkey = snapshot_object_key(
+                repo_id=both_id,
+                commit_sha=shared_sha,
+                schema_version="4",
+                embedding_schema_version="",
+                uncompressed_sha256=uncomp_sha,
+                encoding="gzip",
+            )
+            asyncio.run(fs_store.put_object_bytes(zkey, payload))
+            asyncio.run(fs_store.put_object_bytes(gkey, payload))
+            asyncio.run(
+                store.commit_snapshot(
+                    SnapshotCreate(
+                        repo_id=both_id,
+                        commit_sha=shared_sha,
+                        branch=branch_name,
+                        schema_version="4",
+                        embedding_schema_version="",
+                        uncompressed_sha256=uncomp_sha,
+                        uncompressed_bytes=len(payload),
+                        zstd_object_key=zkey,
+                        zstd_sha256=uncomp_sha,
+                        zstd_bytes=len(payload),
+                        gzip_object_key=gkey,
+                        gzip_sha256=uncomp_sha,
+                        gzip_bytes=len(payload),
+                    ),
+                    update_latest=False,
+                )
+            )
+
+        pinned_default = client.get(f"/v1/repos/{both_id}/index-snapshot?sha={shared_sha}", headers=headers)
+        assert pinned_default.status_code == 200
+        assert pinned_default.headers["x-eidos-branch"] == "main"
+        assert pinned_default.content == b"SHARED_MAIN_ZST"
+
+        # Explicit ?branch=release/2.x still selects the release snapshot for the shared SHA
+        pinned_rel = client.get(
+            f"/v1/repos/{both_id}/index-snapshot?sha={shared_sha}&branch=release/2.x",
+            headers=headers,
+        )
+        assert pinned_rel.status_code == 200
+        assert pinned_rel.headers["x-eidos-branch"] == "release/2.x"
+        assert pinned_rel.content == b"SHARED_REL_ZST"
 
 
 def test_client_list_repos_all_overrides_skips_settings_query(tmp_path: Path) -> None:

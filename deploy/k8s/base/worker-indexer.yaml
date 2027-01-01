@@ -176,6 +176,11 @@ spec:
                 configMapKeyRef:
                   name: eidos-factory-config
                   key: INDEXER_POLL_CONCURRENCY
+            - name: INDEXER_MAX_MATCHED_BRANCHES_PER_REPO
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: INDEXER_MAX_MATCHED_BRANCHES_PER_REPO
             - name: GITHUB_TOKEN
               valueFrom:
                 secretKeyRef:

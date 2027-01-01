@@ -27,7 +27,7 @@ All client endpoints authenticate with `Authorization: Bearer <token>` (DB-manag
 
 ### Discover Authorized Repositories — `GET /v1/repos`
 
-Returns only the enabled repositories the Bearer token is authorized to access (`all_repos` or `selected_repos` join), including each repository's latest snapshot summary (`commit_sha`, `schema_version`, `embedding_schema_version`, `has_embeddings`, `built_at`, `uncompressed_bytes`, `zstd_bytes`, `gzip_bytes`) and its compact `available_snapshots` array deduplicated per `(commit_sha, schema_version)` and ordered newest → oldest (bounded by effective `max_snapshots`, preserving `is_latest`):
+Returns only the enabled repositories the Bearer token is authorized to access (`all_repos` or `selected_repos` join), including each repository's `tracked_branches`, default-branch `latest_snapshot`, per-branch `branch_snapshots` (`branch`, `commit_sha`, `schema_version`, `embedding_schema_version`, `has_embeddings`, `built_at`, `uncompressed_bytes`, `zstd_bytes`, `gzip_bytes`), and compact `available_snapshots` array deduplicated per `(commit_sha, schema_version)` and ordered newest → oldest (bounded by effective `max_snapshots`, preserving `is_latest`):
 
 ```json
 "available_snapshots": [
@@ -46,6 +46,7 @@ Returns only the enabled repositories the Bearer token is authorized to access (
 Query parameters:
 
 - `sha`: `latest` (default) or a pinned Git commit hex SHA.
+- `branch`: optional tracked branch name (printable ASCII Git ref). When `sha=latest`, omitting `branch` defaults strictly to `repo.default_branch`. When `sha=<commit>`, omitting `branch` matches across branches preferring `repo.default_branch` on ties, then newest `built_at`.
 - `encoding`: `zstd` (default) or `gzip`.
 - `schema_version` *(optional)*: Eidos SQLite schema version filter (`1..64` printable non-whitespace characters). Disambiguates multi-schema snapshots sharing the same `commit_sha`, and selects the newest matching snapshot when paired with `sha=latest`.
 
@@ -80,6 +81,7 @@ Response headers emitted on **`200`, `302`, and `304`**:
 | :--- | :--- |
 | `ETag` | Quoted uncompressed SQLite SHA-256 digest (`"<64-hex>"`) |
 | `X-Eidos-Repo-Id` | Numeric repository ID |
+| `X-Eidos-Branch` | Indexed Git branch name |
 | `X-Eidos-Commit-Sha` | Indexed Git commit SHA |
 | `X-Eidos-Snapshot-Sha256` | Uncompressed `index.db` SHA-256 hex digest (verify after decompression!) |
 | `X-Eidos-Snapshot-Wire-Sha256` | Compressed `.zst`/`.gz` wire SHA-256 hex digest (verify during download!) |

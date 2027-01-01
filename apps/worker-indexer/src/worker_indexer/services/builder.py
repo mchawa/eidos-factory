@@ -78,6 +78,7 @@ class BuildArtifacts:
     seed_outcome: SeedOutcome
     embedding_warning: str | None
     evicted_mirror_repo_ids: tuple[int, ...] = ()
+    is_branch_head: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +92,7 @@ class PublishedSnapshotResult:
     embedding_warning: str | None
     evicted_mirror_repo_ids: tuple[int, ...] = ()
     duration_seconds: float = 0.0
+    is_branch_head: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,13 +308,18 @@ class IncrementalSnapshotBuilder:
         repo: RepoRecord,
         worktree_dir: Path,
         tmp_dir: Path,
+        *,
+        branch: str | None = None,
     ) -> tuple[int | None, SeedOutcome]:
-        """Download and decompress the repo's latest snapshot into worktree eidos/.cache/index.db.
+        """Download and decompress the branch's latest snapshot (falling back to default_branch) into index.db.
 
         Explicitly catches ``compression.zstd.ZstdError`` (Python 3.14 subclasses Exception directly)
         and fails open to a clean cold build when missing or corrupt.
         """
-        latest = await self.state_store.get_latest_snapshot(repo.id)
+        target_branch = (branch or repo.default_branch).strip() or repo.default_branch
+        latest = await self.state_store.get_latest_snapshot(repo.id, branch=target_branch)
+        if latest is None and target_branch != repo.default_branch:
+            latest = await self.state_store.get_latest_snapshot(repo.id, branch=repo.default_branch)
         if latest is None:
             return None, "miss"
 
@@ -444,7 +451,12 @@ class IncrementalSnapshotBuilder:
             assert isinstance(checked_out, CheckedOutWorktree)
             wt_dir = checked_out.worktree_path
 
-            seed_id, seed_outcome = await self._seed_from_latest_snapshot(repo, wt_dir, export_dir)
+            seed_id, seed_outcome = await self._seed_from_latest_snapshot(
+                repo,
+                wt_dir,
+                export_dir,
+                branch=checked_out.branch,
+            )
 
             try:
                 rc, stdout_text, stderr_text = await self._run_eidos_cli(
@@ -547,6 +559,7 @@ class IncrementalSnapshotBuilder:
             seed_outcome=seed_outcome,
             embedding_warning=embedding_warning,
             evicted_mirror_repo_ids=checked_out.evicted_repo_ids,
+            is_branch_head=checked_out.is_branch_head,
         )
 
     async def upload_artifacts(self, artifacts: BuildArtifacts) -> None:
@@ -596,8 +609,11 @@ class IncrementalSnapshotBuilder:
 
             await self.upload_artifacts(artifacts)
 
+            should_update_latest = (
+                artifacts.is_branch_head if artifacts.is_branch_head is not None else artifacts.is_default_head
+            )
             if commit_fn is not None:
-                committed = await commit_fn(artifacts.snapshot, artifacts.is_default_head)
+                committed = await commit_fn(artifacts.snapshot, should_update_latest)
                 if committed is None:
                     raise LeaseLostError(
                         f"Lease fenced during atomic snapshot commit for repo {repo.id} ({repo.slug})."
@@ -605,7 +621,7 @@ class IncrementalSnapshotBuilder:
             else:
                 committed = await self.state_store.commit_snapshot(
                     artifacts.snapshot,
-                    update_latest=artifacts.is_default_head,
+                    update_latest=should_update_latest,
                 )
 
             return PublishedSnapshotResult(
@@ -616,6 +632,7 @@ class IncrementalSnapshotBuilder:
                 embedding_warning=artifacts.embedding_warning,
                 evicted_mirror_repo_ids=artifacts.evicted_mirror_repo_ids,
                 duration_seconds=max(0.0, time.monotonic() - started),
+                is_branch_head=should_update_latest,
             )
 
 

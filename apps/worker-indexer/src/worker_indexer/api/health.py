@@ -90,6 +90,10 @@ class IndexerMetrics:
             "Total poller cycles attempted by leader lock acquisition (true, false).",
             labels=("leader",),
         )
+        self.poller_branches_capped = self.registry.counter(
+            "indexer_poller_branches_capped_total",
+            "Total matched remote branches dropped due to max_matched_branches_per_repo cap.",
+        )
         self.orphan_gc_deleted = self.registry.counter(
             "indexer_orphan_gc_deleted_total",
             "Total unreferenced grace-aged snapshot objects deleted by orphan GC.",

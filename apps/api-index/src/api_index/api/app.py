@@ -8,7 +8,7 @@ import math
 import os
 import re
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -280,19 +280,36 @@ def serialize_job(job: IndexJobRecord, *, repo_slug: str | None = None) -> dict[
     return payload
 
 
+def _sort_branch_snapshots(
+    branch_snapshots: Sequence[SnapshotRecord],
+    *,
+    default_branch: str,
+) -> list[SnapshotRecord]:
+    return sorted(branch_snapshots, key=lambda snap: (snap.branch != default_branch, snap.branch))
+
+
 def serialize_admin_repo(
     repo: RepoRecord,
     *,
     latest_snapshot: SnapshotRecord | None = None,
+    branch_snapshots: Sequence[SnapshotRecord] | None = None,
     snapshot_count: int | None = None,
     active_job: IndexJobRecord | None = None,
+    active_jobs: Sequence[IndexJobRecord] | None = None,
 ) -> dict[str, Any]:
     """Serialize RepoRecord for /v1/admin/repos endpoints (env-var refs only; zero raw secrets)."""
+    resolved_active_jobs = (
+        list(active_jobs) if active_jobs is not None else ([active_job] if active_job is not None else [])
+    )
+    resolved_active_job = (
+        active_job if active_job is not None else (resolved_active_jobs[0] if resolved_active_jobs else None)
+    )
     payload: dict[str, Any] = {
         "id": repo.id,
         "forge": repo.forge,
         "slug": repo.slug,
         "default_branch": repo.default_branch,
+        "tracked_branches": list(repo.tracked_branches),
         "clone_url": repo.clone_url,
         "token_env": repo.token_env,
         "webhook_secret_env": repo.webhook_secret_env,
@@ -312,12 +329,29 @@ def serialize_admin_repo(
         "created_at": format_iso(repo.created_at),
         "updated_at": format_iso(repo.updated_at),
     }
-    if latest_snapshot is not None or snapshot_count is not None or active_job is not None:
+    if (
+        latest_snapshot is not None
+        or snapshot_count is not None
+        or resolved_active_job is not None
+        or active_jobs is not None
+    ):
         payload["latest_snapshot"] = serialize_snapshot(latest_snapshot) if latest_snapshot is not None else None
+    if branch_snapshots is not None:
+        payload["branch_snapshots"] = [
+            serialize_snapshot(snap)
+            for snap in _sort_branch_snapshots(branch_snapshots, default_branch=repo.default_branch)
+        ]
+    elif latest_snapshot is not None:
+        payload["branch_snapshots"] = [serialize_snapshot(latest_snapshot)]
+    elif snapshot_count is not None:
+        payload["branch_snapshots"] = []
     if snapshot_count is not None:
         payload["snapshot_count"] = snapshot_count
-    if active_job is not None or snapshot_count is not None:
-        payload["active_job"] = serialize_job(active_job, repo_slug=repo.slug) if active_job is not None else None
+    if resolved_active_job is not None or active_jobs is not None or snapshot_count is not None:
+        payload["active_job"] = (
+            serialize_job(resolved_active_job, repo_slug=repo.slug) if resolved_active_job is not None else None
+        )
+        payload["active_jobs"] = [serialize_job(job, repo_slug=repo.slug) for job in resolved_active_jobs]
     return payload
 
 
@@ -336,18 +370,26 @@ def serialize_client_repo(
     repo: RepoRecord,
     *,
     latest_snapshot: SnapshotRecord | None,
-    available_snapshots: list[SnapshotRecord] | None = None,
+    branch_snapshots: Sequence[SnapshotRecord] | None = None,
+    available_snapshots: Sequence[SnapshotRecord] | None = None,
 ) -> dict[str, Any]:
     """Serialize RepoRecord summary for client GET /v1/repos (omits internal env-var references)."""
+    resolved_branch_snaps = (
+        _sort_branch_snapshots(branch_snapshots, default_branch=repo.default_branch)
+        if branch_snapshots is not None
+        else ([latest_snapshot] if latest_snapshot is not None else [])
+    )
     payload: dict[str, Any] = {
         "id": repo.id,
         "repo_id": repo.id,
         "forge": repo.forge,
         "slug": repo.slug,
         "default_branch": repo.default_branch,
+        "tracked_branches": list(repo.tracked_branches),
         "enabled": repo.enabled,
         "index_enabled": repo.index_enabled,
         "latest_snapshot": serialize_snapshot(latest_snapshot) if latest_snapshot is not None else None,
+        "branch_snapshots": [serialize_snapshot(snap) for snap in resolved_branch_snaps],
     }
     if available_snapshots is not None:
         payload["available_snapshots"] = [serialize_retained_snapshot(snap) for snap in available_snapshots]

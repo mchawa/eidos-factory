@@ -16,21 +16,21 @@ The OpenAPI 3.1 contract lives at `apps/api-index/openapi.yaml`.
 
 | Method & Path | Behavior |
 | :--- | :--- |
-| `GET /v1/repos` | Lists enabled repositories authorized by the token (`all_repos` or `selected_repos` join) with latest snapshot metadata and bounded newest-first `available_snapshots` (deduplicated per `(commit_sha, schema_version)`). |
-| `GET /v1/repos/{repo_id}/index-snapshot?sha=latest\|<hex>&encoding=zstd\|gzip&schema_version=<ver>` | Enforces repo scope (`403`), evaluates `If-None-Match` (`304`) first, optionally redirects (`302`, `Cache-Control: private, no-store`), or streams compressed snapshot (`200`, `Content-Length`, `Cache-Control`). Emits `ETag` and all `X-Eidos-*` headers on `200`, `302`, and `304`. All `404` responses emit `Cache-Control: no-store`; snapshot-miss `404` responses include `available_snapshots` (omitted for missing/disabled repos; excludes the requested snapshot row when its backing artifact is missing on direct stream requests). Rejects non-GET writes (`405`). |
+| `GET /v1/repos` | Lists enabled repositories authorized by the token (`all_repos` or `selected_repos` join) with `tracked_branches`, default-branch `latest_snapshot`, per-branch `branch_snapshots`, and bounded newest-first `available_snapshots` (deduplicated per `(commit_sha, schema_version)`). |
+| `GET /v1/repos/{repo_id}/index-snapshot?sha=latest\|<hex>&branch=<name>&encoding=zstd\|gzip&schema_version=<ver>` | Enforces repo scope (`403`), defaults omitted `branch` strictly to `repo.default_branch` for `sha=latest` and prefers `repo.default_branch` on ties for pinned `sha`, evaluates `If-None-Match` (`304`) first, optionally redirects (`302`, `Cache-Control: private, no-store`), or streams compressed snapshot (`200`, `Content-Length`, `Cache-Control`). Emits `ETag`, `X-Eidos-Branch`, and all `X-Eidos-*` headers on `200`, `302`, and `304`. All `404` responses emit `Cache-Control: no-store`; snapshot-miss `404` responses include `available_snapshots` (omitted for missing/disabled repos; excludes the requested snapshot row when its backing artifact is missing on direct stream requests). Rejects non-GET writes (`405`). |
 | `POST /v1/embed` | Authenticates token -> per-token rate limit (`429` + `Retry-After`) -> `256 KiB` cap (`413`) -> forwards to `{EMBED_SERVICE_URL}/v1/embed` with `EMBED_INTERNAL_TOKEN`. |
 
 ### Push webhooks (`1 MiB` body cap)
 
 | Method & Path | Verification |
 | :--- | :--- |
-| `POST /webhooks/github` | Validates `webhook_secret_env` against denylist + `ALLOWED_SECRET_ENVS`, verifies `X-Hub-Signature-256` (`401`), ignores non-default branches/tags/deletions (`200`), coalesces default-branch push into `index_jobs` (`202`). |
-| `POST /webhooks/gitlab` | Validates `webhook_secret_env` against denylist + `ALLOWED_SECRET_ENVS`, verifies `X-Gitlab-Token` (`401`), ignores non-default branches/tags/deletions (`200`), coalesces default-branch push into `index_jobs` (`202`). |
+| `POST /webhooks/github` | Validates `webhook_secret_env` against denylist + `ALLOWED_SECRET_ENVS`, verifies `X-Hub-Signature-256` (`401`), ignores untracked branches/tags/deletions (`200`), coalesces tracked-branch pushes (`repo.tracked_branches`) into `index_jobs` per `(repo_id, branch)` (`202`). |
+| `POST /webhooks/gitlab` | Validates `webhook_secret_env` against denylist + `ALLOWED_SECRET_ENVS`, verifies `X-Gitlab-Token` (`401`), ignores untracked branches/tags/deletions (`200`), coalesces tracked-branch pushes (`repo.tracked_branches`) into `index_jobs` per `(repo_id, branch)` (`202`). |
 
 ### Admin endpoints (`/v1/admin/*`, `admin` role only, audited)
 
 - `GET /v1/admin/overview`
-- `GET /v1/admin/repos`, `POST /v1/admin/repos`, `POST /v1/admin/repos/bulk` (up to 500 repos), `GET/PATCH/DELETE /v1/admin/repos/{repo_id}`, `POST /v1/admin/repos/{repo_id}/rebuild` (`202`)
+- `GET /v1/admin/repos` (includes `tracked_branches`, `branch_snapshots`, `active_job`, and page-scoped `active_jobs`), `POST /v1/admin/repos`, `POST /v1/admin/repos/bulk` (up to 500 repos; omitting `tracked_branches` preserves existing patterns on update), `GET/PATCH/DELETE /v1/admin/repos/{repo_id}`, `POST /v1/admin/repos/{repo_id}/rebuild` (`202`, optional `branch`/`sha`/`priority`)
 - `GET /v1/admin/jobs`, `GET /v1/admin/jobs/{job_id}`, `POST /v1/admin/jobs/{job_id}/retry` (`202`), `POST /v1/admin/jobs/{job_id}/cancel` (`200`)
 - `GET /v1/admin/tokens`, `POST /v1/admin/tokens` (`201` reveal-once `plaintext_token`; rejects `admin` + `selected_repos` with `400`), `DELETE /v1/admin/tokens/{token_id}`
 - `GET /v1/admin/settings`, `PUT /v1/admin/settings`
@@ -51,11 +51,11 @@ The OpenAPI 3.1 contract lives at `apps/api-index/openapi.yaml`.
 ## Package layout & Python exports (`api_index`)
 
 - `apps/api-index/openapi.yaml`: OpenAPI 3.1 HTTP contract (`CTR-API-INDEX` v1.1.0, 26 routes)
-- `apps/api-index/alembic/`: service-owned Alembic environment (`alembic.ini` with `script_location = %(here)s/migrations` and `version_table = alembic_version_api_index`, plus `migrations/{env.py,script.py.mako,versions/0001_initial.py,versions/0002_add_github_app_auth.py}` autogenerated from `API_INDEX_METADATA`) managing `server_settings`, `repos`, `api_tokens`, `api_token_repos`, and `audit_events`
+- `apps/api-index/alembic/`: service-owned Alembic environment (`alembic.ini` with `script_location = %(here)s/migrations` and `version_table = alembic_version_api_index`, plus `migrations/{env.py,script.py.mako,versions/{0001_initial.py,0002_add_github_app_auth.py,0003_add_repo_tracked_branches.py}}` autogenerated from `API_INDEX_METADATA`) managing `server_settings`, `repos`, `api_tokens`, `api_token_repos`, and `audit_events`
 - `apps/api-index/scripts/`: executable POSIX operational scripts (`migrate.sh` with bounded retry + S3 bucket bootstrap, and `makemigrations.sh` wrapping `alembic revision --autogenerate`)
 - `api_index.config` (`settings.py`): Pydantic v2 `ApiIndexSettings`, `load_api_index_settings_from_env`
-- `api_index.db` (`models.py`, `seed.py`, `migrate.py`): isolated `API_INDEX_METADATA`, 5 owned SQLModel tables (`ServerSettings`, `Repo`, `ApiToken`, `ApiTokenRepo`, `AuditEvent`), metadata-free Core table refs (`snapshots_table`, `index_jobs_table`, `repo_poll_state_table`), `seed_server_defaults`, and `python -m api_index.db.migrate`
-- `api_index.repositories` (`protocol.py`, `postgres.py`): `ApiIndexRepository`, `PostgresApiIndexRepository` (built on `factory_core.db.engine` + `api_index.db.models`)
+- `api_index.db` (`models.py`, `seed.py`, `migrate.py`): isolated `API_INDEX_METADATA`, 5 owned SQLModel tables (`ServerSettings`, `Repo`, `ApiToken`, `ApiTokenRepo`, `AuditEvent`), metadata-free Core table refs (`snapshots_table`, `index_jobs_table`, `repo_poll_state_table` without `branch_heads` for safe rolling upgrades), `seed_server_defaults`, and `python -m api_index.db.migrate`
+- `api_index.repositories` (`protocol.py`, `postgres.py`): `ApiIndexRepository`, `PostgresApiIndexRepository` (built on `factory_core.db.engine` + `api_index.db.models`, including batched `get_branch_latest_snapshots_for_repos`, `list_snapshots_for_repos`, and `get_active_jobs_for_repos`)
 - `api_index.api` (`app.py`, `schemas.py`, `routes_client.py`, `routes_admin.py`, `routes_webhooks.py`): FastAPI `build_api_index_app`, `build_api_index_runtime_from_env`, `serve_api_index`, `build_client_router`, `build_admin_router`, `build_webhook_router`, `ApiIndexRuntime`, `ApiIndexMetrics`, `OrjsonResponse`, and Pydantic v2 schemas (`EmbedRequest`, `EmbedResponse`, `RetainedSnapshotSummary`, `RepoCreateRequest`, `RepoUpdateRequest`, `RepoBulkItem`, `RepoBulkRequest`, `RebuildRequest`, `TokenCreateRequest`, `SettingsUpdateRequest`, `HealthResponse`, `ReadyResponse`)
 - `api_index.services` (`auth.py`, `webhooks.py`, `embed_proxy.py`): `TokenAuthenticator`, `AuthenticatedPrincipal`, `AuthError`, `TokenRateLimiter`, `generate_api_token`, `hash_api_token`, `PushEvent`, `verify_and_parse_github_push`, `verify_and_parse_gitlab_push`, and `httpx`-backed `EmbedProxyClient`, `EmbedProxyError`, `EmbedHealthStatus`
 - Top-level `api_index` re-exports all public symbols above (`__main__.py` uses stdlib `argparse`: `python -m api_index [--host 127.0.0.1] [--port 8081]`).
