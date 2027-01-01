@@ -36,9 +36,11 @@ _GITLAB_GROUP_SEGMENT_RE = re.compile(r"\A[a-z0-9_][a-z0-9._-]{0,127}\Z")
 _TOPIC_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,63}\Z")
 _BRACE_QUANTIFIER_RE = re.compile(r"\{(\d+)(?:,(\d*))?\}")
 _MAX_ERROR_MESSAGE_LEN = 4000
-_MAX_UNBOUNDED_QUANTIFIERS = 2
+_MAX_UNBOUNDED_UNANCHORED = 1
+_MAX_UNBOUNDED_ANCHORED = 2
 _MAX_DOT_WILDCARDS = 1
-_LARGE_RANGE_QUANTIFIER_THRESHOLD = 10
+_MAX_BOUNDED_BRANCH_PRODUCT = 32
+_MAX_QUANTIFIER_BOUND = 64
 
 
 class JobStateConflictError(RuntimeError):
@@ -209,8 +211,22 @@ def validate_discovery_bounds(*, sync_interval_seconds: int | None = None) -> No
         raise ValueError("sync_interval_seconds must be 0 (manual only) or between 60 and 86400.")
 
 
-def _consume_quantifier(pattern: str, idx: int) -> tuple[bool, bool, int]:
-    """Inspect a quantifier starting at ``idx``; returns ``(is_quant, repeats_gt_1_or_unbounded, end_idx)``."""
+@dataclass(slots=True)
+class _RegexFrame:
+    has_quantifier: bool = False
+    has_alternation: bool = False
+    started_after_unbounded: bool = False
+    cur_ends_unbounded: bool = False
+    any_ends_unbounded: bool = False
+    cur_branch_has_non_nullable: bool = False
+    any_branch_nullable: bool = False
+
+
+def _consume_quantifier(pattern: str, idx: int) -> tuple[bool, bool, int, int | None, int]:
+    """Inspect a quantifier starting at ``idx``.
+
+    Returns ``(is_quant, repeats_gt_1_or_unbounded, min_val, max_val_or_None, end_idx)``.
+    """
     ch = pattern[idx]
     if ch == "+":
         end = idx + 1
@@ -218,54 +234,44 @@ def _consume_quantifier(pattern: str, idx: int) -> tuple[bool, bool, int]:
             raise ValueError("Possessive quantifiers are not permitted in discovery regexes.")
         if end < len(pattern) and pattern[end] == "?":
             end += 1
-        return True, True, end
+        return True, True, 1, None, end
     if ch == "*":
         end = idx + 1
         if end < len(pattern) and pattern[end] == "+":
             raise ValueError("Possessive quantifiers are not permitted in discovery regexes.")
         if end < len(pattern) and pattern[end] == "?":
             end += 1
-        return True, True, end
+        return True, True, 0, None, end
     if ch == "?":
         end = idx + 1
         if end < len(pattern) and pattern[end] == "?":
             end += 1
-        return True, False, end
+        return True, False, 0, 1, end
     if ch == "{":
         match = _BRACE_QUANTIFIER_RE.match(pattern, idx)
         if match is not None:
             min_val = int(match.group(1))
             max_raw = match.group(2)
+            if min_val > _MAX_QUANTIFIER_BOUND:
+                raise ValueError(f"Quantifier lower bound exceeds {_MAX_QUANTIFIER_BOUND} in discovery regex.")
             if max_raw is None:
+                max_val: int | None = min_val
                 repeats = min_val > 1
             elif max_raw == "":
+                max_val = None
                 repeats = True
             else:
                 max_val = int(max_raw)
                 if max_val < min_val:
                     raise ValueError(f"Invalid quantifier range in discovery regex: {match.group(0)!r}.")
+                if max_val > _MAX_QUANTIFIER_BOUND:
+                    raise ValueError(f"Quantifier upper bound exceeds {_MAX_QUANTIFIER_BOUND} in discovery regex.")
                 repeats = max_val > 1
             end = match.end()
             if end < len(pattern) and pattern[end] == "?":
                 end += 1
-            return True, repeats, end
-    return False, False, idx
-
-
-def _is_unbounded_quantifier_token(token: str) -> bool:
-    if token.startswith(("*", "+")):
-        return True
-    match = _BRACE_QUANTIFIER_RE.match(token)
-    if match is None:
-        return False
-    max_raw = match.group(2)
-    if max_raw == "":
-        return True
-    if max_raw is not None:
-        min_val = int(match.group(1))
-        max_val = int(max_raw)
-        return (max_val - min_val) >= _LARGE_RANGE_QUANTIFIER_THRESHOLD
-    return False
+            return True, repeats, min_val, max_val, end
+    return False, False, 1, 1, idx
 
 
 def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | None:
@@ -273,8 +279,9 @@ def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | N
 
     Rejects patterns longer than MAX_DISCOVERY_REGEX_LEN, control chars, lookarounds, backreferences,
     conditional/atomic groups, possessive quantifiers, nested quantifiers, quantified alternations,
-    consecutive unbounded/large-range quantifiers across any atom type, more than 1 dot wildcard,
-    and more than 2 unbounded/large-range quantifiers total.
+    bounded quantifier branching products > 32, more than 1 dot wildcard, consecutive unbounded
+    quantifiers (including across alternation branches and nullable atoms/groups), more than 1 unbounded
+    quantifier in unanchored/top-level-alternation patterns, or more than 2 in start-anchored patterns.
     """
     if pattern is None:
         return None
@@ -288,17 +295,77 @@ def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | N
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
         raise ValueError(f"'{label}' must not contain control characters.")
 
-    # Stack frames: [has_quantifier, has_alternation, started_after_unbounded, ends_unbounded]
-    frames: list[list[bool]] = [[False, False, False, False]]
-    in_char_class = False
-    char_class_start = -1
+    frames: list[_RegexFrame] = [_RegexFrame()]
     unbounded_count = 0
     dot_wildcard_count = 0
-    prev_was_dot = False
-    prev_atom_after_unbounded = False
+    branch_product = 1
     prev_was_unbounded = False
     idx = 0
     length = len(cleaned)
+
+    def _apply_atom(
+        *,
+        saved_prev_unbounded: bool,
+        atom_ends_unbounded: bool,
+        atom_nullable: bool,
+        is_dot: bool,
+        is_group: bool,
+        closed_frame: _RegexFrame | None,
+    ) -> None:
+        nonlocal idx, unbounded_count, dot_wildcard_count, branch_product, prev_was_unbounded
+        is_quant, repeats, min_val, max_val, end_idx = (
+            _consume_quantifier(cleaned, idx) if idx < length else (False, False, 1, 1, idx)
+        )
+        cur = frames[-1]
+        if is_quant:
+            if is_group and closed_frame is not None:
+                if repeats and closed_frame.has_quantifier:
+                    raise ValueError(f"'{label}' contains nested quantifiers which risk ReDoS backtracking.")
+                if repeats and closed_frame.has_alternation:
+                    raise ValueError(f"'{label}' contains a quantified alternation which risks ReDoS backtracking.")
+            if max_val is None:
+                if saved_prev_unbounded:
+                    raise ValueError(
+                        f"'{label}' contains consecutive unbounded quantifiers which risk ReDoS backtracking."
+                    )
+                unbounded_count += 1
+                if unbounded_count > _MAX_UNBOUNDED_ANCHORED:
+                    raise ValueError(
+                        f"'{label}' exceeds maximum allowed unbounded quantifiers ({_MAX_UNBOUNDED_ANCHORED})."
+                    )
+                if is_dot:
+                    dot_wildcard_count += 1
+                    if dot_wildcard_count > _MAX_DOT_WILDCARDS:
+                        raise ValueError(f"'{label}' exceeds maximum allowed dot wildcards ({_MAX_DOT_WILDCARDS}).")
+                prev_was_unbounded = True
+                cur.cur_ends_unbounded = True
+            else:
+                if max_val > min_val:
+                    branch_product *= max_val - min_val + 1
+                    if branch_product > _MAX_BOUNDED_BRANCH_PRODUCT:
+                        raise ValueError(
+                            f"'{label}' exceeds maximum allowed quantifier branching budget "
+                            f"({_MAX_BOUNDED_BRANCH_PRODUCT})."
+                        )
+                if min_val == 0:
+                    prev_was_unbounded = saved_prev_unbounded or atom_ends_unbounded
+                    cur.cur_ends_unbounded = prev_was_unbounded
+                else:
+                    prev_was_unbounded = atom_ends_unbounded
+                    cur.cur_ends_unbounded = atom_ends_unbounded
+                    if not atom_nullable:
+                        cur.cur_branch_has_non_nullable = True
+            cur.has_quantifier = True
+            idx = end_idx
+            return
+
+        if atom_nullable:
+            prev_was_unbounded = saved_prev_unbounded or atom_ends_unbounded
+            cur.cur_ends_unbounded = prev_was_unbounded
+        else:
+            prev_was_unbounded = atom_ends_unbounded
+            cur.cur_ends_unbounded = atom_ends_unbounded
+            cur.cur_branch_has_non_nullable = True
 
     while idx < length:
         ch = cleaned[idx]
@@ -306,38 +373,58 @@ def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | N
             if idx + 1 >= length:
                 raise ValueError(f"'{label}' ends with a dangling escape backslash.")
             nxt = cleaned[idx + 1]
-            if not in_char_class and nxt in "123456789":
+            if nxt in "123456789":
                 raise ValueError(f"'{label}' must not contain backreferences (\\{nxt}).")
-            if not in_char_class:
-                prev_atom_after_unbounded = prev_was_unbounded
-                prev_was_unbounded = False
-                frames[-1][3] = False
+            saved_prev = prev_was_unbounded
             idx += 2
-            prev_was_dot = False
+            if nxt in ("b", "B", "A", "Z"):
+                # Zero-width assertions do not break adjacency between unbounded quantifiers.
+                continue
+            _apply_atom(
+                saved_prev_unbounded=saved_prev,
+                atom_ends_unbounded=False,
+                atom_nullable=False,
+                is_dot=False,
+                is_group=False,
+                closed_frame=None,
+            )
             continue
 
-        if in_char_class:
-            if ch == "]" and idx > char_class_start + 1:
-                in_char_class = False
+        if ch in ("^", "$"):
             idx += 1
-            prev_was_dot = False
             continue
 
         if ch == "[":
-            in_char_class = True
-            char_class_start = idx
-            if idx + 1 < length and cleaned[idx + 1] == "^":
-                char_class_start = idx + 1
-            prev_atom_after_unbounded = prev_was_unbounded
-            prev_was_unbounded = False
-            frames[-1][3] = False
+            saved_prev = prev_was_unbounded
+            char_class_start = idx + 1 if idx + 1 < length and cleaned[idx + 1] == "^" else idx
             idx += 1
-            prev_was_dot = False
+            closed_bracket = False
+            while idx < length:
+                cch = cleaned[idx]
+                if cch == "\\":
+                    if idx + 1 >= length:
+                        raise ValueError(f"'{label}' ends with a dangling escape backslash.")
+                    idx += 2
+                    continue
+                if cch == "]" and idx > char_class_start + 1:
+                    idx += 1
+                    closed_bracket = True
+                    break
+                idx += 1
+            if not closed_bracket:
+                raise ValueError(f"'{label}' has unclosed brackets or parentheses.")
+            _apply_atom(
+                saved_prev_unbounded=saved_prev,
+                atom_ends_unbounded=False,
+                atom_nullable=False,
+                is_dot=False,
+                is_group=False,
+                closed_frame=None,
+            )
             continue
 
         if ch == "(":
             started_after_unbounded = prev_was_unbounded
-            prev_atom_after_unbounded = False
             if idx + 1 < length and cleaned[idx + 1] == "?":
                 if idx + 2 >= length:
                     raise ValueError(f"'{label}' has an incomplete group extension.")
@@ -348,126 +435,91 @@ def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | N
                     if idx + 3 < length and cleaned[idx + 3] in ("=", "!"):
                         raise ValueError(f"'{label}' must not use lookbehind groups.")
                     raise ValueError(f"'{label}' contains an unsupported group modifier '(?<'")
-                elif ext == "P":
+                if ext == "P":
                     if idx + 3 < length and cleaned[idx + 3] == "=":
                         raise ValueError(f"'{label}' must not use named backreferences.")
                     if idx + 3 < length and cleaned[idx + 3] == "<":
                         end_name = cleaned.find(">", idx + 4)
                         if end_name == -1:
                             raise ValueError(f"'{label}' has an unclosed named capture group.")
-                        frames.append([False, False, started_after_unbounded, False])
+                        frames.append(_RegexFrame(started_after_unbounded=started_after_unbounded))
                         idx = end_name + 1
-                        prev_was_dot = False
                         continue
                     raise ValueError(f"'{label}' contains an unsupported '(?P' group extension.")
-                elif ext == ">":
+                if ext == ">":
                     raise ValueError(f"'{label}' must not use atomic groups.")
-                elif ext == "#":
+                if ext == "#":
                     end_comment = cleaned.find(")", idx + 3)
                     if end_comment == -1:
                         raise ValueError(f"'{label}' contains an unclosed comment group.")
                     idx = end_comment + 1
-                    prev_was_dot = False
                     continue
-                elif ext == ":":
+                if ext == ":":
+                    frames.append(_RegexFrame(started_after_unbounded=started_after_unbounded))
                     idx += 3
-                    frames.append([False, False, started_after_unbounded, False])
-                    prev_was_dot = False
                     continue
-                else:
-                    raise ValueError(f"'{label}' contains an unsupported group modifier '(?{ext}'.")
-            frames.append([False, False, started_after_unbounded, False])
+                raise ValueError(f"'{label}' contains an unsupported group modifier '(?{ext}'.")
+            frames.append(_RegexFrame(started_after_unbounded=started_after_unbounded))
             idx += 1
-            prev_was_dot = False
             continue
 
         if ch == ")":
             if len(frames) == 1:
                 raise ValueError(f"'{label}' has an unmatched closing parenthesis.")
             closed = frames.pop()
+            closed.any_ends_unbounded = closed.any_ends_unbounded or closed.cur_ends_unbounded
+            closed.any_branch_nullable = closed.any_branch_nullable or (not closed.cur_branch_has_non_nullable)
+            if closed.has_quantifier:
+                frames[-1].has_quantifier = True
             idx += 1
-            is_quant, repeats, end_idx = _consume_quantifier(cleaned, idx) if idx < length else (False, False, idx)
-            if is_quant:
-                token = cleaned[idx:end_idx]
-                unbounded = _is_unbounded_quantifier_token(token)
-                if repeats and closed[0]:
-                    raise ValueError(f"'{label}' contains nested quantifiers which risk ReDoS backtracking.")
-                if repeats and closed[1]:
-                    raise ValueError(f"'{label}' contains a quantified alternation which risks ReDoS backtracking.")
-                if unbounded:
-                    if closed[2]:
-                        raise ValueError(
-                            f"'{label}' contains consecutive unbounded quantifiers which risk ReDoS backtracking."
-                        )
-                    unbounded_count += 1
-                    if unbounded_count > _MAX_UNBOUNDED_QUANTIFIERS:
-                        raise ValueError(
-                            f"'{label}' exceeds maximum allowed unbounded quantifiers ({_MAX_UNBOUNDED_QUANTIFIERS})."
-                        )
-                    prev_was_unbounded = True
-                    frames[-1][3] = True
-                else:
-                    prev_was_unbounded = False
-                    frames[-1][3] = False
-                frames[-1][0] = True
-                prev_atom_after_unbounded = False
-                idx = end_idx
-            else:
-                if closed[0]:
-                    frames[-1][0] = True
-                prev_was_unbounded = closed[3]
-                frames[-1][3] = closed[3]
-                prev_atom_after_unbounded = False
-            prev_was_dot = False
+            _apply_atom(
+                saved_prev_unbounded=closed.started_after_unbounded,
+                atom_ends_unbounded=closed.any_ends_unbounded,
+                atom_nullable=closed.any_branch_nullable,
+                is_dot=False,
+                is_group=True,
+                closed_frame=closed,
+            )
             continue
 
         if ch == "|":
-            frames[-1][1] = True
-            frames[-1][3] = False
+            cur = frames[-1]
+            cur.has_alternation = True
+            cur.any_ends_unbounded = cur.any_ends_unbounded or cur.cur_ends_unbounded
+            cur.any_branch_nullable = cur.any_branch_nullable or (not cur.cur_branch_has_non_nullable)
+            cur.cur_ends_unbounded = False
+            cur.cur_branch_has_non_nullable = False
+            prev_was_unbounded = cur.started_after_unbounded
             idx += 1
-            prev_was_dot = False
-            prev_atom_after_unbounded = False
-            prev_was_unbounded = False
             continue
 
         if ch in ("+", "*", "?", "{"):
-            is_quant, _repeats, end_idx = _consume_quantifier(cleaned, idx)
+            is_quant, _repeats, _min_v, _max_v, _end_i = _consume_quantifier(cleaned, idx)
             if is_quant:
-                token = cleaned[idx:end_idx]
-                unbounded = _is_unbounded_quantifier_token(token)
-                if unbounded:
-                    if prev_atom_after_unbounded:
-                        raise ValueError(
-                            f"'{label}' contains consecutive unbounded quantifiers which risk ReDoS backtracking."
-                        )
-                    unbounded_count += 1
-                    if unbounded_count > _MAX_UNBOUNDED_QUANTIFIERS:
-                        raise ValueError(
-                            f"'{label}' exceeds maximum allowed unbounded quantifiers ({_MAX_UNBOUNDED_QUANTIFIERS})."
-                        )
-                    if prev_was_dot:
-                        dot_wildcard_count += 1
-                        if dot_wildcard_count > _MAX_DOT_WILDCARDS:
-                            raise ValueError(f"'{label}' exceeds maximum allowed dot wildcards ({_MAX_DOT_WILDCARDS}).")
-                    prev_was_unbounded = True
-                    frames[-1][3] = True
-                else:
-                    prev_was_unbounded = False
-                    frames[-1][3] = False
-                frames[-1][0] = True
-                prev_atom_after_unbounded = False
-                idx = end_idx
-                prev_was_dot = False
-                continue
+                raise ValueError(f"'{label}' has an unexpected dangling quantifier '{ch}'.")
 
-        prev_atom_after_unbounded = prev_was_unbounded
-        prev_was_unbounded = False
-        frames[-1][3] = False
-        prev_was_dot = ch == "."
+        saved_prev = prev_was_unbounded
+        is_dot = ch == "."
         idx += 1
+        _apply_atom(
+            saved_prev_unbounded=saved_prev,
+            atom_ends_unbounded=False,
+            atom_nullable=False,
+            is_dot=is_dot,
+            is_group=False,
+            closed_frame=None,
+        )
 
-    if in_char_class or len(frames) != 1:
+    if len(frames) != 1:
         raise ValueError(f"'{label}' has unclosed brackets or parentheses.")
+
+    anchored = cleaned.startswith("^") and not frames[0].has_alternation
+    max_unbounded = _MAX_UNBOUNDED_ANCHORED if anchored else _MAX_UNBOUNDED_UNANCHORED
+    if unbounded_count > max_unbounded:
+        raise ValueError(
+            f"'{label}' exceeds maximum allowed unbounded quantifiers ({max_unbounded} "
+            f"for {'start-anchored' if anchored else 'unanchored'} regex)."
+        )
 
     try:
         re.compile(cleaned, re.IGNORECASE)

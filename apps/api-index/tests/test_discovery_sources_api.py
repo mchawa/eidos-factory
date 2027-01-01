@@ -253,6 +253,18 @@ def test_discovery_safe_regex_and_validators_edge_cases() -> None:
         "a{1,500}a{1,500}a{1,500}b",
         "a*a*a*a*a*a*b",
         "(a*)b*",
+        "a{0,9}a{0,9}a{0,9}a{0,9}a{0,9}a{0,9}a{0,9}a{0,9}a{0,9}b",
+        "a{0,1}a{0,1}a{0,1}a{0,1}a{0,1}a{0,1}b",
+        "(?:a*|)a*b",
+        "^(?:a*|)a*b",
+        "a*x?a*b",
+        "a*b?a*b",
+        "^a*x?a*b",
+        "^a*(?:x|)a*b",
+        "^a*x{0,3}a*b",
+        "^a|b*c*d",
+        r"^a*\bb*c",
+        "a{65}",
     ):
         with pytest.raises(ValueError):
             validate_safe_regex(dangerous)
@@ -264,6 +276,8 @@ def test_discovery_safe_regex_and_validators_edge_cases() -> None:
         r"^(?P<team>[a-z]+)/svc-[0-9]{1,3}$",
         "^acme/.*-svc$",
         "^org/[a-z0-9_-]+/[a-z0-9_-]+$",
+        "^a*aa*b",
+        ".*-deprecated$",
     ):
         compiled = compile_safe_regex(safe_pat)
         assert compiled is not None
