@@ -218,7 +218,7 @@ spec:
         - name: github-app-key
           secret:
             secretName: eidos-factory-github-app-secrets
-            defaultMode: 0440
+            defaultMode: 292 # 0444
             optional: true
 ---
 apiVersion: autoscaling/v2

@@ -75,6 +75,37 @@ def _is_undefined_table_error(exc: ProgrammingError) -> bool:
     return "undefined_table" in msg or ("relation " in msg and "does not exist" in msg)
 
 
+def _integrity_sqlstate(exc: IntegrityError) -> str | None:
+    orig = getattr(exc, "orig", None)
+    sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    return str(sqlstate) if sqlstate is not None else None
+
+
+def _integrity_constraint_name(exc: IntegrityError) -> str | None:
+    orig = getattr(exc, "orig", None)
+    diag = getattr(orig, "diag", None)
+    name = getattr(diag, "constraint_name", None)
+    return str(name) if isinstance(name, str) and name.strip() else None
+
+
+def _is_check_violation(exc: IntegrityError) -> bool:
+    """Return True when PostgreSQL reports check_violation (SQLSTATE 23514)."""
+    sqlstate = _integrity_sqlstate(exc)
+    if sqlstate is not None:
+        return sqlstate == "23514"
+    msg = str(getattr(exc, "orig", None) or exc).lower()
+    return "check constraint" in msg or "checkviolation" in msg
+
+
+def _is_unique_violation(exc: IntegrityError) -> bool:
+    """Return True when PostgreSQL reports unique_violation (SQLSTATE 23505)."""
+    sqlstate = _integrity_sqlstate(exc)
+    if sqlstate is not None:
+        return sqlstate == "23505"
+    msg = str(getattr(exc, "orig", None) or exc).lower()
+    return "unique" in msg or "duplicate" in msg
+
+
 def _row_to_repo_record_with_poll(row: Any) -> RepoRecord:
     """Build RepoRecord from a Repo ORM object or a (Repo, last_polled_at, ...) joined tuple."""
     if isinstance(row, Repo):
@@ -268,7 +299,16 @@ class PostgresApiIndexRepository:
                 await session.flush()
                 return repo_to_record(row)
         except IntegrityError as exc:
-            raise ValueError(f"Repository '{valid_forge}:{norm_slug}' already exists.") from exc
+            if _is_unique_violation(exc):
+                raise ValueError(f"Repository '{valid_forge}:{norm_slug}' already exists.") from exc
+            if _is_check_violation(exc):
+                cname = _integrity_constraint_name(exc)
+                suffix = f" ({cname})" if cname else ""
+                raise ValueError(
+                    f"Invalid repository configuration for '{valid_forge}:{norm_slug}': "
+                    f"database check constraint violated{suffix}."
+                ) from exc
+            raise
 
     async def upsert_repo(self, item: RepoUpsertInput) -> tuple[RepoRecord, bool]:
         results = await self.bulk_upsert_repos([item])
@@ -308,31 +348,42 @@ class PostgresApiIndexRepository:
             return []
 
         results: list[tuple[RepoRecord, bool]] = []
-        async with self._open_session() as session, session.begin():
-            for payload in deduped.values():
-                stmt = pg_insert(Repo).values(**payload)
-                stmt = stmt.on_conflict_do_update(
-                    constraint="repos_forge_slug_key",
-                    set_={
-                        "default_branch": stmt.excluded.default_branch,
-                        "clone_url": stmt.excluded.clone_url,
-                        "token_env": stmt.excluded.token_env,
-                        "webhook_secret_env": stmt.excluded.webhook_secret_env,
-                        "github_app_id": stmt.excluded.github_app_id,
-                        "github_app_installation_id": stmt.excluded.github_app_installation_id,
-                        "github_app_private_key_env": stmt.excluded.github_app_private_key_env,
-                        "github_app_private_key_file": stmt.excluded.github_app_private_key_file,
-                        "enabled": stmt.excluded.enabled,
-                        "index_enabled": stmt.excluded.index_enabled,
-                        "history_depth": stmt.excluded.history_depth,
-                        "max_snapshots": stmt.excluded.max_snapshots,
-                        "poll_interval_seconds": stmt.excluded.poll_interval_seconds,
-                        "updated_at": stmt.excluded.updated_at,
-                    },
-                ).returning(Repo, text("(xmax = 0) AS created"))
-                row_tuple = (await session.execute(stmt)).one()
-                model, created = row_tuple[0], bool(row_tuple[1])
-                results.append((repo_to_record(model), created))
+        try:
+            async with self._open_session() as session, session.begin():
+                for payload in deduped.values():
+                    stmt = pg_insert(Repo).values(**payload)
+                    stmt = stmt.on_conflict_do_update(
+                        constraint="repos_forge_slug_key",
+                        set_={
+                            "default_branch": stmt.excluded.default_branch,
+                            "clone_url": stmt.excluded.clone_url,
+                            "token_env": stmt.excluded.token_env,
+                            "webhook_secret_env": stmt.excluded.webhook_secret_env,
+                            "github_app_id": stmt.excluded.github_app_id,
+                            "github_app_installation_id": stmt.excluded.github_app_installation_id,
+                            "github_app_private_key_env": stmt.excluded.github_app_private_key_env,
+                            "github_app_private_key_file": stmt.excluded.github_app_private_key_file,
+                            "enabled": stmt.excluded.enabled,
+                            "index_enabled": stmt.excluded.index_enabled,
+                            "history_depth": stmt.excluded.history_depth,
+                            "max_snapshots": stmt.excluded.max_snapshots,
+                            "poll_interval_seconds": stmt.excluded.poll_interval_seconds,
+                            "updated_at": stmt.excluded.updated_at,
+                        },
+                    ).returning(Repo, text("(xmax = 0) AS created"))
+                    row_tuple = (await session.execute(stmt)).one()
+                    model, created = row_tuple[0], bool(row_tuple[1])
+                    results.append((repo_to_record(model), created))
+        except IntegrityError as exc:
+            if _is_check_violation(exc):
+                cname = _integrity_constraint_name(exc)
+                suffix = f" ({cname})" if cname else ""
+                raise ValueError(
+                    f"Invalid repository configuration in bulk upsert: database check constraint violated{suffix}."
+                ) from exc
+            if _is_unique_violation(exc):
+                raise ValueError("Repository already exists.") from exc
+            raise
         return results
 
     async def get_repo(self, repo_id: int) -> RepoRecord | None:
@@ -455,61 +506,75 @@ class PostgresApiIndexRepository:
             max_snapshots=None if clear_max_snapshots else max_snapshots,
             poll_interval_seconds=None if clear_poll_interval_seconds else poll_interval_seconds,
         )
-        async with self._open_session() as session, session.begin():
-            row = (
-                await session.execute(select(Repo).where(col(Repo.id) == repo_id).with_for_update())
-            ).scalar_one_or_none()
-            if row is None:
-                raise KeyError(f"Repository {repo_id} not found.")
-            if default_branch is not None:
-                row.default_branch = default_branch.strip() or "main"
-            if clear_clone_url:
-                row.clone_url = None
-            elif clone_url is not None:
-                row.clone_url = clone_url
-            if clear_token_env:
-                row.token_env = None
-            elif token_env is not None:
-                row.token_env = token_env
-            if clear_webhook_secret_env:
-                row.webhook_secret_env = None
-            elif webhook_secret_env is not None:
-                row.webhook_secret_env = webhook_secret_env
-            if clear_github_app_id:
-                row.github_app_id = None
-            elif github_app_id is not None:
-                row.github_app_id = github_app_id
-            if clear_github_app_installation_id:
-                row.github_app_installation_id = None
-            elif github_app_installation_id is not None:
-                row.github_app_installation_id = github_app_installation_id
-            if clear_github_app_private_key_env:
-                row.github_app_private_key_env = None
-            elif github_app_private_key_env is not None:
-                row.github_app_private_key_env = github_app_private_key_env
-            if clear_github_app_private_key_file:
-                row.github_app_private_key_file = None
-            elif github_app_private_key_file is not None:
-                row.github_app_private_key_file = github_app_private_key_file
-            if enabled is not None:
-                row.enabled = enabled
-            if index_enabled is not None:
-                row.index_enabled = index_enabled
-            if clear_history_depth:
-                row.history_depth = None
-            elif history_depth is not None:
-                row.history_depth = history_depth
-            if clear_max_snapshots:
-                row.max_snapshots = None
-            elif max_snapshots is not None:
-                row.max_snapshots = max_snapshots
-            if clear_poll_interval_seconds:
-                row.poll_interval_seconds = None
-            elif poll_interval_seconds is not None:
-                row.poll_interval_seconds = poll_interval_seconds
-            row.updated_at = _utc_now()
-            await session.flush()
-            return repo_to_record(row)
+        try:
+            async with self._open_session() as session, session.begin():
+                row = (
+                    await session.execute(select(Repo).where(col(Repo.id) == repo_id).with_for_update())
+                ).scalar_one_or_none()
+                if row is None:
+                    raise KeyError(f"Repository {repo_id} not found.")
+                if default_branch is not None:
+                    row.default_branch = default_branch.strip() or "main"
+                if clear_clone_url:
+                    row.clone_url = None
+                elif clone_url is not None:
+                    row.clone_url = clone_url
+                if clear_token_env:
+                    row.token_env = None
+                elif token_env is not None:
+                    row.token_env = token_env
+                if clear_webhook_secret_env:
+                    row.webhook_secret_env = None
+                elif webhook_secret_env is not None:
+                    row.webhook_secret_env = webhook_secret_env
+                if clear_github_app_id:
+                    row.github_app_id = None
+                elif github_app_id is not None:
+                    row.github_app_id = github_app_id
+                if clear_github_app_installation_id:
+                    row.github_app_installation_id = None
+                elif github_app_installation_id is not None:
+                    row.github_app_installation_id = github_app_installation_id
+                if clear_github_app_private_key_env:
+                    row.github_app_private_key_env = None
+                elif github_app_private_key_env is not None:
+                    row.github_app_private_key_env = github_app_private_key_env
+                if clear_github_app_private_key_file:
+                    row.github_app_private_key_file = None
+                elif github_app_private_key_file is not None:
+                    row.github_app_private_key_file = github_app_private_key_file
+                if enabled is not None:
+                    row.enabled = enabled
+                if index_enabled is not None:
+                    row.index_enabled = index_enabled
+                if clear_history_depth:
+                    row.history_depth = None
+                elif history_depth is not None:
+                    row.history_depth = history_depth
+                if clear_max_snapshots:
+                    row.max_snapshots = None
+                elif max_snapshots is not None:
+                    row.max_snapshots = max_snapshots
+                if clear_poll_interval_seconds:
+                    row.poll_interval_seconds = None
+                elif poll_interval_seconds is not None:
+                    row.poll_interval_seconds = poll_interval_seconds
+                row.updated_at = _utc_now()
+                await session.flush()
+                return repo_to_record(row)
+        except IntegrityError as exc:
+            if _is_check_violation(exc):
+                cname = _integrity_constraint_name(exc)
+                suffix = f" ({cname})" if cname else ""
+                raise ValueError(
+                    f"Invalid repository configuration for repository {repo_id}: "
+                    f"database check constraint violated{suffix}."
+                ) from exc
+            if _is_unique_violation(exc):
+                raise ValueError(
+                    f"Repository {repo_id} conflicts with an existing repository (already exists)."
+                ) from exc
+            raise
 
     async def delete_repo(self, repo_id: int) -> bool:
         """Delete a repo and clean worker-indexer rows (index_jobs, snapshots, repo_poll_state) in the same tx."""

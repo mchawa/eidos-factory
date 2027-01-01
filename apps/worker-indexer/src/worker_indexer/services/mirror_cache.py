@@ -23,6 +23,7 @@ from factory_core.security import (
     default_clone_url_for_repo,
     github_api_base_url,
     redact_secret,
+    redact_secrets,
     resolve_secret_env,
     validate_branch_name,
     validate_clone_url,
@@ -203,6 +204,9 @@ class MirrorCache:
             tuple(str(d) for d in allowed_secret_file_dirs) if allowed_secret_file_dirs is not None else None
         )
         self._host_env = host_env
+        self.allow_local_paths = bool(allow_local_paths)
+        self.allow_private_host = bool(allow_private_host)
+        self.allow_loopback = bool(allow_loopback)
         self._owns_token_manager = github_app_token_manager is None
         self.github_app_token_manager = (
             github_app_token_manager
@@ -211,11 +215,10 @@ class MirrorCache:
                 allowed_secret_envs=self.allowed_secret_envs,
                 allowed_secret_file_dirs=self.allowed_secret_file_dirs,
                 host_env=host_env,
+                allow_private_host=self.allow_private_host,
+                allow_loopback=self.allow_loopback,
             )
         )
-        self.allow_local_paths = bool(allow_local_paths)
-        self.allow_private_host = bool(allow_private_host)
-        self.allow_loopback = bool(allow_loopback)
 
         self._lock = threading.Lock()
         self._lru: OrderedDict[int, Path] = OrderedDict()
@@ -456,8 +459,8 @@ class MirrorCache:
                 check=False,
             )
             return proc.returncode, proc.stdout, proc.stderr
-        except subprocess.TimeoutExpired as exc:
-            raise MirrorCacheError(f"git {' '.join(args[:3])} timed out after {effective_timeout}s.") from exc
+        except subprocess.TimeoutExpired:
+            raise MirrorCacheError(f"git {' '.join(args[:3])} timed out after {effective_timeout}s.") from None
         except OSError as exc:
             safe_msg = redact_secret(str(exc), secret)
             raise MirrorCacheError(f"git execution error: {safe_msg}") from exc
@@ -496,21 +499,26 @@ class MirrorCache:
                 return stdout_text.strip()
 
             raw_detail = (stderr_text or stdout_text).strip()
-            if app_config is not None and api_base is not None and self._is_git_auth_failure(raw_detail):
+            if (
+                app_config is not None
+                and api_base is not None
+                and self._is_git_auth_failure(raw_detail)
+                and from_cache
+                and attempt == 0
+            ):
                 self.github_app_token_manager.invalidate(
                     app_config,
                     api_base_url=api_base,
                     expected_token=secret,
                 )
-                if from_cache and attempt == 0:
-                    _logger.info(
-                        "Cached GitHub App token rejected for repo %s (%s); refreshing and retrying once.",
-                        repo.id,
-                        repo.slug,
-                    )
-                    continue
+                _logger.info(
+                    "Cached GitHub App token rejected for repo %s (%s); refreshing and retrying once.",
+                    repo.id,
+                    repo.slug,
+                )
+                continue
 
-            detail = redact_secret(raw_detail, secret)[:400]
+            detail = redact_secrets(raw_detail, [secret] if secret else ())[:400]
             raise MirrorCacheError(f"git {' '.join(args[:3])} failed (exit {returncode}): {detail}")
 
         raise MirrorCacheError(f"git {' '.join(args[:3])} failed after credential refresh retry.")

@@ -2,6 +2,7 @@
 
 from factory_core.security.github_app import (
     DEFAULT_ALLOWED_SECRET_FILE_DIRS,
+    INT64_MAX,
     MAX_PRIVATE_KEY_BYTES,
     MIN_RSA_KEY_BITS,
     GitHubAppAuthConfig,
@@ -34,6 +35,7 @@ __all__ = [
     "DEFAULT_FORBIDDEN_SECRET_ENVS",
     "FORBIDDEN_SECRET_ENV_NAMES",
     "FORBIDDEN_SECRET_ENV_PREFIXES",
+    "INT64_MAX",
     "MAX_PRIVATE_KEY_BYTES",
     "MIN_RSA_KEY_BITS",
     "GitHubAppAuthConfig",

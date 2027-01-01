@@ -38,7 +38,7 @@ Instead of static PATs (`GITHUB_TOKEN`), register a GitHub App on your organizat
 - **Repository permissions — `Webhooks: Read & Write`** (optional; only needed if enabling automated push webhook provisioning).
 - **Metadata: Read** (granted automatically by GitHub).
 
-Download the App's unencrypted RSA private key (`>= 2048`-bit PKCS#1 or PKCS#8 PEM), store it in `eidos-factory-github-app-secrets` under key `private-key.pem` (never commit it or store raw PEMs in PostgreSQL), and let `worker-indexer` mount it read-only at `/var/run/secrets/eidos-factory/github-app/private-key.pem` (`defaultMode: 0440`, `optional: true`; kubelet `..data` atomic-rotation symlinks inside `ALLOWED_SECRET_FILE_DIRS` are supported):
+Download the App's unencrypted RSA private key (`>= 2048`-bit PKCS#1 or PKCS#8 PEM), store it in `eidos-factory-github-app-secrets` under key `private-key.pem` (never commit it or store raw PEMs in PostgreSQL), and let `worker-indexer` mount it read-only at `/var/run/secrets/eidos-factory/github-app/private-key.pem` (`defaultMode: 292` / `0444`, `optional: true`; kubelet `..data` atomic-rotation symlinks inside `ALLOWED_SECRET_FILE_DIRS` are supported):
 
 ```bash
 kubectl -n eidos-factory create secret generic eidos-factory-github-app-secrets \

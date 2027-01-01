@@ -125,7 +125,10 @@ class Repo(ApiIndexSQLModel, table=True):
             "AND github_app_private_key_env IS NULL AND github_app_private_key_file IS NULL) "
             "OR (forge = 'github' AND token_env IS NULL "
             "AND github_app_id IS NOT NULL AND github_app_installation_id IS NOT NULL "
-            "AND ((github_app_private_key_env IS NOT NULL) <> (github_app_private_key_file IS NOT NULL)))",
+            "AND ((github_app_private_key_env IS NOT NULL AND btrim(github_app_private_key_env) <> '' "
+            "AND github_app_private_key_file IS NULL) "
+            "OR (github_app_private_key_file IS NOT NULL AND btrim(github_app_private_key_file) <> '' "
+            "AND github_app_private_key_env IS NULL)))",
             name="repos_github_app_config_check",
         ),
         Index("idx_repos_enabled", "enabled", "index_enabled"),

@@ -29,7 +29,7 @@
 | `EMBED_SERVICE_URL` | *(unset)* | Internal `svc-embed` base URL (e.g. `http://svc-embed:8082`) |
 | `EMBED_INTERNAL_TOKEN` | *(unset)* | Shared Bearer token passed to `eidos index semantic sync` via `EIDOS_INDEX_REMOTE_TOKEN` |
 | `ALLOWED_SECRET_ENVS` | *(unset)* | Optional comma-separated allowlist of permitted repository `token_env` and `github_app_private_key_env` names |
-| `ALLOWED_SECRET_FILE_DIRS` | `/var/run/secrets,/run/secrets,/etc/eidos-factory/secrets` | Optional comma-separated allowlist of absolute secret mount dirs for `github_app_private_key_file` |
+| `ALLOWED_SECRET_FILE_DIRS` | `/var/run/secrets/eidos-factory,/run/secrets/eidos-factory,/etc/eidos-factory/secrets` | Optional comma-separated allowlist of absolute secret mount dirs for `github_app_private_key_file` |
 | `INDEXER_WORK_DIR` | `/work` | Ephemeral workspace holding `mirrors/`, `worktrees/`, and `tmp/` |
 | `INDEXER_MAX_CONCURRENCY` | `2` | Maximum concurrent job slots per worker replica |
 | `INDEXER_MAX_MIRROR_DISK_MB` | `4096` | LRU disk budget for cached bare mirrors (`mirrors/repo-{repo_id}.git`) |

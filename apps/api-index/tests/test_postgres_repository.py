@@ -181,7 +181,7 @@ def test_postgres_api_index_repository_sql_paths() -> None:
         orig_flush = _RecordingSession.flush
 
         async def _dup_flush(self: _RecordingSession) -> None:
-            raise IntegrityError("INSERT", {}, Exception("duplicate"))
+            raise IntegrityError("INSERT", {}, psycopg.errors.UniqueViolation("duplicate key"))
 
         _RecordingSession.flush = _dup_flush  # type: ignore[method-assign]
         try:
@@ -190,11 +190,29 @@ def test_postgres_api_index_repository_sql_paths() -> None:
         finally:
             _RecordingSession.flush = orig_flush  # type: ignore[method-assign]
 
-        repo_bulk, sess_bulk = _make_repo([_FakeResult(one=(r_model, True))])
+        async def _check_flush(self: _RecordingSession) -> None:
+            raise IntegrityError("INSERT", {}, psycopg.errors.CheckViolation("repos_github_app_config_check"))
+
+        _RecordingSession.flush = _check_flush  # type: ignore[method-assign]
+        try:
+            with pytest.raises(ValueError, match="check constraint") as chk_exc:
+                await repo_dup.create_repo(forge="github", slug="acme/bad-check")
+            assert "already exists" not in str(chk_exc.value).lower()
+        finally:
+            _RecordingSession.flush = orig_flush  # type: ignore[method-assign]
+
+        repo_bulk, sess_bulk = _make_repo(
+            [
+                _FakeResult(one=(r_model, True)),
+                IntegrityError("INSERT", {}, psycopg.errors.CheckViolation("repos_github_app_config_check")),
+            ]
+        )
         assert await repo_bulk.bulk_upsert_repos([]) == []
         upserted_item, was_created = await repo_bulk.upsert_repo(RepoUpsertInput(forge="github", slug="acme/api"))
         assert was_created is True and upserted_item.id == 10
         assert any("ON CONFLICT ON CONSTRAINT repos_forge_slug_key DO UPDATE" in sql for sql in sess_bulk.compiled_sql)
+        with pytest.raises(ValueError, match="check constraint"):
+            await repo_bulk.bulk_upsert_repos([RepoUpsertInput(forge="github", slug="acme/bad-bulk")])
 
         joined_row = (r_model, 10, now, "a" * 40, 1, now + timedelta(minutes=5), now)
         undef_tbl = ProgrammingError("SELECT", {}, Exception("relation repo_poll_state does not exist"))
@@ -210,8 +228,11 @@ def test_postgres_api_index_repository_sql_paths() -> None:
                 undef_tbl,  # list_repos fallback trigger
                 _FakeResult(scalars=[r_model]),  # list_repos fallback result
                 _FakeResult(scalar=1),  # count_repos
-                _FakeResult(scalar=r_model),  # update_repo
+                _FakeResult(scalar=r_model),  # update_repo (PAT)
+                _FakeResult(scalar=r_model),  # update_repo (switch to GitHub App env)
+                _FakeResult(scalar=r_model),  # update_repo (switch to GitHub App file)
                 _FakeResult(scalar=r_model),  # update_repo clear
+                _FakeResult(scalar=r_model),  # update_repo CheckViolation
                 _FakeResult(scalar=None),  # update_repo missing
                 _FakeResult(),  # delete_repo(999) advisory lock
                 _FakeResult(rowcount=0),  # delete_repo missing
@@ -235,7 +256,8 @@ def test_postgres_api_index_repository_sql_paths() -> None:
         assert await repo_rd.count_repos(repo_ids=[]) == 0
         assert await repo_rd.count_repos(enabled_only=True, repo_ids=[10], search="acme") == 1
 
-        upd_r = await repo_rd.update_repo(
+        # Valid PAT update (mutually exclusive from GitHub App)
+        upd_pat = await repo_rd.update_repo(
             10,
             default_branch="dev",
             clone_url="https://github.com/acme/api.git",
@@ -246,13 +268,27 @@ def test_postgres_api_index_repository_sql_paths() -> None:
             history_depth=100,
             max_snapshots=3,
             poll_interval_seconds=60,
+        )
+        assert upd_pat.default_branch == "dev" and upd_pat.token_env == "GITHUB_TOKEN"
+        # Valid switch PAT -> GitHub App (env)
+        upd_app_env = await repo_rd.update_repo(
+            10,
+            clear_token_env=True,
             github_app_id=101,
             github_app_installation_id=202,
             github_app_private_key_env="GH_APP_KEY",
+        )
+        assert upd_app_env.token_env is None and upd_app_env.github_app_id == 101
+        assert upd_app_env.github_app_private_key_env == "GH_APP_KEY"
+        # Valid switch GitHub App (env -> file)
+        upd_app_file = await repo_rd.update_repo(
+            10,
+            clear_github_app_private_key_env=True,
             github_app_private_key_file="/var/run/secrets/eidos-factory/github-app/private-key.pem",
         )
-        assert upd_r.default_branch == "dev"
-        assert upd_r.github_app_id == 101
+        assert upd_app_file.github_app_private_key_env is None
+        assert upd_app_file.github_app_private_key_file == "/var/run/secrets/eidos-factory/github-app/private-key.pem"
+        # Clear all optional fields
         clr_r = await repo_rd.update_repo(
             10,
             clear_clone_url=True,
@@ -267,6 +303,14 @@ def test_postgres_api_index_repository_sql_paths() -> None:
             clear_github_app_private_key_file=True,
         )
         assert clr_r.clone_url is None and clr_r.history_depth is None and clr_r.github_app_id is None
+
+        _RecordingSession.flush = _check_flush  # type: ignore[method-assign]
+        try:
+            with pytest.raises(ValueError, match="check constraint"):
+                await repo_rd.update_repo(10, token_env="GITHUB_TOKEN")
+        finally:
+            _RecordingSession.flush = orig_flush  # type: ignore[method-assign]
+
         with pytest.raises(KeyError):
             await repo_rd.update_repo(999, enabled=True)
         assert await repo_rd.delete_repo(999) is False
@@ -534,6 +578,88 @@ def test_live_postgres_api_index_repository_roundtrip() -> None:
             upserted = await repo.bulk_upsert_repos(items)
             assert len(upserted) == 10 and all(is_new for _, is_new in upserted)
             assert await repo.count_repos() == 10
+
+            # Live PG GitHub App create (env & file), update, bulk-upsert, clear, and CheckViolation rejections
+            gh_file = await repo.create_repo(
+                forge="github",
+                slug="api-live/gh-app-file",
+                github_app_id=101,
+                github_app_installation_id=202,
+                github_app_private_key_file="/var/run/secrets/eidos-factory/github-app/private-key.pem",
+            )
+            assert gh_file.github_app_id == 101 and gh_file.github_app_installation_id == 202
+            assert gh_file.github_app_private_key_file == "/var/run/secrets/eidos-factory/github-app/private-key.pem"
+            assert gh_file.github_app_private_key_env is None
+
+            gh_switched = await repo.update_repo(
+                gh_file.id,
+                clear_github_app_private_key_file=True,
+                github_app_private_key_env="GH_APP_KEY",
+            )
+            assert gh_switched.github_app_private_key_file is None
+            assert gh_switched.github_app_private_key_env == "GH_APP_KEY"
+
+            gh_cleared = await repo.update_repo(
+                gh_file.id,
+                clear_github_app_id=True,
+                clear_github_app_installation_id=True,
+                clear_github_app_private_key_env=True,
+                token_env="GITHUB_TOKEN",
+            )
+            assert gh_cleared.github_app_id is None and gh_cleared.token_env == "GITHUB_TOKEN"
+
+            bulk_gh = await repo.bulk_upsert_repos(
+                [
+                    RepoUpsertInput(
+                        forge="github",
+                        slug="api-live/gh-app-file",
+                        github_app_id=303,
+                        github_app_installation_id=404,
+                        github_app_private_key_env="GH_APP_KEY_2",
+                    ),
+                    RepoUpsertInput(
+                        forge="github",
+                        slug="api-live/gh-app-new",
+                        github_app_id=505,
+                        github_app_installation_id=606,
+                        github_app_private_key_file="/var/run/secrets/eidos-factory/github-app/key2.pem",
+                    ),
+                ]
+            )
+            assert bulk_gh[0][1] is False and bulk_gh[0][0].github_app_id == 303 and bulk_gh[0][0].token_env is None
+            assert bulk_gh[1][1] is True and bulk_gh[1][0].github_app_id == 505
+
+            # Live PG CheckViolation rejections translate cleanly to ValueError (never "already exists")
+            with pytest.raises(ValueError, match="check constraint") as chk_create:
+                await repo.create_repo(
+                    forge="github",
+                    slug="api-live/chk-both",
+                    github_app_id=101,
+                    github_app_installation_id=202,
+                    github_app_private_key_env="GH_APP_KEY",
+                    github_app_private_key_file="/var/run/secrets/eidos-factory/github-app/private-key.pem",
+                )
+            assert "already exists" not in str(chk_create.value).lower()
+
+            with pytest.raises(ValueError, match="check constraint"):
+                await repo.update_repo(gh_file.id, token_env="GITHUB_TOKEN")
+
+            with pytest.raises(ValueError, match="check constraint"):
+                await repo.bulk_upsert_repos(
+                    [
+                        RepoUpsertInput(
+                            forge="github",
+                            slug="api-live/chk-bulk-blank",
+                            github_app_id=101,
+                            github_app_installation_id=202,
+                            github_app_private_key_file="   ",
+                        )
+                    ]
+                )
+
+            # Duplicate UniqueViolation still raises ValueError matching "already exists"
+            with pytest.raises(ValueError, match="already exists"):
+                await repo.create_repo(forge="github", slug="api-live/gh-app-new")
 
             r0 = upserted[0][0]
             plain, pref, thash = generate_api_token("read")

@@ -161,8 +161,8 @@ components:
         clone_url: { type: [string, "null"] }
         token_env: { type: [string, "null"] }
         webhook_secret_env: { type: [string, "null"] }
-        github_app_id: { type: [integer, "null"], minimum: 1 }
-        github_app_installation_id: { type: [integer, "null"], minimum: 1 }
+        github_app_id: { type: [integer, "null"], format: int64, minimum: 1, maximum: 9223372036854775807 }
+        github_app_installation_id: { type: [integer, "null"], format: int64, minimum: 1, maximum: 9223372036854775807 }
         github_app_private_key_env: { type: [string, "null"] }
         github_app_private_key_file: { type: [string, "null"] }
         enabled: { type: boolean }
@@ -195,8 +195,8 @@ components:
         clone_url: { type: [string, "null"] }
         token_env: { type: [string, "null"] }
         webhook_secret_env: { type: [string, "null"] }
-        github_app_id: { type: [integer, "null"], minimum: 1 }
-        github_app_installation_id: { type: [integer, "null"], minimum: 1 }
+        github_app_id: { type: [integer, "null"], format: int64, minimum: 1, maximum: 9223372036854775807 }
+        github_app_installation_id: { type: [integer, "null"], format: int64, minimum: 1, maximum: 9223372036854775807 }
         github_app_private_key_env: { type: [string, "null"] }
         github_app_private_key_file: { type: [string, "null"] }
         enabled: { type: boolean, default: true }
@@ -213,8 +213,8 @@ components:
         clone_url: { type: [string, "null"] }
         token_env: { type: [string, "null"] }
         webhook_secret_env: { type: [string, "null"] }
-        github_app_id: { type: [integer, "null"], minimum: 1 }
-        github_app_installation_id: { type: [integer, "null"], minimum: 1 }
+        github_app_id: { type: [integer, "null"], format: int64, minimum: 1, maximum: 9223372036854775807 }
+        github_app_installation_id: { type: [integer, "null"], format: int64, minimum: 1, maximum: 9223372036854775807 }
         github_app_private_key_env: { type: [string, "null"] }
         github_app_private_key_file: { type: [string, "null"] }
         enabled: { type: [boolean, "null"] }

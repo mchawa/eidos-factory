@@ -19,10 +19,11 @@ from factory_core.security.guards import (
 )
 
 DEFAULT_ALLOWED_SECRET_FILE_DIRS: tuple[str, ...] = (
-    "/var/run/secrets",
-    "/run/secrets",
+    "/var/run/secrets/eidos-factory",
+    "/run/secrets/eidos-factory",
     "/etc/eidos-factory/secrets",
 )
+INT64_MAX: int = 9_223_372_036_854_775_807
 MAX_PRIVATE_KEY_BYTES: int = 64 * 1024
 MIN_RSA_KEY_BITS: int = 2048
 
@@ -44,6 +45,7 @@ _FORBIDDEN_ALLOWLIST_ROOTS: frozenset[str] = frozenset(
         "/tmp",  # noqa: S108
         "/usr",
         "/var",
+        "/var/run",
     }
 )
 
@@ -58,10 +60,20 @@ class GitHubAppAuthConfig:
     private_key_file: str | None = None
 
     def __post_init__(self) -> None:
-        if isinstance(self.app_id, bool) or self.app_id < 1:
-            raise ValueError("'github_app_id' must be a positive integer.")
-        if isinstance(self.installation_id, bool) or self.installation_id < 1:
-            raise ValueError("'github_app_installation_id' must be a positive integer.")
+        if (
+            isinstance(self.app_id, bool)
+            or not isinstance(self.app_id, int)
+            or self.app_id < 1
+            or self.app_id > INT64_MAX
+        ):
+            raise ValueError(f"'github_app_id' must be a positive 64-bit integer (1..{INT64_MAX}).")
+        if (
+            isinstance(self.installation_id, bool)
+            or not isinstance(self.installation_id, int)
+            or self.installation_id < 1
+            or self.installation_id > INT64_MAX
+        ):
+            raise ValueError(f"'github_app_installation_id' must be a positive 64-bit integer (1..{INT64_MAX}).")
         env_clean = self.private_key_env.strip() if self.private_key_env else ""
         file_clean = self.private_key_file.strip() if self.private_key_file else ""
         if bool(env_clean) == bool(file_clean):
@@ -200,16 +212,19 @@ def validate_github_app_config(
         raise ValueError(f"GitHub App authentication is only supported for forge='github', not {forge!r}.")
     if token_env is not None and token_env.strip():
         raise ValueError("Configure either 'token_env' (PAT) or GitHub App authentication, not both simultaneously.")
-    if app_id is None or isinstance(app_id, bool) or not isinstance(app_id, int) or app_id < 1:
-        raise ValueError("'github_app_id' must be a positive integer when GitHub App authentication is enabled.")
+    if app_id is None or isinstance(app_id, bool) or not isinstance(app_id, int) or app_id < 1 or app_id > INT64_MAX:
+        raise ValueError(
+            f"'github_app_id' must be a positive 64-bit integer (1..{INT64_MAX}) when GitHub App authentication is enabled."
+        )
     if (
         installation_id is None
         or isinstance(installation_id, bool)
         or not isinstance(installation_id, int)
         or installation_id < 1
+        or installation_id > INT64_MAX
     ):
         raise ValueError(
-            "'github_app_installation_id' must be a positive integer when GitHub App authentication is enabled."
+            f"'github_app_installation_id' must be a positive 64-bit integer (1..{INT64_MAX}) when GitHub App authentication is enabled."
         )
 
     validated_key_env = validate_secret_env_ref(
@@ -239,7 +254,7 @@ def normalize_pem_text(raw: str, *, source_label: str = "private key") -> str:
         raise ValueError(f"GitHub App {source_label} contains forbidden null bytes.")
     if len(raw.encode("utf-8")) > MAX_PRIVATE_KEY_BYTES:
         raise ValueError(f"GitHub App {source_label} exceeds maximum allowed size ({MAX_PRIVATE_KEY_BYTES} bytes).")
-    normalized = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+    normalized = raw.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
     if "\\n" in normalized and "\n" not in normalized:
         normalized = normalized.replace("\\n", "\n").strip()
     if not normalized:
@@ -357,6 +372,7 @@ def github_api_base_url(
 
 __all__ = [
     "DEFAULT_ALLOWED_SECRET_FILE_DIRS",
+    "INT64_MAX",
     "MAX_PRIVATE_KEY_BYTES",
     "MIN_RSA_KEY_BITS",
     "GitHubAppAuthConfig",

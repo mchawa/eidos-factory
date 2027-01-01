@@ -143,6 +143,8 @@ def test_api_index_alembic_migrations_offline_sql_and_model_parity(
     assert "ADD COLUMN github_app_private_key_env" in up_out
     assert "ADD COLUMN github_app_private_key_file" in up_out
     assert "repos_github_app_config_check" in up_out
+    assert "btrim(github_app_private_key_env)" in up_out
+    assert "btrim(github_app_private_key_file)" in up_out
 
     run_downgrade("0002:0001", sql=True)
     down_0002 = capsys.readouterr().out
@@ -230,6 +232,55 @@ def test_live_postgres_api_index_migrations_and_isolated_repo_lifecycle(monkeypa
             created = await repo.create_repo(forge="github", slug="isolated/demo-app")
             fetched = await repo.get_repo(created.id)
             assert fetched is not None and fetched.slug == "isolated/demo-app"
+
+            # Valid GitHub App create (env & file), switch, clear, and live PG CheckViolation rejections
+            app_env_repo = await repo.create_repo(
+                forge="github",
+                slug="isolated/gh-app-env",
+                github_app_id=101,
+                github_app_installation_id=202,
+                github_app_private_key_env="GH_APP_KEY",
+            )
+            assert app_env_repo.github_app_id == 101 and app_env_repo.github_app_private_key_env == "GH_APP_KEY"
+
+            app_file_repo = await repo.update_repo(
+                app_env_repo.id,
+                clear_github_app_private_key_env=True,
+                github_app_private_key_file="/var/run/secrets/eidos-factory/github-app/private-key.pem",
+            )
+            assert app_file_repo.github_app_private_key_env is None
+            assert app_file_repo.github_app_private_key_file == (
+                "/var/run/secrets/eidos-factory/github-app/private-key.pem"
+            )
+
+            # Live PostgreSQL CheckViolation rejections (blank whitespace ref, dual PAT+App, non-github forge)
+            with pytest.raises(ValueError, match="check constraint"):
+                await repo.create_repo(
+                    forge="github",
+                    slug="isolated/blank-env",
+                    github_app_id=101,
+                    github_app_installation_id=202,
+                    github_app_private_key_env="   ",
+                )
+            with pytest.raises(ValueError, match="check constraint"):
+                await repo.create_repo(
+                    forge="github",
+                    slug="isolated/dual-pat-app",
+                    token_env="GITHUB_TOKEN",
+                    github_app_id=101,
+                    github_app_installation_id=202,
+                    github_app_private_key_env="GH_APP_KEY",
+                )
+            with pytest.raises(ValueError, match="check constraint"):
+                await repo.create_repo(
+                    forge="gitlab",
+                    slug="isolated/gl-app",
+                    github_app_id=101,
+                    github_app_installation_id=202,
+                    github_app_private_key_env="GH_APP_KEY",
+                )
+
+            assert await repo.delete_repo(app_env_repo.id) is True
             assert await repo.delete_repo(created.id) is True
         finally:
             await engine.dispose()

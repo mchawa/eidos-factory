@@ -21,7 +21,7 @@ from pydantic import (
 )
 
 from factory_core.db.types import VALID_TOKEN_ROLES, VALID_TOKEN_SCOPE_MODES, validate_forge
-from factory_core.security import contains_pem_material, validate_branch_name, validate_repo_slug
+from factory_core.security import INT64_MAX, contains_pem_material, validate_branch_name, validate_repo_slug
 
 MAX_EMBED_TEXTS = 16
 MAX_EMBED_TEXT_CHARS = 16_384
@@ -107,8 +107,8 @@ class RepoCreateRequest(BaseModel):
     clone_url: StrictStr | None = None
     token_env: StrictStr | None = None
     webhook_secret_env: StrictStr | None = None
-    github_app_id: StrictInt | None = Field(default=None, ge=1)
-    github_app_installation_id: StrictInt | None = Field(default=None, ge=1)
+    github_app_id: StrictInt | None = Field(default=None, ge=1, le=INT64_MAX)
+    github_app_installation_id: StrictInt | None = Field(default=None, ge=1, le=INT64_MAX)
     github_app_private_key_env: StrictStr | None = None
     github_app_private_key_file: StrictStr | None = None
     enabled: StrictBool = True
@@ -166,8 +166,8 @@ class RepoUpdateRequest(BaseModel):
     clone_url: StrictStr | None = None
     token_env: StrictStr | None = None
     webhook_secret_env: StrictStr | None = None
-    github_app_id: StrictInt | None = Field(default=None, ge=1)
-    github_app_installation_id: StrictInt | None = Field(default=None, ge=1)
+    github_app_id: StrictInt | None = Field(default=None, ge=1, le=INT64_MAX)
+    github_app_installation_id: StrictInt | None = Field(default=None, ge=1, le=INT64_MAX)
     github_app_private_key_env: StrictStr | None = None
     github_app_private_key_file: StrictStr | None = None
     enabled: StrictBool | None = None

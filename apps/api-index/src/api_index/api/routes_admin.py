@@ -68,6 +68,14 @@ def _actor_for_request(request: Request, principal: AuthenticatedPrincipal) -> s
     return sanitize_actor_header(request.headers.get("x-eidos-actor"), fallback=principal.actor_label)
 
 
+def _repo_auth_mode(repo: RepoRecord) -> str:
+    if repo.github_app_id is not None:
+        return "github_app"
+    if repo.token_env:
+        return "pat"
+    return "none"
+
+
 def _repo_model_to_upsert_input(
     model: RepoCreateRequest,
     *,
@@ -354,7 +362,8 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 github_app_private_key_file=item.github_app_private_key_file,
             )
         except ValueError as exc:
-            return error_response(str(exc), status_code=409)
+            status = 409 if "already exists" in str(exc).lower() else 400
+            return error_response(str(exc), status_code=status)
 
         active_job: IndexJobRecord | None = None
         if trigger_rebuild and repo.enabled and repo.index_enabled:
@@ -364,7 +373,6 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 trigger_source="admin",
             )
 
-        auth_mode = "github_app" if repo.github_app_id is not None else ("pat" if repo.token_env else "none")
         await runtime.store.append_audit_event(
             actor=actor,
             action="repo.create",
@@ -374,7 +382,7 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 "forge": repo.forge,
                 "slug": repo.slug,
                 "default_branch": repo.default_branch,
-                "auth_mode": auth_mode,
+                "auth_mode": _repo_auth_mode(repo),
                 "trigger_rebuild": trigger_rebuild,
                 "job_id": active_job.id if active_job is not None else None,
             },
@@ -448,7 +456,11 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 extra={"errors": validation_errors},
             )
 
-        upserted = await runtime.store.bulk_upsert_repos(validated_items)
+        try:
+            upserted = await runtime.store.bulk_upsert_repos(validated_items)
+        except ValueError as exc:
+            status = 409 if "already exists" in str(exc).lower() else 400
+            return error_response(str(exc), status_code=status)
         created = sum(1 for _, is_new in upserted if is_new)
         updated = len(upserted) - created
 
@@ -668,40 +680,50 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         except ValueError as exc:
             return error_response(str(exc), status_code=400)
 
-        updated = await runtime.store.update_repo(
-            parsed_repo_id,
-            default_branch=update_req.default_branch,
-            clone_url=clone_url,
-            clear_clone_url=clear_clone_url,
-            token_env=token_env,
-            clear_token_env=clear_token_env,
-            webhook_secret_env=webhook_secret_env,
-            clear_webhook_secret_env=clear_webhook_secret_env,
-            enabled=update_req.enabled,
-            index_enabled=update_req.index_enabled,
-            history_depth=update_req.history_depth,
-            clear_history_depth="history_depth" in fields_set and update_req.history_depth is None,
-            max_snapshots=update_req.max_snapshots,
-            clear_max_snapshots="max_snapshots" in fields_set and update_req.max_snapshots is None,
-            poll_interval_seconds=update_req.poll_interval_seconds,
-            clear_poll_interval_seconds=(
-                "poll_interval_seconds" in fields_set and update_req.poll_interval_seconds is None
-            ),
-            github_app_id=github_app_id,
-            clear_github_app_id=clear_github_app_id,
-            github_app_installation_id=github_app_installation_id,
-            clear_github_app_installation_id=clear_github_app_installation_id,
-            github_app_private_key_env=github_app_private_key_env,
-            clear_github_app_private_key_env=clear_github_app_private_key_env,
-            github_app_private_key_file=github_app_private_key_file,
-            clear_github_app_private_key_file=clear_github_app_private_key_file,
-        )
+        try:
+            updated = await runtime.store.update_repo(
+                parsed_repo_id,
+                default_branch=update_req.default_branch,
+                clone_url=clone_url,
+                clear_clone_url=clear_clone_url,
+                token_env=token_env,
+                clear_token_env=clear_token_env,
+                webhook_secret_env=webhook_secret_env,
+                clear_webhook_secret_env=clear_webhook_secret_env,
+                enabled=update_req.enabled,
+                index_enabled=update_req.index_enabled,
+                history_depth=update_req.history_depth,
+                clear_history_depth="history_depth" in fields_set and update_req.history_depth is None,
+                max_snapshots=update_req.max_snapshots,
+                clear_max_snapshots="max_snapshots" in fields_set and update_req.max_snapshots is None,
+                poll_interval_seconds=update_req.poll_interval_seconds,
+                clear_poll_interval_seconds=(
+                    "poll_interval_seconds" in fields_set and update_req.poll_interval_seconds is None
+                ),
+                github_app_id=github_app_id,
+                clear_github_app_id=clear_github_app_id,
+                github_app_installation_id=github_app_installation_id,
+                clear_github_app_installation_id=clear_github_app_installation_id,
+                github_app_private_key_env=github_app_private_key_env,
+                clear_github_app_private_key_env=clear_github_app_private_key_env,
+                github_app_private_key_file=github_app_private_key_file,
+                clear_github_app_private_key_file=clear_github_app_private_key_file,
+            )
+        except KeyError:
+            return error_response(f"Repository {parsed_repo_id} not found.", status_code=404)
+        except ValueError as exc:
+            status = 409 if "already exists" in str(exc).lower() else 400
+            return error_response(str(exc), status_code=status)
         await runtime.store.append_audit_event(
             actor=actor,
             action="repo.update",
             target_type="repo",
             target_id=str(parsed_repo_id),
-            details={"slug": updated.slug, "fields": sorted(payload.keys())},
+            details={
+                "slug": updated.slug,
+                "fields": sorted(payload.keys()),
+                "auth_mode": _repo_auth_mode(updated),
+            },
         )
         return orjson_response(await _enrich_repo(runtime, updated))
 

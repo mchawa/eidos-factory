@@ -14,6 +14,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, cast
 
 import httpx
 import orjson
@@ -444,3 +445,401 @@ def test_github_app_token_cache_refresh_redaction_and_git_askpass(
         cache.close()
     finally:
         http_client.close()
+
+
+def _der_len(length: int) -> bytes:
+    if length < 0x80:
+        return bytes([length])
+    raw = length.to_bytes((length.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(raw)]) + raw
+
+
+def _der_int(val: int) -> bytes:
+    if val == 0:
+        return b"\x02\x01\x00"
+    raw = val.to_bytes((val.bit_length() + 7) // 8, "big")
+    if raw[0] & 0x80:
+        raw = b"\x00" + raw
+    return b"\x02" + _der_len(len(raw)) + raw
+
+
+def _wrap_pkcs1_pem(der: bytes) -> str:
+    dashes = "-" * 5
+    b64 = base64.b64encode(der).decode("ascii")
+    return f"{dashes}BEGIN RSA PRIVATE KEY{dashes}\n{b64}\n{dashes}END RSA PRIVATE KEY{dashes}"
+
+
+def _encode_pkcs1_ints(ints: list[int]) -> bytes:
+    body = b"".join(_der_int(v) for v in ints)
+    return b"\x30" + _der_len(len(body)) + body
+
+
+def test_rsa_key_sizes_bom_malformed_der_and_invalid_math(tmp_path: Path) -> None:
+    """Verify 3072/4096-bit keys, UTF-8 BOM PEM, encrypted PKCS#1 rejection, malformed DER, and RSA/CRT math checks."""
+    fixed_now = datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC)
+
+    # 3072-bit & 4096-bit keys (PKCS#8 and PKCS#1) sign valid OpenSSL-verified RS256 JWTs
+    for bits in (3072, 4096):
+        p8, p1, pub = _generate_ephemeral_rsa_keys(tmp_path, bits=bits)
+        for pem in (p8, p1):
+            jwt_tok = sign_rs256_jwt(777, pem, now=fixed_now)
+            header, payload = _verify_rs256_jwt_with_math_and_openssl(jwt_tok, pem, pub, tmp_path)
+            assert header["alg"] == "RS256" and payload["iss"] == "777"
+
+    # UTF-8 BOM prefix accepted cleanly; oversized PEM (>64 KiB) rejected
+    p8_2k, p1_2k, pub_2k = _generate_ephemeral_rsa_keys(tmp_path, bits=2048)
+    bom_jwt = sign_rs256_jwt(42, "\ufeff" + p8_2k, now=fixed_now)
+    _verify_rs256_jwt_with_math_and_openssl(bom_jwt, p8_2k, pub_2k, tmp_path)
+
+    with pytest.raises(GitHubAppAuthError, match="maximum allowed size"):
+        parse_rsa_private_key_pem(p8_2k + (" " * 70_000))
+
+    # Encrypted PKCS#1 PEM (Proc-Type / DEK-Info) rejected
+    dashes = "-" * 5
+    enc_pkcs1 = (
+        f"{dashes}BEGIN RSA PRIVATE KEY{dashes}\n"
+        "Proc-Type: 4,ENCRYPTED\n"
+        "DEK-INFO: AES-128-CBC,00112233445566778899AABBCCDDEEFF\n\n"
+        "AAAA\n"
+        f"{dashes}END RSA PRIVATE KEY{dashes}"
+    )
+    with pytest.raises(GitHubAppAuthError, match="Encrypted"):
+        parse_rsa_private_key_pem(enc_pkcs1)
+
+    # Malformed DER cases: indefinite length (0x80), non-minimal length, leading-zero length, negative int, non-canonical int
+    malformed_ders = [
+        b"\x30\x80\x02\x01\x00\x00\x00",  # indefinite length 0x80
+        b"\x30\x81\x03\x02\x01\x00",  # non-minimal long length (<0x80)
+        b"\x30\x82\x00\x03\x02\x01\x00",  # non-canonical leading zero in length
+        b"\x30\x03\x02\x01\x80",  # negative INTEGER (high bit set)
+        b"\x30\x04\x02\x02\x00\x01",  # non-canonical INTEGER leading zero padding
+    ]
+    for bad_der in malformed_ders:
+        with pytest.raises(GitHubAppAuthError, match="Malformed"):
+            parse_rsa_private_key_pem(_wrap_pkcs1_pem(bad_der))
+
+    # Decode real 2048-bit PKCS#1 integers to craft invalid RSA math / CRT mutations
+    from worker_indexer.services.github_app import MAX_RSA_KEY_BITS, _parse_der_integer, _read_der_tlv
+
+    raw_p1_der = base64.b64decode("".join(line.strip() for line in p1_2k.splitlines()[1:-1]))
+    _, seq_body, _ = _read_der_tlv(raw_p1_der, 0)
+    pos = 0
+    real_ints: list[int] = []
+    for _ in range(9):
+        _, val, pos = _read_der_tlv(seq_body, pos)
+        real_ints.append(_parse_der_integer(val))
+    version, n, e, d, p, q, dp, dq, qinv = real_ints
+
+    # Bad dp, dq, qinv rejected
+    for mutated in (
+        [version, n, e, d, p, q, dp + 1, dq, qinv],
+        [version, n, e, d, p, q, dp, dq + 1, qinv],
+        [version, n, e, d, p, q, dp, dq, (qinv + 1) % p or 1],
+    ):
+        with pytest.raises(GitHubAppAuthError, match="CRT"):
+            parse_rsa_private_key_pem(_wrap_pkcs1_pem(_encode_pkcs1_ints(mutated)))
+
+    # p == q rejected
+    n_sq = p * p
+    phi_sq = p - 1
+    d_sq = pow(e, -1, phi_sq)
+    with pytest.raises(GitHubAppAuthError, match="primes"):
+        parse_rsa_private_key_pem(_wrap_pkcs1_pem(_encode_pkcs1_ints([0, n_sq, e, d_sq, p, p, d_sq, d_sq, 1])))
+
+    # Even p rejected
+    even_p = 1 << 1024
+    odd_q = q
+    n_even = even_p * odd_q
+    with pytest.raises(GitHubAppAuthError, match="primes"):
+        parse_rsa_private_key_pem(_wrap_pkcs1_pem(_encode_pkcs1_ints([0, n_even, e, d, even_p, odd_q, 1, 1, 1])))
+
+    # Oversized modulus (> MAX_RSA_KEY_BITS) rejected cleanly
+    huge_n = (1 << MAX_RSA_KEY_BITS) + 1
+    with pytest.raises(GitHubAppAuthError, match=str(MAX_RSA_KEY_BITS)):
+        parse_rsa_private_key_pem(_wrap_pkcs1_pem(_encode_pkcs1_ints([0, huge_n, e, d, p, q, dp, dq, qinv])))
+
+    # Reject bool / non-int / overflow / NaN / inf arguments on sign_rs256_jwt and GitHubAppTokenManager
+    with pytest.raises(GitHubAppAuthError):
+        sign_rs256_jwt(cast(Any, True), p8_2k, now=fixed_now)
+    with pytest.raises(GitHubAppAuthError):
+        sign_rs256_jwt(9_223_372_036_854_775_808, p8_2k, now=fixed_now)
+    with pytest.raises(GitHubAppAuthError):
+        sign_rs256_jwt(1, p8_2k, now=fixed_now, iat_skew_seconds=cast(Any, True))
+    with pytest.raises(GitHubAppAuthError):
+        sign_rs256_jwt(1, p8_2k, now=fixed_now, ttl_seconds=cast(Any, True))
+    with pytest.raises(GitHubAppAuthError):
+        sign_rs256_jwt(1, p8_2k, now=fixed_now, ttl_seconds=cast(Any, 1.5))
+
+    for bad_timeout in (0, -1.0, float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError, match="timeout_seconds"):
+            GitHubAppTokenManager(timeout_seconds=cast(Any, bad_timeout))
+    for bad_skew in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="refresh_skew_seconds"):
+            GitHubAppTokenManager(refresh_skew_seconds=cast(Any, bad_skew))
+
+
+def test_github_app_http_errors_ssrf_monotonic_and_mirror_cache_403_behavior(tmp_path: Path) -> None:
+    """Verify HTTP failure/size/redaction edge cases, direct SSRF refusal, monotonic freshness, sync_mirror fetch,
+    attempt-1 403 non-eviction of fresh org token, and TimeoutExpired non-chaining."""
+    pkcs8_pem, _pkcs1_pem, _pub = _generate_ephemeral_rsa_keys(tmp_path, bits=2048)
+    cfg = GitHubAppAuthConfig(app_id=55, installation_id=66, private_key_env="APP_PEM")
+    host_env = {"PATH": os.environ.get("PATH", ""), "APP_PEM": pkcs8_pem}
+    wall_now = [datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC)]
+    mono_now = [1000.0]
+
+    # 1. Direct SSRF refusal + uppercase HTTPS normalization + explicit loopback opt-in
+    calls_urls: list[str] = []
+
+    def _ok_handler(request: httpx.Request) -> httpx.Response:
+        calls_urls.append(str(request.url))
+        exp = (wall_now[0] + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+        return httpx.Response(201, json={"token": f"ghs_tok_{len(calls_urls)}", "expires_at": exp})
+
+    ok_client = httpx.Client(transport=httpx.MockTransport(_ok_handler), follow_redirects=False)
+    mgr_strict = GitHubAppTokenManager(
+        http_client=ok_client,
+        host_env=host_env,
+        allowed_secret_envs={"APP_PEM"},
+        clock=lambda: wall_now[0],
+        monotonic_clock=lambda: mono_now[0],
+    )
+    try:
+        for blocked_url in (
+            "https://169.254.169.254/latest",
+            "https://10.0.0.1/api/v3",
+            "http://127.0.0.1:9443/api/v3",
+            "https://api.github.com/bad path",
+            "https://api.github.com\r\n",
+            "file:///etc/passwd",
+        ):
+            with pytest.raises(GitHubAppAuthError):
+                mgr_strict.get_installation_token(cfg, api_base_url=blocked_url)
+
+        # Uppercase HTTPS:// accepted and shares normalized cache key with lowercase https://
+        tok_upper, hit_upper = mgr_strict.get_installation_token(cfg, api_base_url="HTTPS://API.GITHUB.COM/")
+        assert hit_upper is False and calls_urls[-1].startswith("https://api.github.com/")
+        tok_lower, hit_lower = mgr_strict.get_installation_token(cfg, api_base_url="https://api.github.com")
+        assert hit_lower is True and tok_lower == tok_upper
+
+        # Backward NTP wall-clock jump still triggers proactive refresh via monotonic clock!
+        wall_now[0] = wall_now[0] - timedelta(minutes=30)  # wall clock jumped backward
+        mono_now[0] += 3350.0  # 3350s elapsed out of 3600s -> within 300s refresh_skew!
+        tok_after_ntp, hit_ntp = mgr_strict.get_installation_token(cfg)
+        assert hit_ntp is False and tok_after_ntp != tok_upper
+    finally:
+        ok_client.close()
+
+    # Loopback opt-in works on GitHubAppTokenManager
+    loop_client = httpx.Client(transport=httpx.MockTransport(_ok_handler), follow_redirects=False)
+    mgr_loop = GitHubAppTokenManager(
+        http_client=loop_client,
+        host_env=host_env,
+        allowed_secret_envs={"APP_PEM"},
+        allow_loopback=True,
+        clock=lambda: wall_now[0],
+        monotonic_clock=lambda: mono_now[0],
+    )
+    try:
+        tok_lb, hit_lb = mgr_loop.get_installation_token(cfg, api_base_url="http://127.0.0.1:9443/api/v3")
+        assert hit_lb is False and tok_lb.startswith("ghs_tok_")
+    finally:
+        loop_client.close()
+
+    # 2. HTTP failure edge cases: timeout, PEM-in-HTTPError redaction, truncated JWT & ghs_ redaction,
+    # non-JSON 500, oversized Content-Length & chunked body, invalid JSON, empty token, expired expires_at
+    dashes = "-" * 5
+    fake_pem_leak = f"{dashes}BEGIN RSA PRIVATE KEY{dashes} leak"
+    responses_queue: list[object] = [
+        httpx.ReadTimeout("timed out sending eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiI1NSJ9 and ghs_leakedToken99"),
+        httpx.ConnectError(f"boom {fake_pem_leak}"),
+        httpx.Response(500, text="<html>500 eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiI1NSJ9 ghs_errTok77</html>"),
+        httpx.Response(201, content=b"x" * 10, headers={"content-length": "999999"}),
+        httpx.Response(201, content=b"x" * (65 * 1024)),
+        httpx.Response(201, content=b"not-valid-json"),
+        httpx.Response(201, json=["not-an-object"]),
+        httpx.Response(201, json={"token": "   ", "expires_at": "2027-01-01T13:00:00Z"}),
+        httpx.Response(201, json={"token": "ghs_valid_tok", "expires_at": "2027-01-01T11:00:00Z"}),
+    ]
+
+    def _err_handler(_request: httpx.Request) -> httpx.Response:
+        nxt = responses_queue.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        assert isinstance(nxt, httpx.Response)
+        return nxt
+
+    err_client = httpx.Client(transport=httpx.MockTransport(_err_handler), follow_redirects=False)
+    mgr_err = GitHubAppTokenManager(
+        http_client=err_client,
+        host_env=host_env,
+        allowed_secret_envs={"APP_PEM"},
+        clock=lambda: datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC),
+    )
+    try:
+        # ReadTimeout with truncated JWT + ghs_ token scrubbed
+        with pytest.raises(GitHubAppAuthError) as e_timeout:
+            mgr_err.get_installation_token(cfg)
+        assert "eyJhbGciOiJSUzI1NiJ9" not in str(e_timeout.value)
+        assert "ghs_leakedToken99" not in str(e_timeout.value)
+        assert "[REDACTED]" in str(e_timeout.value)
+
+        # ConnectError containing PEM material scrubbed
+        with pytest.raises(GitHubAppAuthError) as e_pem_http:
+            mgr_err.get_installation_token(cfg)
+        assert "BEGIN RSA PRIVATE KEY" not in str(e_pem_http.value)
+        assert "[REDACTED]" in str(e_pem_http.value)
+
+        # Non-JSON 500 error body with truncated JWT + ghs_ token scrubbed
+        with pytest.raises(GitHubAppAuthError) as e_500:
+            mgr_err.get_installation_token(cfg)
+        assert "HTTP 500" in str(e_500.value)
+        assert "eyJhbGciOiJSUzI1NiJ9" not in str(e_500.value)
+        assert "ghs_errTok77" not in str(e_500.value)
+
+        # Oversized Content-Length and oversized streaming body rejected
+        with pytest.raises(GitHubAppAuthError, match="maximum allowed size"):
+            mgr_err.get_installation_token(cfg)
+        with pytest.raises(GitHubAppAuthError, match="maximum allowed size"):
+            mgr_err.get_installation_token(cfg)
+
+        # Invalid JSON, non-object payload, empty token, and already-expired token rejected
+        with pytest.raises(GitHubAppAuthError, match="invalid JSON"):
+            mgr_err.get_installation_token(cfg)
+        with pytest.raises(GitHubAppAuthError, match="non-object"):
+            mgr_err.get_installation_token(cfg)
+        with pytest.raises(GitHubAppAuthError, match="empty token"):
+            mgr_err.get_installation_token(cfg)
+        with pytest.raises(GitHubAppAuthError, match="already expired"):
+            mgr_err.get_installation_token(cfg)
+    finally:
+        err_client.close()
+
+    # 3. MirrorCache: sync_mirror git fetch uses GitHub App auth, attempt-1 403 does NOT evict fresh org token,
+    # and TimeoutExpired raises MirrorCacheError without chaining __cause__.
+    mint_count = 0
+
+    def _mint_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal mint_count
+        mint_count += 1
+        exp = (datetime(2027, 1, 1, 13, 0, 0, tzinfo=UTC)).isoformat().replace("+00:00", "Z")
+        return httpx.Response(201, json={"token": f"ghs_org_token_{mint_count}", "expires_at": exp})
+
+    mc_client = httpx.Client(transport=httpx.MockTransport(_mint_handler), follow_redirects=False)
+    mc_mgr = GitHubAppTokenManager(
+        http_client=mc_client,
+        host_env=host_env,
+        allowed_secret_envs={"APP_PEM"},
+        clock=lambda: datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC),
+    )
+    try:
+        spy_log = tmp_path / "spy-fetch.jsonl"
+        spy_git = tmp_path / "spy-fetch-git"
+        spy_git.write_text(
+            textwrap.dedent(
+                f"""\
+                #!{sys.executable}
+                import os, subprocess, sys, time
+                from pathlib import Path
+                import orjson
+
+                askpass = os.environ.get("GIT_ASKPASS")
+                pass_out = subprocess.check_output([askpass, "Password:"], text=True).strip() if askpass else None
+                argv = sys.argv[1:]
+                with Path({str(spy_log)!r}).open("ab") as fh:
+                    fh.write(orjson.dumps({{"argv": argv, "pass": pass_out}}) + b"\\n")
+
+                joined = " ".join(argv)
+                if "hang-timeout" in joined:
+                    sys.stderr.write("secret=" + (pass_out or ""))
+                    sys.stderr.flush()
+                    time.sleep(5)
+                if "repo-403" in joined:
+                    sys.stderr.write("fatal: unable to access repo: The requested URL returned error: 403 " + (pass_out or ""))
+                    sys.exit(128)
+                if "init" in argv and "--bare" in argv:
+                    target = Path(argv[-1])
+                    target.mkdir(parents=True, exist_ok=True)
+                    (target / "HEAD").write_text("ref: refs/heads/main\\n", encoding="utf-8")
+                    sys.exit(0)
+                if "rev-parse" in argv:
+                    print("a" * 40)
+                    sys.exit(0)
+                if "ls-remote" in argv:
+                    print("a" * 40 + "\\trefs/heads/main")
+                    sys.exit(0)
+                sys.exit(0)
+                """
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(spy_git, 0o755)
+
+        cache = MirrorCache(
+            tmp_path / "mc-work",
+            git_binary=str(spy_git),
+            git_timeout_seconds=1,
+            allowed_secret_envs={"APP_PEM"},
+            github_app_token_manager=mc_mgr,
+            host_env=host_env,
+        )
+
+        # a) sync_mirror git fetch attaches freshly minted GitHub App token via GIT_ASKPASS
+        fetch_repo = _make_github_repo(
+            10,
+            "acme/fetch-app",
+            clone_url="https://github.com/acme/fetch-app.git",
+            app_id=55,
+            installation_id=66,
+            private_key_env="APP_PEM",
+        )
+        _, sha, is_default, _ = cache.sync_mirror(fetch_repo)
+        assert sha == "a" * 40 and is_default is True
+        assert mint_count == 1
+        logged = [orjson.loads(line) for line in spy_log.read_bytes().splitlines()]
+        fetch_call = next(entry for entry in logged if "fetch" in entry["argv"])
+        assert fetch_call["pass"] == "ghs_org_token_1"
+
+        # b) Cached token hitting 403 on repo-403 invalidates attempt-0 and mints fresh token #2;
+        # attempt-1 403 MUST NOT evict fresh token #2 from the shared org cache!
+        forbidden_repo = _make_github_repo(
+            11,
+            "acme/repo-403",
+            clone_url="https://github.com/acme/repo-403.git",
+            app_id=55,
+            installation_id=66,
+            private_key_env="APP_PEM",
+        )
+        with pytest.raises(MirrorCacheError) as err_403:
+            cache.ls_remote_head(forbidden_repo)
+        assert mint_count == 2
+        assert "ghs_org_token_2" not in str(err_403.value)
+
+        # Sibling healthy repo gets a CACHE HIT on ghs_org_token_2 (zero extra mint!)
+        sibling_tok, sibling_cached = mc_mgr.get_installation_token(cfg)
+        assert sibling_cached is True and sibling_tok == "ghs_org_token_2"
+        assert mint_count == 2
+
+        # Cold-cache (from_cache=False) 403 ALSO must not evict freshly minted token #3
+        mc_mgr.invalidate(cfg)
+        with pytest.raises(MirrorCacheError):
+            cache.ls_remote_head(forbidden_repo)
+        assert mint_count == 3
+        kept_tok, kept_cached = mc_mgr.get_installation_token(cfg)
+        assert kept_cached is True and kept_tok == "ghs_org_token_3"
+
+        # c) TimeoutExpired raises MirrorCacheError with __cause__ is None (never retaining unredacted stderr)
+        hang_repo = _make_github_repo(
+            12,
+            "acme/hang-timeout",
+            clone_url="https://github.com/acme/hang-timeout.git",
+            app_id=55,
+            installation_id=66,
+            private_key_env="APP_PEM",
+        )
+        with pytest.raises(MirrorCacheError, match="timed out") as timeout_err:
+            cache.ls_remote_head(hang_repo, timeout=1)
+        assert timeout_err.value.__cause__ is None
+        assert "ghs_org_token_3" not in str(timeout_err.value)
+        cache.close()
+    finally:
+        mc_client.close()

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from factory_core.security import (
     DEFAULT_ALLOWED_SECRET_FILE_DIRS,
+    INT64_MAX,
     MAX_PRIVATE_KEY_BYTES,
     GitHubAppAuthConfig,
     contains_pem_material,
@@ -47,14 +48,18 @@ def test_github_app_config_pem_rejection_and_secret_file_guards(tmp_path: Path) 
     with pytest.raises(ValueError, match="PEM"):
         validate_secret_file_ref(pem_sample, allowed_dirs=(tmp_path,))
 
-    # Default allowlist and parser validation
-    assert "/var/run/secrets" in DEFAULT_ALLOWED_SECRET_FILE_DIRS
+    # Default allowlist is narrowed to dedicated eidos-factory secret subdirs (never exposing k8s SA tokens)
+    assert DEFAULT_ALLOWED_SECRET_FILE_DIRS == (
+        "/var/run/secrets/eidos-factory",
+        "/run/secrets/eidos-factory",
+        "/etc/eidos-factory/secrets",
+    )
     assert parse_allowed_secret_file_dirs(None) is None
     assert parse_allowed_secret_file_dirs("   ") is None
     parsed_dirs = parse_allowed_secret_file_dirs(
-        "/var/run/secrets/gh, /etc/eidos-factory/secrets/, /var/run/secrets/gh"
+        "/var/run/secrets/eidos-factory/gh, /etc/eidos-factory/secrets/, /var/run/secrets/eidos-factory/gh"
     )
-    assert parsed_dirs == ("/var/run/secrets/gh", "/etc/eidos-factory/secrets")
+    assert parsed_dirs == ("/var/run/secrets/eidos-factory/gh", "/etc/eidos-factory/secrets")
 
     for bad_dirs in (
         "relative/dir",
@@ -62,13 +67,14 @@ def test_github_app_config_pem_rejection_and_secret_file_guards(tmp_path: Path) 
         "/",
         "/etc",
         "/tmp",
+        "/var/run",
         "/var/run/secrets\\bad",
         "https://x",
     ):
         with pytest.raises(ValueError):
             parse_allowed_secret_file_dirs(bad_dirs)
 
-    # Path traversal, disallowed roots, control chars, URLs, trailing slash, and whitespace rejected
+    # Path traversal, disallowed roots (incl. k8s serviceaccount token dir), control chars, URLs, trailing slash rejected
     assert (
         validate_secret_file_ref("/var/run/secrets/eidos-factory/github-app/private-key.pem")
         == "/var/run/secrets/eidos-factory/github-app/private-key.pem"
@@ -79,18 +85,19 @@ def test_github_app_config_pem_rejection_and_secret_file_guards(tmp_path: Path) 
     for bad_path in (
         "relative/private-key.pem",
         "/etc/passwd",
-        "/var/run/secrets",
-        "/var/run/secrets/",
-        "/var/run/secrets/github-app/../../etc/passwd",
-        "/var/run/secrets/github-app/./",
-        "/var/run/secrets/github-app/.",
-        " /var/run/secrets/github-app/key.pem",
-        "/var/run/secrets/github-app/key.pem ",
-        "/var/run/secrets/github-app/key\n.pem",
-        "/var/run/secrets/github-app/key\x00.pem",
-        "/var/run/secrets/github-app\\key.pem",
-        "file:///var/run/secrets/github-app/key.pem",
-        "-/var/run/secrets/github-app/key.pem",
+        "/var/run/secrets/kubernetes.io/serviceaccount/token",
+        "/var/run/secrets/eidos-factory",
+        "/var/run/secrets/eidos-factory/",
+        "/var/run/secrets/eidos-factory/github-app/../../etc/passwd",
+        "/var/run/secrets/eidos-factory/github-app/./",
+        "/var/run/secrets/eidos-factory/github-app/.",
+        " /var/run/secrets/eidos-factory/github-app/key.pem",
+        "/var/run/secrets/eidos-factory/github-app/key.pem ",
+        "/var/run/secrets/eidos-factory/github-app/key\n.pem",
+        "/var/run/secrets/eidos-factory/github-app/key\x00.pem",
+        "/var/run/secrets/eidos-factory/github-app\\key.pem",
+        "file:///var/run/secrets/eidos-factory/github-app/key.pem",
+        "-/var/run/secrets/eidos-factory/github-app/key.pem",
     ):
         with pytest.raises(ValueError):
             validate_secret_file_ref(bad_path)
@@ -101,7 +108,7 @@ def test_github_app_config_pem_rejection_and_secret_file_guards(tmp_path: Path) 
     ts_dir.mkdir(parents=True)
     real_pem = ts_dir / "private-key.pem"
     real_pem.write_text(pem_sample, encoding="utf-8")
-    os.chmod(real_pem, 0o440)
+    os.chmod(real_pem, 0o444)
     data_link = secrets_dir / "..data"
     data_link.symlink_to(ts_dir)
     mounted_pem = secrets_dir / "private-key.pem"
@@ -147,10 +154,11 @@ def test_github_app_config_pem_rejection_and_secret_file_guards(tmp_path: Path) 
     with pytest.raises(ValueError, match="regular file"):
         resolve_secret_file(str(fifo_path), allowed_dirs=(secrets_dir,))
 
-    # PEM env normalization (supports real CRLF and literal '\n', rejects null/empty/oversized/denylisted)
+    # PEM env normalization (supports real CRLF, UTF-8 BOM, and literal '\n', rejects null/empty/oversized/denylisted)
     escaped_pem = pem_sample.replace("\n", "\\n")
     assert normalize_pem_text(escaped_pem) == pem_sample
     assert normalize_pem_text(pem_sample.replace("\n", "\r\n")) == pem_sample
+    assert normalize_pem_text("\ufeff" + pem_sample) == pem_sample
     assert (
         resolve_pem_secret_env(
             "GITHUB_APP_KEY",
@@ -170,8 +178,8 @@ def test_github_app_config_pem_rejection_and_secret_file_guards(tmp_path: Path) 
     assert validate_github_app_config(forge="github", token_env="GITHUB_TOKEN") is None
     cfg_env = validate_github_app_config(
         forge="github",
-        app_id=42,
-        installation_id=99,
+        app_id=INT64_MAX,
+        installation_id=INT64_MAX,
         private_key_env="GH_APP_KEY",
         allowed_envs={"GH_APP_KEY"},
     )
@@ -188,14 +196,16 @@ def test_github_app_config_pem_rejection_and_secret_file_guards(tmp_path: Path) 
     assert isinstance(cfg_file, GitHubAppAuthConfig)
     assert cfg_file.key_source_kind == "file" and cfg_file.key_ref == str(mounted_pem)
 
-    # Reject non-github forge, dual PAT + App, missing ID, bool ID, zero ID, both env+file, neither env+file
+    # Reject non-github forge, dual PAT + App, missing ID, bool/non-int/zero/>INT64_MAX IDs, both env+file, neither
     bad_configs: list[dict[str, Any]] = [
         {"forge": "gitlab", "app_id": 1, "installation_id": 2, "private_key_env": "GH_APP_KEY"},
         {"forge": "github", "token_env": "GITHUB_TOKEN", "app_id": 1, "installation_id": 2, "private_key_env": "K"},
         {"forge": "github", "app_id": None, "installation_id": 2, "private_key_env": "GH_APP_KEY"},
         {"forge": "github", "app_id": True, "installation_id": 2, "private_key_env": "GH_APP_KEY"},
         {"forge": "github", "app_id": 0, "installation_id": 2, "private_key_env": "GH_APP_KEY"},
+        {"forge": "github", "app_id": INT64_MAX + 1, "installation_id": 2, "private_key_env": "GH_APP_KEY"},
         {"forge": "github", "app_id": 1, "installation_id": 0, "private_key_env": "GH_APP_KEY"},
+        {"forge": "github", "app_id": 1, "installation_id": INT64_MAX + 1, "private_key_env": "GH_APP_KEY"},
         {"forge": "github", "app_id": 1, "installation_id": 2},
         {
             "forge": "github",
@@ -209,11 +219,24 @@ def test_github_app_config_pem_rejection_and_secret_file_guards(tmp_path: Path) 
         with pytest.raises(ValueError):
             validate_github_app_config(allowed_secret_file_dirs=(secrets_dir,), **kwargs)
 
-    # Direct DTO guards
+    # Direct DTO guards (non-int, bool, <=0, >INT64_MAX, both/neither key ref)
     with pytest.raises(ValueError):
         GitHubAppAuthConfig(app_id=0, installation_id=1, private_key_env="K")
     with pytest.raises(ValueError):
-        GitHubAppAuthConfig(app_id=1, installation_id=1, private_key_env="K", private_key_file="/var/run/secrets/k")
+        GitHubAppAuthConfig(app_id=INT64_MAX + 1, installation_id=1, private_key_env="K")
+    with pytest.raises(ValueError):
+        GitHubAppAuthConfig(app_id=1, installation_id=INT64_MAX + 1, private_key_env="K")
+    with pytest.raises(ValueError):
+        GitHubAppAuthConfig(app_id=cast(Any, "123"), installation_id=1, private_key_env="K")
+    with pytest.raises(ValueError):
+        GitHubAppAuthConfig(app_id=1, installation_id=cast(Any, "123"), private_key_env="K")
+    with pytest.raises(ValueError):
+        GitHubAppAuthConfig(
+            app_id=1,
+            installation_id=1,
+            private_key_env="K",
+            private_key_file="/var/run/secrets/eidos-factory/k",
+        )
 
     # GHES API base URL derivation + SSRF enforcement
     assert github_api_base_url(None) == "https://api.github.com"
@@ -227,7 +250,16 @@ def test_github_app_config_pem_rejection_and_secret_file_guards(tmp_path: Path) 
     with pytest.raises(ValueError):
         github_api_base_url("https://169.254.169.254/acme/repo.git")
 
-    # Multi-secret redaction scrubs longest first without partial remnants
+    # Multi-secret redaction scrubs longest first AND scrubs truncated JWT / GitHub token patterns
     scrubbed = redact_secrets("leak=abcdef123456 and abcdef", ["abcdef", "abcdef123456"])
     assert "abcdef" not in scrubbed and "123456" not in scrubbed
     assert scrubbed == "leak=[REDACTED] and [REDACTED]"
+
+    pattern_scrubbed = redact_secrets(
+        "jwt=eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiIxMjM tok=ghs_secretToken_123 pat=ghp_abc123",
+        (),
+    )
+    assert "eyJhbGciOiJSUzI1NiJ9" not in pattern_scrubbed
+    assert "ghs_secretToken_123" not in pattern_scrubbed
+    assert "ghp_abc123" not in pattern_scrubbed
+    assert pattern_scrubbed == "jwt=[REDACTED] tok=[REDACTED] pat=[REDACTED]"

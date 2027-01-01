@@ -8,21 +8,26 @@ import logging
 import math
 import secrets
 import threading
+import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 import orjson
 
 from factory_core.security import (
+    INT64_MAX,
+    MAX_PRIVATE_KEY_BYTES,
     MIN_RSA_KEY_BITS,
     GitHubAppAuthConfig,
     contains_pem_material,
     redact_secrets,
     resolve_pem_secret_env,
     resolve_secret_file,
+    validate_clone_url,
 )
 
 _logger = logging.getLogger(__name__)
@@ -34,6 +39,8 @@ DEFAULT_REFRESH_SKEW_SECONDS = 300
 DEFAULT_JWT_IAT_SKEW_SECONDS = 60
 DEFAULT_JWT_TTL_SECONDS = 480
 MAX_JWT_LIFETIME_SECONDS = 600
+MAX_RSA_KEY_BITS = 16384
+MAX_GITHUB_API_RESPONSE_BYTES = 64 * 1024
 
 # RFC 8017 §9.2 Note 1 DigestInfo DER prefix for SHA-256 (19 bytes).
 _SHA256_DIGEST_INFO_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
@@ -67,10 +74,11 @@ class RSAPrivateKey:
 
 @dataclass(frozen=True, slots=True)
 class CachedInstallationToken:
-    """In-memory cached GitHub App installation access token with UTC expiry."""
+    """In-memory cached GitHub App installation access token with UTC and monotonic expiry."""
 
     token: str
     expires_at: datetime
+    expires_monotonic: float = 0.0
 
     def __repr__(self) -> str:
         return f"CachedInstallationToken(expires_at={self.expires_at.isoformat()!r})"
@@ -134,21 +142,26 @@ def _parse_pkcs1_rsa_private_key(der: bytes) -> RSAPrivateKey:
     if pos != len(seq_body):
         raise GitHubAppAuthError("Malformed PKCS#1 RSA private key: unexpected trailing fields.")
 
-    version, n, e, d, p, q, _dp, _dq, _qinv = ints
+    version, n, e, d, p, q, dp, dq, qinv = ints
     if version != 0:
         raise GitHubAppAuthError("Unsupported PKCS#1 RSA private key version; only two-prime RSA keys are supported.")
-    if n.bit_length() < MIN_RSA_KEY_BITS:
+    bits = n.bit_length()
+    if bits < MIN_RSA_KEY_BITS:
         raise GitHubAppAuthError(f"RSA private key must be at least {MIN_RSA_KEY_BITS} bits.")
+    if bits > MAX_RSA_KEY_BITS:
+        raise GitHubAppAuthError(f"RSA private key must not exceed {MAX_RSA_KEY_BITS} bits.")
     if e < 3 or (e & 1) == 0 or e >= n:
         raise GitHubAppAuthError("Invalid RSA public exponent in private key.")
     if d <= 1 or d >= n:
         raise GitHubAppAuthError("Invalid RSA private exponent in private key.")
-    if p <= 1 or q <= 1 or p * q != n:
-        raise GitHubAppAuthError("RSA private key primes do not match modulus.")
+    if p <= 2 or q <= 2 or (p & 1) == 0 or (q & 1) == 0 or p == q or p * q != n:
+        raise GitHubAppAuthError("RSA private key primes are invalid or do not match modulus.")
     # OpenSSL 3 / FIPS 186-4 compute d modulo Carmichael's lambda(n) = lcm(p - 1, q - 1), not always Euler's (p-1)(q-1).
     carmichael = math.lcm(p - 1, q - 1)
     if (e * d) % carmichael != 1:
         raise GitHubAppAuthError("RSA private key exponents fail consistency verification.")
+    if dp != d % (p - 1) or dq != d % (q - 1) or qinv <= 0 or qinv >= p or (qinv * q) % p != 1:
+        raise GitHubAppAuthError("RSA private key CRT parameters fail consistency verification.")
     return RSAPrivateKey(n=n, e=e, d=d)
 
 
@@ -187,8 +200,14 @@ def parse_rsa_private_key_pem(pem_text: str) -> RSAPrivateKey:
         raise GitHubAppAuthError("GitHub App private key PEM is empty.")
     if "\x00" in pem_text:
         raise GitHubAppAuthError("GitHub App private key PEM contains forbidden null bytes.")
+    if len(pem_text.encode("utf-8")) > MAX_PRIVATE_KEY_BYTES:
+        raise GitHubAppAuthError(
+            f"GitHub App private key PEM exceeds maximum allowed size ({MAX_PRIVATE_KEY_BYTES} bytes)."
+        )
 
-    normalized = pem_text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    normalized = pem_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        raise GitHubAppAuthError("GitHub App private key PEM is empty.")
     upper = normalized.upper()
     if any(marker in upper for marker in _ENCRYPTED_MARKERS):
         raise GitHubAppAuthError("Encrypted GitHub App private keys are not supported; provide an unencrypted PEM.")
@@ -251,12 +270,12 @@ def sign_rs256_jwt(
     ttl_seconds: int = DEFAULT_JWT_TTL_SECONDS,
 ) -> str:
     """Mint a short-lived RS256 GitHub App JWT with strict iat/exp bounds (<= 600s total lifetime)."""
-    if isinstance(app_id, bool) or not isinstance(app_id, int) or app_id < 1:
-        raise GitHubAppAuthError("'app_id' must be a positive integer.")
-    if iat_skew_seconds < 0:
-        raise GitHubAppAuthError("'iat_skew_seconds' must be >= 0.")
-    if ttl_seconds < 1:
-        raise GitHubAppAuthError("'ttl_seconds' must be >= 1.")
+    if isinstance(app_id, bool) or not isinstance(app_id, int) or app_id < 1 or app_id > INT64_MAX:
+        raise GitHubAppAuthError("'app_id' must be a positive 64-bit integer.")
+    if isinstance(iat_skew_seconds, bool) or not isinstance(iat_skew_seconds, int) or iat_skew_seconds < 0:
+        raise GitHubAppAuthError("'iat_skew_seconds' must be a non-negative integer.")
+    if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or ttl_seconds < 1:
+        raise GitHubAppAuthError("'ttl_seconds' must be a positive integer.")
     if iat_skew_seconds + ttl_seconds > MAX_JWT_LIFETIME_SECONDS:
         raise GitHubAppAuthError(
             f"GitHub App JWT lifetime (iat_skew + ttl) must not exceed {MAX_JWT_LIFETIME_SECONDS} seconds."
@@ -271,8 +290,8 @@ def sign_rs256_jwt(
     now_ts = int(current.timestamp())
     header = {"alg": "RS256", "typ": "JWT"}
     payload = {
-        "iat": now_ts - int(iat_skew_seconds),
-        "exp": now_ts + int(ttl_seconds),
+        "iat": now_ts - iat_skew_seconds,
+        "exp": now_ts + ttl_seconds,
         "iss": str(app_id),
     }
     encoded_header = _b64url_encode(orjson.dumps(header, option=orjson.OPT_SORT_KEYS))
@@ -282,13 +301,37 @@ def sign_rs256_jwt(
     return f"{encoded_header}.{encoded_payload}.{_b64url_encode(signature)}"
 
 
-def _normalize_api_base_url(api_base_url: str) -> str:
-    cleaned = api_base_url.strip().rstrip("/")
-    if not cleaned.startswith(("https://", "http://")):
-        raise GitHubAppAuthError(f"Unsupported GitHub API base URL scheme: {cleaned!r}")
-    if "?" in cleaned or "#" in cleaned or "@" in cleaned:
-        raise GitHubAppAuthError("GitHub API base URL must not contain userinfo, query parameters, or fragments.")
-    return cleaned
+def _normalize_api_base_url(
+    api_base_url: str,
+    *,
+    allow_private_host: bool = False,
+    allow_loopback: bool = False,
+) -> str:
+    if not isinstance(api_base_url, str) or not api_base_url:
+        raise GitHubAppAuthError("GitHub API base URL must be a non-empty string.")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch == "\\" for ch in api_base_url):
+        raise GitHubAppAuthError("GitHub API base URL must not contain whitespace, control characters, or backslashes.")
+    candidate = api_base_url.rstrip("/")
+    try:
+        validated = validate_clone_url(
+            candidate,
+            forge="github",
+            allow_local_paths=False,
+            allow_private_host=allow_private_host,
+            allow_loopback=allow_loopback,
+        )
+    except ValueError as exc:
+        raise GitHubAppAuthError(f"Blocked GitHub API base URL: {exc}") from None
+
+    parsed = urlsplit(validated)
+    scheme = parsed.scheme.lower()
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    host_part = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
+    port = parsed.port
+    if port is not None and not ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)):
+        host_part = f"{host_part}:{port}"
+    path = parsed.path.rstrip("/")
+    return f"{scheme}://{host_part}{path}"
 
 
 def _parse_github_expiry(raw: object) -> datetime:
@@ -314,18 +357,30 @@ class GitHubAppTokenManager:
         allowed_secret_file_dirs: Sequence[str | Path] | None = None,
         host_env: Mapping[str, str] | None = None,
         clock: Callable[[], datetime] | None = None,
+        monotonic_clock: Callable[[], float] | None = None,
+        allow_private_host: bool = False,
+        allow_loopback: bool = False,
     ) -> None:
-        if timeout_seconds <= 0:
-            raise ValueError("timeout_seconds must be > 0.")
-        if refresh_skew_seconds < 0:
-            raise ValueError("refresh_skew_seconds must be >= 0.")
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds)
+            or timeout_seconds <= 0
+        ):
+            raise ValueError("timeout_seconds must be a finite number > 0.")
+        if (
+            isinstance(refresh_skew_seconds, bool)
+            or not isinstance(refresh_skew_seconds, int)
+            or refresh_skew_seconds < 0
+        ):
+            raise ValueError("refresh_skew_seconds must be a non-negative integer.")
 
         self._owns_client = http_client is None
         self._client = (
             http_client if http_client is not None else httpx.Client(timeout=timeout_seconds, follow_redirects=False)
         )
         self.timeout_seconds = float(timeout_seconds)
-        self.refresh_skew_seconds = int(refresh_skew_seconds)
+        self.refresh_skew_seconds = refresh_skew_seconds
         self.allowed_secret_envs = (
             frozenset(name.strip().upper() for name in allowed_secret_envs if name.strip())
             if allowed_secret_envs is not None
@@ -336,6 +391,9 @@ class GitHubAppTokenManager:
         )
         self._host_env = host_env
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._monotonic_clock = monotonic_clock or time.monotonic
+        self.allow_private_host = bool(allow_private_host)
+        self.allow_loopback = bool(allow_loopback)
 
         self._map_lock = threading.Lock()
         self._key_locks: dict[_CacheKey, threading.Lock] = {}
@@ -350,9 +408,16 @@ class GitHubAppTokenManager:
         now = self._clock()
         return now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
 
+    def _monotonic_now(self) -> float:
+        return float(self._monotonic_clock())
+
     def _cache_key(self, config: GitHubAppAuthConfig, api_base_url: str) -> _CacheKey:
         return (
-            _normalize_api_base_url(api_base_url),
+            _normalize_api_base_url(
+                api_base_url,
+                allow_private_host=self.allow_private_host,
+                allow_loopback=self.allow_loopback,
+            ),
             config.app_id,
             config.installation_id,
             config.key_source_kind,
@@ -367,8 +432,10 @@ class GitHubAppTokenManager:
                 self._key_locks[key] = lock
             return lock
 
-    def _is_fresh(self, entry: CachedInstallationToken, now: datetime) -> bool:
-        return now + timedelta(seconds=self.refresh_skew_seconds) < entry.expires_at
+    def _is_fresh(self, entry: CachedInstallationToken, now: datetime, mono_now: float) -> bool:
+        wall_fresh = now + timedelta(seconds=self.refresh_skew_seconds) < entry.expires_at
+        mono_fresh = mono_now + float(self.refresh_skew_seconds) < entry.expires_monotonic
+        return wall_fresh and mono_fresh
 
     def _load_pem(self, config: GitHubAppAuthConfig) -> str:
         try:
@@ -395,6 +462,7 @@ class GitHubAppTokenManager:
         *,
         api_base_url: str,
         now: datetime,
+        mono_now: float,
     ) -> CachedInstallationToken:
         pem_text = self._load_pem(config)
         secrets_to_scrub: list[str] = [pem_text]
@@ -411,37 +479,62 @@ class GitHubAppTokenManager:
                 "X-GitHub-Api-Version": DEFAULT_GITHUB_API_VERSION,
                 "User-Agent": "eidos-factory-worker-indexer",
             }
-            resp = self._client.post(
+            with self._client.stream(
+                "POST",
                 url,
                 headers=headers,
                 timeout=self.timeout_seconds,
                 follow_redirects=False,
-            )
+            ) as resp:
+                status_code = resp.status_code
+                if 300 <= status_code < 400:
+                    raise GitHubAppAuthError(
+                        f"GitHub App token exchange refused redirect (HTTP {status_code}) "
+                        f"for app_id={config.app_id} installation_id={config.installation_id}."
+                    )
+                raw_cl = resp.headers.get("content-length")
+                if raw_cl is not None:
+                    try:
+                        if int(raw_cl.strip()) > MAX_GITHUB_API_RESPONSE_BYTES:
+                            raise GitHubAppAuthError(
+                                f"GitHub App token exchange response exceeds maximum allowed size "
+                                f"({MAX_GITHUB_API_RESPONSE_BYTES} bytes) for app_id={config.app_id} "
+                                f"installation_id={config.installation_id}."
+                            )
+                    except ValueError:
+                        pass
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_bytes(chunk_size=8192):
+                    total += len(chunk)
+                    if total > MAX_GITHUB_API_RESPONSE_BYTES:
+                        raise GitHubAppAuthError(
+                            f"GitHub App token exchange response exceeds maximum allowed size "
+                            f"({MAX_GITHUB_API_RESPONSE_BYTES} bytes) for app_id={config.app_id} "
+                            f"installation_id={config.installation_id}."
+                        )
+                    chunks.append(chunk)
+                content = b"".join(chunks)
 
-            if 300 <= resp.status_code < 400:
-                raise GitHubAppAuthError(
-                    f"GitHub App token exchange refused redirect (HTTP {resp.status_code}) "
-                    f"for app_id={config.app_id} installation_id={config.installation_id}."
-                )
-            if resp.status_code not in (200, 201):
+            if status_code not in (200, 201):
                 detail = ""
                 try:
-                    err_body = orjson.loads(resp.content)
+                    err_body = orjson.loads(content)
                     if isinstance(err_body, Mapping) and isinstance(err_body.get("message"), str):
                         detail = err_body["message"].strip()
                 except (orjson.JSONDecodeError, ValueError):
-                    detail = resp.text.strip()
+                    detail = content.decode("utf-8", errors="replace").strip()
                 safe_detail = redact_secrets(detail, secrets_to_scrub)[:200]
                 if contains_pem_material(safe_detail):
                     safe_detail = "[REDACTED]"
                 suffix = f": {safe_detail}" if safe_detail else ""
                 raise GitHubAppAuthError(
-                    f"GitHub App token exchange failed (HTTP {resp.status_code}) "
+                    f"GitHub App token exchange failed (HTTP {status_code}) "
                     f"for app_id={config.app_id} installation_id={config.installation_id}{suffix}"
                 )
 
             try:
-                body = orjson.loads(resp.content)
+                body = orjson.loads(content)
             except (orjson.JSONDecodeError, ValueError):
                 raise GitHubAppAuthError(
                     f"GitHub App token exchange returned invalid JSON "
@@ -474,6 +567,8 @@ class GitHubAppTokenManager:
                     f"for app_id={config.app_id} installation_id={config.installation_id}."
                 )
 
+            ttl_seconds = (expires_at - now).total_seconds()
+            expires_monotonic = mono_now + ttl_seconds
             _logger.debug(
                 "Minted GitHub App installation token app_id=%d installation_id=%d key_source=%s expires_at=%s",
                 config.app_id,
@@ -481,11 +576,17 @@ class GitHubAppTokenManager:
                 config.key_source_kind,
                 expires_at.isoformat(),
             )
-            return CachedInstallationToken(token=minted_token, expires_at=expires_at)
+            return CachedInstallationToken(
+                token=minted_token,
+                expires_at=expires_at,
+                expires_monotonic=expires_monotonic,
+            )
         except GitHubAppAuthError as exc:
             raise GitHubAppAuthError(redact_secrets(str(exc), secrets_to_scrub)) from None
         except httpx.HTTPError as exc:
             safe_msg = redact_secrets(str(exc), secrets_to_scrub)[:200]
+            if contains_pem_material(safe_msg):
+                safe_msg = "[REDACTED]"
             raise GitHubAppAuthError(
                 f"GitHub App token exchange HTTP error for app_id={config.app_id} "
                 f"installation_id={config.installation_id}: {safe_msg}"
@@ -501,21 +602,28 @@ class GitHubAppTokenManager:
         key = self._cache_key(config, api_base_url)
         norm_base = key[0]
         now = self._now()
+        mono_now = self._monotonic_now()
 
         with self._map_lock:
             cached = self._cache.get(key)
-        if cached is not None and self._is_fresh(cached, now):
+        if cached is not None and self._is_fresh(cached, now, mono_now):
             return cached.token, True
 
         key_lock = self._lock_for(key)
         with key_lock:
             now = self._now()
+            mono_now = self._monotonic_now()
             with self._map_lock:
                 cached = self._cache.get(key)
-            if cached is not None and self._is_fresh(cached, now):
+            if cached is not None and self._is_fresh(cached, now, mono_now):
                 return cached.token, True
 
-            fresh = self._exchange_installation_token(config, api_base_url=norm_base, now=now)
+            fresh = self._exchange_installation_token(
+                config,
+                api_base_url=norm_base,
+                now=now,
+                mono_now=mono_now,
+            )
             with self._map_lock:
                 self._cache[key] = fresh
             return fresh.token, False
@@ -544,7 +652,9 @@ __all__ = [
     "DEFAULT_JWT_IAT_SKEW_SECONDS",
     "DEFAULT_JWT_TTL_SECONDS",
     "DEFAULT_REFRESH_SKEW_SECONDS",
+    "MAX_GITHUB_API_RESPONSE_BYTES",
     "MAX_JWT_LIFETIME_SECONDS",
+    "MAX_RSA_KEY_BITS",
     "CachedInstallationToken",
     "GitHubAppAuthError",
     "GitHubAppTokenManager",
