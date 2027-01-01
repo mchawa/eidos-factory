@@ -177,7 +177,7 @@ class RepoPollState(WorkerIndexerSQLModel, table=True):
     )
 
 
-# Read-only Core table descriptors referencing api-index-owned tables OUTSIDE WORKER_INDEXER_METADATA.
+# Metadata-free Core table descriptors referencing api-index-owned tables OUTSIDE WORKER_INDEXER_METADATA.
 REPOS_TABLE = sa.table(
     "repos",
     sa.column("id"),
@@ -192,8 +192,48 @@ REPOS_TABLE = sa.table(
     sa.column("history_depth"),
     sa.column("max_snapshots"),
     sa.column("poll_interval_seconds"),
+    sa.column("discovery_source_id"),
     sa.column("created_at"),
     sa.column("updated_at"),
+)
+
+DISCOVERY_SOURCES_TABLE = sa.table(
+    "discovery_sources",
+    sa.column("id"),
+    sa.column("forge"),
+    sa.column("org_or_group"),
+    sa.column("api_base_url"),
+    sa.column("token_env"),
+    sa.column("webhook_secret_env"),
+    sa.column("require_eidos_dir"),
+    sa.column("topic_filter"),
+    sa.column("include_regex"),
+    sa.column("exclude_regex"),
+    sa.column("default_index_enabled"),
+    sa.column("auto_provision_webhook"),
+    sa.column("sync_interval_seconds"),
+    sa.column("enabled"),
+    sa.column("last_synced_at"),
+    sa.column("last_error"),
+    sa.column("last_discovered_count"),
+    sa.column("last_registered_count"),
+    sa.column("last_disabled_count"),
+    sa.column("sync_requested_at"),
+    sa.column("next_sync_at"),
+    sa.column("sync_failure_count"),
+    sa.column("created_at"),
+    sa.column("updated_at"),
+)
+
+AUDIT_EVENTS_TABLE = sa.table(
+    "audit_events",
+    sa.column("id"),
+    sa.column("actor"),
+    sa.column("action"),
+    sa.column("target_type"),
+    sa.column("target_id"),
+    sa.column("details"),
+    sa.column("created_at"),
 )
 
 SERVER_SETTINGS_TABLE = sa.table(
@@ -220,6 +260,8 @@ API_TOKENS_TABLE = sa.table(
 
 __all__ = [
     "API_TOKENS_TABLE",
+    "AUDIT_EVENTS_TABLE",
+    "DISCOVERY_SOURCES_TABLE",
     "REPOS_TABLE",
     "SERVER_SETTINGS_TABLE",
     "WORKER_INDEXER_METADATA",

@@ -73,7 +73,7 @@ def test_openapi_bidirectional_route_parity(tmp_path: Path) -> None:
             if isinstance(method, str) and method.lower() in ("get", "post", "put", "patch", "delete"):
                 spec_ops.add((method.upper(), path))
 
-    assert len(app_ops) == 26
+    assert len(app_ops) == 32
     assert app_ops == spec_ops
 
 

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Literal, Protocol
 
 from factory_core.db.types import (
     POLLER_LEADER_LOCK_KEY,
+    DiscoverySourceRecord,
+    ForgeKind,
     IndexJobRecord,
     QueueStats,
     RepoRecord,
@@ -16,6 +20,16 @@ from factory_core.db.types import (
     SnapshotRecord,
     TriggerSource,
 )
+
+DiscoveredRepoOutcome = Literal["registered", "updated", "enabled", "unchanged", "skipped_manual"]
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveredRepoUpsertResult:
+    """Result returned by upsert_discovered_repo."""
+
+    repo: RepoRecord
+    outcome: DiscoveredRepoOutcome
 
 
 class WorkerIndexerRepository(Protocol):
@@ -136,9 +150,70 @@ class WorkerIndexerRepository(Protocol):
         """Return aggregate repository, snapshot, active token, and job status counts."""
         ...
 
+    # --- Discovery Sources ---
+    async def list_discovery_sources_due_for_sync(
+        self,
+        *,
+        now: datetime | None = None,
+        limit: int = 100,
+    ) -> list[DiscoverySourceRecord]:
+        """Return discovery sources due for scheduled sync or flagged with sync_requested_at."""
+        ...
+
+    async def list_repos_for_discovery_source(self, source_id: int) -> list[RepoRecord]:
+        """Return all repositories owned by discovery_source_id (enabled and disabled)."""
+        ...
+
+    async def upsert_discovered_repo(
+        self,
+        *,
+        source_id: int,
+        forge: ForgeKind,
+        slug: str,
+        default_branch: str,
+        clone_url: str,
+        token_env: str | None,
+        webhook_secret_env: str | None,
+        default_index_enabled: bool,
+    ) -> DiscoveredRepoUpsertResult:
+        """Insert a new discovered repo or update/re-enable a repo owned by source_id (never hijacks manual repos)."""
+        ...
+
+    async def disable_discovered_repo(self, repo_id: int, *, source_id: int) -> RepoRecord | None:
+        """Soft-disable (enabled=False) a repo strictly owned by source_id, returning None if already disabled/unowned."""
+        ...
+
+    async def record_discovery_source_sync_result(
+        self,
+        source_id: int,
+        *,
+        synced_at: datetime,
+        next_sync_at: datetime | None,
+        discovered_count: int,
+        registered_count: int,
+        disabled_count: int,
+        error: str | None = None,
+        failed: bool = False,
+        clear_sync_request_before: datetime | None = None,
+    ) -> None:
+        """Persist sync telemetry, failure count, backoff schedule, and race-safe clearing of sync_requested_at."""
+        ...
+
+    async def append_audit_event(
+        self,
+        *,
+        actor: str,
+        action: str,
+        target_type: str,
+        target_id: str,
+        details: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Append an immutable operational audit event for discovery mutations."""
+        ...
+
     def leader_lock(self, lock_key: int = POLLER_LEADER_LOCK_KEY) -> AbstractAsyncContextManager[bool]:
-        """Non-blocking session-level leader advisory lock context manager for polling and orphan GC."""
+        """Non-blocking session-level leader advisory lock context manager for polling, discovery, and orphan GC."""
         ...
 
 
-__all__ = ["WorkerIndexerRepository"]
+__all__ = ["DiscoveredRepoOutcome", "DiscoveredRepoUpsertResult", "WorkerIndexerRepository"]

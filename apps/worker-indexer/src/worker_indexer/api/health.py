@@ -99,6 +99,21 @@ class IndexerMetrics:
             "Total orphan GC sweeps by outcome (completed, skipped_not_leader, error).",
             labels=("outcome",),
         )
+        self.discovery_cycles = self.registry.counter(
+            "indexer_discovery_cycles_total",
+            "Total org/group discovery cycles attempted by leader lock acquisition (true, false).",
+            labels=("leader",),
+        )
+        self.discovery_sources_synced = self.registry.counter(
+            "indexer_discovery_sources_synced_total",
+            "Total discovery source sync attempts by forge and outcome (ok, rate_limited, error).",
+            labels=("forge", "outcome"),
+        )
+        self.discovery_repos = self.registry.counter(
+            "indexer_discovery_repos_total",
+            "Total repository mutations performed by auto-discovery (registered, updated, enabled, disabled).",
+            labels=("action",),
+        )
 
 
 def build_indexer_health_app(

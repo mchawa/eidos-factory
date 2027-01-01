@@ -26,6 +26,12 @@ DEFAULT_RECLAIM_INTERVAL_SECONDS = 30.0
 DEFAULT_BUILD_TIMEOUT_SECONDS = 600
 DEFAULT_BASE_RETRY_BACKOFF_SECONDS = 30
 DEFAULT_MAX_RETRY_BACKOFF_SECONDS = 3600
+DEFAULT_DISCOVERY_TICK_SECONDS = 15.0
+DEFAULT_DISCOVERY_CONCURRENCY = 4
+DEFAULT_DISCOVERY_HTTP_TIMEOUT_SECONDS = 15.0
+DEFAULT_DISCOVERY_MAX_PAGES = 100
+DEFAULT_DISCOVERY_BASE_BACKOFF_SECONDS = 60
+DEFAULT_DISCOVERY_MAX_BACKOFF_SECONDS = 3600
 
 
 def _parse_bool(raw: str | None, *, default: bool) -> bool:
@@ -86,12 +92,27 @@ class IndexerWorkerConfig(BaseModel):
     build_timeout_seconds: int = Field(default=DEFAULT_BUILD_TIMEOUT_SECONDS, ge=10)
     base_retry_backoff_seconds: int = Field(default=DEFAULT_BASE_RETRY_BACKOFF_SECONDS, ge=0)
     max_retry_backoff_seconds: int = Field(default=DEFAULT_MAX_RETRY_BACKOFF_SECONDS, ge=1)
+    discovery_enabled: bool = True
+    discovery_tick_seconds: float = Field(default=DEFAULT_DISCOVERY_TICK_SECONDS, ge=0.1)
+    discovery_concurrency: int = Field(default=DEFAULT_DISCOVERY_CONCURRENCY, ge=1)
+    discovery_http_timeout_seconds: float = Field(default=DEFAULT_DISCOVERY_HTTP_TIMEOUT_SECONDS, ge=1.0)
+    discovery_max_pages: int = Field(default=DEFAULT_DISCOVERY_MAX_PAGES, ge=1)
+    discovery_base_backoff_seconds: int = Field(default=DEFAULT_DISCOVERY_BASE_BACKOFF_SECONDS, ge=1)
+    discovery_max_backoff_seconds: int = Field(default=DEFAULT_DISCOVERY_MAX_BACKOFF_SECONDS, ge=1)
+    allow_private_clone_hosts: bool = False
+    allow_loopback_clone_hosts: bool = False
     embed_service_url: str | None = None
     embed_internal_token: str | None = None
     allowed_secret_envs: frozenset[str] | None = None
     eidos_binary: str = Field(default="eidos", min_length=1)
 
-    @field_validator("poll_tick_seconds", "claim_poll_seconds", "reclaim_interval_seconds")
+    @field_validator(
+        "poll_tick_seconds",
+        "claim_poll_seconds",
+        "reclaim_interval_seconds",
+        "discovery_tick_seconds",
+        "discovery_http_timeout_seconds",
+    )
     @classmethod
     def _validate_finite_float(cls, value: float) -> float:
         if not math.isfinite(value):
@@ -188,6 +209,45 @@ def load_worker_config_from_env(env: Mapping[str, str] | None = None) -> Indexer
             minimum=1,
             name="INDEXER_MAX_RETRY_BACKOFF_SECONDS",
         ),
+        discovery_enabled=_parse_bool(source.get("INDEXER_DISCOVERY_ENABLED"), default=True),
+        discovery_tick_seconds=_parse_float(
+            source.get("INDEXER_DISCOVERY_TICK_SECONDS"),
+            default=DEFAULT_DISCOVERY_TICK_SECONDS,
+            minimum=0.1,
+            name="INDEXER_DISCOVERY_TICK_SECONDS",
+        ),
+        discovery_concurrency=_parse_int(
+            source.get("INDEXER_DISCOVERY_CONCURRENCY"),
+            default=DEFAULT_DISCOVERY_CONCURRENCY,
+            minimum=1,
+            name="INDEXER_DISCOVERY_CONCURRENCY",
+        ),
+        discovery_http_timeout_seconds=_parse_float(
+            source.get("INDEXER_DISCOVERY_HTTP_TIMEOUT_SECONDS"),
+            default=DEFAULT_DISCOVERY_HTTP_TIMEOUT_SECONDS,
+            minimum=1.0,
+            name="INDEXER_DISCOVERY_HTTP_TIMEOUT_SECONDS",
+        ),
+        discovery_max_pages=_parse_int(
+            source.get("INDEXER_DISCOVERY_MAX_PAGES"),
+            default=DEFAULT_DISCOVERY_MAX_PAGES,
+            minimum=1,
+            name="INDEXER_DISCOVERY_MAX_PAGES",
+        ),
+        discovery_base_backoff_seconds=_parse_int(
+            source.get("INDEXER_DISCOVERY_BASE_BACKOFF_SECONDS"),
+            default=DEFAULT_DISCOVERY_BASE_BACKOFF_SECONDS,
+            minimum=1,
+            name="INDEXER_DISCOVERY_BASE_BACKOFF_SECONDS",
+        ),
+        discovery_max_backoff_seconds=_parse_int(
+            source.get("INDEXER_DISCOVERY_MAX_BACKOFF_SECONDS"),
+            default=DEFAULT_DISCOVERY_MAX_BACKOFF_SECONDS,
+            minimum=1,
+            name="INDEXER_DISCOVERY_MAX_BACKOFF_SECONDS",
+        ),
+        allow_private_clone_hosts=_parse_bool(source.get("INDEXER_ALLOW_PRIVATE_CLONE_HOSTS"), default=False),
+        allow_loopback_clone_hosts=_parse_bool(source.get("INDEXER_ALLOW_LOOPBACK_CLONE_HOSTS"), default=False),
         embed_service_url=embed_service_url,
         embed_internal_token=embed_internal_token,
         allowed_secret_envs=allowed_secret_envs,
@@ -199,6 +259,12 @@ __all__ = [
     "DEFAULT_BASE_RETRY_BACKOFF_SECONDS",
     "DEFAULT_BUILD_TIMEOUT_SECONDS",
     "DEFAULT_CLAIM_POLL_SECONDS",
+    "DEFAULT_DISCOVERY_BASE_BACKOFF_SECONDS",
+    "DEFAULT_DISCOVERY_CONCURRENCY",
+    "DEFAULT_DISCOVERY_HTTP_TIMEOUT_SECONDS",
+    "DEFAULT_DISCOVERY_MAX_BACKOFF_SECONDS",
+    "DEFAULT_DISCOVERY_MAX_PAGES",
+    "DEFAULT_DISCOVERY_TICK_SECONDS",
     "DEFAULT_INDEXER_WORK_DIR",
     "DEFAULT_LEASE_SECONDS",
     "DEFAULT_MAX_CONCURRENCY",

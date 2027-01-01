@@ -12,6 +12,7 @@ run_alembic_env(
         {
             "server_settings",
             "repos",
+            "discovery_sources",
             "api_tokens",
             "api_token_repos",
             "audit_events",

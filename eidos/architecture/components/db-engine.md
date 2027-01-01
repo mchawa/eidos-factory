@@ -19,8 +19,11 @@ Provides the strictly table-free shared PostgreSQL 18 substrate under `eidos-fac
 - `types.py`: shared frozen domain records (`ServerSettingsRecord`, `RepoPollStateRecord`, `RepoRecord`, `RepoUpsertInput`, `SnapshotCreate`, `SnapshotRecord`, `IndexJobRecord`, `ApiTokenRecord`, `AuditEventRecord`, `QueueStats`), `JobStateConflictError`, `POLLER_LEADER_LOCK_KEY`, and validators.
 
 ## Public Surface
+- `DISCOVERY_LEADER_LOCK_KEY`
 - `POLLER_LEADER_LOCK_KEY`
 - `ServerSettingsRecord`
+- `DiscoverySourceRecord`
+- `DiscoverySourceUpsertInput`
 - `RepoPollStateRecord`
 - `RepoRecord`
 - `RepoUpsertInput`
@@ -38,12 +41,19 @@ Provides the strictly table-free shared PostgreSQL 18 substrate under `eidos-fac
 - `check_db_health`
 - `enqueue_index_job_in_session`
 - `settings_to_record`
+- `discovery_source_to_record`
 - `poll_state_to_record`
 - `repo_to_record`
 - `snapshot_to_record`
 - `job_to_record`
 - `token_to_record`
 - `audit_to_record`
+- `validate_discovery_forge`
+- `validate_org_or_group`
+- `validate_topic_filter`
+- `validate_discovery_bounds`
+- `validate_safe_regex`
+- `compile_safe_regex`
 - `build_alembic_config`
 - `run_alembic_env`
 - `run_upgrade`

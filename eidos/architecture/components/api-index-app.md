@@ -40,9 +40,12 @@ Implements the layered stateless `api-index` FastAPI + Pydantic v2 + `orjson` ap
 - `RepoUpdateRequest`
 - `RebuildRequest`
 - `CancelJobRequest`
+- `DiscoverySourceCreateRequest`
+- `DiscoverySourceUpdateRequest`
 - `TokenCreateRequest`
 - `SettingsUpdateRequest`
 - `format_validation_error`
+- `serialize_discovery_source`
 - `build_client_router`
 - `build_webhook_router`
 - `build_admin_router`

@@ -3,18 +3,19 @@ type: design/screen
 id: SCR-SERVER-SETTINGS
 title: "Global Settings, Health & Audit Log"
 status: active
-version: "1.0.0"
+version: "1.1.0"
 route: "/settings"
 states:
   - name: active
-    description: "Renders global server_settings editor, live PostgreSQL, RustFS/S3, and svc-embed health panels, and paginated filterable audit_events table."
+    description: "Renders global server_settings editor, live PostgreSQL, RustFS/S3, and svc-embed health panels, paginated filterable audit_events table, and Discovery Sources tab (?tab=discovery)."
   - name: validation_error
-    description: "Highlights out-of-range settings or invalid public_api_url inputs returned by PUT /v1/admin/settings."
+    description: "Highlights out-of-range settings, invalid public_api_url, or invalid discovery source inputs returned by PUT /v1/admin/settings or POST /v1/admin/discovery-sources."
 ---
 # Screen: Global Settings, Health & Audit Log
 
-Configuration and observability console (`/settings`) backed by `GET /v1/admin/settings`, `PUT /v1/admin/settings`, `GET /v1/admin/overview`, and `GET /v1/admin/audit`.
+Configuration and observability console (`/settings`) backed by `GET /v1/admin/settings`, `PUT /v1/admin/settings`, `GET /v1/admin/overview`, `GET /v1/admin/audit`, and `/v1/admin/discovery-sources*`.
 
 ## Core Capabilities
 - **Global Settings Form**: Configures `enable_embeddings`, `default_history_depth`, `default_max_snapshots`, `default_poll_interval_seconds`, `public_api_url`, `default_rate_limit_rpm`, `presigned_redirect_enabled`, and `presigned_ttl_seconds`.
 - **Service Health & Audit Trail**: Displays live RustFS/S3 storage backend health, `svc-embed` worker pool readiness (`workers_ready`/`workers_total`, `model_id`, `embedding_dim`), PostgreSQL health, and a filterable append-only `audit_events` log (`actor`, `action`, `target_type`).
+- **Discovery Sources Tab**: Manages GitHub Organization and GitLab Group auto-discovery sources (`env`-var secret refs only, topic/regex/`eidos/` filters, webhook auto-provisioning toggle), displays last sync status and discovered/registered/disabled counts, and exposes Sync Now, Pause/Resume, and confirmed Delete controls.

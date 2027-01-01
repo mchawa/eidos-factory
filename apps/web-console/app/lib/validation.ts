@@ -242,3 +242,89 @@ export function validateEnvVarRef(
   }
   return { ok: true, value: trimmed };
 }
+
+const GITHUB_ORG_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/;
+const GITLAB_GROUP_SEGMENT_RE = /^[a-z0-9_][a-z0-9._-]{0,127}$/;
+const TOPIC_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+export function validateOrgOrGroup(
+  forge: "github" | "gitlab",
+  raw: string,
+): { ok: true; value: string } | { ok: false; error: string } {
+  const cleaned = raw.trim().replace(/^\/+|\/+$/g, "").toLowerCase();
+  if (!cleaned) {
+    return {
+      ok: false,
+      error: forge === "github" ? "GitHub organization name is required." : "GitLab group path is required.",
+    };
+  }
+  if (cleaned.includes("..") || cleaned.includes("\\") || /[\s\x00-\x1f\x7f]/.test(cleaned)) {
+    return { ok: false, error: "Organization/group contains disallowed characters." };
+  }
+  if (forge === "github") {
+    if (cleaned.includes("/") || !GITHUB_ORG_RE.test(cleaned)) {
+      return {
+        ok: false,
+        error: "GitHub organization must be a single 1..39 character login (letters, digits, hyphens).",
+      };
+    }
+    return { ok: true, value: cleaned };
+  }
+  for (const seg of cleaned.split("/")) {
+    if (!seg || seg === "." || seg === ".." || seg.endsWith(".git") || !GITLAB_GROUP_SEGMENT_RE.test(seg)) {
+      return { ok: false, error: `Invalid GitLab group segment '${seg}'.` };
+    }
+  }
+  return { ok: true, value: cleaned };
+}
+
+export function parseTopicFilterInput(
+  raw: string | null | undefined,
+): { ok: true; value: string[] } | { ok: false; error: string } {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) {
+    return { ok: true, value: [] };
+  }
+  const seen = new Set<string>();
+  const topics: string[] = [];
+  for (const part of trimmed.split(",")) {
+    const t = part.trim().toLowerCase();
+    if (!t) continue;
+    if (!TOPIC_RE.test(t)) {
+      return {
+        ok: false,
+        error: `Invalid topic '${t}'. Use lowercase letters, digits, '.', '_', or '-'.`,
+      };
+    }
+    if (!seen.has(t)) {
+      seen.add(t);
+      topics.push(t);
+    }
+  }
+  if (topics.length > 32) {
+    return { ok: false, error: "At most 32 topic filters are supported." };
+  }
+  return { ok: true, value: topics };
+}
+
+export function validateDiscoveryRegex(
+  raw: string | null | undefined,
+  label: string,
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) {
+    return { ok: true, value: null };
+  }
+  if (trimmed.length > 256) {
+    return { ok: false, error: `${label} must be 256 characters or fewer.` };
+  }
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    return { ok: false, error: `${label} must not contain control characters.` };
+  }
+  try {
+    new RegExp(trimmed, "i");
+  } catch {
+    return { ok: false, error: `${label} is not a valid regular expression.` };
+  }
+  return { ok: true, value: trimmed };
+}

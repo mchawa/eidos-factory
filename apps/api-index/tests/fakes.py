@@ -10,6 +10,8 @@ from typing import Any
 from factory_core.db.types import (
     ApiTokenRecord,
     AuditEventRecord,
+    DiscoveryForgeKind,
+    DiscoverySourceRecord,
     ForgeKind,
     IndexJobRecord,
     JobStateConflictError,
@@ -27,11 +29,16 @@ from factory_core.db.types import (
     ensure_utc,
     normalize_repo_slug,
     truncate_error_message,
+    validate_discovery_bounds,
+    validate_discovery_forge,
     validate_forge,
     validate_job_status,
+    validate_org_or_group,
     validate_repo_bounds,
+    validate_safe_regex,
     validate_server_settings_bounds,
     validate_token_policy,
+    validate_topic_filter,
     validate_trigger_source,
 )
 
@@ -60,6 +67,10 @@ class InMemoryApiIndexRepository:
 
         self._audit_seq: int = 0
         self._audits: list[AuditEventRecord] = []
+
+        self._discovery_seq: int = 0
+        self._discovery_sources: dict[int, DiscoverySourceRecord] = {}
+        self._discovery_by_key: dict[tuple[str, str], int] = {}
 
     def _now(self) -> datetime:
         return ensure_utc(self._clock()) or _utc_now()
@@ -760,6 +771,176 @@ class InMemoryApiIndexRepository:
             if (target_type is None or ev.target_type == target_type) and (action is None or ev.action == action)
         ]
         return filtered[offset : offset + limit]
+
+    # --- Discovery Sources ---
+
+    async def create_discovery_source(
+        self,
+        *,
+        forge: DiscoveryForgeKind,
+        org_or_group: str,
+        api_base_url: str | None = None,
+        token_env: str | None = None,
+        webhook_secret_env: str | None = None,
+        require_eidos_dir: bool = True,
+        topic_filter: Sequence[str] = (),
+        include_regex: str | None = None,
+        exclude_regex: str | None = None,
+        default_index_enabled: bool = True,
+        auto_provision_webhook: bool = False,
+        sync_interval_seconds: int = 3600,
+        enabled: bool = True,
+    ) -> DiscoverySourceRecord:
+        valid_forge = validate_discovery_forge(forge)
+        norm_org = validate_org_or_group(valid_forge, org_or_group)
+        topics = validate_topic_filter(list(topic_filter))
+        clean_inc = validate_safe_regex(include_regex, label="include_regex")
+        clean_exc = validate_safe_regex(exclude_regex, label="exclude_regex")
+        validate_discovery_bounds(sync_interval_seconds=sync_interval_seconds)
+        key = (valid_forge, norm_org)
+        if key in self._discovery_by_key:
+            raise ValueError(f"Discovery source '{valid_forge}:{norm_org}' already exists.")
+        now = self._now()
+        self._discovery_seq += 1
+        record = DiscoverySourceRecord(
+            id=self._discovery_seq,
+            forge=valid_forge,
+            org_or_group=norm_org,
+            api_base_url=api_base_url,
+            token_env=token_env,
+            webhook_secret_env=webhook_secret_env,
+            require_eidos_dir=require_eidos_dir,
+            topic_filter=topics,
+            include_regex=clean_inc,
+            exclude_regex=clean_exc,
+            default_index_enabled=default_index_enabled,
+            auto_provision_webhook=auto_provision_webhook,
+            sync_interval_seconds=sync_interval_seconds,
+            enabled=enabled,
+            next_sync_at=now if enabled and sync_interval_seconds > 0 else None,
+            created_at=now,
+            updated_at=now,
+        )
+        self._discovery_sources[record.id] = record
+        self._discovery_by_key[key] = record.id
+        return record
+
+    async def get_discovery_source(self, source_id: int) -> DiscoverySourceRecord | None:
+        return self._discovery_sources.get(source_id)
+
+    async def list_discovery_sources(
+        self,
+        *,
+        forge: DiscoveryForgeKind | None = None,
+        enabled_only: bool | None = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[DiscoverySourceRecord]:
+        rows = sorted(self._discovery_sources.values(), key=lambda s: s.id)
+        if forge is not None:
+            valid_forge = validate_discovery_forge(forge)
+            rows = [s for s in rows if s.forge == valid_forge]
+        if enabled_only is not None:
+            rows = [s for s in rows if s.enabled is enabled_only]
+        return rows[offset : offset + limit]
+
+    async def update_discovery_source(
+        self,
+        source_id: int,
+        *,
+        api_base_url: str | None = None,
+        clear_api_base_url: bool = False,
+        token_env: str | None = None,
+        clear_token_env: bool = False,
+        webhook_secret_env: str | None = None,
+        clear_webhook_secret_env: bool = False,
+        require_eidos_dir: bool | None = None,
+        topic_filter: Sequence[str] | None = None,
+        include_regex: str | None = None,
+        clear_include_regex: bool = False,
+        exclude_regex: str | None = None,
+        clear_exclude_regex: bool = False,
+        default_index_enabled: bool | None = None,
+        auto_provision_webhook: bool | None = None,
+        sync_interval_seconds: int | None = None,
+        enabled: bool | None = None,
+    ) -> DiscoverySourceRecord:
+        existing = self._discovery_sources.get(source_id)
+        if existing is None:
+            raise KeyError(f"Discovery source {source_id} not found.")
+        validate_discovery_bounds(sync_interval_seconds=sync_interval_seconds)
+        topics = validate_topic_filter(list(topic_filter)) if topic_filter is not None else existing.topic_filter
+        clean_inc = (
+            None
+            if clear_include_regex
+            else (
+                validate_safe_regex(include_regex, label="include_regex")
+                if include_regex is not None
+                else existing.include_regex
+            )
+        )
+        clean_exc = (
+            None
+            if clear_exclude_regex
+            else (
+                validate_safe_regex(exclude_regex, label="exclude_regex")
+                if exclude_regex is not None
+                else existing.exclude_regex
+            )
+        )
+        now = self._now()
+        new_enabled = existing.enabled if enabled is None else enabled
+        new_interval = existing.sync_interval_seconds if sync_interval_seconds is None else sync_interval_seconds
+        next_sync_at = existing.next_sync_at
+        if new_enabled and new_interval > 0 and next_sync_at is None:
+            next_sync_at = now
+        updated = replace(
+            existing,
+            api_base_url=None
+            if clear_api_base_url
+            else (api_base_url if api_base_url is not None else existing.api_base_url),
+            token_env=None if clear_token_env else (token_env if token_env is not None else existing.token_env),
+            webhook_secret_env=(
+                None
+                if clear_webhook_secret_env
+                else (webhook_secret_env if webhook_secret_env is not None else existing.webhook_secret_env)
+            ),
+            require_eidos_dir=existing.require_eidos_dir if require_eidos_dir is None else require_eidos_dir,
+            topic_filter=topics,
+            include_regex=clean_inc,
+            exclude_regex=clean_exc,
+            default_index_enabled=(
+                existing.default_index_enabled if default_index_enabled is None else default_index_enabled
+            ),
+            auto_provision_webhook=(
+                existing.auto_provision_webhook if auto_provision_webhook is None else auto_provision_webhook
+            ),
+            sync_interval_seconds=new_interval,
+            enabled=new_enabled,
+            next_sync_at=next_sync_at,
+            updated_at=now,
+        )
+        self._discovery_sources[source_id] = updated
+        return updated
+
+    async def delete_discovery_source(self, source_id: int) -> bool:
+        existing = self._discovery_sources.pop(source_id, None)
+        if existing is None:
+            return False
+        self._discovery_by_key.pop((existing.forge, existing.org_or_group), None)
+        for rid, repo in list(self._repos.items()):
+            if repo.discovery_source_id == source_id:
+                self._repos[rid] = replace(repo, discovery_source_id=None)
+        return True
+
+    async def request_discovery_source_sync(self, source_id: int) -> DiscoverySourceRecord:
+        existing = self._discovery_sources.get(source_id)
+        if existing is None:
+            raise KeyError(f"Discovery source {source_id} not found.")
+        now = self._now()
+        updated = replace(existing, sync_requested_at=now, next_sync_at=now, updated_at=now)
+        self._discovery_sources[source_id] = updated
+        return updated
 
 
 __all__ = ["InMemoryApiIndexRepository"]

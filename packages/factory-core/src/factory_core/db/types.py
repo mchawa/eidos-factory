@@ -9,22 +9,35 @@ from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
 ForgeKind = Literal["github", "gitlab", "bare_git"]
+DiscoveryForgeKind = Literal["github", "gitlab"]
 TriggerSource = Literal["webhook", "poll", "admin", "bulk"]
 JobStatus = Literal["queued", "running", "succeeded", "failed", "cancelled"]
 TokenRole = Literal["read", "admin"]
 TokenScopeMode = Literal["all_repos", "selected_repos"]
 
 VALID_FORGES: frozenset[str] = frozenset({"github", "gitlab", "bare_git"})
+VALID_DISCOVERY_FORGES: frozenset[str] = frozenset({"github", "gitlab"})
 VALID_TRIGGER_SOURCES: frozenset[str] = frozenset({"webhook", "poll", "admin", "bulk"})
 VALID_JOB_STATUSES: frozenset[str] = frozenset({"queued", "running", "succeeded", "failed", "cancelled"})
 VALID_TOKEN_ROLES: frozenset[str] = frozenset({"read", "admin"})
 VALID_TOKEN_SCOPE_MODES: frozenset[str] = frozenset({"all_repos", "selected_repos"})
 
-# Negative int64 key so session-level poller/GC advisory locks never collide with positive repo_id locks.
+# Negative int64 keys so session-level advisory locks never collide with positive repo_id locks.
 POLLER_LEADER_LOCK_KEY: int = -4540740
+DISCOVERY_LEADER_LOCK_KEY: int = -4540741
+
+MAX_DISCOVERY_REGEX_LEN: int = 256
+MAX_DISCOVERY_TOPICS: int = 32
+MAX_DISCOVERY_REGEX_TARGET_LEN: int = 512
 
 _HEX_64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_GITHUB_ORG_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\Z")
+_GITLAB_GROUP_SEGMENT_RE = re.compile(r"\A[a-z0-9_][a-z0-9._-]{0,127}\Z")
+_TOPIC_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,63}\Z")
+_BRACE_QUANTIFIER_RE = re.compile(r"\{(\d+)(?:,(\d*))?\}")
 _MAX_ERROR_MESSAGE_LEN = 4000
+_MAX_UNBOUNDED_QUANTIFIERS = 6
+_MAX_DOT_WILDCARDS = 3
 
 
 class JobStateConflictError(RuntimeError):
@@ -133,6 +146,312 @@ def validate_token_policy(
     return cast(TokenRole, role), cast(TokenScopeMode, scope_mode), clean_hash
 
 
+def validate_discovery_forge(forge: str) -> DiscoveryForgeKind:
+    """Validate that a discovery source forge is either 'github' or 'gitlab'."""
+    if forge not in VALID_DISCOVERY_FORGES:
+        raise ValueError(f"Unsupported discovery forge '{forge}'; expected 'github' or 'gitlab'.")
+    return cast(DiscoveryForgeKind, forge)
+
+
+def validate_org_or_group(forge: str, org_or_group: str) -> str:
+    """Validate and normalize a GitHub org login or GitLab group/subgroup path."""
+    valid_forge = validate_discovery_forge(forge)
+    if not isinstance(org_or_group, str):
+        raise ValueError("'org_or_group' must be a string.")
+    cleaned = org_or_group.strip().strip("/").lower()
+    if not cleaned:
+        raise ValueError("'org_or_group' must not be empty.")
+    if ".." in cleaned or "\\" in cleaned or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError(f"Invalid 'org_or_group': {org_or_group!r}")
+    if valid_forge == "github":
+        if "/" in cleaned or not _GITHUB_ORG_RE.fullmatch(cleaned):
+            raise ValueError(
+                f"Invalid GitHub organization name {org_or_group!r}; expected a single 1..39 character org login."
+            )
+        return cleaned
+    segments = cleaned.split("/")
+    for seg in segments:
+        if seg in ("", ".", "..") or seg.endswith(".git") or not _GITLAB_GROUP_SEGMENT_RE.fullmatch(seg):
+            raise ValueError(f"Invalid GitLab group segment {seg!r} in {org_or_group!r}.")
+    return cleaned
+
+
+def validate_topic_filter(topics: Any) -> tuple[str, ...]:
+    """Validate and deduplicate optional lowercase repository topic filters."""
+    if topics is None:
+        return ()
+    if isinstance(topics, (str, bytes)) or not isinstance(topics, (list, tuple, set, frozenset)):
+        raise ValueError("'topic_filter' must be a list of topic strings.")
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw in topics:
+        if not isinstance(raw, str):
+            raise ValueError("'topic_filter' entries must be strings.")
+        cleaned = raw.strip().lower()
+        if not cleaned:
+            continue
+        if not _TOPIC_RE.fullmatch(cleaned):
+            raise ValueError(f"Invalid topic filter entry {raw!r}; use lowercase alphanumeric, '.', '_', or '-'.")
+        if cleaned not in seen:
+            seen.add(cleaned)
+            deduped.append(cleaned)
+    if len(deduped) > MAX_DISCOVERY_TOPICS:
+        raise ValueError(f"'topic_filter' supports at most {MAX_DISCOVERY_TOPICS} topics.")
+    return tuple(deduped)
+
+
+def validate_discovery_bounds(*, sync_interval_seconds: int | None = None) -> None:
+    """Validate discovery_sources bounds matching DB CHECK constraints (0 = manual only, or 60..86400)."""
+    if sync_interval_seconds is not None and not (
+        sync_interval_seconds == 0 or (60 <= sync_interval_seconds <= 86_400)
+    ):
+        raise ValueError("sync_interval_seconds must be 0 (manual only) or between 60 and 86400.")
+
+
+def _consume_quantifier(pattern: str, idx: int) -> tuple[bool, bool, int]:
+    """Inspect a quantifier starting at ``idx``; returns ``(is_quant, repeats_gt_1_or_unbounded, end_idx)``."""
+    ch = pattern[idx]
+    if ch == "+":
+        end = idx + 1
+        if end < len(pattern) and pattern[end] == "+":
+            raise ValueError("Possessive quantifiers are not permitted in discovery regexes.")
+        if end < len(pattern) and pattern[end] == "?":
+            end += 1
+        return True, True, end
+    if ch == "*":
+        end = idx + 1
+        if end < len(pattern) and pattern[end] == "+":
+            raise ValueError("Possessive quantifiers are not permitted in discovery regexes.")
+        if end < len(pattern) and pattern[end] == "?":
+            end += 1
+        return True, True, end
+    if ch == "?":
+        end = idx + 1
+        if end < len(pattern) and pattern[end] == "?":
+            end += 1
+        return True, False, end
+    if ch == "{":
+        match = _BRACE_QUANTIFIER_RE.match(pattern, idx)
+        if match is not None:
+            min_val = int(match.group(1))
+            max_raw = match.group(2)
+            if max_raw is None:
+                repeats = min_val > 1
+            elif max_raw == "":
+                repeats = True
+            else:
+                max_val = int(max_raw)
+                if max_val < min_val:
+                    raise ValueError(f"Invalid quantifier range in discovery regex: {match.group(0)!r}.")
+                repeats = max_val > 1
+            end = match.end()
+            if end < len(pattern) and pattern[end] == "?":
+                end += 1
+            return True, repeats, end
+    return False, False, idx
+
+
+def _is_unbounded_quantifier_token(token: str) -> bool:
+    if token.startswith(("*", "+")):
+        return True
+    match = _BRACE_QUANTIFIER_RE.match(token)
+    return match is not None and match.group(2) == ""
+
+
+def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | None:
+    """Validate a discovery include/exclude regex against syntax errors and catastrophic backtracking (ReDoS).
+
+    Rejects patterns longer than MAX_DISCOVERY_REGEX_LEN, control chars, lookarounds, backreferences,
+    conditional/atomic groups, possessive quantifiers, nested quantifiers, quantified alternations,
+    adjacent dot-wildcards, and excessive unbounded quantifiers.
+    """
+    if pattern is None:
+        return None
+    if not isinstance(pattern, str):
+        raise ValueError(f"'{label}' must be a string.")
+    cleaned = pattern.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_DISCOVERY_REGEX_LEN:
+        raise ValueError(f"'{label}' exceeds maximum length of {MAX_DISCOVERY_REGEX_LEN} characters.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError(f"'{label}' must not contain control characters.")
+
+    # Stack frames: [has_quantifier, has_alternation]
+    frames: list[list[bool]] = [[False, False]]
+    in_char_class = False
+    char_class_start = -1
+    unbounded_count = 0
+    dot_wildcard_count = 0
+    last_was_dot_wildcard = False
+    prev_was_dot = False
+    idx = 0
+    length = len(cleaned)
+
+    while idx < length:
+        ch = cleaned[idx]
+        if ch == "\\":
+            if idx + 1 >= length:
+                raise ValueError(f"'{label}' ends with a dangling escape backslash.")
+            nxt = cleaned[idx + 1]
+            if not in_char_class and nxt in "123456789":
+                raise ValueError(f"'{label}' must not contain backreferences (\\{nxt}).")
+            idx += 2
+            prev_was_dot = False
+            last_was_dot_wildcard = False
+            continue
+
+        if in_char_class:
+            if ch == "]" and idx > char_class_start + 1:
+                in_char_class = False
+            elif ch == "]" and idx == char_class_start + 1 and cleaned[char_class_start + 1] != "^":
+                pass
+            idx += 1
+            prev_was_dot = False
+            continue
+
+        if ch == "[":
+            in_char_class = True
+            char_class_start = idx
+            if idx + 1 < length and cleaned[idx + 1] == "^":
+                char_class_start = idx + 1
+            idx += 1
+            prev_was_dot = False
+            last_was_dot_wildcard = False
+            continue
+
+        if ch == "(":
+            if idx + 1 < length and cleaned[idx + 1] == "?":
+                if idx + 2 >= length:
+                    raise ValueError(f"'{label}' has an incomplete group extension.")
+                ext = cleaned[idx + 2]
+                if ext in ("=", "!", "("):
+                    raise ValueError(f"'{label}' must not use lookahead or conditional groups.")
+                if ext == "<":
+                    if idx + 3 < length and cleaned[idx + 3] in ("=", "!"):
+                        raise ValueError(f"'{label}' must not use lookbehind groups.")
+                    raise ValueError(f"'{label}' contains an unsupported group modifier '(?<'")
+                elif ext == "P":
+                    if idx + 3 < length and cleaned[idx + 3] == "=":
+                        raise ValueError(f"'{label}' must not use named backreferences.")
+                    if idx + 3 < length and cleaned[idx + 3] == "<":
+                        end_name = cleaned.find(">", idx + 4)
+                        if end_name == -1:
+                            raise ValueError(f"'{label}' has an unclosed named capture group.")
+                        frames.append([False, False])
+                        idx = end_name + 1
+                        prev_was_dot = False
+                        last_was_dot_wildcard = False
+                        continue
+                    raise ValueError(f"'{label}' contains an unsupported '(?P' group extension.")
+                elif ext == ">":
+                    raise ValueError(f"'{label}' must not use atomic groups.")
+                elif ext == "#":
+                    end_comment = cleaned.find(")", idx + 3)
+                    if end_comment == -1:
+                        raise ValueError(f"'{label}' contains an unclosed comment group.")
+                    idx = end_comment + 1
+                    prev_was_dot = False
+                    continue
+                elif ext == ":":
+                    idx += 3
+                    frames.append([False, False])
+                    prev_was_dot = False
+                    last_was_dot_wildcard = False
+                    continue
+                else:
+                    raise ValueError(f"'{label}' contains an unsupported group modifier '(?{ext}'.")
+            frames.append([False, False])
+            idx += 1
+            prev_was_dot = False
+            last_was_dot_wildcard = False
+            continue
+
+        if ch == ")":
+            if len(frames) == 1:
+                raise ValueError(f"'{label}' has an unmatched closing parenthesis.")
+            closed = frames.pop()
+            idx += 1
+            is_quant, repeats, end_idx = _consume_quantifier(cleaned, idx) if idx < length else (False, False, idx)
+            if is_quant:
+                token = cleaned[idx:end_idx]
+                if repeats and closed[0]:
+                    raise ValueError(f"'{label}' contains nested quantifiers which risk ReDoS backtracking.")
+                if repeats and closed[1]:
+                    raise ValueError(f"'{label}' contains a quantified alternation which risks ReDoS backtracking.")
+                if _is_unbounded_quantifier_token(token):
+                    unbounded_count += 1
+                    if unbounded_count > _MAX_UNBOUNDED_QUANTIFIERS:
+                        raise ValueError(
+                            f"'{label}' exceeds maximum allowed unbounded quantifiers ({_MAX_UNBOUNDED_QUANTIFIERS})."
+                        )
+                frames[-1][0] = True
+                idx = end_idx
+            elif closed[0]:
+                frames[-1][0] = True
+            prev_was_dot = False
+            last_was_dot_wildcard = False
+            continue
+
+        if ch == "|":
+            frames[-1][1] = True
+            idx += 1
+            prev_was_dot = False
+            last_was_dot_wildcard = False
+            continue
+
+        if ch in ("+", "*", "?", "{"):
+            is_quant, _repeats, end_idx = _consume_quantifier(cleaned, idx)
+            if is_quant:
+                token = cleaned[idx:end_idx]
+                unbounded = _is_unbounded_quantifier_token(token)
+                if unbounded:
+                    unbounded_count += 1
+                    if unbounded_count > _MAX_UNBOUNDED_QUANTIFIERS:
+                        raise ValueError(
+                            f"'{label}' exceeds maximum allowed unbounded quantifiers ({_MAX_UNBOUNDED_QUANTIFIERS})."
+                        )
+                    if prev_was_dot:
+                        if last_was_dot_wildcard:
+                            raise ValueError(
+                                f"'{label}' contains adjacent dot wildcards which risk ReDoS backtracking."
+                            )
+                        dot_wildcard_count += 1
+                        if dot_wildcard_count > _MAX_DOT_WILDCARDS:
+                            raise ValueError(f"'{label}' exceeds maximum allowed dot wildcards ({_MAX_DOT_WILDCARDS}).")
+                        last_was_dot_wildcard = True
+                    else:
+                        last_was_dot_wildcard = False
+                else:
+                    last_was_dot_wildcard = False
+                frames[-1][0] = True
+                idx = end_idx
+                prev_was_dot = False
+                continue
+
+        prev_was_dot = ch == "."
+        if ch not in (".",):
+            last_was_dot_wildcard = False
+        idx += 1
+
+    if in_char_class or len(frames) != 1:
+        raise ValueError(f"'{label}' has unclosed brackets or parentheses.")
+
+    try:
+        re.compile(cleaned, re.IGNORECASE)
+    except re.error as exc:
+        raise ValueError(f"Invalid '{label}' regular expression: {exc}") from exc
+    return cleaned
+
+
+def compile_safe_regex(pattern: str | None, *, label: str = "regex") -> re.Pattern[str] | None:
+    """Validate and compile a ReDoS-safe case-insensitive regex pattern, or return None if unset."""
+    validated = validate_safe_regex(pattern, label=label)
+    if validated is None:
+        return None
+    return re.compile(validated, re.IGNORECASE)
+
+
 def truncate_error_message(message: str) -> str:
     """Truncate error messages to fit bounded job storage."""
     if len(message) <= _MAX_ERROR_MESSAGE_LEN:
@@ -198,6 +517,7 @@ class RepoRecord:
     last_remote_sha: str | None = None
     poll_failure_count: int = 0
     next_poll_at: datetime | None = None
+    discovery_source_id: int | None = None
     created_at: datetime = field(default_factory=_utc_now)
     updated_at: datetime = field(default_factory=_utc_now)
 
@@ -217,6 +537,56 @@ class RepoUpsertInput:
     history_depth: int | None = None
     max_snapshots: int | None = None
     poll_interval_seconds: int | None = None
+    discovery_source_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoverySourceRecord:
+    """Immutable view of a discovery_sources row configuring org/group auto-discovery."""
+
+    id: int
+    forge: DiscoveryForgeKind
+    org_or_group: str
+    api_base_url: str | None = None
+    token_env: str | None = None
+    webhook_secret_env: str | None = None
+    require_eidos_dir: bool = True
+    topic_filter: tuple[str, ...] = ()
+    include_regex: str | None = None
+    exclude_regex: str | None = None
+    default_index_enabled: bool = True
+    auto_provision_webhook: bool = False
+    sync_interval_seconds: int = 3600
+    enabled: bool = True
+    last_synced_at: datetime | None = None
+    last_error: str | None = None
+    last_discovered_count: int = 0
+    last_registered_count: int = 0
+    last_disabled_count: int = 0
+    sync_requested_at: datetime | None = None
+    next_sync_at: datetime | None = None
+    sync_failure_count: int = 0
+    created_at: datetime = field(default_factory=_utc_now)
+    updated_at: datetime = field(default_factory=_utc_now)
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoverySourceUpsertInput:
+    """Input DTO for creating a discovery_sources configuration row."""
+
+    forge: DiscoveryForgeKind
+    org_or_group: str
+    api_base_url: str | None = None
+    token_env: str | None = None
+    webhook_secret_env: str | None = None
+    require_eidos_dir: bool = True
+    topic_filter: tuple[str, ...] = ()
+    include_regex: str | None = None
+    exclude_regex: str | None = None
+    default_index_enabled: bool = True
+    auto_provision_webhook: bool = False
+    sync_interval_seconds: int = 3600
+    enabled: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -392,6 +762,45 @@ def _repo_model_to_record(model: Any, *, poll_state: RepoPollStateRecord | None 
         last_remote_sha=last_remote_sha,
         poll_failure_count=poll_failure_count,
         next_poll_at=next_poll_at,
+        discovery_source_id=(
+            int(_field(model, "discovery_source_id")) if _field(model, "discovery_source_id") is not None else None
+        ),
+        created_at=ensure_utc(_field(model, "created_at")) or _utc_now(),
+        updated_at=ensure_utc(_field(model, "updated_at")) or _utc_now(),
+    )
+
+
+def _discovery_source_model_to_record(model: Any) -> DiscoverySourceRecord:
+    raw_id = _field(model, "id")
+    assert raw_id is not None
+    raw_topics = _field(model, "topic_filter")
+    if isinstance(raw_topics, (list, tuple)):
+        topics = tuple(str(t).strip().lower() for t in raw_topics if str(t).strip())
+    else:
+        topics = ()
+    return DiscoverySourceRecord(
+        id=int(raw_id),
+        forge=cast(DiscoveryForgeKind, _field(model, "forge")),
+        org_or_group=str(_field(model, "org_or_group")),
+        api_base_url=_field(model, "api_base_url"),
+        token_env=_field(model, "token_env"),
+        webhook_secret_env=_field(model, "webhook_secret_env"),
+        require_eidos_dir=bool(_field(model, "require_eidos_dir", True)),
+        topic_filter=topics,
+        include_regex=_field(model, "include_regex"),
+        exclude_regex=_field(model, "exclude_regex"),
+        default_index_enabled=bool(_field(model, "default_index_enabled", True)),
+        auto_provision_webhook=bool(_field(model, "auto_provision_webhook", False)),
+        sync_interval_seconds=int(_field(model, "sync_interval_seconds", 3600)),
+        enabled=bool(_field(model, "enabled", True)),
+        last_synced_at=ensure_utc(_field(model, "last_synced_at")),
+        last_error=_field(model, "last_error"),
+        last_discovered_count=int(_field(model, "last_discovered_count", 0) or 0),
+        last_registered_count=int(_field(model, "last_registered_count", 0) or 0),
+        last_disabled_count=int(_field(model, "last_disabled_count", 0) or 0),
+        sync_requested_at=ensure_utc(_field(model, "sync_requested_at")),
+        next_sync_at=ensure_utc(_field(model, "next_sync_at")),
+        sync_failure_count=int(_field(model, "sync_failure_count", 0) or 0),
         created_at=ensure_utc(_field(model, "created_at")) or _utc_now(),
         updated_at=ensure_utc(_field(model, "updated_at")) or _utc_now(),
     )
@@ -484,7 +893,12 @@ def _audit_model_to_record(model: Any) -> AuditEventRecord:
 
 
 __all__ = [
+    "DISCOVERY_LEADER_LOCK_KEY",
+    "MAX_DISCOVERY_REGEX_LEN",
+    "MAX_DISCOVERY_REGEX_TARGET_LEN",
+    "MAX_DISCOVERY_TOPICS",
     "POLLER_LEADER_LOCK_KEY",
+    "VALID_DISCOVERY_FORGES",
     "VALID_FORGES",
     "VALID_JOB_STATUSES",
     "VALID_TOKEN_ROLES",
@@ -492,6 +906,9 @@ __all__ = [
     "VALID_TRIGGER_SOURCES",
     "ApiTokenRecord",
     "AuditEventRecord",
+    "DiscoveryForgeKind",
+    "DiscoverySourceRecord",
+    "DiscoverySourceUpsertInput",
     "ForgeKind",
     "IndexJobRecord",
     "JobStateConflictError",
@@ -506,13 +923,19 @@ __all__ = [
     "TokenRole",
     "TokenScopeMode",
     "TriggerSource",
+    "compile_safe_regex",
     "ensure_utc",
     "normalize_repo_slug",
     "truncate_error_message",
+    "validate_discovery_bounds",
+    "validate_discovery_forge",
     "validate_forge",
     "validate_job_status",
+    "validate_org_or_group",
     "validate_repo_bounds",
+    "validate_safe_regex",
     "validate_server_settings_bounds",
     "validate_token_policy",
+    "validate_topic_filter",
     "validate_trigger_source",
 ]

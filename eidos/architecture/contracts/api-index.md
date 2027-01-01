@@ -3,7 +3,7 @@ type: tech/contract
 id: CTR-API-INDEX
 title: "Eidos Factory API Index HTTP Contract"
 status: active
-version: "1.0.0"
+version: "1.1.0"
 container: CNT-API-INDEX
 specification_file: "apps/api-index/openapi.yaml"
 protocol: openapi
@@ -48,3 +48,9 @@ protocol: openapi
 - `GET /v1/admin/settings` — retrieves global `server_settings`.
 - `PUT /v1/admin/settings` — updates global `server_settings` with strict bounds validation.
 - `GET /v1/admin/audit` — queries append-only operational `audit_events` (`actor`, `action`, `target_type`, `limit`, `offset`).
+- `GET /v1/admin/discovery-sources` — lists GitHub Organization and GitLab Group auto-discovery sources (`forge`, `enabled`, `limit`, `offset`).
+- `POST /v1/admin/discovery-sources` — creates a discovery source (env-var secret refs only, SSRF-checked `api_base_url`, ReDoS-safe regexes; `201`, or `409` on duplicate `(forge, org_or_group)`).
+- `GET /v1/admin/discovery-sources/{source_id}` — returns single discovery source detail and last sync counts.
+- `PATCH /v1/admin/discovery-sources/{source_id}` — partially updates a discovery source (clearing nullable fields via `null`/blank; `forge`/`org_or_group` immutable).
+- `DELETE /v1/admin/discovery-sources/{source_id}` — deletes a discovery source while preserving discovered repos (`discovery_source_id` set `NULL`), snapshots, and audit events.
+- `POST /v1/admin/discovery-sources/{source_id}/sync` — marks `sync_requested_at = NOW()` and `next_sync_at = NOW()` for prompt leader-elected discovery execution (`202`).

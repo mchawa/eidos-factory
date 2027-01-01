@@ -9,6 +9,7 @@ import type {
   AdminRepoItem,
   ApiTokenRecord,
   AuditEventRecord,
+  DiscoverySourceRecord,
   IndexJobRecord,
   ServerSettingsRecord,
 } from "../app/lib/types";
@@ -225,6 +226,33 @@ const SAMPLE_AUDIT: AuditEventRecord[] = [
   },
 ];
 
+const SAMPLE_DISCOVERY_SOURCE: DiscoverySourceRecord = {
+  id: 3,
+  forge: "github",
+  org_or_group: "acme-eng",
+  api_base_url: null,
+  token_env: "GITHUB_TOKEN",
+  webhook_secret_env: "GITHUB_WEBHOOK_SECRET",
+  require_eidos_dir: true,
+  topic_filter: ["eidos"],
+  include_regex: "^acme-eng/",
+  exclude_regex: "-deprecated$",
+  default_index_enabled: true,
+  auto_provision_webhook: true,
+  sync_interval_seconds: 3600,
+  enabled: true,
+  last_synced_at: "2026-12-30T11:50:00Z",
+  last_error: null,
+  last_discovered_count: 14,
+  last_registered_count: 2,
+  last_disabled_count: 1,
+  sync_requested_at: null,
+  next_sync_at: "2026-12-30T12:50:00Z",
+  sync_failure_count: 0,
+  created_at: "2026-12-29T00:00:00Z",
+  updated_at: "2026-12-30T11:50:00Z",
+};
+
 async function withAdminCookie(fn: (cookie: string) => Promise<void>) {
   const prevSecret = process.env.CONSOLE_SESSION_SECRET;
   const prevApiUrl = process.env.API_INDEX_URL;
@@ -350,6 +378,24 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
         }
         if (url.includes("/v1/admin/audit") && method === "GET") {
           return Response.json({ items: SAMPLE_AUDIT, total: 1, limit: 50, offset: 0 });
+        }
+        if (url.includes("/v1/admin/discovery-sources/3/sync") && method === "POST") {
+          return Response.json(
+            { status: "queued", discovery_source: { ...SAMPLE_DISCOVERY_SOURCE, sync_requested_at: "2026-12-30T12:00:00Z" } },
+            { status: 202 },
+          );
+        }
+        if (url.includes("/v1/admin/discovery-sources/3") && method === "PATCH") {
+          return Response.json({ ...SAMPLE_DISCOVERY_SOURCE, enabled: false });
+        }
+        if (url.includes("/v1/admin/discovery-sources/3") && method === "DELETE") {
+          return Response.json({ deleted: true, discovery_source_id: 3 });
+        }
+        if (url.includes("/v1/admin/discovery-sources") && method === "POST") {
+          return Response.json(SAMPLE_DISCOVERY_SOURCE, { status: 201 });
+        }
+        if (url.includes("/v1/admin/discovery-sources") && method === "GET") {
+          return Response.json({ items: [SAMPLE_DISCOVERY_SOURCE], total: 1, limit: 200, offset: 0 });
         }
         return Response.json(SAMPLE_OVERVIEW);
       });
@@ -533,6 +579,55 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
         context: {},
       } as never);
       expect(settingsLoaded.audit).toHaveLength(1);
+      expect(settingsLoaded.discoverySources).toHaveLength(1);
+      expect(settingsLoaded.discoverySources[0].org_or_group).toBe("acme-eng");
+
+      expect(
+        await postForm(settingsAction, "http://console.local/settings", {
+          intent: "create_discovery_source",
+          forge: "github",
+          org_or_group: "acme-eng",
+          token_env: "GITHUB_TOKEN",
+          webhook_secret_env: "GITHUB_WEBHOOK_SECRET",
+          topic_filter: "eidos, backend",
+          include_regex: "^acme-eng/",
+          sync_interval_seconds: "3600",
+          require_eidos_dir: "on",
+          default_index_enabled: "on",
+          enabled: "on",
+        }),
+      ).toMatchObject({ ok: true, intent: "create_discovery_source" });
+
+      expect(
+        await postForm(settingsAction, "http://console.local/settings", {
+          intent: "sync_discovery_source",
+          source_id: "3",
+        }),
+      ).toMatchObject({ ok: true, intent: "sync_discovery_source" });
+
+      expect(
+        await postForm(settingsAction, "http://console.local/settings", {
+          intent: "toggle_discovery_source",
+          source_id: "3",
+          enabled: "false",
+        }),
+      ).toMatchObject({ ok: true, intent: "toggle_discovery_source" });
+
+      expect(
+        await postForm(settingsAction, "http://console.local/settings", {
+          intent: "delete_discovery_source",
+          source_id: "3",
+        }),
+      ).toMatchObject({ ok: true, intent: "delete_discovery_source" });
+
+      const badDiscToken = (await postForm(settingsAction, "http://console.local/settings", {
+        intent: "create_discovery_source",
+        forge: "github",
+        org_or_group: "acme-eng",
+        token_env: "ghp_raw_secret_not_allowed",
+        sync_interval_seconds: "3600",
+      })) as Response;
+      expect(badDiscToken.status).toBe(400);
 
       expect(
         await postForm(settingsAction, "http://console.local/settings", {
@@ -565,6 +660,10 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
       expect(requests.some((r) => r.url.includes("/v1/admin/tokens") && r.method === "POST")).toBe(true);
       expect(requests.some((r) => r.url.includes("/v1/admin/tokens/7") && r.method === "DELETE")).toBe(true);
       expect(requests.some((r) => r.url.includes("/v1/admin/settings") && r.method === "PUT")).toBe(true);
+      expect(requests.some((r) => r.url.includes("/v1/admin/discovery-sources") && r.method === "POST")).toBe(true);
+      expect(requests.some((r) => r.url.includes("/v1/admin/discovery-sources/3/sync") && r.method === "POST")).toBe(true);
+      expect(requests.some((r) => r.url.includes("/v1/admin/discovery-sources/3") && r.method === "PATCH")).toBe(true);
+      expect(requests.some((r) => r.url.includes("/v1/admin/discovery-sources/3") && r.method === "DELETE")).toBe(true);
     });
   });
 
@@ -666,6 +765,8 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
               settings: SAMPLE_SETTINGS,
               audit: SAMPLE_AUDIT,
               auditTotal: 1,
+              discoverySources: [SAMPLE_DISCOVERY_SOURCE],
+              discoveryTotal: 1,
               page: 1,
               pageSize: 50,
               filters: { actor: "", action: "", targetType: "" },
@@ -788,7 +889,25 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
     expect(screen.getByText(/Object Storage \(RustFS \/ S3\)/i)).toBeInTheDocument();
     expect(screen.getByText(/Embed Service \(svc-embed\)/i)).toBeInTheDocument();
     expect(screen.getByText("repos.bulk_upsert")).toBeInTheDocument();
-  });
+
+    // Switch to Discovery Sources tab and verify status, counts, and Sync Now action
+    await user.click(screen.getByRole("tab", { name: /Discovery Sources \(1\)/i }));
+    expect(await screen.findByText("acme-eng")).toBeInTheDocument();
+    expect(screen.getByText("14 found")).toBeInTheDocument();
+    expect(screen.getByText("2 added")).toBeInTheDocument();
+    expect(screen.getByText("1 disabled")).toBeInTheDocument();
+    await user.click(document.getElementById("sync-discovery-3-btn")!);
+    await waitFor(() => {
+      expect(
+        submitted.some(
+          (s) =>
+            s.route === "/settings" &&
+            s.fields.intent === "sync_discovery_source" &&
+            s.fields.source_id === "3",
+        ),
+      ).toBe(true);
+    });
+  }, 15_000);
 
   it("renders /login with fail-closed alert when CONSOLE_SESSION_SECRET is unconfigured", async () => {
     const LoginStub = createRoutesStub([

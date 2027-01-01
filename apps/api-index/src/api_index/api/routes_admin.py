@@ -22,6 +22,7 @@ from api_index.api.app import (
     sanitize_actor_header,
     serialize_admin_repo,
     serialize_audit_event,
+    serialize_discovery_source,
     serialize_job,
     serialize_settings,
     serialize_snapshot,
@@ -29,6 +30,8 @@ from api_index.api.app import (
 )
 from api_index.api.schemas import (
     CancelJobRequest,
+    DiscoverySourceCreateRequest,
+    DiscoverySourceUpdateRequest,
     RebuildRequest,
     RepoBulkItem,
     RepoBulkRequest,
@@ -40,8 +43,10 @@ from api_index.api.schemas import (
 )
 from api_index.services.auth import AuthenticatedPrincipal, generate_api_token
 from factory_core.db.types import (
+    VALID_DISCOVERY_FORGES,
     VALID_FORGES,
     VALID_JOB_STATUSES,
+    DiscoveryForgeKind,
     ForgeKind,
     IndexJobRecord,
     JobStateConflictError,
@@ -1021,6 +1026,316 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 "limit": limit,
                 "offset": offset,
             }
+        )
+
+    @router.get("/v1/admin/discovery-sources")
+    async def admin_list_discovery_sources(request: Request) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+
+        paging = parse_pagination_params(request, default_limit=50, max_limit=500)
+        if isinstance(paging, Response):
+            return paging
+        limit, offset = paging
+
+        forge_raw = (request.query_params.get("forge") or "").strip().lower()
+        forge_filter: DiscoveryForgeKind | None = None
+        if forge_raw:
+            if forge_raw not in VALID_DISCOVERY_FORGES:
+                return error_response(
+                    f"Invalid 'forge' filter; expected one of {sorted(VALID_DISCOVERY_FORGES)}.",
+                    status_code=400,
+                )
+            forge_filter = cast(DiscoveryForgeKind, forge_raw)
+
+        enabled_raw = (request.query_params.get("enabled") or "").strip().lower()
+        enabled_filter: bool | None = None
+        if enabled_raw:
+            if enabled_raw == "true":
+                enabled_filter = True
+            elif enabled_raw == "false":
+                enabled_filter = False
+            else:
+                return error_response("Invalid 'enabled' filter; expected 'true' or 'false'.", status_code=400)
+
+        all_sources = await runtime.store.list_discovery_sources(
+            forge=forge_filter,
+            enabled_only=enabled_filter,
+            limit=_LIST_FETCH_LIMIT,
+            offset=0,
+        )
+        total = len(all_sources)
+        page_sources = all_sources[offset : offset + limit]
+        return orjson_response(
+            {
+                "items": [serialize_discovery_source(src) for src in page_sources],
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+            }
+        )
+
+    @router.post("/v1/admin/discovery-sources")
+    async def admin_create_discovery_source(request: Request) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+        principal = principal_or_err
+        actor = _actor_for_request(request, principal)
+
+        payload_or_err = await read_bounded_json(request, max_bytes=runtime.max_body_bytes)
+        if isinstance(payload_or_err, Response):
+            return payload_or_err
+
+        try:
+            create_req = DiscoverySourceCreateRequest.model_validate(payload_or_err)
+            api_base_url: str | None = None
+            if create_req.api_base_url is not None and create_req.api_base_url.strip():
+                api_base_url = validate_clone_url(
+                    create_req.api_base_url.strip().rstrip("/"),
+                    allow_local_paths=False,
+                    allow_private_host=runtime.allow_private_clone_hosts,
+                    allow_loopback=runtime.allow_loopback_clone_hosts,
+                )
+            token_env = validate_secret_env_ref(
+                create_req.token_env,
+                label="token_env",
+                allowed_envs=runtime.allowed_secret_envs,
+            )
+            webhook_secret_env = validate_secret_env_ref(
+                create_req.webhook_secret_env,
+                label="webhook_secret_env",
+                allowed_envs=runtime.allowed_secret_envs,
+            )
+        except ValidationError as exc:
+            return error_response(format_validation_error(exc), status_code=400)
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
+
+        try:
+            source = await runtime.store.create_discovery_source(
+                forge=cast(DiscoveryForgeKind, create_req.forge),
+                org_or_group=create_req.org_or_group,
+                api_base_url=api_base_url,
+                token_env=token_env,
+                webhook_secret_env=webhook_secret_env,
+                require_eidos_dir=create_req.require_eidos_dir,
+                topic_filter=create_req.topic_filter or [],
+                include_regex=create_req.include_regex,
+                exclude_regex=create_req.exclude_regex,
+                default_index_enabled=create_req.default_index_enabled,
+                auto_provision_webhook=create_req.auto_provision_webhook,
+                sync_interval_seconds=create_req.sync_interval_seconds,
+                enabled=create_req.enabled,
+            )
+        except ValueError as exc:
+            return error_response(str(exc), status_code=409)
+
+        await runtime.store.append_audit_event(
+            actor=actor,
+            action="discovery_source.create",
+            target_type="discovery_source",
+            target_id=str(source.id),
+            details={
+                "forge": source.forge,
+                "org_or_group": source.org_or_group,
+                "require_eidos_dir": source.require_eidos_dir,
+                "auto_provision_webhook": source.auto_provision_webhook,
+                "sync_interval_seconds": source.sync_interval_seconds,
+                "enabled": source.enabled,
+            },
+        )
+        return orjson_response(serialize_discovery_source(source), status_code=201)
+
+    @router.get("/v1/admin/discovery-sources/{source_id}")
+    async def admin_get_discovery_source(request: Request, source_id: str) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+
+        source_id_or_err = parse_positive_int(source_id, label="source_id")
+        if isinstance(source_id_or_err, Response):
+            return source_id_or_err
+
+        source = await runtime.store.get_discovery_source(source_id_or_err)
+        if source is None:
+            return error_response(f"Discovery source {source_id_or_err} not found.", status_code=404)
+        return orjson_response(serialize_discovery_source(source))
+
+    @router.patch("/v1/admin/discovery-sources/{source_id}")
+    async def admin_update_discovery_source(request: Request, source_id: str) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+        principal = principal_or_err
+        actor = _actor_for_request(request, principal)
+
+        source_id_or_err = parse_positive_int(source_id, label="source_id")
+        if isinstance(source_id_or_err, Response):
+            return source_id_or_err
+        parsed_source_id = source_id_or_err
+
+        existing = await runtime.store.get_discovery_source(parsed_source_id)
+        if existing is None:
+            return error_response(f"Discovery source {parsed_source_id} not found.", status_code=404)
+
+        payload_or_err = await read_bounded_json(request, max_bytes=runtime.max_body_bytes)
+        if isinstance(payload_or_err, Response):
+            return payload_or_err
+        payload = payload_or_err
+
+        try:
+            update_req = DiscoverySourceUpdateRequest.model_validate(payload)
+        except ValidationError as exc:
+            return error_response(format_validation_error(exc), status_code=400)
+
+        fields_set = update_req.model_fields_set
+        try:
+            if update_req.forge is not None and update_req.forge != existing.forge:
+                raise ValueError("Discovery source 'forge' cannot be modified after creation.")
+            if update_req.org_or_group is not None and (
+                update_req.org_or_group.strip().strip("/").lower() != existing.org_or_group
+            ):
+                raise ValueError("Discovery source 'org_or_group' cannot be modified after creation.")
+
+            api_base_url: str | None = None
+            clear_api_base_url = False
+            if "api_base_url" in fields_set:
+                if update_req.api_base_url is None or not update_req.api_base_url.strip():
+                    clear_api_base_url = True
+                else:
+                    api_base_url = validate_clone_url(
+                        update_req.api_base_url.strip().rstrip("/"),
+                        allow_local_paths=False,
+                        allow_private_host=runtime.allow_private_clone_hosts,
+                        allow_loopback=runtime.allow_loopback_clone_hosts,
+                    )
+
+            token_env: str | None = None
+            clear_token_env = False
+            if "token_env" in fields_set:
+                if update_req.token_env is None or not update_req.token_env.strip():
+                    clear_token_env = True
+                else:
+                    token_env = validate_secret_env_ref(
+                        update_req.token_env,
+                        label="token_env",
+                        allowed_envs=runtime.allowed_secret_envs,
+                    )
+
+            webhook_secret_env: str | None = None
+            clear_webhook_secret_env = False
+            if "webhook_secret_env" in fields_set:
+                if update_req.webhook_secret_env is None or not update_req.webhook_secret_env.strip():
+                    clear_webhook_secret_env = True
+                else:
+                    webhook_secret_env = validate_secret_env_ref(
+                        update_req.webhook_secret_env,
+                        label="webhook_secret_env",
+                        allowed_envs=runtime.allowed_secret_envs,
+                    )
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
+
+        clear_include_regex = "include_regex" in fields_set and update_req.include_regex is None
+        clear_exclude_regex = "exclude_regex" in fields_set and update_req.exclude_regex is None
+
+        try:
+            updated = await runtime.store.update_discovery_source(
+                parsed_source_id,
+                api_base_url=api_base_url,
+                clear_api_base_url=clear_api_base_url,
+                token_env=token_env,
+                clear_token_env=clear_token_env,
+                webhook_secret_env=webhook_secret_env,
+                clear_webhook_secret_env=clear_webhook_secret_env,
+                require_eidos_dir=update_req.require_eidos_dir,
+                topic_filter=(update_req.topic_filter or []) if "topic_filter" in fields_set else None,
+                include_regex=update_req.include_regex,
+                clear_include_regex=clear_include_regex,
+                exclude_regex=update_req.exclude_regex,
+                clear_exclude_regex=clear_exclude_regex,
+                default_index_enabled=update_req.default_index_enabled,
+                auto_provision_webhook=update_req.auto_provision_webhook,
+                sync_interval_seconds=update_req.sync_interval_seconds,
+                enabled=update_req.enabled,
+            )
+        except KeyError:
+            return error_response(f"Discovery source {parsed_source_id} not found.", status_code=404)
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
+
+        await runtime.store.append_audit_event(
+            actor=actor,
+            action="discovery_source.update",
+            target_type="discovery_source",
+            target_id=str(parsed_source_id),
+            details={"org_or_group": updated.org_or_group, "fields": sorted(payload.keys())},
+        )
+        return orjson_response(serialize_discovery_source(updated))
+
+    @router.delete("/v1/admin/discovery-sources/{source_id}")
+    async def admin_delete_discovery_source(request: Request, source_id: str) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+        principal = principal_or_err
+        actor = _actor_for_request(request, principal)
+
+        source_id_or_err = parse_positive_int(source_id, label="source_id")
+        if isinstance(source_id_or_err, Response):
+            return source_id_or_err
+        parsed_source_id = source_id_or_err
+
+        existing = await runtime.store.get_discovery_source(parsed_source_id)
+        if existing is None:
+            return error_response(f"Discovery source {parsed_source_id} not found.", status_code=404)
+
+        deleted = await runtime.store.delete_discovery_source(parsed_source_id)
+        if not deleted:
+            return error_response(f"Discovery source {parsed_source_id} not found.", status_code=404)
+
+        await runtime.store.append_audit_event(
+            actor=actor,
+            action="discovery_source.delete",
+            target_type="discovery_source",
+            target_id=str(parsed_source_id),
+            details={"forge": existing.forge, "org_or_group": existing.org_or_group},
+        )
+        return orjson_response({"deleted": True, "discovery_source_id": parsed_source_id})
+
+    @router.post("/v1/admin/discovery-sources/{source_id}/sync")
+    async def admin_sync_discovery_source(request: Request, source_id: str) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+        principal = principal_or_err
+        actor = _actor_for_request(request, principal)
+
+        source_id_or_err = parse_positive_int(source_id, label="source_id")
+        if isinstance(source_id_or_err, Response):
+            return source_id_or_err
+        parsed_source_id = source_id_or_err
+
+        try:
+            updated = await runtime.store.request_discovery_source_sync(parsed_source_id)
+        except KeyError:
+            return error_response(f"Discovery source {parsed_source_id} not found.", status_code=404)
+
+        await runtime.store.append_audit_event(
+            actor=actor,
+            action="discovery_source.sync_requested",
+            target_type="discovery_source",
+            target_id=str(parsed_source_id),
+            details={"forge": updated.forge, "org_or_group": updated.org_or_group},
+        )
+        return orjson_response(
+            {
+                "status": "queued",
+                "discovery_source": serialize_discovery_source(updated),
+            },
+            status_code=202,
         )
 
     return router

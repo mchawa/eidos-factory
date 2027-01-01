@@ -7,8 +7,10 @@ import type {
   AuditEventRecord,
   BulkReposInput,
   BulkReposResult,
+  CreateDiscoverySourceInput,
   CreateTokenInput,
   CreateTokenResult,
+  DiscoverySourceRecord,
   IndexJobRecord,
   PaginatedResponse,
   RebuildRepoInput,
@@ -16,6 +18,8 @@ import type {
   RepoCreateInput,
   RepoUpdateInput,
   ServerSettingsRecord,
+  TriggerDiscoverySyncResult,
+  UpdateDiscoverySourceInput,
   UpdateSettingsInput,
 } from "./types";
 
@@ -335,6 +339,72 @@ export class ApiIndexClient {
       limit: typeof data.limit === "number" ? data.limit : (params.limit ?? items.length),
       offset: typeof data.offset === "number" ? data.offset : (params.offset ?? 0),
     };
+  }
+
+  async listDiscoverySources(
+    params: {
+      forge?: string;
+      enabled?: boolean;
+      limit?: number;
+      offset?: number;
+    } = {},
+  ): Promise<PaginatedResponse<DiscoverySourceRecord>> {
+    const qs = new URLSearchParams();
+    if (params.forge) qs.set("forge", params.forge);
+    if (params.enabled !== undefined) qs.set("enabled", String(params.enabled));
+    if (params.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params.offset !== undefined) qs.set("offset", String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const data = await this.requestJson<{
+      items?: DiscoverySourceRecord[];
+      total?: number;
+      limit?: number;
+      offset?: number;
+    }>(`/v1/admin/discovery-sources${suffix}`);
+    const items = Array.isArray(data.items) ? data.items : [];
+    return {
+      items,
+      total: typeof data.total === "number" ? data.total : items.length,
+      limit: typeof data.limit === "number" ? data.limit : (params.limit ?? items.length),
+      offset: typeof data.offset === "number" ? data.offset : (params.offset ?? 0),
+    };
+  }
+
+  createDiscoverySource(input: CreateDiscoverySourceInput): Promise<DiscoverySourceRecord> {
+    return this.requestJson<DiscoverySourceRecord>("/v1/admin/discovery-sources", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  updateDiscoverySource(
+    sourceId: number,
+    input: UpdateDiscoverySourceInput,
+  ): Promise<DiscoverySourceRecord> {
+    return this.requestJson<DiscoverySourceRecord>(`/v1/admin/discovery-sources/${sourceId}`, {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    });
+  }
+
+  async deleteDiscoverySource(
+    sourceId: number,
+  ): Promise<{ deleted: boolean; discovery_source_id: number }> {
+    const res = await this.requestJson<{ deleted?: boolean; discovery_source_id?: number }>(
+      `/v1/admin/discovery-sources/${sourceId}`,
+      { method: "DELETE" },
+    );
+    return {
+      deleted: res.deleted ?? true,
+      discovery_source_id: res.discovery_source_id ?? sourceId,
+    };
+  }
+
+  triggerDiscoverySourceSync(sourceId: number): Promise<TriggerDiscoverySyncResult> {
+    return this.requestJson<TriggerDiscoverySyncResult>(
+      `/v1/admin/discovery-sources/${sourceId}/sync`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
   }
 }
 

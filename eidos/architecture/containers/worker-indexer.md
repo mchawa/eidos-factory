@@ -23,7 +23,7 @@ Stateless, horizontally scalable background worker daemon (`python -m worker_ind
 
 Combines four subsystems:
 1. **Incremental Snapshot Pipeline (`CMP-INDEXER-PIPELINE`)**: Bounded-disk LRU bare Git mirror cache (`MirrorCache`, hardened git flags, `validate_secret_env_ref` + `ALLOWED_SECRET_ENVS` before ephemeral `0o700` `GIT_ASKPASS`), ephemeral detached worktrees, fail-open prior `.zst` seeding from `SnapshotStore` (explicitly catching `compression.zstd.ZstdError`), offline-safe `eidos index sync --no-semantic --json` (`HF_HUB_OFFLINE=1`, `EIDOS_NO_UPDATE_CHECK=1`), fail-open remote `eidos index semantic sync --json` against `svc-embed`, online SQLite backup export (`export_clean_sqlite_backup`), `.zst`/`.gz` compression with SHA-256 digests, content-addressed `SnapshotStore` upload, and leader-locked grace-aged `OrphanGarbageCollector`.
-2. **Distributed Worker & Poller Daemon (`CMP-INDEXER-DAEMON`)**: `IndexerWorker` claiming `index_jobs` via PG `FOR UPDATE SKIP LOCKED` with per-worker concurrency cap, background lease heartbeats, pre-upload fencing + atomic fenced snapshot commit, per-job retention pruning, leader-elected concurrent `RepoPoller` (`git ls-remote` with jitter and backoff), and `:8083` FastAPI `/healthz`, `/readyz`, `/metrics` HTTP server.
+2. **Distributed Worker & Poller Daemon (`CMP-INDEXER-DAEMON`)**: `IndexerWorker` claiming `index_jobs` via PG `FOR UPDATE SKIP LOCKED` with per-worker concurrency cap, background lease heartbeats, pre-upload fencing + atomic fenced snapshot commit, per-job retention pruning, leader-elected concurrent `RepoPoller` (`git ls-remote` with jitter and backoff), leader-elected `DiscoveryRunner` (GitHub Org / GitLab Group pagination, filters, rate-limit backoff, safe auto-disable, optional webhook provisioning), and `:8083` FastAPI `/healthz`, `/readyz`, `/metrics` HTTP server.
 3. **Service-Owned SQLModel Tables & Migrations (`CMP-WORKER-INDEXER-DB`)**: Isolated `WORKER_INDEXER_METADATA` owning `snapshots`, `index_jobs`, and `repo_poll_state` under `alembic_version_worker_indexer` with zero cross-service foreign keys.
 4. **Service-Owned PostgreSQL Repository (`CMP-WORKER-INDEXER-REPOSITORY`)**: `WorkerIndexerRepository` and `PostgresWorkerIndexerRepository` built on `worker_indexer.db.models` and `factory_core.db.{engine,types}`.
 
@@ -31,6 +31,16 @@ Combines four subsystems:
 - `HARDENED_GIT_FLAGS`
 - `BuildArtifacts`
 - `CheckedOutWorktree`
+- `DiscoveredRepo`
+- `DiscoveryCycleResult`
+- `DiscoveryRunner`
+- `DiscoverySyncResult`
+- `ForgeAuthHeaderProvider`
+- `ForgeDiscoveryClient`
+- `ForgeDiscoveryError`
+- `ForgeRateLimitError`
+- `GitHubDiscoveryClient`
+- `GitLabDiscoveryClient`
 - `HealthResponse`
 - `IncrementalSnapshotBuilder`
 - `IndexerError`
