@@ -835,13 +835,17 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert ext_np_val["ports"] == [{"protocol": "TCP", "port": 443}]
     assert "169.254.0.0/16" in ext_np_val["to"][0]["ipBlock"]["except"]
 
-    # 8. .agents/environment.json is POSIX /bin/sh-safe (no pipefail), pins uv 0.13.13 and eidos-ai==1.4.0.
+    # 8. .agents/environment.json is POSIX /bin/sh-safe (no pipefail), pins uv 0.13.13, eidos-ai==1.4.0, and SHA-256 k8s tools.
     env_json = orjson.loads((REPO_ROOT / ".agents/environment.json").read_bytes())
     install_cmd = env_json["install"]
     assert "set -eu;" in install_cmd
     assert "pipefail" not in install_cmd
     assert "uv/0.13.13/install.sh" in install_cmd
     assert "eidos-ai==1.4.0" in install_cmd
+    assert "helm-v4.3.3-linux-${arch}.tar.gz" in install_cmd
+    assert "release/v1.38.0/bin/linux/${arch}/kubectl" in install_cmd
+    assert "download/v0.8.0/kubeconform-linux-${arch}.tar.gz" in install_cmd
+    assert "sha256sum -c -" in install_cmd
     sh_check = subprocess.run(["/bin/sh", "-n", "-c", install_cmd], capture_output=True, text=True, check=False)
     assert sh_check.returncode == 0, sh_check.stderr
 
@@ -899,6 +903,11 @@ def test_devcontainer_config_and_post_create_valid() -> None:
         "version": "22",
         "pnpmVersion": "12.21.0",
     }
+    assert dc_cfg["features"]["ghcr.io/devcontainers/features/kubectl-helm-minikube:latest"] == {
+        "version": "1.38.0",
+        "helm": "4.3.3",
+        "minikube": "none",
+    }
 
     declared_features = set(dc_cfg["features"])
     locked_features = set(lock_cfg["features"])
@@ -915,6 +924,18 @@ def test_devcontainer_config_and_post_create_valid() -> None:
     assert "uv python install --default 3.14" in post_text
     assert "uv sync --locked --all-groups" in post_text
     assert "eidos-ai==1.4.0" in post_text
+    assert 'KUBECONFORM_VERSION="v0.8.0"' in post_text
+    assert "sha256sum -c -" in post_text
+    env_install = orjson.loads((REPO_ROOT / ".agents/environment.json").read_bytes())["install"]
+    for kc_sha in (
+        "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883",
+        "1f53fc8e81258197a35e8603054162a5af1de8c5af13746c71ab680d9534ed87",
+    ):
+        assert kc_sha in post_text
+        assert kc_sha in env_install
+    assert "kubectl version --client" in post_text
+    assert "helm version --short" in post_text
+    assert "kubeconform -v" in post_text
     assert "(cd apps/web-console && pnpm install --frozen-lockfile)" in post_text
     assert 'COMPANION_EIDOS_DIR=".companion_repos/eidos"' in post_text
     assert 'COMPANION_EIDOS_URL="https://github.com/mchawa/eidos.git"' in post_text
@@ -973,6 +994,12 @@ def test_ci_compose_smoke_and_ghcr_release_workflows_valid() -> None:
     assert "http://127.0.0.1:8082/readyz" in combined_smoke
     assert "http://127.0.0.1:8083/readyz" in combined_smoke
     assert "http://127.0.0.1:3000/healthz" in combined_smoke
+    assert "unexpected eidos binary in svc-embed" in combined_smoke
+    assert "import onnxruntime, tokenizers, numpy" in combined_smoke
+    svc_embed_smoke_block = combined_smoke.split("exec -T svc-embed", maxsplit=1)[1].split(
+        "exec -T worker-indexer", maxsplit=1
+    )[0]
+    assert "eidos --version" not in svc_embed_smoke_block
     assert any("logs --no-color" in step.get("run", "") for step in smoke_steps if step.get("if") == "failure()")
     assert any(
         "docker-compose.apps.yml down -v --remove-orphans" in step.get("run", "")
