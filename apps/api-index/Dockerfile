@@ -1,6 +1,6 @@
 # Stateless HTTP API image for eidos-factory api-index (CNT-API-INDEX, port 8081) and DB migrations.
 # Pure Python ASGI control/data plane only (POL-ZERO-LLM-SDKS); zero VCS tooling, indexer CLI, or ML runtimes.
-FROM python:3.14-slim-bookworm
+FROM python:3.15-slim-bookworm
 
 ARG UV_VERSION=0.13.13
 
