@@ -1,7 +1,7 @@
 # Stateless DB-free warm Harrier ONNX embedding pool image (CNT-SVC-EMBED, port 8082).
 # Runs onnxruntime, tokenizers, and numpy directly in apps/svc-embed's venv with zero eidos-ai CLI wrapper,
 # zero LLM SDKs (POL-ZERO-LLM-SDKS), and zero git/PostgreSQL dependencies.
-FROM python:3.14-slim-bookworm
+FROM python:3.15-slim-bookworm
 
 ARG UV_VERSION=0.13.13
 
