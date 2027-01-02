@@ -1,0 +1,23 @@
+{{- if .Values.monitoring.grafanaDashboard.enabled }}
+{{- $dbNamespace := default .Release.Namespace .Values.monitoring.grafanaDashboard.namespace -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "eidos-factory.fullname" . }}-grafana-dashboard
+  namespace: {{ $dbNamespace | quote }}
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+    {{ .Values.monitoring.grafanaDashboard.sidecarLabel }}: {{ .Values.monitoring.grafanaDashboard.sidecarLabelValue | quote }}
+  {{- if or .Values.monitoring.grafanaDashboard.folder .Values.monitoring.grafanaDashboard.annotations }}
+  annotations:
+    {{- if .Values.monitoring.grafanaDashboard.folder }}
+    grafana_folder: {{ .Values.monitoring.grafanaDashboard.folder | quote }}
+    {{- end }}
+    {{- with .Values.monitoring.grafanaDashboard.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+data:
+  eidos-factory-overview.json: |-
+{{ .Files.Get "dashboards/eidos-factory-overview.json" | indent 4 }}
+{{- end }}

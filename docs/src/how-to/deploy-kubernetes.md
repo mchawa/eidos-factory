@@ -107,3 +107,47 @@ Every pod and container across `deploy/k8s/base/` enforces:
 - `capabilities.drop: ["ALL"]`
 - Explicit `sizeLimit` on every `emptyDir` volume and explicit CPU/memory `requests` + `limits`
 - Zero `envFrom` directives (every secret key is bound explicitly via `secretKeyRef`)
+
+## 5. Deploy with Helm (with Argo CD & Observability Pack)
+
+`deploy/helm/eidos-factory/` ships a versioned Helm v3 chart (`apiVersion: v2`, `version: 0.1.0`) with strict JSON Schema validation (`values.schema.json`) mirroring every Kustomize security control above (`automountServiceAccountToken: false`, non-root UIDs `70`/`10001`/`1000`, `readOnlyRootFilesystem: true`, `capabilities.drop: ["ALL"]`, `defaultMode: 292` on the GitHub App Secret, `PORTAL_SIGNING_SECRET` strictly on `api-index`, and zero `envFrom`).
+
+### Standard Helm Install (Bundled RustFS)
+
+```bash
+helm upgrade --install eidos-factory deploy/helm/eidos-factory \
+  --namespace eidos-factory \
+  --create-namespace
+```
+
+### External S3 & Argo CD PreSync Hooks
+
+```bash
+helm upgrade --install eidos-factory deploy/helm/eidos-factory \
+  --namespace eidos-factory \
+  --set rustfs.enabled=false \
+  --set externalS3.enabled=true \
+  --set externalS3.endpointUrl=https://s3.us-east-1.amazonaws.com \
+  --set externalS3.bucket=eidos-snapshots \
+  --set externalS3.region=us-east-1 \
+  --set externalS3.forcePathStyle=false \
+  --set argocd.enabled=true
+```
+
+Enabling `argocd.enabled=true` annotates both migration Jobs (`sync-wave: "-2"`) and `model-seed` (`sync-wave: "-1"`) with `argocd.argoproj.io/hook: PreSync` and `argocd.argoproj.io/hook-delete-policy: BeforeHookCreation`, suppressing conflicting `helm.sh/hook` annotations.
+
+### Prometheus Operator & Grafana Dashboard
+
+```bash
+helm upgrade --install eidos-factory deploy/helm/eidos-factory \
+  --namespace eidos-factory \
+  --set monitoring.serviceMonitor.enabled=true \
+  --set monitoring.prometheusRule.enabled=true \
+  --set monitoring.grafanaDashboard.enabled=true \
+  --set monitoring.scrapeNamespaceSelector.matchLabels.kubernetes\\.io/metadata\\.name=monitoring
+```
+
+- **`ServiceMonitor`** scrapes `/metrics` on `api-index:8081`, `svc-embed:8082`, and `worker-indexer:8083`.
+- **`PrometheusRule`** alerts on queue lag (`indexer_oldest_queued_job_age_seconds`), queue depth (`indexer_jobs_queued`), stale repos (`indexer_repos_stale_total`), poll failures (`indexer_poller_checks_total{outcome="failed"}`), discovery rate limits and webhook errors (`indexer_discovery_sources_synced_total`), `svc-embed` queue saturation, model sync degradation / integrity failure (`svc_embed_model_sync_status`), zero ready workers, and `api-index` 5xx rate (`eidos_api_http_requests_total`).
+- **`GrafanaDashboard`** packages `deploy/helm/eidos-factory/dashboards/eidos-factory-overview.json` into a sidecar-labeled `ConfigMap`.
+

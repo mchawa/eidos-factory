@@ -391,6 +391,9 @@ def test_health_readyz_metrics_and_runtime_lifespan(tmp_path: Path) -> None:
         state_store.check_health = orig_db_check  # type: ignore[method-assign]
 
         # Prometheus metrics exposition
+        metrics.jobs_queued.set(4)
+        metrics.oldest_queued_job_age_seconds.set(42.5)
+        metrics.repos_stale_total.set(2)
         r_metrics = client.get("/metrics")
         assert r_metrics.status_code == 200
         assert r_metrics.headers["content-type"].startswith(CONTENT_TYPE_PROMETHEUS.split(";")[0])
@@ -401,6 +404,9 @@ def test_health_readyz_metrics_and_runtime_lifespan(tmp_path: Path) -> None:
         assert 'indexer_incremental_seed_total{outcome="hit"} 1' in body
         assert 'indexer_poller_checks_total{outcome="unchanged"} 4' in body
         assert "indexer_orphan_gc_deleted_total 2" in body
+        assert "indexer_jobs_queued 4" in body
+        assert "indexer_oldest_queued_job_age_seconds 42.5" in body
+        assert "indexer_repos_stale_total 2" in body
 
     # Raw MetricsRegistry and metrics=None variants also work cleanly
     for alt_metrics in (MetricsRegistry(), None):
@@ -412,7 +418,7 @@ def test_health_readyz_metrics_and_runtime_lifespan(tmp_path: Path) -> None:
         with TestClient(alt_app) as alt_client:
             assert alt_client.get("/metrics").status_code == 200
 
-    # build_worker_runtime lifespan starts and stops background tasks cleanly
+    # build_worker_runtime lifespan starts and stops background tasks cleanly and refreshes gauges
     cfg = load_worker_config_from_env(
         {
             "INDEXER_WORK_DIR": str(tmp_path / "rt-work"),
@@ -421,11 +427,76 @@ def test_health_readyz_metrics_and_runtime_lifespan(tmp_path: Path) -> None:
             "INDEXER_ORPHAN_GC_INTERVAL_SECONDS": "1",
         }
     )
-    _worker, rt_app = build_worker_runtime(
-        state_store=state_store,
+    rt_store = _new_fake_store(clock=lambda: datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC))
+
+    async def _seed_and_refresh() -> None:
+        r_stale = await rt_store.create_repo(forge="github", slug="acme/stale", default_branch="main")
+        r_ok = await rt_store.create_repo(forge="github", slug="acme/ok", default_branch="main")
+        r_webhook = await rt_store.create_repo(
+            forge="github", slug="acme/webhook", default_branch="main", poll_interval_seconds=0
+        )
+        # r_stale has poll failure; r_webhook has overdue next_poll_at but poll_interval_seconds=0 (ignored);
+        # r_ok has not been polled yet (healthy).
+        await rt_store.record_repo_poll_result(
+            r_stale.id,
+            next_poll_at=datetime(2027, 1, 1, 12, 10, 0, tzinfo=UTC),
+            failed=True,
+            polled_at=datetime(2027, 1, 1, 11, 59, 0, tzinfo=UTC),
+        )
+        await rt_store.record_repo_poll_result(
+            r_webhook.id,
+            next_poll_at=datetime(2027, 1, 1, 11, 0, 0, tzinfo=UTC),
+            failed=False,
+            polled_at=datetime(2027, 1, 1, 10, 50, 0, tzinfo=UTC),
+        )
+        await rt_store.enqueue_job(
+            r_webhook.id,
+            branch="main",
+            trigger_source="webhook",
+            run_after=datetime(2027, 1, 1, 11, 58, 0, tzinfo=UTC),
+        )
+        await rt_store.enqueue_job(
+            r_ok.id,
+            branch="main",
+            trigger_source="poll",
+            run_after=datetime(2027, 1, 1, 12, 30, 0, tzinfo=UTC),
+        )
+
+    asyncio.run(_seed_and_refresh())
+    worker, rt_app = build_worker_runtime(
+        state_store=rt_store,
         snapshot_store=snapshot_store,
         config=cfg,
     )
+
+    async def _check_refresh() -> None:
+        snap = await worker.refresh_queue_metrics_once()
+        assert snap is not None
+        assert snap.jobs_queued == 2
+        assert snap.oldest_queued_job_age_seconds == 120.0
+        assert snap.repos_stale == 1
+
+        orig_fn = rt_store.get_queue_health_metrics
+
+        async def _fail_metrics(**_kwargs: Any) -> Any:
+            raise RuntimeError("transient db error")
+
+        rt_store.get_queue_health_metrics = _fail_metrics  # type: ignore[method-assign]
+        assert await worker.refresh_queue_metrics_once() is None
+        rt_store.get_queue_health_metrics = orig_fn  # type: ignore[method-assign]
+
+    asyncio.run(_check_refresh())
+    scrape_only_app = build_indexer_health_app(
+        state_store=rt_store,
+        snapshot_store=snapshot_store,
+        metrics=worker.metrics,
+    )
+    with TestClient(scrape_only_app) as scrape_client:
+        rt_metrics = scrape_client.get("/metrics").text
+        assert "indexer_jobs_queued 2" in rt_metrics
+        assert "indexer_oldest_queued_job_age_seconds 120" in rt_metrics
+        assert "indexer_repos_stale_total 1" in rt_metrics
+
     with TestClient(rt_app) as client:
         assert client.get("/healthz").status_code == 200
 

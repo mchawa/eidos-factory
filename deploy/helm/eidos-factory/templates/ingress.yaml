@@ -1,0 +1,75 @@
+{{- if .Values.ingress.enabled }}
+# Expose ONLY api-index (:8081) and web-console (:3000) with TLS.
+# NEVER expose svc-embed (:8082), worker-indexer (:8083), postgres (:5432), or rustfs (:9001).
+#
+# Access-log ticket redaction reminder:
+# Configure your Ingress controller to redact or omit `/portal/<ticket>` and `/v1/portal/<ticket>`
+# paths from access logs so signed short-lived portal viewing tickets are never persisted to logs.
+{{- if .Values.ingress.apiIndex.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "eidos-factory.fullname" . }}-api-index
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.ingress.apiIndex.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    - host: {{ .Values.ingress.apiIndex.host | quote }}
+      http:
+        paths:
+          {{- range .Values.ingress.apiIndex.paths }}
+          - path: {{ .path | quote }}
+            pathType: {{ .pathType }}
+            backend:
+              service:
+                name: api-index
+                port:
+                  number: {{ $.Values.apiIndex.port }}
+          {{- end }}
+{{- end }}
+{{- if .Values.ingress.webConsole.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "eidos-factory.fullname" . }}-web-console
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.ingress.webConsole.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    - host: {{ .Values.ingress.webConsole.host | quote }}
+      http:
+        paths:
+          {{- range .Values.ingress.webConsole.paths }}
+          - path: {{ .path | quote }}
+            pathType: {{ .pathType }}
+            backend:
+              service:
+                name: web-console
+                port:
+                  number: {{ $.Values.webConsole.port }}
+          {{- end }}
+{{- end }}
+{{- end }}

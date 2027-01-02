@@ -52,7 +52,7 @@ from worker_indexer.db.models import (
     RepoPollState,
     Snapshot,
 )
-from worker_indexer.repositories.protocol import DiscoveredRepoUpsertResult
+from worker_indexer.repositories.protocol import DiscoveredRepoUpsertResult, QueueHealthMetrics
 
 _MAX_CLAIM_SCAN_ITERATIONS = 32
 _REPO_PRUNE_LOCK_OFFSET = -1_000_000_000
@@ -910,6 +910,68 @@ class PostgresWorkerIndexerRepository:
             jobs_succeeded=counts["succeeded"],
             jobs_failed=counts["failed"],
             jobs_cancelled=counts["cancelled"],
+        )
+
+    async def get_queue_health_metrics(
+        self,
+        *,
+        now: datetime | None = None,
+        overdue_grace_seconds: int = 300,
+    ) -> QueueHealthMetrics:
+        cutoff = ensure_utc(now) or _utc_now()
+        overdue_cutoff = cutoff - timedelta(seconds=max(0, int(overdue_grace_seconds)))
+
+        queue_stmt = select(
+            func.count(col(IndexJob.id)).label("jobs_queued"),
+            func.min(case((col(IndexJob.run_after) <= cutoff, col(IndexJob.run_after)), else_=None)).label(
+                "oldest_runnable_at"
+            ),
+        ).where(col(IndexJob.status) == "queued")
+
+        has_latest_snapshot = exists(
+            select(literal(1)).where(
+                col(Snapshot.repo_id) == REPOS_TABLE.c.id,
+                col(Snapshot.is_latest).is_(True),
+            )
+        )
+        has_active_job = exists(
+            select(literal(1)).where(
+                col(IndexJob.repo_id) == REPOS_TABLE.c.id,
+                col(IndexJob.status).in_(("queued", "running")),
+            )
+        )
+        poll_failed = func.coalesce(col(RepoPollState.poll_failure_count), 0) > 0
+        poll_overdue = and_(
+            col(RepoPollState.next_poll_at).is_not(None),
+            col(RepoPollState.next_poll_at) < overdue_cutoff,
+            or_(REPOS_TABLE.c.poll_interval_seconds.is_(None), REPOS_TABLE.c.poll_interval_seconds > 0),
+        )
+        missing_snapshot = and_(
+            col(RepoPollState.last_polled_at).is_not(None),
+            ~has_latest_snapshot,
+            ~has_active_job,
+        )
+        stale_stmt = (
+            select(func.count(REPOS_TABLE.c.id))
+            .select_from(REPOS_TABLE.outerjoin(RepoPollState, col(RepoPollState.repo_id) == REPOS_TABLE.c.id))
+            .where(
+                REPOS_TABLE.c.enabled.is_(True),
+                REPOS_TABLE.c.index_enabled.is_(True),
+                or_(poll_failed, poll_overdue, missing_snapshot),
+            )
+        )
+
+        async with self._open_session() as session:
+            queue_row = (await session.execute(queue_stmt)).one()
+            jobs_queued = int(queue_row[0] or 0)
+            oldest_runnable_at = ensure_utc(queue_row[1]) if queue_row[1] is not None else None
+            oldest_age = 0.0 if oldest_runnable_at is None else max(0.0, (cutoff - oldest_runnable_at).total_seconds())
+            repos_stale = int((await session.execute(stale_stmt)).scalar_one() or 0)
+
+        return QueueHealthMetrics(
+            jobs_queued=jobs_queued,
+            oldest_queued_job_age_seconds=oldest_age,
+            repos_stale=repos_stale,
         )
 
     # --- Discovery Sources ---

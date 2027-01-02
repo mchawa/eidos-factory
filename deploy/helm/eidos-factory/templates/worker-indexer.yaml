@@ -1,0 +1,345 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: worker-indexer
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+    {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "worker-indexer" "component" "worker-indexer") | nindent 4 }}
+spec:
+  selector:
+    {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "worker-indexer" "component" "worker-indexer") | nindent 4 }}
+  ports:
+    - name: ops
+      port: {{ .Values.workerIndexer.port }}
+      targetPort: {{ .Values.workerIndexer.port }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-indexer
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+    {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "worker-indexer" "component" "worker-indexer") | nindent 4 }}
+spec:
+  replicas: {{ .Values.workerIndexer.replicaCount }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "worker-indexer" "component" "worker-indexer") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "eidos-factory.labels" . | nindent 8 }}
+        {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "worker-indexer" "component" "worker-indexer") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include "eidos-factory.configChecksum" . }}
+        {{- with .Values.workerIndexer.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.workerIndexer.securityContext | nindent 8 }}
+      {{- with .Values.workerIndexer.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.workerIndexer.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.workerIndexer.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: worker-indexer
+          image: {{ include "eidos-factory.image" (dict "global" .Values.global "image" .Values.workerIndexer.image) | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - python
+            - -m
+            - worker_indexer
+            - --host
+            - 0.0.0.0
+            - --port
+            - {{ .Values.workerIndexer.port | toString | quote }}
+          ports:
+            - name: ops
+              containerPort: {{ .Values.workerIndexer.port }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - "ALL"
+          resources:
+            {{- toYaml .Values.workerIndexer.resources | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.workerIndexer.port }}
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: {{ .Values.workerIndexer.port }}
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecrets.db }}
+                  key: DATABASE_URL
+            - name: STORAGE_BACKEND
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: STORAGE_BACKEND
+            - name: S3_ENDPOINT_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: S3_ENDPOINT_URL
+            - name: S3_BUCKET
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: S3_BUCKET
+            - name: S3_REGION
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: S3_REGION
+            - name: S3_FORCE_PATH_STYLE
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: S3_FORCE_PATH_STYLE
+            - name: S3_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecrets.storage }}
+                  key: S3_ACCESS_KEY_ID
+            - name: S3_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecrets.storage }}
+                  key: S3_SECRET_ACCESS_KEY
+            - name: EMBED_SERVICE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: EMBED_SERVICE_URL
+            - name: EMBED_INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecrets.indexer }}
+                  key: EMBED_INTERNAL_TOKEN
+            - name: ALLOWED_SECRET_ENVS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: ALLOWED_SECRET_ENVS
+            - name: ALLOWED_SECRET_FILE_DIRS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: ALLOWED_SECRET_FILE_DIRS
+            - name: INDEXER_WORK_DIR
+              value: /work
+            - name: INDEXER_MAX_CONCURRENCY
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: INDEXER_MAX_CONCURRENCY
+            - name: INDEXER_MAX_MIRROR_DISK_MB
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: INDEXER_MAX_MIRROR_DISK_MB
+            - name: INDEXER_LEASE_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: INDEXER_LEASE_SECONDS
+            - name: INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS
+            - name: INDEXER_ORPHAN_GC_INTERVAL_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: INDEXER_ORPHAN_GC_INTERVAL_SECONDS
+            - name: INDEXER_ORPHAN_MIN_AGE_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: INDEXER_ORPHAN_MIN_AGE_SECONDS
+            - name: INDEXER_POLLER_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: INDEXER_POLLER_ENABLED
+            - name: INDEXER_POLL_CONCURRENCY
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: INDEXER_POLL_CONCURRENCY
+            - name: INDEXER_MAX_MATCHED_BRANCHES_PER_REPO
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: INDEXER_MAX_MATCHED_BRANCHES_PER_REPO
+            - name: INDEXER_DISCOVERY_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: INDEXER_DISCOVERY_ENABLED
+            - name: INDEXER_DISCOVERY_TICK_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: INDEXER_DISCOVERY_TICK_SECONDS
+            - name: INDEXER_DISCOVERY_CONCURRENCY
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: INDEXER_DISCOVERY_CONCURRENCY
+            - name: INDEXER_DISCOVERY_HTTP_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: INDEXER_DISCOVERY_HTTP_TIMEOUT_SECONDS
+            - name: INDEXER_DISCOVERY_MAX_PAGES
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: INDEXER_DISCOVERY_MAX_PAGES
+            - name: INDEXER_DISCOVERY_BASE_BACKOFF_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: INDEXER_DISCOVERY_BASE_BACKOFF_SECONDS
+            - name: INDEXER_DISCOVERY_MAX_BACKOFF_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: INDEXER_DISCOVERY_MAX_BACKOFF_SECONDS
+            - name: INDEXER_ALLOW_PRIVATE_CLONE_HOSTS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: INDEXER_ALLOW_PRIVATE_CLONE_HOSTS
+            - name: INDEXER_ALLOW_LOOPBACK_CLONE_HOSTS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: INDEXER_ALLOW_LOOPBACK_CLONE_HOSTS
+            - name: GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecrets.indexer }}
+                  key: GITHUB_TOKEN
+                  optional: true
+            - name: GITLAB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecrets.indexer }}
+                  key: GITLAB_TOKEN
+                  optional: true
+            - name: GITHUB_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecrets.indexer }}
+                  key: GITHUB_WEBHOOK_SECRET
+                  optional: true
+            - name: GITLAB_WEBHOOK_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecrets.indexer }}
+                  key: GITLAB_WEBHOOK_TOKEN
+                  optional: true
+            - name: LOG_LEVEL
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: LOG_LEVEL
+            - name: TMPDIR
+              value: /tmp
+          volumeMounts:
+            - name: work
+              mountPath: /work
+            - name: tmp
+              mountPath: /tmp
+            - name: home
+              mountPath: /home/factory
+            - name: github-app-key
+              mountPath: {{ .Values.workerIndexer.githubApp.mountPath }}
+              readOnly: true
+      volumes:
+        - name: work
+          emptyDir:
+            sizeLimit: {{ .Values.workerIndexer.workSizeLimit }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.workerIndexer.tmpSizeLimit }}
+        - name: home
+          emptyDir:
+            sizeLimit: {{ .Values.workerIndexer.homeSizeLimit }}
+        - name: github-app-key
+          secret:
+            secretName: {{ .Values.secrets.existingSecrets.githubApp }}
+            defaultMode: {{ .Values.workerIndexer.githubApp.defaultMode }}
+            optional: {{ .Values.workerIndexer.githubApp.optional }}
+{{- if .Values.workerIndexer.hpa.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: worker-indexer
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: worker-indexer
+  minReplicas: {{ .Values.workerIndexer.hpa.minReplicas }}
+  maxReplicas: {{ .Values.workerIndexer.hpa.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.workerIndexer.hpa.targetCPUUtilizationPercentage }}
+{{- end }}
+{{- if .Values.workerIndexer.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: worker-indexer
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.workerIndexer.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "worker-indexer" "component" "worker-indexer") | nindent 6 }}
+{{- end }}

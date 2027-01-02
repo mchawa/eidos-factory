@@ -941,6 +941,7 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
             assert rz.status_code == 200
             assert rz.json()["enabled"] is False
             assert rz.json()["ready"] is True
+            assert "svc_embed_model_sync_status 1\n" in (await client.get("/metrics")).text
 
         # 2. Fresh-apply race: svc-embed boots before model-seed publishes manifest -> /readyz=503, then auto-recovers -> 200!
         store_race = FilesystemSnapshotStore(tmp_path / "race-store")
@@ -971,6 +972,7 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
             assert app_race.state.model_sync_result.integrity_error is False
             assert pool_race.workers_ready == 0
             assert (await client.get("/readyz")).status_code == 503
+            assert "svc_embed_model_sync_status 0\n" in (await client.get("/metrics")).text
             assert (
                 await client.post("/v1/embed", headers={"Authorization": "Bearer tok"}, json={"texts": ["wait"]})
             ).status_code == 503
@@ -988,6 +990,7 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
             assert recovered, "svc-embed failed to auto-recover /readyz 503->200 after model-seed completed"
             assert app_race.state.model_sync_result.manifest_verified is True
             assert app_race.state.model_sync_result.awaiting_seed is False
+            assert "svc_embed_model_sync_status 1\n" in (await client.get("/metrics")).text
             emb = await client.post("/v1/embed", headers={"Authorization": "Bearer tok"}, json={"texts": ["ready now"]})
             assert emb.status_code == 200
 
@@ -1028,6 +1031,7 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
         ):
             assert app_boot.state.model_sync_result.awaiting_seed is True
             assert (await client.get("/readyz")).status_code == 503
+            assert "svc_embed_model_sync_status 0\n" in (await client.get("/metrics")).text
             booting_store.booted = True
             recovered_boot = False
             for _ in range(80):
@@ -1036,6 +1040,7 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
                     break
                 await asyncio.sleep(0.05)
             assert recovered_boot
+            assert "svc_embed_model_sync_status 1\n" in (await client.get("/metrics")).text
 
         # 4. Corrupt manifest appearing during background retry latches integrity_error=True permanently (no worker start).
         corrupt_retry_store = FilesystemSnapshotStore(tmp_path / "corrupt-retry-store")
@@ -1068,6 +1073,7 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
             assert app_cr.state.model_sync_result.awaiting_seed is False
             assert pool_cr.workers_ready == 0
             assert (await client.get("/readyz")).status_code == 503
+            assert "svc_embed_model_sync_status -1\n" in (await client.get("/metrics")).text
             emb_cr = await client.post("/v1/embed", headers={"Authorization": "Bearer tok"}, json={"texts": ["x"]})
             assert emb_cr.status_code == 503
             assert "integrity verification failed" in emb_cr.json()["error"]

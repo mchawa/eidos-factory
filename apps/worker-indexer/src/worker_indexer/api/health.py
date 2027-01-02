@@ -66,6 +66,18 @@ class IndexerMetrics:
             "indexer_jobs_active",
             "Number of index jobs currently executing on this worker.",
         )
+        self.jobs_queued = self.registry.gauge(
+            "indexer_jobs_queued",
+            "Current number of queued index jobs across the cluster.",
+        )
+        self.oldest_queued_job_age_seconds = self.registry.gauge(
+            "indexer_oldest_queued_job_age_seconds",
+            "Age in seconds of the oldest runnable queued index job (0 when empty).",
+        )
+        self.repos_stale_total = self.registry.gauge(
+            "indexer_repos_stale_total",
+            "Current number of enabled indexable repositories with poll failures, overdue polls, or missing snapshots.",
+        )
         self.build_duration = self.registry.histogram(
             "indexer_build_duration_seconds",
             "Wall-clock duration of Eidos snapshot builds in seconds.",

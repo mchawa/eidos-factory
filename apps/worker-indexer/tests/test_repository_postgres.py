@@ -760,6 +760,27 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
 
         stats = await pg_jobs.get_queue_stats()
         assert stats.repos_total == 5 and stats.jobs_running == 2
+
+        now_ts = datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC)
+        pg_hm, hm_sessions = _pg_repo_with(
+            [
+                _FakeResult(one=(3, now_ts - timedelta(seconds=95))),
+                _FakeResult(scalar=2),
+            ]
+        )
+        hm = await pg_hm.get_queue_health_metrics(now=now_ts, overdue_grace_seconds=300)
+        assert hm.jobs_queued == 3
+        assert hm.oldest_queued_job_age_seconds == pytest.approx(95.0)
+        assert hm.repos_stale == 2
+        assert "FROM index_jobs" in hm_sessions[0].executed_sql[0]
+        assert "FROM repos LEFT OUTER JOIN repo_poll_state" in hm_sessions[0].executed_sql[1]
+
+        pg_hm_empty, _ = _pg_repo_with([_FakeResult(one=(0, None)), _FakeResult(scalar=0)])
+        hm_empty = await pg_hm_empty.get_queue_health_metrics(now=now_ts)
+        assert hm_empty.jobs_queued == 0
+        assert hm_empty.oldest_queued_job_age_seconds == 0.0
+        assert hm_empty.repos_stale == 0
+
         async with pg_jobs.leader_lock() as held:
             assert held is True
 
@@ -1377,6 +1398,34 @@ def test_live_postgres_worker_indexer_queue_and_fencing() -> None:
             prefixes_after = await repo_store.list_all_portal_prefixes()
             assert pfx_cur not in prefixes_after
             assert pfx_old not in prefixes_after
+
+            # Exercise get_queue_health_metrics against live PostgreSQL 18
+            hm_now = datetime.now(UTC)
+            hm_base = await repo_store.get_queue_health_metrics(now=hm_now, overdue_grace_seconds=300)
+            assert hm_base.jobs_queued >= 0
+            assert hm_base.oldest_queued_job_age_seconds >= 0.0
+            await repo_store.enqueue_job(
+                repo_ids[1],
+                branch="main",
+                trigger_source="webhook",
+                run_after=hm_now - timedelta(seconds=120),
+            )
+            await repo_store.enqueue_job(
+                repo_ids[2],
+                branch="main",
+                trigger_source="poll",
+                run_after=hm_now + timedelta(seconds=600),
+            )
+            await repo_store.record_repo_poll_result(
+                repo_ids[1],
+                next_poll_at=hm_now + timedelta(seconds=300),
+                failed=True,
+                polled_at=hm_now - timedelta(seconds=60),
+            )
+            hm_live = await repo_store.get_queue_health_metrics(now=hm_now, overdue_grace_seconds=300)
+            assert hm_live.jobs_queued >= 2
+            assert hm_live.oldest_queued_job_age_seconds >= 119.0
+            assert hm_live.repos_stale >= 1
 
             async with repo_store.leader_lock() as got_1:
                 assert got_1 is True

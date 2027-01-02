@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import os
+import time
 from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass
 from typing import Literal
@@ -34,7 +36,7 @@ from worker_indexer.config.settings import (
     default_worker_id,
     load_worker_config_from_env,
 )
-from worker_indexer.repositories import PostgresWorkerIndexerRepository, WorkerIndexerRepository
+from worker_indexer.repositories import PostgresWorkerIndexerRepository, QueueHealthMetrics, WorkerIndexerRepository
 from worker_indexer.services.builder import (
     PORTAL_TRANSFER_CONCURRENCY,
     IncrementalSnapshotBuilder,
@@ -361,7 +363,21 @@ class IndexerWorker:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(stop_event.wait(), timeout=self.claim_poll_seconds)
 
+    async def refresh_queue_metrics_once(self) -> QueueHealthMetrics | None:
+        """Refresh cluster queue depth, oldest runnable job age, and stale-repository Prometheus gauges."""
+        try:
+            snapshot = await self.state_store.get_queue_health_metrics()
+        except Exception as exc:
+            _logger.warning("Failed to refresh queue health gauges: %s", exc)
+            return None
+        self.metrics.jobs_queued.set(snapshot.jobs_queued)
+        self.metrics.oldest_queued_job_age_seconds.set(snapshot.oldest_queued_job_age_seconds)
+        self.metrics.repos_stale_total.set(snapshot.repos_stale)
+        return snapshot
+
     async def _reclaim_loop(self, stop_event: asyncio.Event) -> None:
+        last_metrics_refresh = -math.inf
+        refresh_interval = max(15.0, self.reclaim_interval_seconds)
         while not stop_event.is_set():
             try:
                 await self.run_reclaim_once()
@@ -369,6 +385,10 @@ class IndexerWorker:
                 raise
             except Exception:
                 _logger.exception("Expired-job reclaim loop encountered an unexpected error.")
+            now_mono = time.monotonic()
+            if now_mono - last_metrics_refresh >= refresh_interval:
+                await self.refresh_queue_metrics_once()
+                last_metrics_refresh = now_mono
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(stop_event.wait(), timeout=self.reclaim_interval_seconds)
 

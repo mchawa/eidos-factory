@@ -763,6 +763,51 @@ class InMemoryWorkerIndexerRepository:
             jobs_cancelled=counts["cancelled"],
         )
 
+    async def get_queue_health_metrics(
+        self,
+        *,
+        now: datetime | None = None,
+        overdue_grace_seconds: int = 300,
+    ) -> Any:
+        from worker_indexer.repositories.protocol import QueueHealthMetrics
+
+        cutoff = ensure_utc(now) or self._now()
+        overdue_cutoff = cutoff - timedelta(seconds=max(0, int(overdue_grace_seconds)))
+        queued_jobs = [job for job in self._jobs.values() if job.status == "queued"]
+        runnable_times: list[datetime] = []
+        for job in queued_jobs:
+            run_after_utc = ensure_utc(job.run_after)
+            if run_after_utc is not None and run_after_utc <= cutoff:
+                runnable_times.append(run_after_utc)
+        oldest_age = 0.0
+        if runnable_times:
+            oldest_age = max(0.0, (cutoff - min(runnable_times)).total_seconds())
+
+        stale_count = 0
+        for repo in self._repos.values():
+            if not repo.enabled or not repo.index_enabled:
+                continue
+            poll_failed = repo.poll_failure_count > 0
+            next_poll_utc = ensure_utc(repo.next_poll_at)
+            poll_overdue = (
+                next_poll_utc is not None
+                and next_poll_utc < overdue_cutoff
+                and (repo.poll_interval_seconds is None or repo.poll_interval_seconds > 0)
+            )
+            has_latest = any(s.repo_id == repo.id and s.is_latest for s in self._snapshots.values())
+            has_active_job = any(
+                j.repo_id == repo.id and j.status in ("queued", "running") for j in self._jobs.values()
+            )
+            missing_snapshot = repo.last_polled_at is not None and not has_latest and not has_active_job
+            if poll_failed or poll_overdue or missing_snapshot:
+                stale_count += 1
+
+        return QueueHealthMetrics(
+            jobs_queued=len(queued_jobs),
+            oldest_queued_job_age_seconds=oldest_age,
+            repos_stale=stale_count,
+        )
+
     def add_discovery_source(self, source: DiscoverySourceRecord) -> DiscoverySourceRecord:
         self._discovery_sources[source.id] = source
         self._discovery_seq = max(self._discovery_seq, source.id)

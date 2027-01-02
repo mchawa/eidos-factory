@@ -1,0 +1,111 @@
+{{- if .Values.postgresql.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+    {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "postgres" "component" "persistence") | nindent 4 }}
+spec:
+  selector:
+    {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "postgres" "component" "persistence") | nindent 4 }}
+  ports:
+    - name: postgres
+      port: {{ .Values.postgresql.port }}
+      targetPort: {{ .Values.postgresql.port }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+    {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "postgres" "component" "persistence") | nindent 4 }}
+spec:
+  serviceName: postgres
+  replicas: {{ .Values.postgresql.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "postgres" "component" "persistence") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "eidos-factory.labels" . | nindent 8 }}
+        {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "postgres" "component" "persistence") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.postgresql.securityContext | nindent 8 }}
+      containers:
+        - name: postgres
+          image: {{ include "eidos-factory.image" (dict "global" .Values.global "image" .Values.postgresql.image) | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: postgres
+              containerPort: {{ .Values.postgresql.port }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - "ALL"
+          resources:
+            {{- toYaml .Values.postgresql.resources | nindent 12 }}
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          env:
+            - name: PGDATA
+              value: {{ .Values.postgresql.pgdata | quote }}
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecrets.db }}
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecrets.db }}
+                  key: POSTGRES_PASSWORD
+            - name: POSTGRES_DB
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: POSTGRES_DB
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql
+            - name: tmp
+              mountPath: /tmp
+            - name: run-postgresql
+              mountPath: /var/run/postgresql
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.postgresql.tmpSizeLimit }}
+        - name: run-postgresql
+          emptyDir:
+            sizeLimit: {{ .Values.postgresql.runSizeLimit }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.postgresql.storage.storageClassName }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.postgresql.storage.size }}
+{{- end }}

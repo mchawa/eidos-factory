@@ -1,0 +1,130 @@
+{{- if .Values.monitoring.prometheusRule.enabled }}
+{{- $prNamespace := default .Release.Namespace .Values.monitoring.prometheusRule.namespace -}}
+{{- $t := .Values.monitoring.prometheusRule.thresholds -}}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "eidos-factory.fullname" . }}-alerts
+  namespace: {{ $prNamespace | quote }}
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.prometheusRule.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: eidos-factory.indexer
+      rules:
+        - alert: EidosIndexerQueueLagHigh
+          expr: max(indexer_oldest_queued_job_age_seconds) > {{ $t.queueLagSeconds }}
+          for: 10m
+          labels:
+            severity: warning
+            service: worker-indexer
+          annotations:
+            summary: "Eidos Factory index queue lag exceeds {{ $t.queueLagSeconds }}s"
+            description: "The oldest runnable queued job has been waiting for {{ "{{" }} $value | humanizeDuration {{ "}}" }}."
+        - alert: EidosIndexerQueueDepthHigh
+          expr: max(indexer_jobs_queued) > {{ $t.queueDepth }}
+          for: 10m
+          labels:
+            severity: warning
+            service: worker-indexer
+          annotations:
+            summary: "Eidos Factory queued index job count exceeds {{ $t.queueDepth }}"
+            description: "There are currently {{ "{{" }} $value {{ "}}" }} queued jobs awaiting worker execution."
+        - alert: EidosIndexerStaleSnapshots
+          expr: max(indexer_repos_stale_total) > 0
+          for: 15m
+          labels:
+            severity: warning
+            service: worker-indexer
+          annotations:
+            summary: "One or more Eidos repositories have stale snapshots or poll failures"
+            description: "{{ "{{" }} $value {{ "}}" }} enabled repositories have poll failures, overdue polls, or missing snapshots."
+        - alert: EidosIndexerPollFailures
+          expr: sum(increase(indexer_poller_checks_total{outcome="failed"}[15m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+            service: worker-indexer
+          annotations:
+            summary: "Eidos Factory Git poller is experiencing failed checks"
+            description: "{{ "{{" }} $value {{ "}}" }} git ls-remote poll checks failed over the last 15 minutes."
+    - name: eidos-factory.discovery
+      rules:
+        - alert: EidosDiscoveryRateLimited
+          expr: sum(increase(indexer_discovery_sources_synced_total{outcome="rate_limited"}[15m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+            service: worker-indexer
+          annotations:
+            summary: "Eidos Factory auto-discovery hit upstream forge rate limits"
+            description: "{{ "{{" }} $value {{ "}}" }} discovery sync attempts returned rate_limited in the last 15 minutes."
+        - alert: EidosDiscoveryWebhookErrors
+          expr: sum(increase(indexer_discovery_sources_synced_total{outcome="webhook_error"}[15m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+            service: worker-indexer
+          annotations:
+            summary: "Eidos Factory auto-discovery encountered webhook provisioning errors"
+            description: "{{ "{{" }} $value {{ "}}" }} discovery sync attempts ended with webhook_error in the last 15 minutes."
+    - name: eidos-factory.svc-embed
+      rules:
+        - alert: EidosSvcEmbedQueueSaturation
+          expr: max(svc_embed_queue_depth) >= {{ $t.embedQueueDepth }} or sum(increase(svc_embed_queue_rejected_total[5m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+            service: svc-embed
+          annotations:
+            summary: "svc-embed pending request queue is saturated or rejecting requests"
+            description: "Embedding queue depth reached threshold {{ $t.embedQueueDepth }} or requests were rejected with 503."
+        - alert: EidosSvcEmbedModelSyncDegraded
+          expr: min(svc_embed_model_sync_status) == 0
+          for: 10m
+          labels:
+            severity: warning
+            service: svc-embed
+          annotations:
+            summary: "svc-embed is awaiting model seeding or retrying object storage sync"
+            description: "At least one svc-embed replica has reported svc_embed_model_sync_status == 0 for 10m."
+        - alert: EidosSvcEmbedModelIntegrityError
+          expr: min(svc_embed_model_sync_status) < 0
+          for: 0m
+          labels:
+            severity: critical
+            service: svc-embed
+          annotations:
+            summary: "svc-embed detected model manifest or SHA-256 integrity failure"
+            description: "svc-embed is latched fail-closed (svc_embed_model_sync_status == -1). Verify model-manifest.json and re-run model-seed."
+        {{- if eq (toString .Values.config.EMBED_ENABLED) "true" }}
+        - alert: EidosSvcEmbedNoReadyWorkers
+          expr: svc_embed_workers_ready == 0 and svc_embed_model_sync_status == 1
+          for: 2m
+          labels:
+            severity: critical
+            service: svc-embed
+          annotations:
+            summary: "svc-embed replica has zero ready embedding workers"
+            description: "A synced svc-embed pod has reported svc_embed_workers_ready == 0 for 2 minutes."
+        {{- end }}
+    - name: eidos-factory.api-index
+      rules:
+        - alert: EidosApiIndexHigh5xxRate
+          expr: |
+            (
+              sum(rate(eidos_api_http_requests_total{status=~"5.."}[5m]))
+              / clamp_min(sum(rate(eidos_api_http_requests_total[5m])), 0.001)
+            ) > {{ $t.api5xxRate }}
+            and sum(increase(eidos_api_http_requests_total[5m])) >= {{ $t.apiMinRequests5m }}
+          for: 5m
+          labels:
+            severity: critical
+            service: api-index
+          annotations:
+            summary: "api-index HTTP 5xx error rate exceeds {{ $t.api5xxRate }}"
+            description: "More than {{ $t.api5xxRate }} fraction of api-index requests returned 5xx over the last 5 minutes."
+{{- end }}

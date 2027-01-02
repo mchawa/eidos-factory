@@ -1,0 +1,429 @@
+# Default values for eidos-factory.
+# Mirrors deploy/k8s/base/ security hardening 1-to-1 (non-root UIDs, readOnlyRootFilesystem,
+# drop ALL capabilities, RuntimeDefault seccomp, automountServiceAccountToken=false, zero envFrom).
+
+global:
+  # Optional global image registry prefix prepended to all service images (e.g. "registry.internal/mirror").
+  imageRegistry: ""
+  imagePullSecrets: []
+  nameOverride: ""
+  fullnameOverride: ""
+
+image:
+  pullPolicy: IfNotPresent
+
+commonLabels: {}
+commonAnnotations: {}
+
+# Non-secret ConfigMap keys kept in 1-to-1 parity with deploy/k8s/base/configmap.yaml.
+# When externalS3.enabled=true, the S3_* values below are overridden by externalS3.* settings.
+config:
+  POSTGRES_HOST: "postgres"
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: "eidos_factory"
+  STORAGE_BACKEND: "s3"
+  S3_ENDPOINT_URL: "http://rustfs.eidos-factory.svc.cluster.local:9000"
+  S3_PUBLIC_ENDPOINT_URL: ""
+  S3_BUCKET: "eidos-snapshots"
+  S3_REGION: "us-east-1"
+  S3_FORCE_PATH_STYLE: "true"
+  API_INDEX_URL: "http://api-index.eidos-factory.svc.cluster.local:8081"
+  EMBED_SERVICE_URL: "http://svc-embed.eidos-factory.svc.cluster.local:8082"
+  EMBED_ENABLED: "true"
+  EMBED_WORKERS: "2"
+  EMBED_MAX_QUEUE_DEPTH: "32"
+  EMBED_STARTUP_TIMEOUT_SECONDS: "120"
+  EMBED_REQUEST_TIMEOUT_SECONDS: "30"
+  EMBED_PROXY_TIMEOUT_SECONDS: "35"
+  EIDOS_SEMANTIC_VARIANT: "quantized"
+  EMBED_MODEL_S3_PREFIX: "models/harrier-oss-v1-0.6b/quantized"
+  ALLOWED_SECRET_ENVS: ""
+  ALLOWED_SECRET_FILE_DIRS: "/var/run/secrets/eidos-factory/github-app"
+  API_INDEX_ALLOW_PRIVATE_CLONE_HOSTS: "false"
+  API_INDEX_ALLOW_LOOPBACK_CLONE_HOSTS: "false"
+  PORTAL_TICKET_TTL_SECONDS: "3600"
+  INDEXER_MAX_CONCURRENCY: "2"
+  INDEXER_MAX_MIRROR_DISK_MB: "4096"
+  INDEXER_LEASE_SECONDS: "300"
+  INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS: "120"
+  INDEXER_ORPHAN_GC_INTERVAL_SECONDS: "3600"
+  INDEXER_ORPHAN_MIN_AGE_SECONDS: "3600"
+  INDEXER_POLLER_ENABLED: "true"
+  INDEXER_POLL_CONCURRENCY: "8"
+  INDEXER_MAX_MATCHED_BRANCHES_PER_REPO: "50"
+  INDEXER_DISCOVERY_ENABLED: "true"
+  INDEXER_DISCOVERY_TICK_SECONDS: "15.0"
+  INDEXER_DISCOVERY_CONCURRENCY: "4"
+  INDEXER_DISCOVERY_HTTP_TIMEOUT_SECONDS: "15.0"
+  INDEXER_DISCOVERY_MAX_PAGES: "100"
+  INDEXER_DISCOVERY_BASE_BACKOFF_SECONDS: "60"
+  INDEXER_DISCOVERY_MAX_BACKOFF_SECONDS: "3600"
+  INDEXER_ALLOW_PRIVATE_CLONE_HOSTS: "false"
+  INDEXER_ALLOW_LOOPBACK_CLONE_HOSTS: "false"
+  CONSOLE_COOKIE_SECURE: "true"
+  CONSOLE_PUBLIC_ORIGIN: ""
+  LOG_LEVEL: "INFO"
+
+# Trust-boundary partitioned Secrets. Provision real Secrets out-of-band via External Secrets Operator,
+# Sealed Secrets, or Vault (keep create=false in production). Never commit populated credentials.
+secrets:
+  create: false
+  existingSecrets:
+    db: eidos-factory-db-secrets
+    storage: eidos-factory-storage-secrets
+    api: eidos-factory-api-secrets
+    embed: eidos-factory-embed-secrets
+    indexer: eidos-factory-indexer-secrets
+    githubApp: eidos-factory-github-app-secrets
+    console: eidos-factory-console-secrets
+  # Used strictly when secrets.create=true (empty placeholders only).
+  data:
+    db:
+      POSTGRES_USER: ""
+      POSTGRES_PASSWORD: ""
+      DATABASE_URL: ""
+    storage:
+      RUSTFS_ACCESS_KEY: ""
+      RUSTFS_SECRET_KEY: ""
+      S3_ACCESS_KEY_ID: ""
+      S3_SECRET_ACCESS_KEY: ""
+    api:
+      ADMIN_API_TOKEN: ""
+      PORTAL_SIGNING_SECRET: ""
+      EMBED_INTERNAL_TOKEN: ""
+      GITHUB_WEBHOOK_SECRET: ""
+      GITLAB_WEBHOOK_TOKEN: ""
+    embed:
+      EMBED_INTERNAL_TOKEN: ""
+    indexer:
+      EMBED_INTERNAL_TOKEN: ""
+      GITHUB_TOKEN: ""
+      GITLAB_TOKEN: ""
+      GITHUB_WEBHOOK_SECRET: ""
+      GITLAB_WEBHOOK_TOKEN: ""
+    console:
+      CONSOLE_SESSION_SECRET: ""
+
+# Bundled PostgreSQL 18 StatefulSet (UID/GID/fsGroup 70). Set enabled=false for external managed PostgreSQL.
+postgresql:
+  enabled: true
+  image:
+    repository: postgres
+    tag: 18-alpine
+  replicaCount: 1
+  port: 5432
+  pgdata: /var/lib/postgresql/18/docker
+  storage:
+    size: 20Gi
+    storageClassName: ""
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 70
+    runAsGroup: 70
+    fsGroup: 70
+    seccompProfile:
+      type: RuntimeDefault
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  tmpSizeLimit: 64Mi
+  runSizeLimit: 64Mi
+
+# Bundled Apache-2.0 RustFS S3-compatible StatefulSet (UID/GID/fsGroup 10001).
+# Automatically omitted when externalS3.enabled=true.
+rustfs:
+  enabled: true
+  image:
+    repository: rustfs/rustfs
+    tag: latest
+  replicaCount: 1
+  ports:
+    s3Api: 9000
+    console: 9001
+  consoleEnabled: true
+  storage:
+    size: 50Gi
+    storageClassName: ""
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  logsSizeLimit: 256Mi
+  tmpSizeLimit: 128Mi
+
+# External S3-compatible object storage toggle mirroring deploy/k8s/overlays/external-s3/.
+# When enabled, omits bundled RustFS and grants public HTTPS (443) egress to api-index, svc-embed, and migrations.
+externalS3:
+  enabled: false
+  endpointUrl: "https://s3.us-east-1.amazonaws.com"
+  publicEndpointUrl: ""
+  bucket: "eidos-snapshots"
+  region: "us-east-1"
+  forcePathStyle: "false"
+
+apiIndex:
+  replicaCount: 2
+  image:
+    repository: ghcr.io/mchawa/eidos-factory/api-index
+    tag: "0.1"
+  port: 8081
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+  tmpSizeLimit: 256Mi
+  hpa:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+  pdb:
+    enabled: true
+    minAvailable: 1
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# DB-free stateless Harrier ONNX embedding pool service. NEVER mounts DATABASE_URL or PORTAL_SIGNING_SECRET.
+svcEmbed:
+  replicaCount: 2
+  image:
+    repository: ghcr.io/mchawa/eidos-factory/svc-embed
+    tag: "0.1"
+  port: 8082
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  resources:
+    requests:
+      cpu: "1"
+      memory: 2Gi
+    limits:
+      cpu: "4"
+      memory: 4Gi
+  modelsSizeLimit: 6Gi
+  tmpSizeLimit: 256Mi
+  homeSizeLimit: 128Mi
+  hpa:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 70
+  pdb:
+    enabled: true
+    minAvailable: 1
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+workerIndexer:
+  replicaCount: 2
+  image:
+    repository: ghcr.io/mchawa/eidos-factory/worker-indexer
+    tag: "0.1"
+  port: 8083
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  workSizeLimit: 8Gi
+  tmpSizeLimit: 512Mi
+  homeSizeLimit: 128Mi
+  githubApp:
+    mountPath: /var/run/secrets/eidos-factory/github-app
+    # Decimal 292 (octal 0444) so UID 1000 reads root:root Secret tmpfs mounts across YAML 1.1/1.2 parsers.
+    defaultMode: 292
+    optional: true
+  hpa:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 75
+  pdb:
+    enabled: true
+    minAvailable: 1
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+webConsole:
+  replicaCount: 2
+  image:
+    repository: ghcr.io/mchawa/eidos-factory/web-console
+    tag: "0.1"
+  port: 3000
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  tmpSizeLimit: 128Mi
+  pdb:
+    enabled: true
+    minAvailable: 1
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+migrations:
+  enabled: true
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 600
+  helmHooks:
+    enabled: true
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  tmpSizeLimit: 64Mi
+
+modelSeed:
+  enabled: true
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 600
+  helmHooks:
+    enabled: true
+  offline:
+    # For air-gapped clusters with zero internet egress on model-seed, mount a pre-populated read-only PVC.
+    enabled: false
+    existingClaim: ""
+    localDir: /staging
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "1"
+      memory: 2Gi
+  stagingSizeLimit: 6Gi
+  tmpSizeLimit: 256Mi
+  homeSizeLimit: 128Mi
+
+# GitOps Argo CD hook annotations (PreSync + BeforeHookCreation + sync-waves).
+# When enabled, replaces standard helm.sh/hook annotations on migration and model-seed Jobs.
+argocd:
+  enabled: false
+  hookDeletePolicy: BeforeHookCreation
+  migrationSyncWave: "-2"
+  modelSeedSyncWave: "-1"
+
+ingress:
+  enabled: false
+  className: ""
+  # Tip: redact signed portal tickets in Ingress controller access logs.
+  # Example (ingress-nginx):
+  #   nginx.ingress.kubernetes.io/configuration-snippet: |
+  #     if ($request_uri ~* "^/(?:v1/)?portal/[^/?]+") { set $loggable 0; }
+  # Example (Traefik): configure access log path redaction middleware/filter for /portal/* and /v1/portal/*.
+  annotations: {}
+  apiIndex:
+    enabled: true
+    host: api.eidos.example.com
+    paths:
+      - path: /
+        pathType: Prefix
+    tls: []
+  webConsole:
+    enabled: true
+    host: console.eidos.example.com
+    paths:
+      - path: /
+        pathType: Prefix
+    tls: []
+
+networkPolicies:
+  enabled: true
+  privateCIDRExceptions:
+    - 10.0.0.0/8
+    - 100.64.0.0/10
+    - 127.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 169.254.0.0/16
+  apiIndexIngressFrom: []
+  webConsoleIngressFrom: []
+  workerIndexerIngressFrom: []
+
+monitoring:
+  # Optional Prometheus scraper selector allowing ingress to :8081/:8082/:8083 /metrics under NetworkPolicies.
+  scrapeNamespaceSelector: {}
+  scrapePodSelector: {}
+  serviceMonitor:
+    enabled: false
+    namespace: ""
+    interval: 30s
+    scrapeTimeout: 10s
+    additionalLabels: {}
+    relabelings: []
+    metricRelabelings: []
+  prometheusRule:
+    enabled: false
+    namespace: ""
+    additionalLabels: {}
+    thresholds:
+      queueLagSeconds: 600
+      queueDepth: 50
+      api5xxRate: 0.05
+      apiMinRequests5m: 20
+      embedQueueDepth: 24
+  grafanaDashboard:
+    enabled: false
+    namespace: ""
+    sidecarLabel: grafana_dashboard
+    sidecarLabelValue: "1"
+    folder: ""
+    annotations: {}

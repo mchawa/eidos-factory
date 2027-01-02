@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "eidos-factory.configMapName" . }}
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  {{- range $key, $val := .Values.config }}
+  {{- if and $.Values.externalS3.enabled (eq $key "S3_ENDPOINT_URL") }}
+  S3_ENDPOINT_URL: {{ $.Values.externalS3.endpointUrl | quote }}
+  {{- else if and $.Values.externalS3.enabled (eq $key "S3_PUBLIC_ENDPOINT_URL") }}
+  S3_PUBLIC_ENDPOINT_URL: {{ $.Values.externalS3.publicEndpointUrl | quote }}
+  {{- else if and $.Values.externalS3.enabled (eq $key "S3_BUCKET") }}
+  S3_BUCKET: {{ $.Values.externalS3.bucket | quote }}
+  {{- else if and $.Values.externalS3.enabled (eq $key "S3_REGION") }}
+  S3_REGION: {{ $.Values.externalS3.region | quote }}
+  {{- else if and $.Values.externalS3.enabled (eq $key "S3_FORCE_PATH_STYLE") }}
+  S3_FORCE_PATH_STYLE: {{ $.Values.externalS3.forcePathStyle | quote }}
+  {{- else }}
+  {{ $key }}: {{ $val | quote }}
+  {{- end }}
+  {{- end }}

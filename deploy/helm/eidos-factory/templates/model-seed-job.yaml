@@ -1,0 +1,142 @@
+{{- if .Values.modelSeed.enabled }}
+{{- if and .Values.modelSeed.offline.enabled (not .Values.modelSeed.offline.existingClaim) }}
+{{- fail "modelSeed.offline.existingClaim is required when modelSeed.offline.enabled=true" }}
+{{- end }}
+# One-shot idempotent Harrier ONNX model seeding Job (CPU/ONNX-only).
+# ZERO DATABASE_URL, ZERO EMBED_INTERNAL_TOKEN, ZERO ADMIN_API_TOKEN, ZERO PORTAL_SIGNING_SECRET.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "eidos-factory.fullname" . }}-model-seed
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+    {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "model-seed" "component" "model-seed") | nindent 4 }}
+  {{- $hooks := include "eidos-factory.jobHookAnnotations" (dict "context" . "helmEnabled" .Values.modelSeed.helmHooks.enabled "wave" .Values.argocd.modelSeedSyncWave) }}
+  {{- if $hooks }}
+  annotations:
+    {{- $hooks | nindent 4 }}
+  {{- end }}
+spec:
+  backoffLimit: {{ .Values.modelSeed.backoffLimit }}
+  ttlSecondsAfterFinished: {{ .Values.modelSeed.ttlSecondsAfterFinished }}
+  template:
+    metadata:
+      labels:
+        {{- include "eidos-factory.labels" . | nindent 8 }}
+        {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "model-seed" "component" "model-seed") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: OnFailure
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: model-seed
+          image: {{ include "eidos-factory.image" (dict "global" .Values.global "image" .Values.svcEmbed.image) | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - python
+            - -m
+            - svc_embed.services.model_seed
+            {{- if .Values.modelSeed.offline.enabled }}
+            - --local-dir
+            - {{ .Values.modelSeed.offline.localDir | quote }}
+            {{- end }}
+          env:
+            - name: EMBED_MODEL_S3_PREFIX
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: EMBED_MODEL_S3_PREFIX
+            - name: EIDOS_SEMANTIC_VARIANT
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: EIDOS_SEMANTIC_VARIANT
+            - name: EMBED_SEED_STAGING_DIR
+              value: {{ .Values.modelSeed.offline.localDir | quote }}
+            - name: STORAGE_BACKEND
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: STORAGE_BACKEND
+            - name: S3_ENDPOINT_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: S3_ENDPOINT_URL
+            - name: S3_BUCKET
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: S3_BUCKET
+            - name: S3_REGION
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: S3_REGION
+            - name: S3_FORCE_PATH_STYLE
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: S3_FORCE_PATH_STYLE
+            - name: S3_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecrets.storage }}
+                  key: S3_ACCESS_KEY_ID
+            - name: S3_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecrets.storage }}
+                  key: S3_SECRET_ACCESS_KEY
+            - name: LOG_LEVEL
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: LOG_LEVEL
+            - name: TMPDIR
+              value: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - "ALL"
+          resources:
+            {{- toYaml .Values.modelSeed.resources | nindent 12 }}
+          volumeMounts:
+            - name: staging
+              mountPath: {{ .Values.modelSeed.offline.localDir | quote }}
+              {{- if .Values.modelSeed.offline.enabled }}
+              readOnly: true
+              {{- end }}
+            - name: tmp
+              mountPath: /tmp
+            - name: home
+              mountPath: /home/factory
+      volumes:
+        - name: staging
+          {{- if and .Values.modelSeed.offline.enabled .Values.modelSeed.offline.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.modelSeed.offline.existingClaim | quote }}
+            readOnly: true
+          {{- else }}
+          emptyDir:
+            sizeLimit: {{ .Values.modelSeed.stagingSizeLimit }}
+          {{- end }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.modelSeed.tmpSizeLimit }}
+        - name: home
+          emptyDir:
+            sizeLimit: {{ .Values.modelSeed.homeSizeLimit }}
+{{- end }}

@@ -12,6 +12,9 @@
   - `apps/svc-embed/config/.env.example` (zero `DATABASE_URL`)
   - `apps/worker-indexer/config/.env.example`
   - `apps/web-console/config/.env.example` (zero `DATABASE_URL` or Forge tokens)
+- **Kubernetes & Observability**:
+  - `deploy/k8s/` — Kustomize `base/` + `overlays/external-s3/`
+  - `deploy/helm/eidos-factory/` — Helm v3 chart (`values.yaml`, `values.schema.json`, optional Argo CD `PreSync` hooks, Prometheus `ServiceMonitor` / `PrometheusRule`, Grafana dashboard `dashboards/eidos-factory-overview.json`)
 
 ## PostgreSQL 18
 
