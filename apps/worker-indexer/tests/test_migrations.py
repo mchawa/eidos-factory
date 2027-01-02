@@ -97,8 +97,8 @@ def test_worker_indexer_alembic_migrations_offline_sql_and_model_parity(monkeypa
     assert "load_sql_statements" not in rev_text
 
     scripts = ScriptDirectory.from_config(Config(str(ini_path)))
-    assert scripts.get_heads() == ["0003"]
-    assert [rev.revision for rev in scripts.walk_revisions()] == ["0003", "0002", "0001"]
+    assert scripts.get_heads() == ["0004"]
+    assert [rev.revision for rev in scripts.walk_revisions()] == ["0004", "0003", "0002", "0001"]
 
     # 2. Direct `alembic -c apps/worker-indexer/alembic/alembic.ini upgrade head --sql` works offline
     alembic_proc = subprocess.run(
@@ -129,6 +129,11 @@ def test_worker_indexer_alembic_migrations_offline_sql_and_model_parity(monkeypa
     assert "ADD COLUMN portal_prefix" in cli_sql
     assert "ADD COLUMN portal_built_at" in cli_sql
     assert "ADD COLUMN portal_warning" in cli_sql
+    assert (
+        "CREATE INDEX idx_index_jobs_claim ON index_jobs (status, run_after, priority, id) WHERE status = 'queued'"
+        in cli_sql
+    )
+    assert "CREATE INDEX idx_index_jobs_snapshot_id ON index_jobs (snapshot_id)" in cli_sql
 
     # 3. `python -W error -m worker_indexer.db.migrate --help` emits zero runpy warnings
     help_proc = subprocess.run(
@@ -181,6 +186,7 @@ def test_worker_indexer_alembic_migrations_offline_sql_and_model_parity(monkeypa
         "idx_index_jobs_claim",
         "idx_index_jobs_lease",
         "idx_index_jobs_repo_created",
+        "idx_index_jobs_snapshot_id",
         "idx_repo_poll_state_next_poll",
     ):
         assert idx_name in upgrade_sql
@@ -227,6 +233,7 @@ def test_worker_indexer_alembic_migrations_offline_sql_and_model_parity(monkeypa
             "idx_index_jobs_claim",
             "idx_index_jobs_lease",
             "idx_index_jobs_repo_created",
+            "idx_index_jobs_snapshot_id",
         },
         "repo_poll_state": {"idx_repo_poll_state_next_poll"},
     }
@@ -253,6 +260,15 @@ def test_worker_indexer_alembic_migrations_offline_sql_and_model_parity(monkeypa
     }
     assert model_fk_targets == {"snapshots"}
 
+    # Offline downgrade 0004:0003 drops idx_index_jobs_snapshot_id and restores non-partial idx_index_jobs_claim
+    down_0004_buf = io.StringIO()
+    with redirect_stdout(down_0004_buf):
+        run_downgrade("0004:0003", sql=True)
+    down_0004_sql = down_0004_buf.getvalue()
+    assert "DROP INDEX idx_index_jobs_snapshot_id" in down_0004_sql
+    assert "DROP INDEX idx_index_jobs_claim" in down_0004_sql
+    assert "CREATE INDEX idx_index_jobs_claim ON index_jobs (status, run_after, priority, id)" in down_0004_sql
+
     # Offline downgrade 0003:0002 drops portal metadata columns cleanly
     down_0003_buf = io.StringIO()
     with redirect_stdout(down_0003_buf):
@@ -276,11 +292,12 @@ def test_worker_indexer_alembic_migrations_offline_sql_and_model_parity(monkeypa
     )
     assert "DROP COLUMN branch_heads" in down_0002_sql
 
-    # Full offline downgrade 0003:base drops portal columns, branch_heads, and strictly the 3 owned tables and their indexes
+    # Full offline downgrade 0004:base drops indexes, portal columns, branch_heads, and strictly the 3 owned tables
     down_buf = io.StringIO()
     with redirect_stdout(down_buf):
-        run_downgrade("0003:base", sql=True)
+        run_downgrade("0004:base", sql=True)
     downgrade_sql = down_buf.getvalue()
+    assert "DROP INDEX idx_index_jobs_snapshot_id" in downgrade_sql
     assert "DROP COLUMN portal_prefix" in downgrade_sql
     assert "DROP COLUMN portal_built_at" in downgrade_sql
     assert "DROP COLUMN portal_warning" in downgrade_sql
@@ -301,7 +318,10 @@ def test_worker_indexer_alembic_migrations_offline_sql_and_model_parity(monkeypa
         assert "set -eu" in script_text, script_path
         sh_check = subprocess.run(["/bin/sh", "-n", str(script_path)], capture_output=True, text=True, check=False)
         assert sh_check.returncode == 0, sh_check.stderr
-    assert "python -m worker_indexer.db.migrate" in migrate_sh.read_text(encoding="utf-8")
+    migrate_sh_text = migrate_sh.read_text(encoding="utf-8")
+    assert "python -m worker_indexer.db.migrate" in migrate_sh_text
+    assert "MIGRATE_RETRY_DELAY_SECONDS" in migrate_sh_text
+    assert "MIGRATE_RETRY_SLEEP_SECONDS" in migrate_sh_text
     assert "revision --autogenerate" in makemigrations_sh.read_text(encoding="utf-8")
     no_arg_proc = subprocess.run([str(makemigrations_sh)], capture_output=True, text=True, check=False, timeout=15)
     assert no_arg_proc.returncode == 2
@@ -354,7 +374,7 @@ def test_live_postgres_worker_indexer_independent_migrations(monkeypatch: pytest
         try:
             async with engine.connect() as conn:
                 ver = (await conn.execute(text("SELECT version_num FROM alembic_version_worker_indexer"))).scalar_one()
-                assert ver == "0003"
+                assert ver == "0004"
                 tables = set(
                     (
                         await conn.execute(
@@ -494,7 +514,7 @@ def test_live_postgres_worker_indexer_independent_migrations(monkeypatch: pytest
         try:
             async with engine.connect() as conn:
                 ver = (await conn.execute(text("SELECT version_num FROM alembic_version_worker_indexer"))).scalar_one()
-                assert ver == "0003"
+                assert ver == "0004"
                 heads_val = (
                     await conn.execute(text("SELECT branch_heads FROM repo_poll_state WHERE repo_id = 42"))
                 ).scalar_one()

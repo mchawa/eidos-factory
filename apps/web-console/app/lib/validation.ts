@@ -37,11 +37,22 @@ const DENIED_SECRET_ENV_PREFIXES = [
   "S3_",
   "RUSTFS_",
   "POSTGRES_",
+  "PG",
   "EIDOS_",
   "EMBED_",
   "INDEXER_",
   "PORTAL_",
   "KUBERNETES_",
+  "AWS_",
+  "GOOGLE_",
+  "AZURE_",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "ALL_PROXY",
+  "API_INDEX_",
+  "CONSOLE_",
+  "ADMIN_",
 ] as const;
 
 /**
@@ -278,9 +289,70 @@ export function parseTrackedBranchesInput(
   return { ok: true, value: deduped };
 }
 
+const BLOCKED_METADATA_HOSTS = new Set([
+  "metadata",
+  "metadata.google.internal",
+  "metadata.goog",
+  "metadata.azure.com",
+  "metadata.ec2.internal",
+  "instance-data",
+  "instance-data.ec2.internal",
+  "169.254.169.254",
+  "100.100.100.200",
+  "168.63.129.16",
+]);
+
+const INTERNAL_HOST_SUFFIXES = [".svc", ".svc.cluster.local", ".internal", ".local"] as const;
+
+function isBlockedMetadataHost(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (BLOCKED_METADATA_HOSTS.has(normalized)) return true;
+  if (normalized === "255.255.255.255") return true;
+  for (const suffix of [
+    ".metadata.google.internal",
+    ".metadata.goog",
+    ".metadata.azure.com",
+    ".metadata.ec2.internal",
+    ".instance-data",
+    ".instance-data.ec2.internal",
+  ]) {
+    if (normalized.endsWith(suffix)) return true;
+  }
+  if (normalized.startsWith("fd00:ec2:")) return true;
+  return false;
+}
+
+function isPrivateOrLocalCloneHost(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!normalized) return false;
+  if (normalized === "localhost" || normalized.endsWith(".localhost")) return true;
+  if (normalized === "::1" || normalized === "0:0:0:0:0:0:0:1") return true;
+  if (INTERNAL_HOST_SUFFIXES.some((suffix) => normalized.endsWith(suffix))) return true;
+  if (!normalized.includes(".") && !normalized.includes(":")) return true;
+
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(normalized);
+  if (ipv4Match) {
+    const octets = ipv4Match.slice(1).map(Number);
+    if (octets.some((n) => n < 0 || n > 255)) return false;
+    const [a, b] = octets as [number, number, number, number];
+    if (a === 127 || a === 10) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    return false;
+  }
+
+  // RFC 4193 IPv6 Unique Local Address (fc00::/7), excluding IMDSv2 fd00:ec2::/64
+  if (/^f[cd][0-9a-f]{2}:/.test(normalized) && !normalized.startsWith("fd00:ec2:")) {
+    return true;
+  }
+  return false;
+}
+
 /**
- * Validates that a repository clone URL is a clean HTTPS URL with zero embedded credentials.
- * Rejects file://, http://, ssh://, git://, and local filesystem paths.
+ * Validates that a repository clone URL is a clean HTTPS URL (or HTTP strictly for
+ * private, loopback, or cluster-internal hosts when allowlisted on `api-index`) with
+ * zero embedded credentials, query strings, fragments, or blocked cloud metadata hosts.
+ * Rejects file://, ssh://, git://, public http://, and local filesystem paths.
  */
 export function validateHttpsCloneUrl(
   raw: string | null | undefined,
@@ -293,17 +365,23 @@ export function validateHttpsCloneUrl(
     }
     return { ok: true, value: null };
   }
-  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) {
-    return { ok: false, error: "Clone URL must not contain whitespace or control characters." };
+  if (/[\s\x00-\x1f\x7f\\]/.test(trimmed)) {
+    return {
+      ok: false,
+      error: "Clone URL must not contain whitespace, control characters, or backslashes.",
+    };
+  }
+  if (trimmed.includes("?") || trimmed.includes("#")) {
+    return { ok: false, error: "Clone URL must not contain query parameters or fragments." };
   }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    return { ok: false, error: "Clone URL must be a valid https:// URL." };
+    return { ok: false, error: "Clone URL must be a valid https:// (or private http://) URL." };
   }
-  if (parsed.protocol !== "https:") {
-    return { ok: false, error: "Clone URL must use https:// (http://, ssh://, and file:// are rejected)." };
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return { ok: false, error: "Clone URL must use https:// (ssh://, git://, and file:// are rejected)." };
   }
   if (parsed.username || parsed.password) {
     return {
@@ -313,6 +391,16 @@ export function validateHttpsCloneUrl(
   }
   if (!parsed.hostname) {
     return { ok: false, error: "Clone URL must include a valid hostname." };
+  }
+  if (isBlockedMetadataHost(parsed.hostname)) {
+    return { ok: false, error: `Clone URL host '${parsed.hostname}' is a blocked cloud metadata endpoint.` };
+  }
+  if (parsed.protocol === "http:" && !isPrivateOrLocalCloneHost(parsed.hostname)) {
+    return {
+      ok: false,
+      error:
+        "Clone URL must use https:// for public hosts (plain http:// is only allowed for private, loopback, or cluster-internal hosts when enabled on api-index).",
+    };
   }
   return { ok: true, value: trimmed };
 }

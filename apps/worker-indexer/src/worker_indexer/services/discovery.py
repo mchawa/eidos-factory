@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import logging
 import math
 import random
@@ -17,6 +18,7 @@ from typing import Protocol
 from urllib.parse import quote
 
 import httpx
+from sqlalchemy.exc import IntegrityError, NoResultFound, SQLAlchemyError
 
 from factory_core.db.types import (
     DISCOVERY_LEADER_LOCK_KEY,
@@ -51,7 +53,14 @@ from worker_indexer.config.settings import (
     DEFAULT_DISCOVERY_TICK_SECONDS,
 )
 from worker_indexer.repositories import WorkerIndexerRepository
-from worker_indexer.services.github_app import GitHubAppTokenManager
+from worker_indexer.services.github_app import (
+    GITHUB_APP_PERMISSIONS_READ,
+    GITHUB_APP_PERMISSIONS_WEBHOOK_ADMIN,
+    DnsResolver,
+    GitHubAppTokenManager,
+    _SSRFValidatingAsyncTransport,
+    validate_resolved_url_ips,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -70,6 +79,47 @@ _LINK_NEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _POSITIVE_INT_RE = re.compile(r"\A[1-9][0-9]*\Z")
+_SECONDARY_RATE_LIMIT_MARKERS: tuple[str, ...] = (
+    "secondary rate limit",
+    "rate limit exceeded",
+    "api rate limit",
+    "abuse detection",
+)
+_RATE_LIMIT_ABORT: contextvars.ContextVar[asyncio.Event | None] = contextvars.ContextVar(
+    "_discovery_rate_limit_abort",
+    default=None,
+)
+
+
+def _validate_gitlab_project_id(raw_id: object) -> str:
+    """Strictly validate a GitLab numeric project ID (positive integer or positive digit string)."""
+    if isinstance(raw_id, bool):
+        raise ForgeDiscoveryError(f"Invalid GitLab project ID: {raw_id!r}")
+    if isinstance(raw_id, int):
+        if raw_id < 1:
+            raise ForgeDiscoveryError(f"Invalid GitLab project ID: {raw_id!r}")
+        return str(raw_id)
+    if isinstance(raw_id, str):
+        cleaned = raw_id.strip()
+        if _POSITIVE_INT_RE.fullmatch(cleaned):
+            return cleaned
+    raise ForgeDiscoveryError(f"Invalid GitLab project ID: {raw_id!r}")
+
+
+def _is_source_deleted_fk_error(exc: BaseException) -> bool:
+    """Return True if exc is a PostgreSQL FK violation caused by a discovery source deleted mid-sync."""
+    orig = getattr(exc, "orig", None)
+    sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    exc_name = type(exc).__name__
+    orig_name = type(orig).__name__ if orig is not None else ""
+    is_fk = (
+        isinstance(exc, IntegrityError)
+        and (sqlstate == "23503" or "ForeignKeyViolation" in orig_name or "foreign key" in str(exc).lower())
+    ) or "ForeignKeyViolation" in exc_name
+    if not is_fk:
+        return False
+    detail = f"{exc} {orig or ''}".lower()
+    return "discovery_source" in detail
 
 
 class ForgeDiscoveryError(RuntimeError):
@@ -253,6 +303,10 @@ def _is_rate_limited(response: httpx.Response) -> bool:
             return True
         if response.headers.get("retry-after"):
             return True
+        with contextlib.suppress(Exception):
+            body_snippet = response.text[:1024].lower()
+            if any(marker in body_snippet for marker in _SECONDARY_RATE_LIMIT_MARKERS):
+                return True
     return False
 
 
@@ -293,13 +347,38 @@ async def _request_with_retry(
     sleep_fn: Callable[[float], Awaitable[None]],
     max_retries: int = DEFAULT_MAX_HTTP_RETRIES,
     max_retry_sleep_seconds: float = DEFAULT_MAX_RETRY_SLEEP_SECONDS,
+    allow_private_host: bool = False,
+    allow_loopback: bool = False,
+    dns_resolver: DnsResolver | None = None,
 ) -> httpx.Response:
     if _origin_tuple(url) != expected_origin:
         raise ForgeDiscoveryError("Refusing cross-origin forge API request.")
 
+    transport = getattr(client, "_transport", None)
+    should_check_dns = dns_resolver is not None or not isinstance(
+        transport, (httpx.MockTransport, _SSRFValidatingAsyncTransport)
+    )
+    if should_check_dns:
+        try:
+            await asyncio.to_thread(
+                validate_resolved_url_ips,
+                url,
+                allow_private_host=allow_private_host,
+                allow_loopback=allow_loopback,
+                resolver=dns_resolver,
+            )
+        except ValueError as exc:
+            raise ForgeDiscoveryError(
+                _redact_all(f"Blocked forge API host via DNS SSRF policy: {exc}", redact_secrets)
+            ) from None
+
     attempt = 0
     auth_refreshed = False
     while True:
+        abort_event = _RATE_LIMIT_ABORT.get()
+        if abort_event is not None and abort_event.is_set():
+            raise ForgeRateLimitError("Aborted discovery request after sibling rate-limit trigger.")
+
         resolved_auth: ResolvedRequestAuth | None = None
         if auth_provider is not None:
             resolved_auth = await auth_provider()
@@ -345,7 +424,24 @@ async def _request_with_retry(
 
         if _is_rate_limited(response):
             retry_after = _parse_retry_after_seconds(response.headers, now=clock())
+            is_secondary_403 = False
+            if response.status_code == 403 and retry_after is None:
+                with contextlib.suppress(Exception):
+                    body_lower = response.text[:1024].lower()
+                    is_secondary_403 = "secondary rate limit" in body_lower or "abuse detection" in body_lower
+            if is_secondary_403:
+                if abort_event is not None:
+                    abort_event.set()
+                raise ForgeRateLimitError(
+                    _redact_all(
+                        f"Forge API secondary rate limit exceeded (HTTP {response.status_code}).",
+                        cur_secrets,
+                    ),
+                    retry_after_seconds=60.0,
+                )
             if retry_after is not None and retry_after > max_retry_sleep_seconds:
+                if abort_event is not None:
+                    abort_event.set()
                 raise ForgeRateLimitError(
                     _redact_all(
                         f"Forge API rate limit exceeded (HTTP {response.status_code}); retry after {int(retry_after)}s.",
@@ -354,6 +450,8 @@ async def _request_with_retry(
                     retry_after_seconds=retry_after,
                 )
             if attempt >= max_retries:
+                if abort_event is not None:
+                    abort_event.set()
                 raise ForgeRateLimitError(
                     _redact_all(
                         f"Forge API rate limit exceeded after {attempt + 1} attempts (HTTP {response.status_code}).",
@@ -406,6 +504,9 @@ class GitHubDiscoveryClient:
         max_retry_sleep_seconds: float = DEFAULT_MAX_RETRY_SLEEP_SECONDS,
         clock: Callable[[], datetime] | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+        allow_private_host: bool = False,
+        allow_loopback: bool = False,
+        dns_resolver: DnsResolver | None = None,
     ) -> None:
         self._http = http_client
         self._max_pages = max(1, int(max_pages))
@@ -413,6 +514,9 @@ class GitHubDiscoveryClient:
         self._max_retry_sleep_seconds = max(0.0, float(max_retry_sleep_seconds))
         self._clock = clock or (lambda: datetime.now(UTC))
         self._sleep = sleep_fn or asyncio.sleep
+        self._allow_private_host = bool(allow_private_host)
+        self._allow_loopback = bool(allow_loopback)
+        self._dns_resolver = dns_resolver
 
     def _base_headers(self, extra: Mapping[str, str]) -> dict[str, str]:
         return {
@@ -457,6 +561,9 @@ class GitHubDiscoveryClient:
                 sleep_fn=self._sleep,
                 max_retries=self._max_retries,
                 max_retry_sleep_seconds=self._max_retry_sleep_seconds,
+                allow_private_host=self._allow_private_host,
+                allow_loopback=self._allow_loopback,
+                dns_resolver=self._dns_resolver,
             )
             cur_secrets = tuple(collected_secrets)
             if resp.status_code != 200:
@@ -547,6 +654,9 @@ class GitHubDiscoveryClient:
             sleep_fn=self._sleep,
             max_retries=self._max_retries,
             max_retry_sleep_seconds=self._max_retry_sleep_seconds,
+            allow_private_host=self._allow_private_host,
+            allow_loopback=self._allow_loopback,
+            dns_resolver=self._dns_resolver,
         )
         cur_secrets = tuple(collected_secrets)
         if resp.status_code == 200:
@@ -595,6 +705,9 @@ class GitHubDiscoveryClient:
             sleep_fn=self._sleep,
             max_retries=self._max_retries,
             max_retry_sleep_seconds=self._max_retry_sleep_seconds,
+            allow_private_host=self._allow_private_host,
+            allow_loopback=self._allow_loopback,
+            dns_resolver=self._dns_resolver,
         )
         cur_secrets = tuple(collected_secrets)
         if resp.status_code != 200:
@@ -689,6 +802,9 @@ class GitHubDiscoveryClient:
             sleep_fn=self._sleep,
             max_retries=0,
             max_retry_sleep_seconds=self._max_retry_sleep_seconds,
+            allow_private_host=self._allow_private_host,
+            allow_loopback=self._allow_loopback,
+            dns_resolver=self._dns_resolver,
         )
         if create_resp.status_code not in (200, 201):
             raise ForgeDiscoveryError(
@@ -714,6 +830,9 @@ class GitLabDiscoveryClient:
         max_retry_sleep_seconds: float = DEFAULT_MAX_RETRY_SLEEP_SECONDS,
         clock: Callable[[], datetime] | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+        allow_private_host: bool = False,
+        allow_loopback: bool = False,
+        dns_resolver: DnsResolver | None = None,
     ) -> None:
         self._http = http_client
         self._max_pages = max(1, int(max_pages))
@@ -721,6 +840,9 @@ class GitLabDiscoveryClient:
         self._max_retry_sleep_seconds = max(0.0, float(max_retry_sleep_seconds))
         self._clock = clock or (lambda: datetime.now(UTC))
         self._sleep = sleep_fn or asyncio.sleep
+        self._allow_private_host = bool(allow_private_host)
+        self._allow_loopback = bool(allow_loopback)
+        self._dns_resolver = dns_resolver
 
     async def list_repos(
         self,
@@ -758,6 +880,9 @@ class GitLabDiscoveryClient:
                 sleep_fn=self._sleep,
                 max_retries=self._max_retries,
                 max_retry_sleep_seconds=self._max_retry_sleep_seconds,
+                allow_private_host=self._allow_private_host,
+                allow_loopback=self._allow_loopback,
+                dns_resolver=self._dns_resolver,
             )
             cur_secrets = tuple(collected_secrets)
             if resp.status_code != 200:
@@ -799,6 +924,7 @@ class GitLabDiscoveryClient:
                     else ()
                 )
                 project_id = item.get("id")
+                validated_project_id = _validate_gitlab_project_id(project_id) if project_id is not None else None
                 repo_access = item.get("repository_access_level")
                 repository_disabled = isinstance(repo_access, str) and repo_access.strip().lower() == "disabled"
                 pending_delete = bool(
@@ -814,7 +940,7 @@ class GitLabDiscoveryClient:
                         clone_url=clone_url,
                         archived=bool(item.get("archived", False)),
                         topics=topics,
-                        forge_project_id=str(project_id) if project_id is not None else None,
+                        forge_project_id=validated_project_id,
                         disabled=bool(item.get("disabled", False)),
                         empty_repo=bool(item.get("empty_repo", False)),
                         repository_disabled=repository_disabled,
@@ -838,7 +964,13 @@ class GitLabDiscoveryClient:
         return results
 
     def _project_ref(self, repo: DiscoveredRepo) -> str:
-        return quote(repo.forge_project_id or repo.slug, safe="")
+        if repo.forge_project_id is not None:
+            return _validate_gitlab_project_id(repo.forge_project_id)
+        try:
+            safe_slug = validate_repo_slug(repo.slug)
+        except ValueError as exc:
+            raise ForgeDiscoveryError(f"Invalid GitLab project slug: {exc}") from None
+        return quote(safe_slug, safe="")
 
     async def has_eidos_dir(
         self,
@@ -867,6 +999,9 @@ class GitLabDiscoveryClient:
             sleep_fn=self._sleep,
             max_retries=self._max_retries,
             max_retry_sleep_seconds=self._max_retry_sleep_seconds,
+            allow_private_host=self._allow_private_host,
+            allow_loopback=self._allow_loopback,
+            dns_resolver=self._dns_resolver,
         )
         cur_secrets = tuple(collected_secrets)
         if resp.status_code == 200:
@@ -914,6 +1049,9 @@ class GitLabDiscoveryClient:
             sleep_fn=self._sleep,
             max_retries=self._max_retries,
             max_retry_sleep_seconds=self._max_retry_sleep_seconds,
+            allow_private_host=self._allow_private_host,
+            allow_loopback=self._allow_loopback,
+            dns_resolver=self._dns_resolver,
         )
         cur_secrets = tuple(collected_secrets)
         if resp.status_code != 200:
@@ -987,6 +1125,9 @@ class GitLabDiscoveryClient:
             sleep_fn=self._sleep,
             max_retries=0,
             max_retry_sleep_seconds=self._max_retry_sleep_seconds,
+            allow_private_host=self._allow_private_host,
+            allow_loopback=self._allow_loopback,
+            dns_resolver=self._dns_resolver,
         )
         if create_resp.status_code not in (200, 201):
             raise ForgeDiscoveryError(
@@ -1027,14 +1168,27 @@ class DiscoveryRunner:
         clock: Callable[[], datetime] | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
         rng: random.Random | None = None,
+        dns_resolver: DnsResolver | None = None,
     ) -> None:
         if discovery_concurrency < 1:
             raise ValueError("discovery_concurrency must be >= 1.")
         self.state_store = state_store
         self.metrics = metrics
+        self._allow_private_clone_hosts = bool(allow_private_clone_hosts)
+        self._allow_loopback_clone_hosts = bool(allow_loopback_clone_hosts)
+        self._dns_resolver = dns_resolver
         self._owns_http = http_client is None and (github_client is None or gitlab_client is None)
         self._http = http_client or (
-            httpx.AsyncClient(timeout=max(1.0, float(http_timeout_seconds)), follow_redirects=False)
+            httpx.AsyncClient(
+                timeout=max(1.0, float(http_timeout_seconds)),
+                follow_redirects=False,
+                trust_env=False,
+                transport=_SSRFValidatingAsyncTransport(
+                    allow_private_host=self._allow_private_clone_hosts,
+                    allow_loopback=self._allow_loopback_clone_hosts,
+                    resolver=dns_resolver,
+                ),
+            )
             if self._owns_http
             else None
         )
@@ -1051,6 +1205,9 @@ class DiscoveryRunner:
                 max_pages=max_pages,
                 clock=self._clock,
                 sleep_fn=self._sleep,
+                allow_private_host=self._allow_private_clone_hosts,
+                allow_loopback=self._allow_loopback_clone_hosts,
+                dns_resolver=dns_resolver,
             )
         if gitlab_client is not None:
             self._gitlab_client: ForgeDiscoveryClient = gitlab_client
@@ -1061,6 +1218,9 @@ class DiscoveryRunner:
                 max_pages=max_pages,
                 clock=self._clock,
                 sleep_fn=self._sleep,
+                allow_private_host=self._allow_private_clone_hosts,
+                allow_loopback=self._allow_loopback_clone_hosts,
+                dns_resolver=dns_resolver,
             )
         self._auth_header_provider = auth_header_provider
         self._github_app_token_manager = github_app_token_manager
@@ -1068,8 +1228,6 @@ class DiscoveryRunner:
         self._allowed_secret_envs = allowed_secret_envs
         self._allowed_secret_file_dirs = allowed_secret_file_dirs
         self._host_env = host_env
-        self._allow_private_clone_hosts = bool(allow_private_clone_hosts)
-        self._allow_loopback_clone_hosts = bool(allow_loopback_clone_hosts)
         self._http_timeout_seconds = max(1.0, float(http_timeout_seconds))
         self.discovery_concurrency = int(discovery_concurrency)
         self.base_backoff_seconds = max(1, int(base_backoff_seconds))
@@ -1256,6 +1414,7 @@ class DiscoveryRunner:
         app_cfg: GitHubAppAuthConfig | None = None
         token_api_base: str | None = None
         discovery_auth_provider: RequestAuthProvider | None = None
+        webhook_app_auth_provider: RequestAuthProvider | None = None
         headers: dict[str, str] = {}
 
         try:
@@ -1295,25 +1454,31 @@ class DiscoveryRunner:
                 pinned_app_cfg = app_cfg
                 pinned_api_base = token_api_base
 
-                async def _gh_app_auth_provider() -> ResolvedRequestAuth:
-                    tok, from_cache = await asyncio.to_thread(
-                        mgr.get_installation_token,
-                        pinned_app_cfg,
-                        api_base_url=pinned_api_base,
-                    )
-                    add_secrets((tok,))
-                    return ResolvedRequestAuth(
-                        headers={"Authorization": f"Bearer {tok}"},
-                        redact_secrets=(tok,),
-                        from_cache=from_cache,
-                        invalidate=lambda expected=tok: mgr.invalidate(
+                def _make_gh_app_provider(perms: Mapping[str, str]) -> RequestAuthProvider:
+                    async def _provider() -> ResolvedRequestAuth:
+                        tok, from_cache = await asyncio.to_thread(
+                            mgr.get_installation_token,
                             pinned_app_cfg,
                             api_base_url=pinned_api_base,
-                            expected_token=expected,
-                        ),
-                    )
+                            permissions=perms,
+                        )
+                        add_secrets((tok,))
+                        return ResolvedRequestAuth(
+                            headers={"Authorization": f"Bearer {tok}"},
+                            redact_secrets=(tok,),
+                            from_cache=from_cache,
+                            invalidate=lambda expected=tok: mgr.invalidate(
+                                pinned_app_cfg,
+                                api_base_url=pinned_api_base,
+                                expected_token=expected,
+                                permissions=perms,
+                            ),
+                        )
 
-                discovery_auth_provider = _gh_app_auth_provider
+                    return _provider
+
+                discovery_auth_provider = _make_gh_app_provider(GITHUB_APP_PERMISSIONS_READ)
+                webhook_app_auth_provider = _make_gh_app_provider(GITHUB_APP_PERMISSIONS_WEBHOOK_ADMIN)
             enumerated = await client.list_repos(
                 effective_source,
                 headers=headers,
@@ -1368,364 +1533,494 @@ class DiscoveryRunner:
                 error=msg,
             )
 
-        topic_set = frozenset(t.strip().lower() for t in source.topic_filter if t.strip())
-        candidates: list[DiscoveredRepo] = []
-        seen_candidate_slugs: set[str] = set()
-        skipped_invalid = 0
-        for item in enumerated:
-            if item.archived or item.disabled or item.pending_delete or item.empty_repo or item.repository_disabled:
-                continue
-            try:
-                norm_slug = validate_repo_slug(item.slug)
-                norm_branch = validate_branch_name(item.default_branch)
-                valid_clone = validate_clone_url(
-                    item.clone_url,
-                    forge=source.forge,
-                    allow_local_paths=False,
-                    allow_private_host=self._allow_private_clone_hosts,
-                    allow_loopback=self._allow_loopback_clone_hosts,
-                )
-            except ValueError as exc:
-                _logger.warning("Skipping invalid discovered repo '%s': %s", item.slug, exc)
-                skipped_invalid += 1
-                continue
-            if len(norm_slug) > MAX_DISCOVERY_REGEX_TARGET_LEN:
-                skipped_invalid += 1
-                continue
-            if norm_slug in seen_candidate_slugs:
-                continue
-            seen_candidate_slugs.add(norm_slug)
-            if topic_set and topic_set.isdisjoint(item.topics):
-                continue
-            if include_re is not None and include_re.search(norm_slug) is None:
-                continue
-            if exclude_re is not None and exclude_re.search(norm_slug) is not None:
-                continue
-            candidates.append(
-                DiscoveredRepo(
-                    forge=item.forge,
-                    slug=norm_slug,
-                    default_branch=norm_branch,
-                    clone_url=valid_clone,
-                    archived=False,
-                    topics=item.topics,
-                    forge_project_id=item.forge_project_id,
-                )
-            )
-
-        # Bounded-concurrency eidos/ directory verification.
-        semaphore = asyncio.Semaphore(self.discovery_concurrency)
         matched_repos: list[DiscoveredRepo] = []
-        check_errors: list[str] = []
-        rate_limited = False
-        rate_limit_retry_after: float | None = None
+        registered = 0
+        updated = 0
+        enabled_count = 0
+        disabled = 0
+        skipped_invalid = 0
 
-        if source.require_eidos_dir and candidates:
-
-            async def _check_eidos(repo_item: DiscoveredRepo) -> tuple[DiscoveredRepo, bool]:
-                async with semaphore:
-                    exists = await client.has_eidos_dir(
-                        effective_source,
-                        repo_item,
-                        headers=headers,
-                        redact_secrets=tuple(seen_secrets),
-                        auth_headers_provider=discovery_auth_provider,
+        try:
+            topic_set = frozenset(t.strip().lower() for t in source.topic_filter if t.strip())
+            candidates: list[DiscoveredRepo] = []
+            seen_candidate_slugs: set[str] = set()
+            for item in enumerated:
+                if item.archived or item.disabled or item.pending_delete or item.empty_repo or item.repository_disabled:
+                    continue
+                try:
+                    norm_slug = validate_repo_slug(item.slug)
+                    norm_branch = validate_branch_name(item.default_branch)
+                    valid_clone = validate_clone_url(
+                        item.clone_url,
+                        forge=source.forge,
+                        allow_local_paths=False,
+                        allow_private_host=self._allow_private_clone_hosts,
+                        allow_loopback=self._allow_loopback_clone_hosts,
                     )
-                    return repo_item, exists
+                    norm_project_id = (
+                        _validate_gitlab_project_id(item.forge_project_id)
+                        if item.forge == "gitlab" and item.forge_project_id is not None
+                        else item.forge_project_id
+                    )
+                except (ValueError, ForgeDiscoveryError) as exc:
+                    _logger.warning("Skipping invalid discovered repo '%s': %s", item.slug, exc)
+                    skipped_invalid += 1
+                    continue
+                if len(norm_slug) > MAX_DISCOVERY_REGEX_TARGET_LEN:
+                    skipped_invalid += 1
+                    continue
+                if norm_slug in seen_candidate_slugs:
+                    continue
+                seen_candidate_slugs.add(norm_slug)
+                if topic_set and topic_set.isdisjoint(item.topics):
+                    continue
+                if include_re is not None and include_re.search(norm_slug) is None:
+                    continue
+                if exclude_re is not None and exclude_re.search(norm_slug) is not None:
+                    continue
+                candidates.append(
+                    DiscoveredRepo(
+                        forge=item.forge,
+                        slug=norm_slug,
+                        default_branch=norm_branch,
+                        clone_url=valid_clone,
+                        archived=False,
+                        topics=item.topics,
+                        forge_project_id=norm_project_id,
+                    )
+                )
 
-            check_outcomes = await asyncio.gather(*(_check_eidos(r) for r in candidates), return_exceptions=True)
-            for repo_item, outcome in zip(candidates, check_outcomes, strict=True):
-                if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
-                    raise outcome
-                if isinstance(outcome, ForgeRateLimitError):
-                    rate_limited = True
-                    if outcome.retry_after_seconds is not None:
-                        rate_limit_retry_after = max(rate_limit_retry_after or 0.0, outcome.retry_after_seconds)
-                    check_errors.append(_redact_all(str(outcome), tuple(seen_secrets)))
-                elif isinstance(outcome, Exception):
-                    check_errors.append(_redact_all(f"{repo_item.slug}: {outcome}", tuple(seen_secrets)))
+            # Bounded-concurrency eidos/ directory verification with shared rate-limit abort signal.
+            semaphore = asyncio.Semaphore(self.discovery_concurrency)
+            check_errors: list[str] = []
+            rate_limited = False
+            rate_limit_retry_after: float | None = None
+
+            if source.require_eidos_dir and candidates:
+                eidos_abort = asyncio.Event()
+                abort_token = _RATE_LIMIT_ABORT.set(eidos_abort)
+                try:
+
+                    async def _check_eidos(repo_item: DiscoveredRepo) -> tuple[DiscoveredRepo, bool] | None:
+                        if eidos_abort.is_set():
+                            return None
+                        async with semaphore:
+                            if eidos_abort.is_set():
+                                return None
+                            try:
+                                exists = await client.has_eidos_dir(
+                                    effective_source,
+                                    repo_item,
+                                    headers=headers,
+                                    redact_secrets=tuple(seen_secrets),
+                                    auth_headers_provider=discovery_auth_provider,
+                                )
+                            except ForgeRateLimitError:
+                                eidos_abort.set()
+                                raise
+                            return repo_item, exists
+
+                    check_outcomes = await asyncio.gather(
+                        *(_check_eidos(r) for r in candidates),
+                        return_exceptions=True,
+                    )
+                finally:
+                    _RATE_LIMIT_ABORT.reset(abort_token)
+                for repo_item, outcome in zip(candidates, check_outcomes, strict=True):
+                    if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
+                        raise outcome
+                    if outcome is None:
+                        continue
+                    if isinstance(outcome, ForgeRateLimitError):
+                        rate_limited = True
+                        if outcome.retry_after_seconds is not None:
+                            rate_limit_retry_after = max(rate_limit_retry_after or 0.0, outcome.retry_after_seconds)
+                        check_errors.append(_redact_all(str(outcome), tuple(seen_secrets)))
+                    elif isinstance(outcome, Exception):
+                        check_errors.append(_redact_all(f"{repo_item.slug}: {outcome}", tuple(seen_secrets)))
+                    else:
+                        checked_repo, has_eidos = outcome
+                        if has_eidos:
+                            matched_repos.append(checked_repo)
+            else:
+                matched_repos = candidates
+
+            if rate_limited:
+                msg = truncate_error_message("; ".join(check_errors[:5]))
+                finished_at = self._now()
+                next_at = self._backoff_at(source, finished_at, retry_after=rate_limit_retry_after)
+                await self.state_store.record_discovery_source_sync_result(
+                    source.id,
+                    synced_at=finished_at,
+                    next_sync_at=next_at,
+                    discovered_count=len(matched_repos),
+                    registered_count=0,
+                    disabled_count=0,
+                    error=msg,
+                    failed=True,
+                    clear_sync_request_before=clear_before,
+                )
+                if self.metrics is not None:
+                    self.metrics.discovery_sources_synced.inc(forge=source.forge, outcome="rate_limited")
+                return DiscoverySyncResult(
+                    source_id=source.id,
+                    forge=source.forge,
+                    org_or_group=source.org_or_group,
+                    discovered=len(matched_repos),
+                    skipped_invalid=skipped_invalid,
+                    error=msg,
+                    rate_limited=True,
+                )
+
+            matched_slugs = {r.slug for r in matched_repos}
+            registered_or_owned_repos: list[DiscoveredRepo] = []
+            seen_hook_slugs: set[str] = set()
+
+            for repo_item in matched_repos:
+                try:
+                    upsert_res = await self.state_store.upsert_discovered_repo(
+                        source_id=source.id,
+                        forge=repo_item.forge,
+                        slug=repo_item.slug,
+                        default_branch=repo_item.default_branch,
+                        clone_url=repo_item.clone_url,
+                        token_env=None if source.credential_profile_id is not None else source.token_env,
+                        credential_profile_id=source.credential_profile_id,
+                        webhook_secret_env=source.webhook_secret_env,
+                        default_index_enabled=source.default_index_enabled,
+                    )
+                    rec = upsert_res.repo
+                    if (
+                        upsert_res.outcome != "skipped_manual"
+                        and rec.enabled
+                        and rec.index_enabled
+                        and repo_item.slug not in seen_hook_slugs
+                    ):
+                        seen_hook_slugs.add(repo_item.slug)
+                        registered_or_owned_repos.append(repo_item)
+
+                    if upsert_res.outcome == "registered":
+                        registered += 1
+                        if self.metrics is not None:
+                            self.metrics.discovery_repos.inc(action="registered")
+                        if rec.enabled and rec.index_enabled:
+                            await self.state_store.enqueue_job(
+                                rec.id,
+                                branch=rec.default_branch,
+                                trigger_source="poll",
+                            )
+                        await self.state_store.append_audit_event(
+                            actor=actor,
+                            action="repo.auto_registered",
+                            target_type="repo",
+                            target_id=str(rec.id),
+                            details={
+                                "discovery_source_id": source.id,
+                                "forge": rec.forge,
+                                "slug": rec.slug,
+                                "default_branch": rec.default_branch,
+                                "credential_profile_id": rec.credential_profile_id,
+                            },
+                        )
+                    elif upsert_res.outcome == "enabled":
+                        enabled_count += 1
+                        if self.metrics is not None:
+                            self.metrics.discovery_repos.inc(action="enabled")
+                        if rec.enabled and rec.index_enabled:
+                            await self.state_store.enqueue_job(
+                                rec.id,
+                                branch=rec.default_branch,
+                                trigger_source="poll",
+                            )
+                        await self.state_store.append_audit_event(
+                            actor=actor,
+                            action="repo.auto_enabled",
+                            target_type="repo",
+                            target_id=str(rec.id),
+                            details={
+                                "discovery_source_id": source.id,
+                                "forge": rec.forge,
+                                "slug": rec.slug,
+                            },
+                        )
+                    elif upsert_res.outcome == "updated":
+                        updated += 1
+                        if self.metrics is not None:
+                            self.metrics.discovery_repos.inc(action="updated")
+                        if upsert_res.default_branch_changed and rec.enabled and rec.index_enabled:
+                            await self.state_store.enqueue_job(
+                                rec.id,
+                                branch=rec.default_branch,
+                                trigger_source="poll",
+                            )
+                        await self.state_store.append_audit_event(
+                            actor=actor,
+                            action="repo.auto_updated",
+                            target_type="repo",
+                            target_id=str(rec.id),
+                            details={
+                                "discovery_source_id": source.id,
+                                "forge": rec.forge,
+                                "slug": rec.slug,
+                                "default_branch": rec.default_branch,
+                            },
+                        )
+                except (KeyError, NoResultFound) as exc:
+                    _logger.warning(
+                        "Skipping concurrently deleted repo '%s' during discovery source %d sync: %s",
+                        repo_item.slug,
+                        source.id,
+                        exc,
+                    )
+                    continue
+
+            # Safe auto-disable: run whenever full enumeration and all eidos/ checks succeeded cleanly.
+            if not check_errors:
+                archived_slugs = {r.slug.strip().strip("/").lower() for r in enumerated if r.archived}
+                disabled_slugs = {
+                    r.slug.strip().strip("/").lower()
+                    for r in enumerated
+                    if r.disabled or r.pending_delete or r.repository_disabled
+                }
+                existing_owned = await self.state_store.list_repos_for_discovery_source(source.id)
+                for owned in existing_owned:
+                    if not owned.enabled:
+                        continue
+                    if owned.slug in matched_slugs:
+                        continue
+                    if owned.slug in archived_slugs:
+                        reason = "archived"
+                    elif owned.slug in disabled_slugs:
+                        reason = "disabled_or_pending_delete"
+                    else:
+                        reason = "deleted_or_filtered"
+                    disabled_rec = await self.state_store.disable_discovered_repo(owned.id, source_id=source.id)
+                    if disabled_rec is not None:
+                        disabled += 1
+                        if self.metrics is not None:
+                            self.metrics.discovery_repos.inc(action="disabled")
+                        await self.state_store.append_audit_event(
+                            actor=actor,
+                            action="repo.auto_disabled",
+                            target_type="repo",
+                            target_id=str(disabled_rec.id),
+                            details={
+                                "discovery_source_id": source.id,
+                                "forge": disabled_rec.forge,
+                                "slug": disabled_rec.slug,
+                                "reason": reason,
+                            },
+                        )
+
+            # Optional push webhook auto-provisioning / verification.
+            webhooks_verified = 0
+            webhooks_created = 0
+            webhook_errors: list[str] = []
+            webhook_rate_limited = False
+            webhook_retry_after: float | None = None
+            if source.auto_provision_webhook and registered_or_owned_repos:
+                settings = await self.state_store.get_server_settings()
+                public_api_url = (settings.public_api_url or "").strip().rstrip("/") if settings is not None else ""
+                if not public_api_url:
+                    webhook_errors.append(
+                        "Webhook provisioning skipped: server_settings.public_api_url is not configured."
+                    )
                 else:
-                    checked_repo, has_eidos = outcome
-                    if has_eidos:
-                        matched_repos.append(checked_repo)
-        else:
-            matched_repos = candidates
+                    webhook_secret, secret_err = self._resolve_webhook_secret(source)
+                    if secret_err or not webhook_secret:
+                        webhook_errors.append(secret_err or "Webhook secret is not configured.")
+                    else:
+                        wh_headers, wh_redact, wh_auth_err = self._resolve_webhook_auth_headers(
+                            source,
+                            fallback_headers=headers,
+                            fallback_redact_secrets=tuple(seen_secrets),
+                        )
+                        add_secrets(wh_redact)
+                        wh_auth_provider = None if source.webhook_token_env else webhook_app_auth_provider
+                        if (
+                            wh_auth_err is None
+                            and not source.webhook_token_env
+                            and wh_auth_provider is not None
+                            and not bool(getattr(client, "supports_auth_provider", False))
+                        ):
+                            resolved_wh = await wh_auth_provider()
+                            wh_headers = dict(resolved_wh.headers)
+                            add_secrets(resolved_wh.redact_secrets)
+                        if wh_auth_err or wh_headers is None:
+                            webhook_errors.append(
+                                _redact_all(
+                                    wh_auth_err or "Webhook token is not configured.",
+                                    (*seen_secrets, webhook_secret),
+                                )
+                            )
+                        else:
+                            webhook_target = f"{public_api_url}/webhooks/{source.forge}"
+                            hook_abort = asyncio.Event()
+                            hook_abort_token = _RATE_LIMIT_ABORT.set(hook_abort)
+                            try:
 
-        if rate_limited:
-            msg = truncate_error_message("; ".join(check_errors[:5]))
+                                async def _ensure_hook(repo_item: DiscoveredRepo) -> str | None:
+                                    if hook_abort.is_set():
+                                        return None
+                                    async with semaphore:
+                                        if hook_abort.is_set():
+                                            return None
+                                        try:
+                                            return await client.ensure_push_webhook(
+                                                effective_source,
+                                                repo_item,
+                                                webhook_url=webhook_target,
+                                                webhook_secret=webhook_secret,
+                                                headers=wh_headers,
+                                                redact_secrets=tuple(seen_secrets),
+                                                auth_headers_provider=wh_auth_provider,
+                                            )
+                                        except ForgeRateLimitError:
+                                            hook_abort.set()
+                                            raise
+
+                                hook_outcomes = await asyncio.gather(
+                                    *(_ensure_hook(r) for r in registered_or_owned_repos),
+                                    return_exceptions=True,
+                                )
+                            finally:
+                                _RATE_LIMIT_ABORT.reset(hook_abort_token)
+                            for repo_item, hook_out in zip(registered_or_owned_repos, hook_outcomes, strict=True):
+                                if isinstance(hook_out, BaseException) and not isinstance(hook_out, Exception):
+                                    raise hook_out
+                                if hook_out is None:
+                                    continue
+                                if isinstance(hook_out, ForgeRateLimitError):
+                                    webhook_rate_limited = True
+                                    if hook_out.retry_after_seconds is not None:
+                                        webhook_retry_after = max(
+                                            webhook_retry_after or 0.0, hook_out.retry_after_seconds
+                                        )
+                                    webhook_errors.append(
+                                        _redact_all(
+                                            f"webhook {repo_item.slug}: {hook_out}",
+                                            (*seen_secrets, webhook_secret),
+                                        )
+                                    )
+                                elif isinstance(hook_out, Exception):
+                                    webhook_errors.append(
+                                        _redact_all(
+                                            f"webhook {repo_item.slug}: {hook_out}",
+                                            (*seen_secrets, webhook_secret),
+                                        )
+                                    )
+                                elif hook_out == "verified":
+                                    webhooks_verified += 1
+                                else:
+                                    webhooks_created += 1
+
+            all_warnings = check_errors + webhook_errors
+            final_error = truncate_error_message("; ".join(all_warnings[:5])) if all_warnings else None
+            failed = bool(check_errors) or webhook_rate_limited
             finished_at = self._now()
-            next_at = self._backoff_at(source, finished_at, retry_after=rate_limit_retry_after)
+            next_at = (
+                self._backoff_at(source, finished_at, retry_after=webhook_retry_after)
+                if failed
+                else self._next_interval_at(source, finished_at)
+            )
             await self.state_store.record_discovery_source_sync_result(
                 source.id,
                 synced_at=finished_at,
                 next_sync_at=next_at,
                 discovered_count=len(matched_repos),
-                registered_count=0,
-                disabled_count=0,
-                error=msg,
-                failed=True,
+                registered_count=registered,
+                disabled_count=disabled,
+                error=final_error,
+                failed=failed,
                 clear_sync_request_before=clear_before,
             )
             if self.metrics is not None:
-                self.metrics.discovery_sources_synced.inc(forge=source.forge, outcome="rate_limited")
+                if webhook_rate_limited:
+                    outcome = "rate_limited"
+                elif check_errors:
+                    outcome = "error"
+                elif webhook_errors:
+                    outcome = "webhook_error"
+                else:
+                    outcome = "ok"
+                self.metrics.discovery_sources_synced.inc(forge=source.forge, outcome=outcome)
             return DiscoverySyncResult(
                 source_id=source.id,
                 forge=source.forge,
                 org_or_group=source.org_or_group,
                 discovered=len(matched_repos),
+                registered=registered,
+                updated=updated,
+                enabled=enabled_count,
+                disabled=disabled,
+                webhooks_verified=webhooks_verified,
+                webhooks_created=webhooks_created,
+                skipped_invalid=skipped_invalid,
+                error=final_error,
+                rate_limited=webhook_rate_limited,
+            )
+        except Exception as exc:
+            if _is_source_deleted_fk_error(exc):
+                _logger.info(
+                    "Discovery source %d (%s:%s) was deleted mid-sync; aborting cleanly.",
+                    source.id,
+                    source.forge,
+                    source.org_or_group,
+                )
+                return DiscoverySyncResult(
+                    source_id=source.id,
+                    forge=source.forge,
+                    org_or_group=source.org_or_group,
+                    discovered=len(matched_repos),
+                    registered=registered,
+                    updated=updated,
+                    enabled=enabled_count,
+                    disabled=disabled,
+                    skipped_invalid=skipped_invalid,
+                    error="Discovery source deleted during sync",
+                )
+            msg = truncate_error_message(_redact_all(str(exc) or exc.__class__.__name__, tuple(seen_secrets)))
+            _logger.warning(
+                "Post-listing failure during discovery sync for source %d (%s:%s): %s",
+                source.id,
+                source.forge,
+                source.org_or_group,
+                msg,
+            )
+            finished_at = self._now()
+            next_at = self._backoff_at(source, finished_at)
+            try:
+                await self.state_store.record_discovery_source_sync_result(
+                    source.id,
+                    synced_at=finished_at,
+                    next_sync_at=next_at,
+                    discovered_count=len(matched_repos),
+                    registered_count=registered,
+                    disabled_count=disabled,
+                    error=msg,
+                    failed=True,
+                    clear_sync_request_before=clear_before,
+                )
+            except (SQLAlchemyError, Exception) as record_exc:
+                _logger.warning(
+                    "Failed to record discovery error backoff for source %d: %s",
+                    source.id,
+                    record_exc,
+                )
+            if self.metrics is not None:
+                self.metrics.discovery_sources_synced.inc(forge=source.forge, outcome="error")
+            return DiscoverySyncResult(
+                source_id=source.id,
+                forge=source.forge,
+                org_or_group=source.org_or_group,
+                discovered=len(matched_repos),
+                registered=registered,
+                updated=updated,
+                enabled=enabled_count,
+                disabled=disabled,
                 skipped_invalid=skipped_invalid,
                 error=msg,
-                rate_limited=True,
             )
-
-        registered = 0
-        updated = 0
-        enabled_count = 0
-        disabled = 0
-        matched_slugs = {r.slug for r in matched_repos}
-        registered_or_owned_repos: list[DiscoveredRepo] = []
-        seen_hook_slugs: set[str] = set()
-
-        for repo_item in matched_repos:
-            upsert_res = await self.state_store.upsert_discovered_repo(
-                source_id=source.id,
-                forge=repo_item.forge,
-                slug=repo_item.slug,
-                default_branch=repo_item.default_branch,
-                clone_url=repo_item.clone_url,
-                token_env=None if source.credential_profile_id is not None else source.token_env,
-                credential_profile_id=source.credential_profile_id,
-                webhook_secret_env=source.webhook_secret_env,
-                default_index_enabled=source.default_index_enabled,
-            )
-            rec = upsert_res.repo
-            if (
-                upsert_res.outcome != "skipped_manual"
-                and rec.enabled
-                and rec.index_enabled
-                and repo_item.slug not in seen_hook_slugs
-            ):
-                seen_hook_slugs.add(repo_item.slug)
-                registered_or_owned_repos.append(repo_item)
-
-            if upsert_res.outcome == "registered":
-                registered += 1
-                if self.metrics is not None:
-                    self.metrics.discovery_repos.inc(action="registered")
-                if rec.enabled and rec.index_enabled:
-                    await self.state_store.enqueue_job(
-                        rec.id,
-                        branch=rec.default_branch,
-                        trigger_source="poll",
-                    )
-                await self.state_store.append_audit_event(
-                    actor=actor,
-                    action="repo.auto_registered",
-                    target_type="repo",
-                    target_id=str(rec.id),
-                    details={
-                        "discovery_source_id": source.id,
-                        "forge": rec.forge,
-                        "slug": rec.slug,
-                        "default_branch": rec.default_branch,
-                        "credential_profile_id": rec.credential_profile_id,
-                    },
-                )
-            elif upsert_res.outcome == "enabled":
-                enabled_count += 1
-                if self.metrics is not None:
-                    self.metrics.discovery_repos.inc(action="enabled")
-                if rec.enabled and rec.index_enabled:
-                    await self.state_store.enqueue_job(
-                        rec.id,
-                        branch=rec.default_branch,
-                        trigger_source="poll",
-                    )
-                await self.state_store.append_audit_event(
-                    actor=actor,
-                    action="repo.auto_enabled",
-                    target_type="repo",
-                    target_id=str(rec.id),
-                    details={
-                        "discovery_source_id": source.id,
-                        "forge": rec.forge,
-                        "slug": rec.slug,
-                    },
-                )
-            elif upsert_res.outcome == "updated":
-                updated += 1
-                if self.metrics is not None:
-                    self.metrics.discovery_repos.inc(action="updated")
-                await self.state_store.append_audit_event(
-                    actor=actor,
-                    action="repo.auto_updated",
-                    target_type="repo",
-                    target_id=str(rec.id),
-                    details={
-                        "discovery_source_id": source.id,
-                        "forge": rec.forge,
-                        "slug": rec.slug,
-                        "default_branch": rec.default_branch,
-                    },
-                )
-
-        # Safe auto-disable: run whenever full enumeration and all eidos/ checks succeeded cleanly.
-        if not check_errors:
-            archived_slugs = {r.slug.strip().strip("/").lower() for r in enumerated if r.archived}
-            disabled_slugs = {
-                r.slug.strip().strip("/").lower()
-                for r in enumerated
-                if r.disabled or r.pending_delete or r.repository_disabled
-            }
-            existing_owned = await self.state_store.list_repos_for_discovery_source(source.id)
-            for owned in existing_owned:
-                if not owned.enabled:
-                    continue
-                if owned.slug in matched_slugs:
-                    continue
-                if owned.slug in archived_slugs:
-                    reason = "archived"
-                elif owned.slug in disabled_slugs:
-                    reason = "disabled_or_pending_delete"
-                else:
-                    reason = "deleted_or_filtered"
-                disabled_rec = await self.state_store.disable_discovered_repo(owned.id, source_id=source.id)
-                if disabled_rec is not None:
-                    disabled += 1
-                    if self.metrics is not None:
-                        self.metrics.discovery_repos.inc(action="disabled")
-                    await self.state_store.append_audit_event(
-                        actor=actor,
-                        action="repo.auto_disabled",
-                        target_type="repo",
-                        target_id=str(disabled_rec.id),
-                        details={
-                            "discovery_source_id": source.id,
-                            "forge": disabled_rec.forge,
-                            "slug": disabled_rec.slug,
-                            "reason": reason,
-                        },
-                    )
-
-        # Optional push webhook auto-provisioning / verification.
-        webhooks_verified = 0
-        webhooks_created = 0
-        webhook_errors: list[str] = []
-        webhook_rate_limited = False
-        webhook_retry_after: float | None = None
-        if source.auto_provision_webhook and registered_or_owned_repos:
-            settings = await self.state_store.get_server_settings()
-            public_api_url = (settings.public_api_url or "").strip().rstrip("/") if settings is not None else ""
-            if not public_api_url:
-                webhook_errors.append("Webhook provisioning skipped: server_settings.public_api_url is not configured.")
-            else:
-                webhook_secret, secret_err = self._resolve_webhook_secret(source)
-                if secret_err or not webhook_secret:
-                    webhook_errors.append(secret_err or "Webhook secret is not configured.")
-                else:
-                    wh_headers, wh_redact, wh_auth_err = self._resolve_webhook_auth_headers(
-                        source,
-                        fallback_headers=headers,
-                        fallback_redact_secrets=tuple(seen_secrets),
-                    )
-                    add_secrets(wh_redact)
-                    wh_auth_provider = None if source.webhook_token_env else discovery_auth_provider
-                    if wh_auth_err or wh_headers is None:
-                        webhook_errors.append(
-                            _redact_all(
-                                wh_auth_err or "Webhook token is not configured.",
-                                (*seen_secrets, webhook_secret),
-                            )
-                        )
-                    else:
-                        webhook_target = f"{public_api_url}/webhooks/{source.forge}"
-
-                        async def _ensure_hook(repo_item: DiscoveredRepo) -> str:
-                            async with semaphore:
-                                return await client.ensure_push_webhook(
-                                    effective_source,
-                                    repo_item,
-                                    webhook_url=webhook_target,
-                                    webhook_secret=webhook_secret,
-                                    headers=wh_headers,
-                                    redact_secrets=tuple(seen_secrets),
-                                    auth_headers_provider=wh_auth_provider,
-                                )
-
-                        hook_outcomes = await asyncio.gather(
-                            *(_ensure_hook(r) for r in registered_or_owned_repos),
-                            return_exceptions=True,
-                        )
-                        for repo_item, hook_out in zip(registered_or_owned_repos, hook_outcomes, strict=True):
-                            if isinstance(hook_out, BaseException) and not isinstance(hook_out, Exception):
-                                raise hook_out
-                            if isinstance(hook_out, ForgeRateLimitError):
-                                webhook_rate_limited = True
-                                if hook_out.retry_after_seconds is not None:
-                                    webhook_retry_after = max(webhook_retry_after or 0.0, hook_out.retry_after_seconds)
-                                webhook_errors.append(
-                                    _redact_all(
-                                        f"webhook {repo_item.slug}: {hook_out}",
-                                        (*seen_secrets, webhook_secret),
-                                    )
-                                )
-                            elif isinstance(hook_out, Exception):
-                                webhook_errors.append(
-                                    _redact_all(
-                                        f"webhook {repo_item.slug}: {hook_out}",
-                                        (*seen_secrets, webhook_secret),
-                                    )
-                                )
-                            elif hook_out == "verified":
-                                webhooks_verified += 1
-                            else:
-                                webhooks_created += 1
-
-        all_warnings = check_errors + webhook_errors
-        final_error = truncate_error_message("; ".join(all_warnings[:5])) if all_warnings else None
-        failed = bool(check_errors) or webhook_rate_limited
-        finished_at = self._now()
-        next_at = (
-            self._backoff_at(source, finished_at, retry_after=webhook_retry_after)
-            if failed
-            else self._next_interval_at(source, finished_at)
-        )
-        await self.state_store.record_discovery_source_sync_result(
-            source.id,
-            synced_at=finished_at,
-            next_sync_at=next_at,
-            discovered_count=len(matched_repos),
-            registered_count=registered,
-            disabled_count=disabled,
-            error=final_error,
-            failed=failed,
-            clear_sync_request_before=clear_before,
-        )
-        if self.metrics is not None:
-            if webhook_rate_limited:
-                outcome = "rate_limited"
-            elif check_errors:
-                outcome = "error"
-            elif webhook_errors:
-                outcome = "webhook_error"
-            else:
-                outcome = "ok"
-            self.metrics.discovery_sources_synced.inc(forge=source.forge, outcome=outcome)
-        return DiscoverySyncResult(
-            source_id=source.id,
-            forge=source.forge,
-            org_or_group=source.org_or_group,
-            discovered=len(matched_repos),
-            registered=registered,
-            updated=updated,
-            enabled=enabled_count,
-            disabled=disabled,
-            webhooks_verified=webhooks_verified,
-            webhooks_created=webhooks_created,
-            skipped_invalid=skipped_invalid,
-            error=final_error,
-            rate_limited=webhook_rate_limited,
-        )
 
     async def discover_once(self) -> DiscoveryCycleResult:
         """Run one leader-elected discovery pass across all due or manually triggered discovery sources."""

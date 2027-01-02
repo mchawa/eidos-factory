@@ -3,9 +3,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiIndexError, rethrowIfAuthError } from "../app/lib/api.server";
 import {
   assertProductionStartupConfig,
+  assertSameOriginMutation,
   assertSessionSecretConfigured,
   clearSessionCookie,
+  clearSessionCookies,
   createSessionCookie,
+  HOST_SESSION_COOKIE_NAME,
   isSessionSecretConfigured,
   readAdminSession,
   requireAdminSession,
@@ -46,7 +49,7 @@ describe("Web Console AEAD session security (INV-WEB-CONSOLE-SESSION-NO-TOKEN-LE
     expect(() =>
       assertProductionStartupConfig(
         { NODE_ENV: "production", CONSOLE_SESSION_SECRET: "too-short" },
-        ["node", "./node_modules/.bin/react-router-serve", "./build/server/index.js"],
+        ["node", "./server.mjs", "./build/server/index.js"],
       ),
     ).toThrow(SessionConfigError);
 
@@ -64,7 +67,7 @@ describe("Web Console AEAD session security (INV-WEB-CONSOLE-SESSION-NO-TOKEN-LE
       expect((res as Response).status).toBe(503);
     }
 
-    // 2. Stateless AEAD HKDF-SHA256 + AES-256-GCM cookie: fresh salt & 12-byte IV, HttpOnly, SameSite=Strict, Secure
+    // 2. Stateless AEAD HKDF-SHA256 + AES-256-GCM cookie: fresh salt & 12-byte IV, __Host- prefix when Secure, HttpOnly, SameSite=Strict
     const nowMs = Date.parse("2026-12-30T12:00:00Z");
     const cookieA = createSessionCookie(
       { token: TEST_ADMIN_TOKEN, actor: "ops@acme", ttlSeconds: 3600, nowMs },
@@ -74,7 +77,7 @@ describe("Web Console AEAD session security (INV-WEB-CONSOLE-SESSION-NO-TOKEN-LE
       { token: TEST_ADMIN_TOKEN, actor: "ops@acme", ttlSeconds: 3600, nowMs },
       env,
     );
-    expect(cookieA).toContain(`${SESSION_COOKIE_NAME}=v1.`);
+    expect(cookieA).toContain(`${HOST_SESSION_COOKIE_NAME}=v1.`);
     expect(cookieA).toContain("HttpOnly");
     expect(cookieA).toContain("SameSite=Strict");
     expect(cookieA).toContain("Secure");
@@ -85,17 +88,18 @@ describe("Web Console AEAD session security (INV-WEB-CONSOLE-SESSION-NO-TOKEN-LE
     const pairA = cookieA.split(";")[0] ?? "";
     const pairB = cookieB.split(";")[0] ?? "";
     expect(pairA).not.toBe(pairB);
-    const segmentsA = pairA.slice(`${SESSION_COOKIE_NAME}=`.length).split(".");
+    const segmentsA = pairA.slice(`${HOST_SESSION_COOKIE_NAME}=`.length).split(".");
     expect(segmentsA).toHaveLength(5);
     expect(Buffer.from(segmentsA[1] ?? "", "base64url").length).toBe(16); // HKDF salt
     expect(Buffer.from(segmentsA[2] ?? "", "base64url").length).toBe(12); // AES-GCM 12-byte IV
     expect(Buffer.from(segmentsA[4] ?? "", "base64url").length).toBe(16); // AES-GCM auth tag
 
-    // CONSOLE_COOKIE_SECURE=false disables Secure flag for local non-TLS development
+    // CONSOLE_COOKIE_SECURE=false disables Secure flag and uses non-__Host- name for local non-TLS dev
     const localCookie = createSessionCookie(
       { token: TEST_ADMIN_TOKEN, actor: "local@dev", nowMs },
       { ...env, CONSOLE_COOKIE_SECURE: "false" },
     );
+    expect(localCookie).toContain(`${SESSION_COOKIE_NAME}=v1.`);
     expect(localCookie).not.toContain("; Secure");
 
     // 3. Round-trip decryption verifies authenticated payload & strips token for public session info
@@ -116,7 +120,7 @@ describe("Web Console AEAD session security (INV-WEB-CONSOLE-SESSION-NO-TOKEN-LE
     expect(readAdminSession(authedReq, env, nowMs + 3601 * 1000)).toBeNull();
 
     // Tampered ciphertext / auth tag / wrong secret fails closed
-    const tamperedPair = `${SESSION_COOKIE_NAME}=${segmentsA[0]}.${segmentsA[1]}.${segmentsA[2]}.${segmentsA[3]}X.${segmentsA[4]}`;
+    const tamperedPair = `${HOST_SESSION_COOKIE_NAME}=${segmentsA[0]}.${segmentsA[1]}.${segmentsA[2]}.${segmentsA[3]}X.${segmentsA[4]}`;
     expect(
       readAdminSession(
         new Request("http://console.local/", { headers: { Cookie: tamperedPair } }),
@@ -132,7 +136,33 @@ describe("Web Console AEAD session security (INV-WEB-CONSOLE-SESSION-NO-TOKEN-LE
       ),
     ).toBeNull();
 
-    // 4. POST-only /logout clears cookie with Expires=Thu, 01 Jan 1970 00:00:00 GMT
+    // Cookie-tossing defense (H15): first-match-wins prevents trailing sibling-subdomain cookie override
+    const tossedHeader = `${pairA}; ${HOST_SESSION_COOKIE_NAME}=v1.tampered.cookie.value.tag`;
+    const firstMatchSession = readAdminSession(
+      new Request("http://console.local/", { headers: { Cookie: tossedHeader } }),
+      env,
+      nowMs + 1000,
+    );
+    expect(firstMatchSession?.actor).toBe("ops@acme");
+
+    // __Host- cookie takes precedence over a tossed legacy cookie; legacy-only cookie still works during upgrade
+    const legacyPair = localCookie.split(";")[0] ?? "";
+    expect(
+      readAdminSession(
+        new Request("http://console.local/", { headers: { Cookie: `${legacyPair}; ${pairA}` } }),
+        env,
+        nowMs + 1000,
+      )?.actor,
+    ).toBe("ops@acme");
+    expect(
+      readAdminSession(
+        new Request("http://console.local/", { headers: { Cookie: legacyPair } }),
+        env,
+        nowMs + 1000,
+      )?.actor,
+    ).toBe("local@dev");
+
+    // 4. POST-only same-origin /logout clears BOTH __Host- and legacy cookies with Expires=Thu, 01 Jan 1970 00:00:00 GMT
     const prevSecret = process.env.CONSOLE_SESSION_SECRET;
     const prevSecure = process.env.CONSOLE_COOKIE_SECURE;
     process.env.CONSOLE_SESSION_SECRET = VALID_SECRET;
@@ -150,18 +180,35 @@ describe("Web Console AEAD session security (INV-WEB-CONSOLE-SESSION-NO-TOKEN-LE
       } as never);
       expect(putLogoutRes.status).toBe(405);
 
+      // Cross-origin POST /logout is rejected with HTTP 403
+      await expect(
+        logoutAction({
+          request: new Request("http://console.local/logout", {
+            method: "POST",
+            headers: { "Sec-Fetch-Site": "same-site", Origin: "https://docs.console.local" },
+          }),
+          params: {},
+          context: {},
+        } as never),
+      ).rejects.toSatisfy((res: unknown) => res instanceof Response && res.status === 403);
+
       const postLogoutRes = await logoutAction({
-        request: new Request("http://console.local/logout", { method: "POST" }),
+        request: new Request("http://console.local/logout", {
+          method: "POST",
+          headers: { "Sec-Fetch-Site": "same-origin" },
+        }),
         params: {},
         context: {},
       } as never);
       expect(postLogoutRes.status).toBe(302);
       expect(postLogoutRes.headers.get("Location")).toBe("/login");
       const cleared = postLogoutRes.headers.get("Set-Cookie") ?? "";
+      expect(cleared).toContain(`${HOST_SESSION_COOKIE_NAME}=;`);
       expect(cleared).toContain(`${SESSION_COOKIE_NAME}=;`);
       expect(cleared).toContain("HttpOnly");
       expect(cleared).toContain("SameSite=Strict");
       expect(cleared).toContain("Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+      expect(clearSessionCookies(env)).toHaveLength(2);
 
       // 5. Upstream 401 and 403 auto-clear cookie and redirect to /login
       for (const status of [401, 403]) {
@@ -324,14 +371,36 @@ describe("Web Console AEAD session security (INV-WEB-CONSOLE-SESSION-NO-TOKEN-LE
       fdBad.set("token", "wrong-token");
       fdBad.set("next", "//evil.example");
       const badRes = await loginAction({
-        request: new Request("http://console.local/login", { method: "POST", body: fdBad }),
+        request: new Request("http://console.local/login", {
+          method: "POST",
+          headers: { Origin: "http://console.local" },
+          body: fdBad,
+        }),
         params: {},
         context: {},
       } as never);
       expect(badRes.status).toBe(401);
 
+      // L-WEB-2: Non-Latin-1 / non-ASCII token returns HTTP 400 invalid token instead of 503 ByteString TypeError
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      fetchSpy.mockClear();
+      const fdNonAscii = new FormData();
+      fdNonAscii.set("actor", "ops");
+      fdNonAscii.set("token", "eidos_ak_☃_invalid");
+      const nonAsciiRes = await loginAction({
+        request: new Request("http://console.local/login", {
+          method: "POST",
+          headers: { Origin: "http://console.local" },
+          body: fdNonAscii,
+        }),
+        params: {},
+        context: {},
+      } as never);
+      expect(nonAsciiRes.status).toBe(400);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
       // Valid admin token returns 302 with AEAD HttpOnly cookie and sanitized next path
-      vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      fetchSpy.mockResolvedValueOnce(
         new Response(JSON.stringify({ repos_total: 1 }), { status: 200 }),
       );
       const fdGood = new FormData();
@@ -339,7 +408,11 @@ describe("Web Console AEAD session security (INV-WEB-CONSOLE-SESSION-NO-TOKEN-LE
       fdGood.set("token", TEST_ADMIN_TOKEN);
       fdGood.set("next", "/jobs?status=running");
       const okRes = await loginAction({
-        request: new Request("http://console.local/login", { method: "POST", body: fdGood }),
+        request: new Request("http://console.local/login", {
+          method: "POST",
+          headers: { Origin: "http://console.local" },
+          body: fdGood,
+        }),
         params: {},
         context: {},
       } as never);
@@ -354,6 +427,70 @@ describe("Web Console AEAD session security (INV-WEB-CONSOLE-SESSION-NO-TOKEN-LE
       else process.env.CONSOLE_SESSION_SECRET = prevSecret;
       if (prevApiUrl === undefined) delete process.env.API_INDEX_URL;
       else process.env.API_INDEX_URL = prevApiUrl;
+    }
+  });
+
+  it("enforces exact same-origin CSRF checks via Sec-Fetch-Site or Origin (H15)", () => {
+    const prodEnv: NodeJS.ProcessEnv = {
+      NODE_ENV: "production",
+      CONSOLE_PUBLIC_ORIGIN: "https://console.acme.internal",
+    };
+
+    // Allowed: Sec-Fetch-Site: same-origin or exact matching Origin
+    expect(() =>
+      assertSameOriginMutation(
+        new Request("http://web-console:3000/tokens", {
+          method: "POST",
+          headers: { "Sec-Fetch-Site": "same-origin" },
+        }),
+        prodEnv,
+      ),
+    ).not.toThrow();
+
+    expect(() =>
+      assertSameOriginMutation(
+        new Request("http://web-console:3000/tokens", {
+          method: "POST",
+          headers: { Origin: "https://console.acme.internal" },
+        }),
+        prodEnv,
+      ),
+    ).not.toThrow();
+
+    // Rejected (403): missing headers, sibling subdomain (same-site), cross-site, wrong Origin, Origin: null
+    const badRequests = [
+      new Request("http://web-console:3000/tokens", { method: "POST" }),
+      new Request("http://web-console:3000/tokens", {
+        method: "POST",
+        headers: { "Sec-Fetch-Site": "same-site", Origin: "https://docs.acme.internal" },
+      }),
+      new Request("http://web-console:3000/tokens", {
+        method: "POST",
+        headers: { "Sec-Fetch-Site": "cross-site", Origin: "https://evil.example" },
+      }),
+      new Request("http://web-console:3000/tokens", {
+        method: "POST",
+        headers: { Origin: "https://docs.acme.internal" },
+      }),
+      new Request("http://web-console:3000/tokens", {
+        method: "POST",
+        headers: { "Sec-Fetch-Site": "same-origin", Origin: "null" },
+      }),
+      new Request("http://web-console:3000/tokens", {
+        method: "POST",
+        headers: { Origin: "http://console.acme.internal" },
+      }),
+    ];
+
+    for (const req of badRequests) {
+      let caught: unknown;
+      try {
+        assertSameOriginMutation(req, prodEnv);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(Response);
+      expect((caught as Response).status).toBe(403);
     }
   });
 });

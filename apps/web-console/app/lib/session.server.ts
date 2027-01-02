@@ -7,6 +7,7 @@ import {
   isCookieSecure,
   isSessionSecretConfigured,
   MIN_SESSION_SECRET_LENGTH,
+  resolvePortalProxyOrigin,
   SessionConfigError,
 } from "~/config/env.server";
 import { safeNextPath } from "./validation";
@@ -20,17 +21,30 @@ export {
   SessionConfigError,
 };
 export const SESSION_COOKIE_NAME = "__eidos_web_console_session";
+export const HOST_SESSION_COOKIE_NAME = "__Host-eidos_web_console_session";
 export const DEFAULT_SESSION_TTL_SECONDS = 60 * 60 * 12; // 12 hours
 
 const COOKIE_VERSION = "v1";
 const HKDF_INFO = Buffer.from("eidos-web-console-session-v1", "utf8");
-const COOKIE_AAD = Buffer.from(`${COOKIE_VERSION}:${SESSION_COOKIE_NAME}`, "utf8");
 const SALT_BYTES = 16;
 const IV_BYTES = 12;
 const AUTH_TAG_BYTES = 16;
 const KEY_BYTES = 32;
 const MAX_ACTOR_LEN = 120;
 const EPOCH_EXPIRES = "Thu, 01 Jan 1970 00:00:00 GMT";
+
+function cookieAadFor(cookieName: string): Buffer {
+  return Buffer.from(`${COOKIE_VERSION}:${cookieName}`, "utf8");
+}
+
+/**
+ * Resolve the active session cookie name.
+ * Uses the RFC 6265bis `__Host-` prefix whenever `isCookieSecure(env)` is true so
+ * sibling subdomains cannot toss or shadow the session cookie.
+ */
+export function getSessionCookieName(env: NodeJS.ProcessEnv = process.env): string {
+  return isCookieSecure(env) ? HOST_SESSION_COOKIE_NAME : SESSION_COOKIE_NAME;
+}
 
 export interface AdminSession {
   actor: string;
@@ -73,11 +87,94 @@ function parseCookieHeader(cookieHeader: string | null): Map<string, string> {
     if (idx <= 0) continue;
     const name = part.slice(0, idx).trim();
     const val = part.slice(idx + 1).trim();
-    if (name) {
+    // First-match-wins (RFC 6265 §5.4 sorts more-specific paths/hosts first) so
+    // sibling-subdomain cookie tossing cannot override the primary session cookie.
+    if (name && !result.has(name)) {
       result.set(name, val);
     }
   }
   return result;
+}
+
+/**
+ * Enforce exact same-origin CSRF protection on mutating POST actions.
+ * Accepts `Sec-Fetch-Site: same-origin` (browser-enforced forbidden header) OR an exact
+ * `Origin` header matching the resolved public/request origin; throws HTTP 403 otherwise.
+ */
+export function assertSameOriginMutation(
+  request: Request,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  const originHeader = request.headers.get("Origin")?.trim() ?? "";
+  if (originHeader.toLowerCase() === "null") {
+    throw new Response("Forbidden: cross-origin mutation rejected.", {
+      status: 403,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+      },
+    });
+  }
+
+  const secFetchSite = request.headers.get("Sec-Fetch-Site")?.trim().toLowerCase() ?? "";
+  if (secFetchSite) {
+    if (secFetchSite === "same-origin") {
+      return;
+    }
+    throw new Response("Forbidden: cross-origin mutation rejected.", {
+      status: 403,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+      },
+    });
+  }
+
+  if (!originHeader) {
+    throw new Response("Forbidden: missing Origin or Sec-Fetch-Site header.", {
+      status: 403,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+      },
+    });
+  }
+
+  let parsedOrigin: URL;
+  try {
+    parsedOrigin = new URL(originHeader);
+  } catch {
+    throw new Response("Forbidden: invalid Origin header.", {
+      status: 403,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+      },
+    });
+  }
+  if (
+    (parsedOrigin.protocol !== "http:" && parsedOrigin.protocol !== "https:") ||
+    parsedOrigin.origin !== originHeader
+  ) {
+    throw new Response("Forbidden: invalid Origin header.", {
+      status: 403,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+      },
+    });
+  }
+
+  const expectedOrigin = resolvePortalProxyOrigin(request, env);
+  if (!expectedOrigin || parsedOrigin.origin !== expectedOrigin) {
+    throw new Response("Forbidden: cross-origin mutation rejected.", {
+      status: 403,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+      },
+    });
+  }
 }
 
 function decodeBase64UrlStrict(encoded: string): Buffer | null {
@@ -120,12 +217,13 @@ export function createSessionCookie(
     exp: nowSec + ttlSeconds,
   };
 
+  const cookieName = getSessionCookieName(env);
   const salt = randomBytes(SALT_BYTES);
   const iv = randomBytes(IV_BYTES);
   const key = deriveAesKey(secret, salt);
 
   const cipher = createCipheriv("aes-256-gcm", key, iv);
-  cipher.setAAD(COOKIE_AAD);
+  cipher.setAAD(cookieAadFor(cookieName));
   const ciphertext = Buffer.concat([
     cipher.update(JSON.stringify(payload), "utf8"),
     cipher.final(),
@@ -141,7 +239,7 @@ export function createSessionCookie(
   ].join(".");
 
   const parts = [
-    `${SESSION_COOKIE_NAME}=${cookieValue}`,
+    `${cookieName}=${cookieValue}`,
     "Path=/",
     "HttpOnly",
     "SameSite=Strict",
@@ -153,25 +251,12 @@ export function createSessionCookie(
   return parts.join("; ");
 }
 
-/**
- * Decrypt and verify the stateless AEAD session cookie.
- * Returns null if secret is misconfigured, cookie is missing/tampered/malformed, or `exp` has elapsed.
- */
-export function readAdminSession(
-  request: Request,
-  env: NodeJS.ProcessEnv = process.env,
-  nowMs: number = Date.now(),
+function decryptSessionCookieValue(
+  raw: string,
+  cookieName: string,
+  secret: string,
+  nowMs: number,
 ): AdminSession | null {
-  if (!isSessionSecretConfigured(env)) {
-    return null;
-  }
-  const secret = assertSessionSecretConfigured(env);
-  const cookies = parseCookieHeader(request.headers.get("Cookie"));
-  const raw = cookies.get(SESSION_COOKIE_NAME);
-  if (!raw) {
-    return null;
-  }
-
   const segments = raw.split(".");
   if (segments.length !== 5 || segments[0] !== COOKIE_VERSION) {
     return null;
@@ -198,7 +283,7 @@ export function readAdminSession(
   try {
     const key = deriveAesKey(secret, salt);
     const decipher = createDecipheriv("aes-256-gcm", key, iv);
-    decipher.setAAD(COOKIE_AAD);
+    decipher.setAAD(cookieAadFor(cookieName));
     decipher.setAuthTag(authTag);
     const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
     const parsed = JSON.parse(plaintext) as Partial<EncryptedSessionPayload>;
@@ -233,25 +318,71 @@ export function readAdminSession(
 }
 
 /**
- * Clear the operator session cookie explicitly with `Expires=Thu, 01 Jan 1970 00:00:00 GMT`
- * (React Router v8 / RFC 6265 epoch expiry).
+ * Decrypt and verify the stateless AEAD session cookie.
+ * Prefers `__Host-eidos_web_console_session` when `isCookieSecure()` is true (still accepting
+ * the legacy cookie name when `__Host-` is absent for rolling upgrades).
+ * Returns null if secret is misconfigured, cookie is missing/tampered/malformed, or `exp` has elapsed.
  */
-export function clearSessionCookie(env: NodeJS.ProcessEnv = process.env): string {
-  const parts = [
-    `${SESSION_COOKIE_NAME}=`,
-    "Path=/",
-    "HttpOnly",
-    "SameSite=Strict",
-    `Expires=${EPOCH_EXPIRES}`,
-  ];
-  if (isCookieSecure(env)) {
-    parts.push("Secure");
+export function readAdminSession(
+  request: Request,
+  env: NodeJS.ProcessEnv = process.env,
+  nowMs: number = Date.now(),
+): AdminSession | null {
+  if (!isSessionSecretConfigured(env)) {
+    return null;
   }
-  return parts.join("; ");
+  const secret = assertSessionSecretConfigured(env);
+  const cookies = parseCookieHeader(request.headers.get("Cookie"));
+
+  if (isCookieSecure(env)) {
+    const hostRaw = cookies.get(HOST_SESSION_COOKIE_NAME);
+    if (hostRaw !== undefined) {
+      return decryptSessionCookieValue(hostRaw, HOST_SESSION_COOKIE_NAME, secret, nowMs);
+    }
+  }
+
+  const legacyRaw = cookies.get(SESSION_COOKIE_NAME);
+  if (!legacyRaw) {
+    return null;
+  }
+  return decryptSessionCookieValue(legacyRaw, SESSION_COOKIE_NAME, secret, nowMs);
 }
 
 /**
- * Build a 302 redirect to `/login` (preserving a sanitized `next` path) while clearing the session cookie.
+ * Build Set-Cookie deletion headers for the active (and legacy, when secure) session cookie names
+ * using RFC 6265 epoch expiry (`Expires=Thu, 01 Jan 1970 00:00:00 GMT`).
+ */
+export function clearSessionCookies(env: NodeJS.ProcessEnv = process.env): string[] {
+  const secure = isCookieSecure(env);
+  const formatClear = (name: string) => {
+    const parts = [
+      `${name}=`,
+      "Path=/",
+      "HttpOnly",
+      "SameSite=Strict",
+      `Expires=${EPOCH_EXPIRES}`,
+    ];
+    if (secure) {
+      parts.push("Secure");
+    }
+    return parts.join("; ");
+  };
+  if (secure) {
+    return [formatClear(HOST_SESSION_COOKIE_NAME), formatClear(SESSION_COOKIE_NAME)];
+  }
+  return [formatClear(SESSION_COOKIE_NAME)];
+}
+
+/**
+ * Clear the primary operator session cookie explicitly with `Expires=Thu, 01 Jan 1970 00:00:00 GMT`
+ * (React Router v8 / RFC 6265 epoch expiry).
+ */
+export function clearSessionCookie(env: NodeJS.ProcessEnv = process.env): string {
+  return clearSessionCookies(env)[0]!;
+}
+
+/**
+ * Build a 302 redirect to `/login` (preserving a sanitized `next` path) while clearing session cookies.
  */
 export function redirectToLoginClearingSession(
   request: Request,
@@ -274,11 +405,12 @@ export function redirectToLoginClearingSession(
   } catch {
     loginTarget = "/login";
   }
-  return redirect(loginTarget, {
-    headers: {
-      "Set-Cookie": clearSessionCookie(env),
-    },
-  });
+  const headers = new Headers();
+  for (const cookie of clearSessionCookies(env)) {
+    headers.append("Set-Cookie", cookie);
+  }
+  headers.set("Cache-Control", "no-store");
+  return redirect(loginTarget, { headers });
 }
 
 /**

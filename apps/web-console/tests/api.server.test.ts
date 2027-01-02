@@ -203,4 +203,79 @@ describe("ApiIndexClient direct /v1/admin/* server client", () => {
     expect(() => client.listRepoSnapshots(4, { branch: "main\t" })).toThrow(ApiIndexError);
     expect(() => client.listRepoSnapshots(4, { limit: 101 })).toThrow(ApiIndexError);
   });
+
+  it("preserves HTTP 400 bulk-import errors[] (M26), forwards listTokens pagination (M27), wraps response.text() errors as 503 (M31), and rejects non-Latin-1 tokens as 401 (L-WEB-2)", async () => {
+    // M26: structured per-item errors[] preserved on ApiIndexError
+    const bulkErrClient = createApiIndexClient({
+      baseUrl: "http://api-index:8081",
+      apiToken: "eidos_ak_test",
+      fetchImpl: vi.fn(async () =>
+        Response.json(
+          {
+            error: "Bulk import validation failed for 2 item(s).",
+            errors: [
+              { index: 0, slug: "acme/a", error: "clone_url blocked by SSRF policy" },
+              { index: 2, slug: "acme/c", error: "credential_profile_id not found" },
+            ],
+          },
+          { status: 400 },
+        ),
+      ),
+    });
+    let caughtBulkErr: unknown;
+    try {
+      await bulkErrClient.bulkUpsertRepos({ repos: [{ slug: "acme/a", forge: "github" }] });
+    } catch (err) {
+      caughtBulkErr = err;
+    }
+    expect(caughtBulkErr).toBeInstanceOf(ApiIndexError);
+    expect((caughtBulkErr as ApiIndexError).status).toBe(400);
+    expect((caughtBulkErr as ApiIndexError).errors).toEqual([
+      { index: 0, slug: "acme/a", error: "clone_url blocked by SSRF policy" },
+      { index: 2, slug: "acme/c", error: "credential_profile_id not found" },
+    ]);
+
+    // M27: listTokens forwards include_revoked, limit, offset and parses paginated response
+    let capturedUrl = "";
+    const tokClient = createApiIndexClient({
+      baseUrl: "http://api-index:8081",
+      apiToken: "eidos_ak_test",
+      fetchImpl: vi.fn(async (input) => {
+        capturedUrl = String(input);
+        return Response.json({ items: [], total: 275, limit: 50, offset: 100 });
+      }),
+    });
+    const tokPage = await tokClient.listTokens({ includeRevoked: false, limit: 50, offset: 100 });
+    expect(capturedUrl).toBe(
+      "http://api-index:8081/v1/admin/tokens?include_revoked=false&limit=50&offset=100",
+    );
+    expect(tokPage).toEqual({ items: [], total: 275, limit: 50, offset: 100 });
+
+    // M31: mid-body stream reset / timeout inside response.text() maps cleanly to ApiIndexError(503)
+    const midBodyErrClient = createApiIndexClient({
+      baseUrl: "http://api-index:8081",
+      apiToken: "eidos_ak_test",
+      fetchImpl: vi.fn(async () => ({
+        status: 200,
+        ok: true,
+        text: async () => {
+          throw new Error("socket hang up mid-body");
+        },
+      }) as unknown as Response),
+    });
+    await expect(midBodyErrClient.getOverview()).rejects.toMatchObject({
+      status: 503,
+      message: expect.stringContaining("socket hang up mid-body"),
+    });
+
+    // L-WEB-2: non-Latin-1 / non-ASCII bearer token rejected as 401 before fetch()
+    const fetchSpy = vi.fn();
+    const badTokClient = createApiIndexClient({
+      baseUrl: "http://api-index:8081",
+      apiToken: "eidos_ak_☃_unicode",
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+    });
+    await expect(badTokClient.getOverview()).rejects.toMatchObject({ status: 401 });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
 });

@@ -92,7 +92,29 @@ def _validate_public_api_url_value(value: str | None) -> str | None:
         raise ValueError("'public_api_url' must be a valid http:// or https:// URL.")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("'public_api_url' must not contain embedded credentials.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("'public_api_url' has an invalid port (expected 1..65535).") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("'public_api_url' port must be between 1 and 65535.")
     return cleaned
+
+
+class _NoNulStringsModel(BaseModel):
+    """Base schema rejecting NUL bytes (\\x00) across all string and string-list fields."""
+
+    @model_validator(mode="after")
+    def _reject_nul_bytes(self) -> _NoNulStringsModel:
+        for field_name in type(self).model_fields:
+            val = getattr(self, field_name)
+            if isinstance(val, str) and "\x00" in val:
+                raise ValueError(f"'{field_name}' must not contain NUL bytes.")
+            if isinstance(val, list):
+                for item in val:
+                    if isinstance(item, str) and "\x00" in item:
+                        raise ValueError(f"'{field_name}' must not contain NUL bytes.")
+        return self
 
 
 class EmbedRequest(BaseModel):
@@ -129,7 +151,7 @@ class EmbedResponse(BaseModel):
         return value
 
 
-class RepoCreateRequest(BaseModel):
+class RepoCreateRequest(_NoNulStringsModel):
     """Request schema for POST /v1/admin/repos and bulk import items."""
 
     model_config = ConfigDict(extra="ignore")
@@ -197,7 +219,7 @@ class RepoBulkRequest(BaseModel):
     trigger_rebuild: StrictBool = False
 
 
-class RepoUpdateRequest(BaseModel):
+class RepoUpdateRequest(_NoNulStringsModel):
     """Partial update request schema for PATCH /v1/admin/repos/{repo_id}."""
 
     model_config = ConfigDict(extra="ignore")
@@ -247,7 +269,7 @@ class RepoUpdateRequest(BaseModel):
         return value
 
 
-class RebuildRequest(BaseModel):
+class RebuildRequest(_NoNulStringsModel):
     """Request schema for POST /v1/admin/repos/{repo_id}/rebuild."""
 
     model_config = ConfigDict(extra="ignore")
@@ -276,7 +298,7 @@ class RebuildRequest(BaseModel):
         return validate_branch_name(value)
 
 
-class CancelJobRequest(BaseModel):
+class CancelJobRequest(_NoNulStringsModel):
     """Request schema for POST /v1/admin/jobs/{job_id}/cancel."""
 
     model_config = ConfigDict(extra="ignore")
@@ -284,7 +306,7 @@ class CancelJobRequest(BaseModel):
     reason: StrictStr | None = None
 
 
-class TokenCreateRequest(BaseModel):
+class TokenCreateRequest(_NoNulStringsModel):
     """Request schema for POST /v1/admin/tokens enforcing admin/all_repos scoping rules."""
 
     model_config = ConfigDict(extra="ignore")
@@ -299,6 +321,8 @@ class TokenCreateRequest(BaseModel):
     @field_validator("name")
     @classmethod
     def _validate_name(cls, value: str) -> str:
+        if _CONTROL_CHARS_RE.search(value) is not None:
+            raise ValueError("'name' must not contain NUL or control characters.")
         cleaned = value.strip()
         if not (1 <= len(cleaned) <= 120):
             raise ValueError("'name' must be a non-empty string (1..120 characters).")
@@ -397,7 +421,7 @@ class PortalTicketRequest(BaseModel):
         return validate_branch_name(cleaned)
 
 
-class SettingsUpdateRequest(BaseModel):
+class SettingsUpdateRequest(_NoNulStringsModel):
     """Request schema for PUT /v1/admin/settings."""
 
     model_config = ConfigDict(extra="ignore")
@@ -448,7 +472,7 @@ class ReadyResponse(BaseModel):
     embed_ok: bool
 
 
-class DiscoverySourceCreateRequest(BaseModel):
+class DiscoverySourceCreateRequest(_NoNulStringsModel):
     """Request schema for POST /v1/admin/discovery-sources."""
 
     model_config = ConfigDict(extra="ignore")
@@ -528,7 +552,7 @@ class DiscoverySourceCreateRequest(BaseModel):
         return self
 
 
-class DiscoverySourceUpdateRequest(BaseModel):
+class DiscoverySourceUpdateRequest(_NoNulStringsModel):
     """Partial update request schema for PATCH /v1/admin/discovery-sources/{source_id}."""
 
     model_config = ConfigDict(extra="ignore")
@@ -597,7 +621,7 @@ class DiscoverySourceUpdateRequest(BaseModel):
         return value
 
 
-class ForgeCredentialCreateRequest(BaseModel):
+class ForgeCredentialCreateRequest(_NoNulStringsModel):
     """Request schema for POST /v1/admin/credentials."""
 
     model_config = ConfigDict(extra="ignore")
@@ -640,7 +664,7 @@ class ForgeCredentialCreateRequest(BaseModel):
         return value
 
 
-class ForgeCredentialUpdateRequest(BaseModel):
+class ForgeCredentialUpdateRequest(_NoNulStringsModel):
     """Partial update request schema for PATCH /v1/admin/credentials/{credential_id}."""
 
     model_config = ConfigDict(extra="ignore")

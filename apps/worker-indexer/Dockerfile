@@ -22,15 +22,7 @@ COPY apps/worker-indexer/src apps/worker-indexer/src
 COPY apps/worker-indexer/alembic apps/worker-indexer/alembic
 COPY apps/worker-indexer/scripts apps/worker-indexer/scripts
 
-ENV UV_NO_CACHE=1
-RUN set -eu; \
-    pip install --no-cache-dir "uv==${UV_VERSION}"; \
-    uv sync --frozen --no-dev --no-editable --no-cache --package eidos-factory-worker-indexer; \
-    chmod +x apps/worker-indexer/scripts/*.sh; \
-    chown -R 1000:1000 /app /home/factory /opt/eidos /work
-
-USER 1000:1000
-ENV HOME="/home/factory" \
+ENV UV_NO_CACHE=1 \
     UV_TOOL_DIR="/opt/eidos/uv-tools" \
     UV_TOOL_BIN_DIR="/opt/eidos/bin" \
     INDEXER_WORK_DIR="/work" \
@@ -38,7 +30,19 @@ ENV HOME="/home/factory" \
     EIDOS_NO_UPDATE_CHECK="1" \
     PATH="/app/.venv/bin:/opt/eidos/bin:${PATH}"
 
-RUN uv tool install "eidos-ai==1.4.0"
+RUN set -eu; \
+    pip install --no-cache-dir "uv==${UV_VERSION}"; \
+    uv sync --frozen --no-dev --no-editable --no-cache --package eidos-factory-worker-indexer; \
+    chmod +x apps/worker-indexer/scripts/*.sh
+
+RUN set -eu; \
+    uv tool install "eidos-ai==1.4.0"; \
+    chown -R root:root /app /opt/eidos; \
+    chmod -R a+rX,go-w /app /opt/eidos; \
+    chown -R 1000:1000 /home/factory /work
+
+USER 1000:1000
+ENV HOME="/home/factory"
 
 EXPOSE 8083
 CMD ["python", "-m", "worker_indexer", "--host", "0.0.0.0", "--port", "8083"]

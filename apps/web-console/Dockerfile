@@ -13,6 +13,7 @@ RUN pnpm install --frozen-lockfile
 
 COPY apps/web-console/app ./app
 COPY apps/web-console/public ./public
+COPY apps/web-console/server.mjs ./server.mjs
 COPY apps/web-console/react-router.config.ts apps/web-console/tsconfig.json apps/web-console/vite.config.ts ./
 RUN pnpm run build
 
@@ -34,6 +35,7 @@ RUN groupadd --gid 1000 console 2>/dev/null || true \
 WORKDIR /app
 COPY --from=prod-deps --chown=1000:1000 /app/node_modules ./node_modules
 COPY --from=builder --chown=1000:1000 /app/build ./build
+COPY --from=builder --chown=1000:1000 /app/server.mjs ./server.mjs
 COPY --from=builder --chown=1000:1000 /app/package.json ./package.json
 
 USER 1000:1000
@@ -41,4 +43,4 @@ ENV NODE_ENV=production
 ENV PORT=3000
 
 EXPOSE 3000
-CMD ["./node_modules/.bin/react-router-serve", "./build/server/index.js"]
+CMD ["node", "./server.mjs", "./build/server/index.js"]

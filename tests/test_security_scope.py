@@ -91,20 +91,45 @@ def _netpol_ports(rules: list[dict[str, Any]]) -> set[int]:
 @pytest.mark.invariant
 def test_security_scope_trust_boundaries() -> None:
     """Verify INV-POL-SECURITY-SCOPE-TRUST-BOUNDARIES: operator control-plane secrets cannot be selected via API refs, stay redacted across all settings/storage models, stay container-partitioned in Compose and K8s manifests with NetworkPolicy peer/port isolation, and POL-SECURITY-SCOPE is wired across all active capabilities."""
-    # 1. Operator control-plane env vars remain strictly blocked from API-supplied secret-env refs.
+    # 1. Operator control-plane, cloud, and proxy env vars remain strictly blocked from API-supplied secret-env refs.
     assert "EMBED_UPSTREAM_API_KEY" in DEFAULT_FORBIDDEN_SECRET_ENVS
-    assert "EMBED_" in FORBIDDEN_SECRET_ENV_PREFIXES
+    for required_prefix in (
+        "EMBED_",
+        "AWS_",
+        "GOOGLE_",
+        "AZURE_",
+        "PG",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "ALL_PROXY",
+        "API_INDEX_",
+        "CONSOLE_",
+        "ADMIN_",
+    ):
+        assert required_prefix in FORBIDDEN_SECRET_ENV_PREFIXES
     control_plane_env_vars = (
         "DATABASE_URL",
         "ADMIN_API_TOKEN",
+        "ADMIN_BOOTSTRAP_KEY",
         "EMBED_INTERNAL_TOKEN",
         "EMBED_UPSTREAM_API_KEY",
         "EMBED_SERVICE_URL",
         "CONSOLE_SESSION_SECRET",
+        "CONSOLE_PUBLIC_ORIGIN",
+        "API_INDEX_TRUST_PROXY_HEADERS",
         "PORTAL_SIGNING_SECRET",
         "S3_SECRET_ACCESS_KEY",
         "RUSTFS_SECRET_KEY",
         "POSTGRES_PASSWORD",
+        "PGPASSWORD",
+        "AWS_SECRET_ACCESS_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "AZURE_CLIENT_SECRET",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "ALL_PROXY",
         "EIDOS_INDEX_REMOTE_TOKEN",
         "INDEXER_WORK_DIR",
         "KUBERNETES_SERVICE_HOST",

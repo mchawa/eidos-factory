@@ -18,7 +18,7 @@ import {
   Upload,
   Webhook,
 } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Form,
   Link,
@@ -30,6 +30,7 @@ import {
 import type { ConsoleOutletContext } from "./console-layout";
 import type { Route } from "./+types/repos";
 import { ConfirmActionButton } from "~/components/ConfirmActionButton";
+import { ConsoleRouteErrorBoundary } from "~/components/ConsoleErrorPanel";
 import { CopySnippetButton } from "~/components/CopySnippetButton";
 import { StatusBadge } from "~/components/StatusBadge";
 import { Alert, AlertDescription } from "~/components/ui/alert";
@@ -74,9 +75,10 @@ import {
   SAMPLE_BULK_YAML,
 } from "~/lib/bulk-import";
 import { formatBytes, formatNumber, formatRelativeAge, shortHash } from "~/lib/format";
-import { requireAdminSession } from "~/lib/session.server";
+import { assertSameOriginMutation, requireAdminSession } from "~/lib/session.server";
 import type {
   AdminRepoItem,
+  BulkImportItemError,
   ForgeCredentialRecord,
   IndexJobRecord,
   RepoAuthMode,
@@ -97,6 +99,9 @@ import {
 
 const DEFAULT_PUBLIC_API_URL = "http://localhost:8081";
 const PAGE_SIZE = 50;
+const MAX_BULK_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB safety cap for client file upload
+
+export { ConsoleRouteErrorBoundary as ErrorBoundary };
 
 export const meta: Route.MetaFunction = ({ loaderData }) => [
   {
@@ -215,9 +220,11 @@ export interface ReposActionResult {
   message?: string;
   warning?: string;
   error?: string;
+  errors?: BulkImportItemError[];
 }
 
 export async function action({ request }: Route.ActionArgs) {
+  assertSameOriginMutation(request);
   const session = requireAdminSession(request);
   const formData = await request.formData();
   const intent = String(formData.get("intent") ?? "").trim();
@@ -465,7 +472,6 @@ export async function action({ request }: Route.ActionArgs) {
           return Response.json({ error: "Invalid repo_id." }, { status: 400 });
         }
         await client.updateRepo(rid, {
-          forge,
           default_branch: branchRes.value,
           ...(trackedRaw !== null ? { tracked_branches: trackedRes.value } : {}),
           clone_url: cloneUrlRes.value,
@@ -527,7 +533,10 @@ export async function action({ request }: Route.ActionArgs) {
     if (intent === "bulk_import") {
       const rawManifest = String(formData.get("manifest") ?? "");
       const defaultTriggerRebuild = formData.get("trigger_rebuild") === "on";
-      const parsed = parseBulkReposInput(rawManifest, defaultTriggerRebuild);
+      const overrideTriggerRebuild = formData.get("trigger_rebuild_override") === "1";
+      const parsed = parseBulkReposInput(rawManifest, defaultTriggerRebuild, {
+        overrideTriggerRebuild,
+      });
       if (!parsed.ok) {
         return Response.json({ error: parsed.error }, { status: 400 });
       }
@@ -553,8 +562,9 @@ export async function action({ request }: Route.ActionArgs) {
   } catch (err) {
     rethrowIfAuthError(err, request);
     const message = err instanceof ApiIndexError ? err.message : "Operation failed.";
+    const errors = err instanceof ApiIndexError && err.errors?.length ? err.errors : undefined;
     return Response.json(
-      { error: message },
+      { error: message, ...(errors ? { errors } : {}) },
       { status: err instanceof ApiIndexError ? err.status : 500 },
     );
   }
@@ -665,10 +675,12 @@ function RepoEditorSheet({
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <Field>
                   <FieldLabel htmlFor="repo-forge">Git Forge</FieldLabel>
+                  {isEdit && <input type="hidden" name="forge" value={forge} />}
                   <NativeSelect
                     id="repo-forge"
-                    name="forge"
+                    name={isEdit ? undefined : "forge"}
                     value={forge}
+                    disabled={isEdit}
                     onChange={(e) => {
                       const next = e.target.value as RepoForge;
                       setForge(next);
@@ -701,6 +713,9 @@ function RepoEditorSheet({
                     <option value="gitlab">GitLab</option>
                     <option value="bare_git">Bare Git (HTTPS)</option>
                   </NativeSelect>
+                  {isEdit && (
+                    <FieldDescription>Forge cannot be changed after creation.</FieldDescription>
+                  )}
                 </Field>
                 <Field>
                   <FieldLabel htmlFor="repo-branch">Default Branch</FieldLabel>
@@ -763,7 +778,9 @@ function RepoEditorSheet({
                   required={forge === "bare_git"}
                 />
                 <FieldDescription>
-                  Must use <code className="mono">https://</code> with zero embedded credentials.
+                  Use <code className="mono">https://</code> (or <code className="mono">http://</code>{" "}
+                  for private/local hosts when allowlisted on <code className="mono">api-index</code>)
+                  with zero embedded credentials.
                 </FieldDescription>
               </Field>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1056,12 +1073,20 @@ function BulkImportSheet({
   const fetcher = useFetcher<ReposActionResult>();
   const [manifest, setManifest] = useState("");
   const [triggerRebuild, setTriggerRebuild] = useState(true);
+  const [overrideTriggerRebuild, setOverrideTriggerRebuild] = useState(false);
+  const [fileError, setFileError] = useState<string | null>(null);
   const busy = fetcher.state !== "idle";
 
   const preview = useMemo(() => {
     if (!manifest.trim()) return null;
-    return parseBulkReposInput(manifest, triggerRebuild);
-  }, [manifest, triggerRebuild]);
+    return parseBulkReposInput(manifest, triggerRebuild, { overrideTriggerRebuild });
+  }, [manifest, triggerRebuild, overrideTriggerRebuild]);
+
+  useEffect(() => {
+    if (preview && preview.ok && !overrideTriggerRebuild && preview.manifestTriggerRebuild !== undefined) {
+      setTriggerRebuild(preview.manifestTriggerRebuild);
+    }
+  }, [preview, overrideTriggerRebuild]);
 
   useEffect(() => {
     if (fetcher.state === "idle" && fetcher.data?.ok) {
@@ -1075,10 +1100,23 @@ function BulkImportSheet({
   }, [fetcher.state, fetcher.data, onSuccess, onClose]);
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
     if (!file) return;
-    const text = await file.text();
-    setManifest(text);
+    try {
+      if (file.size > MAX_BULK_FILE_BYTES) {
+        setFileError(
+          `Selected file '${file.name}' (${formatBytes(file.size)}) exceeds the ${formatBytes(MAX_BULK_FILE_BYTES)} bulk import limit.`,
+        );
+        return;
+      }
+      setFileError(null);
+      const text = await file.text();
+      setManifest(text);
+      setOverrideTriggerRebuild(false);
+    } finally {
+      inputEl.value = "";
+    }
   };
 
   return (
@@ -1091,14 +1129,40 @@ function BulkImportSheet({
           </SheetTitle>
           <SheetDescription>
             Upsert up to {MAX_BULK_REPOS} repositories in one atomic{" "}
-            <code className="mono">POST /v1/admin/repos/bulk</code> request. HTTPS clone URLs,
-            env-var references, and allowed GitHub App secret-file references only.
+            <code className="mono">POST /v1/admin/repos/bulk</code> request. HTTPS clone URLs (or
+            allowlisted private/local HTTP), env-var references, and allowed GitHub App secret-file
+            references only.
           </SheetDescription>
         </SheetHeader>
         <SheetBody>
+          {fileError && (
+            <Alert variant="danger" role="alert" id="bulk-import-file-error">
+              <AlertDescription>{fileError}</AlertDescription>
+            </Alert>
+          )}
           {fetcher.data?.error && (
             <Alert variant="danger" role="alert" id="bulk-import-server-error">
-              <AlertDescription>{fetcher.data.error}</AlertDescription>
+              <AlertDescription className="flex flex-col gap-2">
+                <span>{fetcher.data.error}</span>
+                {fetcher.data.errors && fetcher.data.errors.length > 0 && (
+                  <ul
+                    id="bulk-import-item-errors"
+                    className="m-0 flex list-disc flex-col gap-1 pl-4 text-xs"
+                  >
+                    {fetcher.data.errors.map((item, idx) => (
+                      <li key={`${item.index ?? idx}-${item.slug ?? ""}`}>
+                        <span className="mono font-semibold">
+                          {typeof item.index === "number"
+                            ? `Item #${item.index + 1}`
+                            : `Item #${idx + 1}`}
+                          {item.slug ? ` (${item.slug})` : ""}:
+                        </span>{" "}
+                        {item.error}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </AlertDescription>
             </Alert>
           )}
           <div className="flex flex-wrap items-center gap-2">
@@ -1106,7 +1170,11 @@ function BulkImportSheet({
               type="button"
               variant="outline"
               size="sm"
-              onClick={() => setManifest(SAMPLE_BULK_JSON)}
+              onClick={() => {
+                setFileError(null);
+                setOverrideTriggerRebuild(false);
+                setManifest(SAMPLE_BULK_JSON);
+              }}
             >
               Load JSON Example
             </Button>
@@ -1114,14 +1182,19 @@ function BulkImportSheet({
               type="button"
               variant="outline"
               size="sm"
-              onClick={() => setManifest(SAMPLE_BULK_YAML)}
+              onClick={() => {
+                setFileError(null);
+                setOverrideTriggerRebuild(false);
+                setManifest(SAMPLE_BULK_YAML);
+              }}
             >
               Load YAML Example
             </Button>
-            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-sm border border-input bg-card px-2.5 py-1 text-xs font-medium text-foreground hover:bg-accent">
+            <label className="inline-flex min-h-7 cursor-pointer items-center gap-1.5 rounded-sm border border-input bg-card px-2.5 py-1 text-xs font-medium text-foreground hover:bg-accent focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-ring">
               <FileUp className="size-3.5" aria-hidden="true" />
               <span>Load File</span>
               <input
+                id="bulk-import-file-input"
                 type="file"
                 accept=".json,.yaml,.yml,application/json,text/yaml"
                 className="sr-only"
@@ -1132,6 +1205,9 @@ function BulkImportSheet({
 
           <fetcher.Form method="post" action="/?index" className="flex flex-col gap-4">
             <input type="hidden" name="intent" value="bulk_import" />
+            {overrideTriggerRebuild && (
+              <input type="hidden" name="trigger_rebuild_override" value="1" />
+            )}
             <FieldGroup>
               <Field data-invalid={preview && !preview.ok ? true : undefined}>
                 <FieldLabel htmlFor="bulk-import-manifest">
@@ -1152,7 +1228,8 @@ function BulkImportSheet({
                 {preview && preview.ok && (
                   <FieldDescription className="text-success">
                     Validated {preview.payload.repos.length}{" "}
-                    {preview.payload.repos.length === 1 ? "repository" : "repositories"} ready to import.
+                    {preview.payload.repos.length === 1 ? "repository" : "repositories"} ready to import
+                    {preview.payload.trigger_rebuild ? " (will enqueue rebuilds)." : " (no rebuilds enqueued)."}
                   </FieldDescription>
                 )}
                 {preview && !preview.ok && (
@@ -1162,14 +1239,17 @@ function BulkImportSheet({
                 )}
               </Field>
 
-              <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-foreground">
+              <label className="inline-flex min-h-6 cursor-pointer items-center gap-2 text-xs font-medium text-foreground">
                 <input
                   id="bulk-trigger-rebuild"
                   type="checkbox"
                   name="trigger_rebuild"
                   checked={triggerRebuild}
-                  onChange={(e) => setTriggerRebuild(e.target.checked)}
-                  className="accent-primary"
+                  onChange={(e) => {
+                    setOverrideTriggerRebuild(true);
+                    setTriggerRebuild(e.target.checked);
+                  }}
+                  className="size-4 accent-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                 />
                 Enqueue initial snapshot rebuild jobs for imported repositories
               </label>
@@ -1186,7 +1266,7 @@ function BulkImportSheet({
                 size="sm"
                 disabled={busy || !preview || !preview.ok}
               >
-                <Upload data-icon="inline-start" />
+                <Upload data-icon="inline-start" aria-hidden="true" />
                 {busy
                   ? "Importing…"
                   : preview && preview.ok
@@ -1497,12 +1577,185 @@ function RepoPortalHistorySheet({
   );
 }
 
+function BranchRebuildButton({
+  repo,
+  branch,
+  hasActiveJob,
+  onFeedback,
+}: {
+  repo: AdminRepoItem;
+  branch: string;
+  hasActiveJob: boolean;
+  onFeedback: (kind: "success" | "danger", text: string) => void;
+}) {
+  const fetcher = useFetcher<ReposActionResult>();
+  const lastDataRef = useRef<ReposActionResult | undefined>(undefined);
+  const busy = fetcher.state !== "idle" || hasActiveJob;
+
+  useEffect(() => {
+    if (fetcher.state === "idle" && fetcher.data && fetcher.data !== lastDataRef.current) {
+      lastDataRef.current = fetcher.data;
+      if (fetcher.data.error) onFeedback("danger", fetcher.data.error);
+      else if (fetcher.data.message) onFeedback("success", fetcher.data.message);
+    }
+  }, [fetcher.state, fetcher.data, onFeedback]);
+
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon-sm"
+      aria-label={`Rebuild ${repo.slug} branch ${branch}`}
+      title={`Rebuild ${branch}`}
+      disabled={!repo.enabled || !repo.index_enabled || busy}
+      onClick={() => {
+        const fd = new FormData();
+        fd.set("intent", "rebuild_repo");
+        fd.set("repo_id", String(repo.id));
+        fd.set("branch", branch);
+        fetcher.submit(fd, { method: "post", action: "/?index" });
+      }}
+    >
+      {busy ? (
+        <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+      ) : (
+        <RefreshCw className="size-3" aria-hidden="true" />
+      )}
+    </Button>
+  );
+}
+
+function RepoRowActionControls({
+  repo,
+  defaultPortalLive,
+  hasActiveDefaultJob,
+  onOpenHistory,
+  onEdit,
+  onFeedback,
+}: {
+  repo: AdminRepoItem;
+  defaultPortalLive: boolean;
+  hasActiveDefaultJob: boolean;
+  onOpenHistory: () => void;
+  onEdit: () => void;
+  onFeedback: (kind: "success" | "danger", text: string) => void;
+}) {
+  const rebuildFetcher = useFetcher<ReposActionResult>();
+  const deleteFetcher = useFetcher<ReposActionResult>();
+  const lastRebuildDataRef = useRef<ReposActionResult | undefined>(undefined);
+  const lastDeleteDataRef = useRef<ReposActionResult | undefined>(undefined);
+
+  useEffect(() => {
+    if (
+      rebuildFetcher.state === "idle" &&
+      rebuildFetcher.data &&
+      rebuildFetcher.data !== lastRebuildDataRef.current
+    ) {
+      lastRebuildDataRef.current = rebuildFetcher.data;
+      if (rebuildFetcher.data.error) onFeedback("danger", rebuildFetcher.data.error);
+      else if (rebuildFetcher.data.message) onFeedback("success", rebuildFetcher.data.message);
+    }
+  }, [rebuildFetcher.state, rebuildFetcher.data, onFeedback]);
+
+  useEffect(() => {
+    if (
+      deleteFetcher.state === "idle" &&
+      deleteFetcher.data &&
+      deleteFetcher.data !== lastDeleteDataRef.current
+    ) {
+      lastDeleteDataRef.current = deleteFetcher.data;
+      if (deleteFetcher.data.error) onFeedback("danger", deleteFetcher.data.error);
+      else if (deleteFetcher.data.message) onFeedback("success", deleteFetcher.data.message);
+    }
+  }, [deleteFetcher.state, deleteFetcher.data, onFeedback]);
+
+  const isRebuildingDefault = rebuildFetcher.state !== "idle" || hasActiveDefaultJob;
+  const isDeleting = deleteFetcher.state !== "idle";
+
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      {defaultPortalLive && (
+        <Button asChild variant="outline" size="sm">
+          <a
+            id={`open-portal-${repo.id}-link`}
+            href={`/repos/${repo.id}/portal`}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <ExternalLink data-icon="inline-start" aria-hidden="true" />
+            Open Portal
+          </a>
+        </Button>
+      )}
+      <Button
+        id={`portal-history-${repo.id}-btn`}
+        type="button"
+        variant="outline"
+        size="sm"
+        aria-label={`Portal history for ${repo.slug}`}
+        title={`Browse snapshots and portals for ${repo.slug}`}
+        onClick={onOpenHistory}
+      >
+        <History data-icon="inline-start" aria-hidden="true" />
+        History
+      </Button>
+      <Button
+        id={`rebuild-repo-${repo.id}-btn`}
+        type="button"
+        variant="outline"
+        size="sm"
+        disabled={!repo.enabled || !repo.index_enabled || isRebuildingDefault || isDeleting}
+        onClick={() => {
+          const fd = new FormData();
+          fd.set("intent", "rebuild_repo");
+          fd.set("repo_id", String(repo.id));
+          rebuildFetcher.submit(fd, { method: "post", action: "/?index" });
+        }}
+      >
+        {isRebuildingDefault ? (
+          <Loader2 data-icon="inline-start" className="animate-spin" aria-hidden="true" />
+        ) : (
+          <RefreshCw data-icon="inline-start" aria-hidden="true" />
+        )}
+        {isRebuildingDefault ? "Queued…" : "Rebuild Now"}
+      </Button>
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-sm"
+        disabled={isDeleting}
+        aria-label={`Edit repository ${repo.slug}`}
+        title={`Edit ${repo.slug}`}
+        onClick={onEdit}
+      >
+        <Pencil aria-hidden="true" />
+      </Button>
+      <ConfirmActionButton
+        id={`delete-repo-${repo.id}-btn`}
+        triggerAriaLabel={`Delete repository ${repo.slug}`}
+        triggerTitle={`Delete ${repo.slug}`}
+        triggerIcon={<Trash2 aria-hidden="true" />}
+        variant="ghost"
+        size="icon-sm"
+        disabled={isDeleting}
+        dialogTitle={`Delete repository '${repo.slug}'?`}
+        dialogDescription="Removes this repository, its queued jobs, and snapshot metadata from PostgreSQL."
+        confirmLabel="Delete Repository"
+        onConfirm={() => {
+          const fd = new FormData();
+          fd.set("intent", "delete_repo");
+          fd.set("repo_id", String(repo.id));
+          deleteFetcher.submit(fd, { method: "post", action: "/?index" });
+        }}
+      />
+    </div>
+  );
+}
+
 export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) {
   const { repos, total, credentials = [], page, pageSize, filters, settings, serverNowMs } = loaderData;
   const { overview } = useOutletContext<ConsoleOutletContext>();
   const [, setSearchParams] = useSearchParams();
-  const rebuildFetcher = useFetcher<ReposActionResult>();
-  const deleteFetcher = useFetcher<ReposActionResult>();
 
   const [banner, setBanner] = useState<{
     kind: "success" | "warning" | "danger";
@@ -1528,25 +1781,9 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
     }
   }, [repos, selectedSnippetRepoId]);
 
-  useEffect(() => {
-    if (rebuildFetcher.state === "idle" && rebuildFetcher.data) {
-      if (rebuildFetcher.data.error) {
-        setBanner({ kind: "danger", text: rebuildFetcher.data.error });
-      } else if (rebuildFetcher.data.message) {
-        setBanner({ kind: "success", text: rebuildFetcher.data.message });
-      }
-    }
-  }, [rebuildFetcher.state, rebuildFetcher.data]);
-
-  useEffect(() => {
-    if (deleteFetcher.state === "idle" && deleteFetcher.data) {
-      if (deleteFetcher.data.error) {
-        setBanner({ kind: "danger", text: deleteFetcher.data.error });
-      } else if (deleteFetcher.data.message) {
-        setBanner({ kind: "success", text: deleteFetcher.data.message });
-      }
-    }
-  }, [deleteFetcher.state, deleteFetcher.data]);
+  const handleRowFeedback = useCallback((kind: "success" | "danger", text: string) => {
+    setBanner({ kind, text });
+  }, []);
 
   const effectiveSettings = settings ?? overview?.settings ?? null;
   const publicBaseUrl = resolvePublicApiBaseUrl(effectiveSettings?.public_api_url);
@@ -1561,6 +1798,7 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
   const gitlabWebhookUrl = `${publicBaseUrl}/webhooks/gitlab`;
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const isOutOfRangePage = page > totalPages && page > 1;
   const hasFilters = Boolean(filters.q || filters.forge || filters.enabled);
 
   const goToPage = (nextPage: number) => {
@@ -1822,10 +2060,31 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
           {repos.length === 0 ? (
             <Empty>
               <EmptyDescription>
-                {hasFilters
-                  ? "No repositories match the current search or filter criteria."
-                  : "No repositories registered yet. Add a repository or use Bulk Import (JSON/YAML) to onboard repositories."}
+                {isOutOfRangePage
+                  ? total > 0
+                    ? `Page ${page} is out of range (${formatNumber(total)} total across ${totalPages} ${totalPages === 1 ? "page" : "pages"}).`
+                    : `Page ${page} is empty.`
+                  : hasFilters
+                    ? "No repositories match the current search or filter criteria."
+                    : "No repositories registered yet. Add a repository or use Bulk Import (JSON/YAML) to onboard repositories."}
               </EmptyDescription>
+              {isOutOfRangePage && (
+                <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                  <Button type="button" variant="outline" size="sm" onClick={() => goToPage(1)}>
+                    Back to page 1
+                  </Button>
+                  {totalPages > 1 && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => goToPage(totalPages)}
+                    >
+                      Go to page {totalPages}
+                    </Button>
+                  )}
+                </div>
+              )}
             </Empty>
           ) : (
             <Table>
@@ -1868,18 +2127,11 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                       : [repo.default_branch];
                   const showTrackedSummary =
                     trackedList.length > 1 || trackedList[0] !== repo.default_branch;
-                  const rebuildingBranch =
-                    rebuildFetcher.state !== "idle" &&
-                    String(rebuildFetcher.formData?.get("repo_id") ?? "") === String(repo.id)
-                      ? String(rebuildFetcher.formData?.get("branch") ?? "")
-                      : null;
                   const defaultActiveJob = activeJobByBranch.get(repo.default_branch) ?? null;
-                  const isRebuildingDefault =
-                    (rebuildingBranch !== null &&
-                      (rebuildingBranch === "" || rebuildingBranch === repo.default_branch)) ||
-                    (defaultActiveJob !== null &&
-                      (defaultActiveJob.status === "running" ||
-                        defaultActiveJob.status === "queued"));
+                  const hasActiveDefaultJob =
+                    defaultActiveJob !== null &&
+                    (defaultActiveJob.status === "running" ||
+                      defaultActiveJob.status === "queued");
                   const extraActiveJobs = activeJobs.filter(
                     (job) => !branchSnaps.some((s) => s.branch === (job.branch || repo.default_branch)),
                   );
@@ -2023,11 +2275,10 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                                 repo.enabled && effPortalEnabled && snapshotHasPortal(brSnap),
                               );
                               const branchActiveJob = activeJobByBranch.get(brSnap.branch) ?? null;
-                              const isRebuildingThisBranch =
-                                rebuildingBranch === brSnap.branch ||
-                                (branchActiveJob !== null &&
-                                  (branchActiveJob.status === "running" ||
-                                    branchActiveJob.status === "queued"));
+                              const hasBranchActiveJob =
+                                branchActiveJob !== null &&
+                                (branchActiveJob.status === "running" ||
+                                  branchActiveJob.status === "queued");
                               return (
                                 <div key={`${repo.id}:${brSnap.branch}`} className="flex flex-col gap-0.5">
                                   <div className="flex flex-wrap items-center gap-1.5">
@@ -2082,27 +2333,12 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                                       </Button>
                                     )}
                                     {!isDefaultRow && (
-                                      <Button
-                                        type="button"
-                                        variant="ghost"
-                                        size="icon-sm"
-                                        aria-label={`Rebuild ${repo.slug} branch ${brSnap.branch}`}
-                                        title={`Rebuild ${brSnap.branch}`}
-                                        disabled={!repo.enabled || !repo.index_enabled || isRebuildingThisBranch}
-                                        onClick={() => {
-                                          const fd = new FormData();
-                                          fd.set("intent", "rebuild_repo");
-                                          fd.set("repo_id", String(repo.id));
-                                          fd.set("branch", brSnap.branch);
-                                          rebuildFetcher.submit(fd, { method: "post", action: "/?index" });
-                                        }}
-                                      >
-                                        {isRebuildingThisBranch ? (
-                                          <Loader2 className="size-3 animate-spin" />
-                                        ) : (
-                                          <RefreshCw className="size-3" />
-                                        )}
-                                      </Button>
+                                      <BranchRebuildButton
+                                        repo={repo}
+                                        branch={brSnap.branch}
+                                        hasActiveJob={hasBranchActiveJob}
+                                        onFeedback={handleRowFeedback}
+                                      />
                                     )}
                                   </div>
                                   <span className="mono text-[11px] text-muted-foreground">
@@ -2163,79 +2399,14 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                         </div>
                       </TableCell>
                       <TableCell>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {defaultPortalLive && (
-                            <Button asChild variant="outline" size="sm">
-                              <a
-                                id={`open-portal-${repo.id}-link`}
-                                href={`/repos/${repo.id}/portal`}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                              >
-                                <ExternalLink data-icon="inline-start" />
-                                Open Portal
-                              </a>
-                            </Button>
-                          )}
-                          <Button
-                            id={`portal-history-${repo.id}-btn`}
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            aria-label={`Portal history for ${repo.slug}`}
-                            title={`Browse snapshots and portals for ${repo.slug}`}
-                            onClick={() => setHistoryRepoId(repo.id)}
-                          >
-                            <History data-icon="inline-start" />
-                            History
-                          </Button>
-                          <Button
-                            id={`rebuild-repo-${repo.id}-btn`}
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            disabled={!repo.enabled || !repo.index_enabled || isRebuildingDefault}
-                            onClick={() => {
-                              const fd = new FormData();
-                              fd.set("intent", "rebuild_repo");
-                              fd.set("repo_id", String(repo.id));
-                              rebuildFetcher.submit(fd, { method: "post", action: "/?index" });
-                            }}
-                          >
-                            {isRebuildingDefault ? (
-                              <Loader2 data-icon="inline-start" className="animate-spin" />
-                            ) : (
-                              <RefreshCw data-icon="inline-start" />
-                            )}
-                            {isRebuildingDefault ? "Queued…" : "Rebuild Now"}
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-sm"
-                            aria-label={`Edit repository ${repo.slug}`}
-                            title={`Edit ${repo.slug}`}
-                            onClick={() => setRepoDialog(repo)}
-                          >
-                            <Pencil />
-                          </Button>
-                          <ConfirmActionButton
-                            triggerAriaLabel={`Delete repository ${repo.slug}`}
-                            triggerTitle={`Delete ${repo.slug}`}
-                            triggerIcon={<Trash2 />}
-                            variant="ghost"
-                            size="icon-sm"
-                            dialogTitle={`Delete repository '${repo.slug}'?`}
-                            dialogDescription="Removes this repository, its queued jobs, and snapshot metadata from PostgreSQL."
-                            confirmLabel="Delete Repository"
-                            onConfirm={() => {
-                              const fd = new FormData();
-                              fd.set("intent", "delete_repo");
-                              fd.set("repo_id", String(repo.id));
-                              deleteFetcher.submit(fd, { method: "post", action: "/?index" });
-                            }}
-                          />
-                        </div>
+                        <RepoRowActionControls
+                          repo={repo}
+                          defaultPortalLive={defaultPortalLive}
+                          hasActiveDefaultJob={hasActiveDefaultJob}
+                          onOpenHistory={() => setHistoryRepoId(repo.id)}
+                          onEdit={() => setRepoDialog(repo)}
+                          onFeedback={handleRowFeedback}
+                        />
                       </TableCell>
                     </TableRow>
                   );
@@ -2245,18 +2416,23 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
           )}
         </TableContainer>
 
-        {totalPages > 1 && (
+        {(totalPages > 1 || page > 1) && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-2.5 text-xs text-muted-foreground">
             <span className="mono">
               Page {page} of {totalPages} ({formatNumber(total)} total)
             </span>
             <div className="flex items-center gap-1.5">
+              {isOutOfRangePage && (
+                <Button type="button" variant="outline" size="sm" onClick={() => goToPage(1)}>
+                  Back to page 1
+                </Button>
+              )}
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
                 disabled={page <= 1}
-                onClick={() => goToPage(page - 1)}
+                onClick={() => goToPage(Math.max(1, Math.min(page - 1, totalPages)))}
               >
                 Previous
               </Button>

@@ -17,6 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from api_index import (
+    PortalTicketConfigurationError,
     PortalTicketError,
     PortalTicketLogFilter,
     PortalTicketSigner,
@@ -603,7 +604,30 @@ def test_portal_head_short_circuit_explicit_sha_and_tls_proxy_csp(tmp_path: Path
         assert len(spy_store.head_calls) == 4
         assert spy_store.stream_calls == []
 
-        # 3. TLS reverse-proxy CSP origin derivation: X-Forwarded-Proto/Host when public_api_url unset
+        # 3. Proxy headers are IGNORED by default (trust_proxy_headers=False) to prevent Host/Proto spoofing!
+        untrusted_proxy_html = client.get(
+            f"/v1/repos/{repo_a_id}/portal/",
+            headers={
+                **auth_a,
+                "X-Forwarded-Proto": "https",
+                "X-Forwarded-Host": "spoofed.acme.example:443",
+            },
+        )
+        assert untrusted_proxy_html.status_code == 200
+        untrusted_csp = untrusted_proxy_html.headers["content-security-policy"]
+        assert "spoofed.acme.example" not in untrusted_csp
+        assert "script-src 'unsafe-inline' http://api-index:8081;" in untrusted_csp
+
+    # With trust_proxy_headers=True: valid X-Forwarded-Proto/Host honored, injected host fails closed, public_api_url still wins!
+    app_trusted = build_api_index_app(
+        store=store,
+        snapshot_store=spy_store,
+        bootstrap_admin_token="admin-secret-token",
+        portal_signing_secret="portal-hmac-secret-test-key",
+        portal_ticket_ttl_seconds=300,
+        trust_proxy_headers=True,
+    )
+    with TestClient(app_trusted, base_url="http://api-index:8081") as client:
         proxy_html = client.get(
             f"/v1/repos/{repo_a_id}/portal/",
             headers={
@@ -633,7 +657,7 @@ def test_portal_head_short_circuit_explicit_sha_and_tls_proxy_csp(tmp_path: Path
         assert "evil.example" not in injected_csp
         assert "connect-src 'none';" in injected_csp
 
-        # 4. server_settings.public_api_url overrides request/proxy host for CSP origin
+        # 4. server_settings.public_api_url ALWAYS overrides request/proxy host for CSP origin
         upd = client.put(
             "/v1/admin/settings",
             json={"public_api_url": "https://index.acme.example/api"},
@@ -1137,3 +1161,158 @@ def test_portal_branch_history_and_ticket_pinning_isolation(tmp_path: Path) -> N
         # Repository layer clamps out-of-range limits cleanly
         assert len(asyncio.run(store.list_snapshots(repo_id, limit=500))) == 8
         assert len(asyncio.run(store.list_snapshots(repo_id, limit=0))) == 1
+
+
+def test_portal_ticket_expiry_clamp_unconfigured_503_proxy_env_and_immutable_prefix(tmp_path: Path) -> None:
+    """Verify M4 (exp clamped to token.expires_at), M7 (503 when signing secret unset + ADMIN_API_TOKEN fallback),
+    M8 (API_INDEX_TRUST_PROXY_HEADERS env), and M10 (immutable content-addressed portal_prefix support).
+    """
+    from datetime import timedelta
+
+    # M8: API_INDEX_TRUST_PROXY_HEADERS defaults False and parses true cleanly
+    base_env = {"DATABASE_URL": "postgresql://u:p@127.0.0.1:5432/db"}
+    assert load_api_index_settings_from_env(base_env).trust_proxy_headers is False
+    assert (
+        load_api_index_settings_from_env({**base_env, "API_INDEX_TRUST_PROXY_HEADERS": "true"}).trust_proxy_headers
+        is True
+    )
+
+    # M7: Unconfigured signer fails closed (never mints single-pod ephemeral tickets); ADMIN_API_TOKEN fallback stays deterministic
+    unconfigured = PortalTicketSigner(signing_secret=None, fallback_secret=None)
+    assert unconfigured.is_configured is False
+    with pytest.raises(PortalTicketConfigurationError):
+        unconfigured.sign(repo_id=1, commit_sha="a" * 40)
+    with pytest.raises(PortalTicketError):
+        unconfigured.verify("v1.abc.def")
+
+    fb_signer_1 = PortalTicketSigner(
+        signing_secret=None, fallback_secret="shared-admin-secret", default_ttl_seconds=600
+    )
+    fb_signer_2 = PortalTicketSigner(
+        signing_secret=None, fallback_secret="shared-admin-secret", default_ttl_seconds=600
+    )
+    assert fb_signer_1.is_configured is True
+    fb_ticket, _ = fb_signer_1.sign(repo_id=5, commit_sha="b" * 40, now_unix=1_000)
+    assert fb_signer_2.verify(fb_ticket, now_unix=1_050).repo_id == 5
+
+    # M4: Direct signer clamp including remaining lifetime < 60s and already-expired token
+    clamped_tok, clamped_exp = fb_signer_1.sign(
+        repo_id=5,
+        commit_sha="b" * 40,
+        ttl_seconds=3600,
+        now_unix=1_000,
+        max_expires_at=datetime.fromtimestamp(1_030, tz=UTC),
+    )
+    assert int(clamped_exp.timestamp()) == 1_030
+    assert fb_signer_1.verify(clamped_tok, now_unix=1_029).expires_at == 1_030
+    with pytest.raises(PortalTicketError):
+        fb_signer_1.verify(clamped_tok, now_unix=1_030)
+    with pytest.raises(PortalTicketError):
+        fb_signer_1.sign(
+            repo_id=5,
+            commit_sha="b" * 40,
+            now_unix=1_000,
+            max_expires_at=datetime.fromtimestamp(1_000, tz=UTC),
+        )
+
+    # End-to-end M4 + M7 + M10 via HTTP routes
+    store = InMemoryApiIndexRepository()
+    fs_store = FilesystemSnapshotStore(tmp_path / "snaps")
+    sha_imm = "d" * 40
+    imm_prefix = portal_object_prefix(repo_id=1, commit_sha=sha_imm, build_id="ab12cd34")
+    digest = hashlib.sha256(b"sqlite").hexdigest()
+
+    async def _seed_imm() -> tuple[int, str, datetime]:
+        repo = await store.create_repo(forge="github", slug="acme/imm-portal", portal_enabled=True)
+        await fs_store.put_object_bytes(
+            portal_object_key(repo_id=repo.id, commit_sha=sha_imm, relative_path="index.html", build_id="ab12cd34"),
+            b"<!doctype html><html><body>Immutable Portal Build</body></html>",
+            content_type="text/html; charset=utf-8",
+        )
+        await store.commit_snapshot(
+            SnapshotCreate(
+                repo_id=repo.id,
+                commit_sha=sha_imm,
+                branch="main",
+                schema_version="4",
+                embedding_schema_version="",
+                uncompressed_sha256=digest,
+                uncompressed_bytes=6,
+                zstd_object_key=snapshot_object_key(
+                    repo_id=repo.id,
+                    commit_sha=sha_imm,
+                    schema_version="4",
+                    embedding_schema_version="",
+                    uncompressed_sha256=digest,
+                    encoding="zstd",
+                ),
+                zstd_sha256=digest,
+                zstd_bytes=6,
+                gzip_object_key=snapshot_object_key(
+                    repo_id=repo.id,
+                    commit_sha=sha_imm,
+                    schema_version="4",
+                    embedding_schema_version="",
+                    uncompressed_sha256=digest,
+                    encoding="gzip",
+                ),
+                gzip_sha256=digest,
+                gzip_bytes=6,
+                portal_prefix=imm_prefix,
+                portal_built_at=datetime.now(UTC),
+            ),
+            update_latest=True,
+        )
+        token_exp = datetime.now(UTC) + timedelta(seconds=120)
+        plain, pref, thash = generate_api_token("read")
+        await store.create_api_token(
+            name="short-lived-reader",
+            token_prefix=pref,
+            token_hash=thash,
+            role="read",
+            scope_mode="selected_repos",
+            repo_ids=[repo.id],
+            expires_at=token_exp,
+        )
+        return repo.id, plain, token_exp
+
+    repo_id, short_token, token_exp = asyncio.run(_seed_imm())
+    short_headers = {"Authorization": f"Bearer {short_token}"}
+
+    # M7: App with NEITHER portal_signing_secret NOR bootstrap_admin_token returns 503 on ticket mint!
+    app_no_secret = build_api_index_app(
+        store=store,
+        snapshot_store=fs_store,
+        bootstrap_admin_token=None,
+        portal_signing_secret=None,
+        portal_ticket_ttl_seconds=3600,
+    )
+    with TestClient(app_no_secret) as client:
+        resp_503 = client.post(f"/v1/repos/{repo_id}/portal/ticket", json={}, headers=short_headers)
+        assert resp_503.status_code == 503
+        assert resp_503.headers["cache-control"] == "no-store"
+
+    # M4 + M10: App with signing secret accepts immutable portal_prefix and clamps exp strictly <= token.expires_at!
+    app_signed = build_api_index_app(
+        store=store,
+        snapshot_store=fs_store,
+        bootstrap_admin_token="shared-admin-secret",
+        portal_signing_secret=None,  # exercises deterministic ADMIN_API_TOKEN fallback
+        portal_ticket_ttl_seconds=3600,
+    )
+    with TestClient(app_signed) as client:
+        mint = client.post(f"/v1/repos/{repo_id}/portal/ticket", json={}, headers=short_headers)
+        assert mint.status_code == 200, mint.text
+        data = mint.json()
+        assert data["portal_prefix"] == imm_prefix
+        minted_exp = datetime.fromisoformat(data["expires_at"])
+        assert minted_exp <= token_exp
+        assert minted_exp <= datetime.now(UTC) + timedelta(seconds=125)
+
+        served = client.get(f"/v1/portal/{data['ticket']}/")
+        assert served.status_code == 200
+        assert "Immutable Portal Build" in served.text
+
+        direct = client.get(f"/v1/repos/{repo_id}/portal/", headers=short_headers)
+        assert direct.status_code == 200
+        assert "Immutable Portal Build" in direct.text

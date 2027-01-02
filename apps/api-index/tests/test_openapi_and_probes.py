@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import fast_yaml
 import httpx
@@ -40,11 +40,37 @@ def _openapi_path() -> Path:
     return Path(__file__).resolve().parents[1] / "openapi.yaml"
 
 
+def _assert_all_refs_resolve(doc: dict[str, Any]) -> None:
+    """Recursively verify every JSON Pointer $ref in openapi.yaml resolves within the document."""
+
+    def _resolve(ref: str) -> Any:
+        assert ref.startswith("#/"), f"External or malformed $ref: {ref}"
+        node: Any = doc
+        for segment in ref[2:].split("/"):
+            key = segment.replace("~1", "/").replace("~0", "~")
+            assert isinstance(node, dict) and key in node, f"Unresolved OpenAPI $ref: {ref}"
+            node = node[key]
+        return node
+
+    def _walk(value: Any) -> None:
+        if isinstance(value, dict):
+            if "$ref" in value:
+                assert isinstance(value["$ref"], str)
+                _resolve(value["$ref"])
+            for v in value.values():
+                _walk(v)
+        elif isinstance(value, list):
+            for item in value:
+                _walk(item)
+
+    _walk(doc)
+
+
 def test_openapi_bidirectional_route_parity(tmp_path: Path) -> None:
-    """Every FastAPI route in api-index must match openapi.yaml paths and HTTP methods 1-to-1."""
+    """Every FastAPI route, HEAD portal op, requestBody, error code, and schema in api-index must match openapi.yaml."""
     store = InMemoryApiIndexRepository()
     fs_store = FilesystemSnapshotStore(tmp_path / "snaps")
-    app = build_api_index_app(store=store, snapshot_store=fs_store)
+    app = build_api_index_app(store=store, snapshot_store=fs_store, bootstrap_admin_token="admin-tok")
     assert isinstance(app, FastAPI)
 
     generated_paths = app.openapi().get("paths", {})
@@ -61,20 +87,124 @@ def test_openapi_bidirectional_route_parity(tmp_path: Path) -> None:
     assert not (Path(__file__).resolve().parents[1] / "src" / "api_index" / "api" / "openapi.yaml").exists()
     raw_doc = fast_yaml.safe_load(_openapi_path().read_text(encoding="utf-8"))
     assert isinstance(raw_doc, dict)
-    assert raw_doc.get("openapi") == "3.1.0"
-    paths = raw_doc.get("paths")
+    doc = cast(dict[str, Any], raw_doc)
+    assert doc.get("openapi") == "3.1.0"
+    assert doc.get("info", {}).get("version") == "1.3.0"
+    _assert_all_refs_resolve(doc)
+    paths = doc.get("paths")
     assert isinstance(paths, dict)
 
     spec_ops: set[tuple[str, str]] = set()
+    spec_head_paths: set[str] = set()
     for path, methods_map in paths.items():
         assert isinstance(path, str)
         assert isinstance(methods_map, dict)
         for method in methods_map:
             if isinstance(method, str) and method.lower() in ("get", "post", "put", "patch", "delete"):
                 spec_ops.add((method.upper(), path))
+            elif isinstance(method, str) and method.lower() == "head":
+                spec_head_paths.add(path)
 
     assert len(app_ops) == 43
     assert app_ops == spec_ops
+
+    # M37: 4 portal routes declare HEAD in openapi.yaml and Starlette serves HEAD (never 405)
+    expected_head_paths = {
+        "/v1/repos/{repo_id}/portal",
+        "/v1/repos/{repo_id}/portal/{asset_path}",
+        "/v1/portal/{ticket}",
+        "/v1/portal/{ticket}/{asset_path}",
+    }
+    assert spec_head_paths == expected_head_paths
+
+    # M37: Schema parity for AdminRepo, AdminRepoDetail, requestBodies, M1 Cache-Control/Vary, and error responses
+    schemas = doc["components"]["schemas"]
+    assert "discovery_source_id" in schemas["AdminRepo"]["properties"]
+    assert "AdminRepoDetail" in schemas
+    detail_schema = schemas["AdminRepoDetail"]
+    assert any(entry.get("$ref") == "#/components/schemas/AdminRepo" for entry in detail_schema.get("allOf", []))
+    assert any(
+        isinstance(entry, dict) and "snapshots" in entry.get("properties", {})
+        for entry in detail_schema.get("allOf", [])
+    )
+    get_repo_200 = paths["/v1/admin/repos/{repo_id}"]["get"]["responses"]["200"]
+    assert get_repo_200["content"]["application/json"]["schema"]["$ref"] == "#/components/schemas/AdminRepoDetail"
+
+    # requestBody present on cancel, tokens, settings, and all body-accepting admin/client POST/PUT/PATCH ops
+    expected_request_body_refs = {
+        ("post", "/v1/admin/jobs/{job_id}/cancel"): "#/components/schemas/CancelJobRequest",
+        ("post", "/v1/admin/tokens"): "#/components/schemas/TokenCreateRequest",
+        ("put", "/v1/admin/settings"): "#/components/schemas/SettingsUpdateRequest",
+        ("post", "/v1/admin/repos"): "#/components/schemas/RepoCreateRequest",
+        ("patch", "/v1/admin/repos/{repo_id}"): "#/components/schemas/RepoUpdateRequest",
+        ("post", "/v1/admin/repos/{repo_id}/rebuild"): "#/components/schemas/RebuildRequest",
+        ("post", "/v1/admin/credentials"): "#/components/schemas/ForgeCredentialCreateRequest",
+        ("patch", "/v1/admin/credentials/{credential_id}"): "#/components/schemas/ForgeCredentialUpdateRequest",
+        ("post", "/v1/embed"): "#/components/schemas/EmbedRequest",
+    }
+    for (method, path), expected_ref in expected_request_body_refs.items():
+        op = paths[path][method]
+        assert "requestBody" in op, f"Missing requestBody on {method.upper()} {path}"
+        rb_schema = op["requestBody"]["content"]["application/json"]["schema"]
+        assert rb_schema.get("$ref") == expected_ref, f"{method.upper()} {path} requestBody ref mismatch: {rb_schema}"
+
+    for method, path in (
+        ("post", "/v1/admin/repos/bulk"),
+        ("post", "/v1/admin/discovery-sources"),
+        ("patch", "/v1/admin/discovery-sources/{source_id}"),
+        ("post", "/v1/repos/{repo_id}/portal/ticket"),
+    ):
+        op = paths[path][method]
+        assert "requestBody" in op, f"Missing inline requestBody on {method.upper()} {path}"
+        rb_schema = op["requestBody"]["content"]["application/json"]["schema"]
+        assert rb_schema.get("type") == "object" and isinstance(rb_schema.get("properties"), dict)
+
+    # M1: index-snapshot documents private Cache-Control and Vary: Authorization
+    snap_200 = paths["/v1/repos/{repo_id}/index-snapshot"]["get"]["responses"]["200"]
+    assert "private, max-age=31536000, immutable" in snap_200["description"]
+    assert "Vary" in snap_200["headers"]
+    assert "Cache-Control" in snap_200["headers"]
+
+    # H1 / M37: webhooks expose uniform 401 (no 403/503 oracle) and 400; embed exposes 502/503/504; portal ticket exposes 503
+    for wh_path in ("/webhooks/github", "/webhooks/gitlab"):
+        wh_resps = set(paths[wh_path]["post"]["responses"].keys())
+        assert {"200", "202", "400", "401", "413"}.issubset(wh_resps)
+        assert "403" not in wh_resps
+        assert "503" not in wh_resps
+    assert {"400", "401", "413", "429", "502", "503", "504"}.issubset(
+        set(paths["/v1/embed"]["post"]["responses"].keys())
+    )
+    assert "503" in paths["/v1/repos/{repo_id}/portal/ticket"]["post"]["responses"]
+    assert "409" in paths["/v1/admin/jobs/{job_id}/cancel"]["post"]["responses"]
+    assert "409" in paths["/v1/admin/jobs/{job_id}/retry"]["post"]["responses"]
+    assert "409" in paths["/v1/admin/credentials/{credential_id}"]["delete"]["responses"]
+
+    # Runtime schema check: live AdminRepo + AdminRepoDetail response keys match OpenAPI schema, and HEAD routes work
+    with TestClient(app) as client:
+        headers = {"Authorization": "Bearer admin-tok"}
+        created = client.post(
+            "/v1/admin/repos",
+            json={"forge": "github", "slug": "acme/spec-check"},
+            headers=headers,
+        )
+        assert created.status_code == 201
+        repo_id = created.json()["id"]
+        assert set(created.json().keys()).issubset(set(schemas["AdminRepo"]["properties"].keys()))
+
+        detail = client.get(f"/v1/admin/repos/{repo_id}", headers=headers)
+        assert detail.status_code == 200
+        detail_keys = set(schemas["AdminRepo"]["properties"].keys()) | {"snapshots"}
+        assert set(detail.json().keys()).issubset(detail_keys)
+        assert detail.json()["snapshots"] == []
+
+        for head_url in (
+            f"/v1/repos/{repo_id}/portal",
+            f"/v1/repos/{repo_id}/portal/index.html",
+            "/v1/portal/invalid-ticket",
+            "/v1/portal/invalid-ticket/index.html",
+        ):
+            head_resp = client.head(head_url, headers=headers)
+            assert head_resp.status_code != 405, f"HEAD {head_url} unexpectedly returned 405"
 
 
 def test_healthz_readyz_metrics_and_no_remote_query_routes(tmp_path: Path) -> None:
@@ -121,12 +251,19 @@ def test_healthz_readyz_metrics_and_no_remote_query_routes(tmp_path: Path) -> No
         assert client.post("/v1/context", json={}).status_code == 404
         assert client.post("/v1/blast-radius", json={}).status_code == 404
 
-        # /metrics emits Prometheus text exposition with bounded route labels
+        # H2: arbitrary/unknown HTTP methods are normalized to method="OTHER" in Prometheus metrics
+        client.request("PROPFIND", "/healthz")
+        client.request("FOOBAR", "/healthz")
+
+        # /metrics emits Prometheus text exposition with bounded route & method labels
         metrics_resp = client.get("/metrics")
         assert metrics_resp.status_code == 200
         assert metrics_resp.headers["content-type"] == CONTENT_TYPE_PROMETHEUS
         assert "eidos_api_http_requests_total" in metrics_resp.text
         assert 'route="/readyz"' in metrics_resp.text
+        assert 'method="OTHER"' in metrics_resp.text
+        assert 'method="PROPFIND"' not in metrics_resp.text
+        assert 'method="FOOBAR"' not in metrics_resp.text
 
     asyncio.run(mock_http.aclose())
 
@@ -185,6 +322,7 @@ def test_runtime_from_env_and_serve_entrypoint(tmp_path: Path, monkeypatch: pyte
             "EMBED_INTERNAL_TOKEN": "embed-tok",
             "EMBED_PROXY_TIMEOUT_SECONDS": "40",
             "API_INDEX_ALLOW_PRIVATE_CLONE_HOSTS": "true",
+            "API_INDEX_TRUST_PROXY_HEADERS": "true",
             "API_INDEX_READYZ_PROBE_TIMEOUT_SECONDS": "1.5",
             "API_INDEX_READYZ_EMBED_TIMEOUT_SECONDS": "0.5",
             "LOG_LEVEL": "debug",
@@ -193,6 +331,7 @@ def test_runtime_from_env_and_serve_entrypoint(tmp_path: Path, monkeypatch: pyte
     assert settings.admin_api_token == "bootstrap-tok"
     assert settings.embed_proxy_timeout_seconds == 40.0
     assert settings.allow_private_clone_hosts is True
+    assert settings.trust_proxy_headers is True
     assert settings.readyz_probe_timeout_seconds == 1.5
     assert settings.readyz_embed_timeout_seconds == 0.5
     assert settings.log_level == "DEBUG"
@@ -223,6 +362,7 @@ def test_runtime_from_env_and_serve_entrypoint(tmp_path: Path, monkeypatch: pyte
         "EMBED_SERVICE_URL=",
         "EMBED_INTERNAL_TOKEN=",
         "EMBED_PROXY_TIMEOUT_SECONDS=35",
+        "API_INDEX_TRUST_PROXY_HEADERS=false",
         "GITHUB_WEBHOOK_SECRET=",
         "GITLAB_WEBHOOK_TOKEN=",
     ):

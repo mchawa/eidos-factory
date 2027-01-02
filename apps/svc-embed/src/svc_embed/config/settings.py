@@ -26,6 +26,8 @@ DEFAULT_MAX_EMBED_TEXT_CHARS = 16_384
 DEFAULT_STARTUP_TIMEOUT_SECONDS = 120.0
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 30.0
 DEFAULT_MODEL_SYNC_RETRY_SECONDS = 5.0
+DEFAULT_MODEL_SYNC_RETRY_MAX_SECONDS = 60.0
+DEFAULT_SEED_STORAGE_WAIT_SECONDS = 120.0
 DEFAULT_MAX_EMBED_BODY_BYTES = 256 * 1024  # 256 KiB
 DEFAULT_MODEL_DIR = "/models"
 DEFAULT_SEMANTIC_VARIANT = "quantized"
@@ -152,10 +154,12 @@ class SvcEmbedSettings(BaseModel):
     enabled: bool = True
     backend: EmbedBackendType = DEFAULT_EMBED_BACKEND
     num_workers: int = Field(default=DEFAULT_EMBED_WORKERS, ge=1)
+    onnx_intra_op_threads: int | None = Field(default=None, ge=1)
     max_queue_depth: int = Field(default=DEFAULT_MAX_QUEUE_DEPTH, ge=0)
     startup_timeout_seconds: float = Field(default=DEFAULT_STARTUP_TIMEOUT_SECONDS, gt=0)
     request_timeout_seconds: float = Field(default=DEFAULT_REQUEST_TIMEOUT_SECONDS, gt=0)
     model_sync_retry_seconds: float = Field(default=DEFAULT_MODEL_SYNC_RETRY_SECONDS, gt=0)
+    seed_storage_wait_seconds: float = Field(default=DEFAULT_SEED_STORAGE_WAIT_SECONDS, ge=0)
     model_dir: Path | None = Path(DEFAULT_MODEL_DIR)
     variant: str | None = DEFAULT_SEMANTIC_VARIANT
     model_s3_prefix: str | None = None
@@ -197,11 +201,18 @@ class SvcEmbedSettings(BaseModel):
     def _normalize_encoding_format(cls, value: Any) -> UpstreamEncodingFormat:
         return _validate_upstream_encoding_format(value)
 
-    @field_validator("upstream_dimensions", "upstream_max_concurrency", mode="before")
+    @field_validator("onnx_intra_op_threads", "upstream_dimensions", "upstream_max_concurrency", mode="before")
     @classmethod
     def _reject_bool_for_int_fields(cls, value: Any) -> Any:
         if isinstance(value, bool):
             raise ValueError("Integer configuration field must not be a boolean.")
+        return value
+
+    @field_validator("seed_storage_wait_seconds", mode="before")
+    @classmethod
+    def _reject_bool_for_non_negative_float(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("seed_storage_wait_seconds must not be a boolean.")
         return value
 
     @field_validator("upstream_url")
@@ -231,6 +242,13 @@ class SvcEmbedSettings(BaseModel):
     def _validate_finite_positive_timeout(cls, value: float) -> float:
         if not math.isfinite(value) or value <= 0:
             raise ValueError("Timeout value must be a finite positive number.")
+        return value
+
+    @field_validator("seed_storage_wait_seconds")
+    @classmethod
+    def _validate_finite_non_negative_timeout(cls, value: float) -> float:
+        if not math.isfinite(value) or value < 0:
+            raise ValueError("seed_storage_wait_seconds must be a finite non-negative number.")
         return value
 
     @model_validator(mode="after")
@@ -289,6 +307,18 @@ def _parse_float_env(raw: str | None, *, default: float, name: str) -> float:
     return value
 
 
+def _parse_non_negative_float_env(raw: str | None, *, default: float, name: str) -> float:
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"Environment variable '{name}' must be a finite non-negative number, got {raw!r}.") from exc
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"Environment variable '{name}' must be a finite non-negative number, got {value}.")
+    return value
+
+
 def load_svc_embed_settings(env: Mapping[str, str] | None = None) -> SvcEmbedSettings:
     """Parse canonical svc-embed environment variables into validated SvcEmbedSettings."""
     source = os.environ if env is None else env
@@ -307,6 +337,11 @@ def load_svc_embed_settings(env: Mapping[str, str] | None = None) -> SvcEmbedSet
         default=DEFAULT_EMBED_WORKERS,
         minimum=1,
         name="EMBED_WORKERS",
+    )
+    onnx_intra_op_threads = _parse_optional_int_env(
+        source.get("EMBED_ONNX_INTRA_OP_THREADS"),
+        minimum=1,
+        name="EMBED_ONNX_INTRA_OP_THREADS",
     )
     max_queue_depth = _parse_int_env(
         source.get("EMBED_MAX_QUEUE_DEPTH"),
@@ -328,6 +363,11 @@ def load_svc_embed_settings(env: Mapping[str, str] | None = None) -> SvcEmbedSet
         source.get("EMBED_MODEL_SYNC_RETRY_SECONDS"),
         default=DEFAULT_MODEL_SYNC_RETRY_SECONDS,
         name="EMBED_MODEL_SYNC_RETRY_SECONDS",
+    )
+    seed_storage_wait = _parse_non_negative_float_env(
+        source.get("EMBED_SEED_STORAGE_WAIT_SECONDS"),
+        default=DEFAULT_SEED_STORAGE_WAIT_SECONDS,
+        name="EMBED_SEED_STORAGE_WAIT_SECONDS",
     )
     raw_model_dir = source.get("EIDOS_SEMANTIC_MODEL_DIR")
     model_dir_str = raw_model_dir.strip() if raw_model_dir is not None else DEFAULT_MODEL_DIR
@@ -381,10 +421,12 @@ def load_svc_embed_settings(env: Mapping[str, str] | None = None) -> SvcEmbedSet
         enabled=enabled,
         backend=backend,
         num_workers=num_workers,
+        onnx_intra_op_threads=onnx_intra_op_threads,
         max_queue_depth=max_queue_depth,
         startup_timeout_seconds=startup_timeout,
         request_timeout_seconds=request_timeout,
         model_sync_retry_seconds=model_sync_retry,
+        seed_storage_wait_seconds=seed_storage_wait,
         model_dir=model_dir,
         variant=variant,
         model_s3_prefix=model_s3_prefix,
@@ -410,8 +452,10 @@ __all__ = [
     "DEFAULT_MAX_EMBED_TEXT_CHARS",
     "DEFAULT_MAX_QUEUE_DEPTH",
     "DEFAULT_MODEL_DIR",
+    "DEFAULT_MODEL_SYNC_RETRY_MAX_SECONDS",
     "DEFAULT_MODEL_SYNC_RETRY_SECONDS",
     "DEFAULT_REQUEST_TIMEOUT_SECONDS",
+    "DEFAULT_SEED_STORAGE_WAIT_SECONDS",
     "DEFAULT_SEMANTIC_VARIANT",
     "DEFAULT_STARTUP_TIMEOUT_SECONDS",
     "DEFAULT_UPSTREAM_API_KEY_HEADER",

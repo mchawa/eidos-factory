@@ -13,6 +13,7 @@ from urllib.parse import unquote
 _HEX_SHA_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
 _HEX_DIGEST_RE = re.compile(r"\A[0-9a-fA-F]{16,64}\Z")
 _SAFE_VERSION_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
+_SAFE_PORTAL_BUILD_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
 _SAFE_PORTAL_SEGMENT_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,199}\Z")
 _IMMUTABLE_PORTAL_ASSET_RE = re.compile(
     r"\Aassets/[A-Za-z0-9._-]+-[0-9a-f]{8,64}\.(?:js|mjs|css|woff2?|png|jpe?g|webp|gif|svg|ico)\Z"
@@ -129,17 +130,50 @@ def snapshot_object_key(
     return validate_object_key(key)
 
 
-def portal_object_prefix(*, repo_id: int, commit_sha: str) -> str:
+def portal_object_prefix(*, repo_id: int, commit_sha: str, build_id: str | None = None) -> str:
     """Build a content-addressed S3 prefix for a repository's static Eidos Portal bundle (no trailing '/').
 
-    Format: ``portals/repo-{repo_id}/{commit_sha}``
+    Format:
+    - ``portals/repo-{repo_id}/{commit_sha}`` when ``build_id`` is omitted (backwards-compatible)
+    - ``portals/repo-{repo_id}/{commit_sha}-{build_id}`` when ``build_id`` is provided (immutable per build)
     """
     if isinstance(repo_id, bool) or repo_id < 1:
         raise StorageError("repo_id must be a positive integer.")
     clean_sha = commit_sha.strip().lower()
     if not _HEX_SHA_RE.fullmatch(clean_sha):
         raise StorageError(f"Invalid commit_sha for portal prefix: {commit_sha!r}")
-    return validate_prefix(f"portals/repo-{repo_id}/{clean_sha}")
+    if build_id is None:
+        return validate_prefix(f"portals/repo-{repo_id}/{clean_sha}")
+    if not isinstance(build_id, str):
+        raise StorageError("build_id for portal prefix must be a string.")
+    clean_build_id = build_id.strip().lower()
+    if not _SAFE_PORTAL_BUILD_ID_RE.fullmatch(clean_build_id):
+        raise StorageError(f"Invalid build_id for portal prefix: {build_id!r}")
+    return validate_prefix(f"portals/repo-{repo_id}/{clean_sha}-{clean_build_id}")
+
+
+def validate_portal_prefix(prefix: str, *, repo_id: int, commit_sha: str) -> str:
+    """Validate that a stored or ticketed portal prefix canonically belongs to ``(repo_id, commit_sha)``.
+
+    Accepts both legacy ``portals/repo-{repo_id}/{commit_sha}`` and immutable content-addressed
+    ``portals/repo-{repo_id}/{commit_sha}-{build_id}`` prefixes (stripping an optional single trailing ``/``
+    and returning the canonical prefix without a trailing ``/``).
+    """
+    validated = validate_prefix(prefix)
+    if not validated or validated.endswith("//"):
+        raise StorageError(f"Invalid portal prefix: {prefix!r}")
+    cleaned = validated.removesuffix("/")
+    base = portal_object_prefix(repo_id=repo_id, commit_sha=commit_sha)
+    if cleaned == base:
+        return cleaned
+    if cleaned.startswith(f"{base}-"):
+        build_id = cleaned[len(base) + 1 :]
+        if not _SAFE_PORTAL_BUILD_ID_RE.fullmatch(build_id):
+            raise StorageError(f"Invalid build_id segment in portal prefix: {prefix!r}")
+        canonical = portal_object_prefix(repo_id=repo_id, commit_sha=commit_sha, build_id=build_id)
+        if cleaned == canonical:
+            return canonical
+    raise StorageError(f"Portal prefix {prefix!r} does not match expected prefix for repo {repo_id}@{commit_sha!r}.")
 
 
 def validate_portal_asset_path(raw_path: str) -> str:
@@ -170,9 +204,15 @@ def validate_portal_asset_path(raw_path: str) -> str:
     return validate_object_key(raw_path)
 
 
-def portal_object_key(*, repo_id: int, commit_sha: str, relative_path: str) -> str:
+def portal_object_key(
+    *,
+    repo_id: int,
+    commit_sha: str,
+    relative_path: str,
+    build_id: str | None = None,
+) -> str:
     """Build a validated S3 object key for a single file inside a repository's static Eidos Portal bundle."""
-    prefix = portal_object_prefix(repo_id=repo_id, commit_sha=commit_sha)
+    prefix = portal_object_prefix(repo_id=repo_id, commit_sha=commit_sha, build_id=build_id)
     rel = validate_portal_asset_path(relative_path)
     return validate_object_key(f"{prefix}/{rel}")
 
@@ -266,5 +306,6 @@ __all__ = [
     "snapshot_object_key",
     "validate_object_key",
     "validate_portal_asset_path",
+    "validate_portal_prefix",
     "validate_prefix",
 ]

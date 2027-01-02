@@ -181,6 +181,9 @@ def test_svc_embed_internal_auth_bounds_and_503_degradation(tmp_path: Path) -> N
     assert "DATABASE_URL" not in env_example_text
     assert "EMBED_INTERNAL_TOKEN=" in env_example_text
     assert "EMBED_WORKERS=" in env_example_text
+    assert "EMBED_ONNX_INTRA_OP_THREADS=" in env_example_text
+    assert "EMBED_MODEL_SYNC_RETRY_SECONDS=" in env_example_text
+    assert "EMBED_SEED_STORAGE_WAIT_SECONDS=" in env_example_text
 
     # 2. Verify OpenAPI 3.1 contract parity with CTR-SVC-EMBED routes.
     openapi_path = SVC_EMBED_APP_ROOT / "openapi.yaml"
@@ -346,6 +349,10 @@ def test_svc_embed_internal_auth_bounds_and_503_degradation(tmp_path: Path) -> N
                 ).status_code == 400
                 assert (
                     await client.post("/v1/embed", headers=auth_hdr, json={"texts": ["ok"], "is_query": "yes"})
+                ).status_code == 400
+                # Extra unknown fields rejected (extra="forbid", L-EMB-2).
+                assert (
+                    await client.post("/v1/embed", headers=auth_hdr, json={"texts": ["ok"], "extra_field": 1})
                 ).status_code == 400
 
                 # 256 KiB HTTP body cap -> 413 (both Content-Length and chunked stream without Content-Length).
@@ -515,12 +522,23 @@ def test_embed_pool_concurrency_env_isolation_and_crash_respawn(tmp_path: Path) 
             "ADMIN_API_TOKEN": "super-secret-admin-token",
             "GITHUB_TOKEN": "example-forge-token-placeholder",
         }
-        minimal = _minimal_embed_env(model_dir=tmp_path / "models", variant="quantized", host_env=dirty_env)
+        minimal = _minimal_embed_env(
+            model_dir=tmp_path / "models",
+            variant="quantized",
+            host_env=dirty_env,
+            num_workers=2,
+            onnx_intra_op_threads=3,
+        )
         assert "PATH" in minimal
         assert minimal["EIDOS_SEMANTIC_MODEL_DIR"] == str(tmp_path / "models")
         assert minimal["EIDOS_SEMANTIC_VARIANT"] == "quantized"
         assert "EIDOS_NO_UPDATE_CHECK" not in minimal
         assert minimal["HF_HUB_OFFLINE"] == "1"
+        assert minimal["EMBED_ONNX_INTRA_OP_THREADS"] == "3"
+        assert minimal["OMP_NUM_THREADS"] == "3"
+        assert minimal["OPENBLAS_NUM_THREADS"] == "3"
+        assert minimal["MKL_NUM_THREADS"] == "3"
+        assert minimal["TOKENIZERS_PARALLELISM"] == "false"
         for secret_key in (
             "EMBED_INTERNAL_TOKEN",
             "S3_SECRET_ACCESS_KEY",
@@ -534,6 +552,7 @@ def test_embed_pool_concurrency_env_isolation_and_crash_respawn(tmp_path: Path) 
         pool_env = EmbeddingWorkerPool(
             enabled=True,
             num_workers=1,
+            onnx_intra_op_threads=2,
             model_dir=tmp_path / "models",
             variant="quantized",
             worker_argv=env_worker_argv,
@@ -544,6 +563,11 @@ def test_embed_pool_concurrency_env_isolation_and_crash_respawn(tmp_path: Path) 
             child_keys = set(env_res["model_id"].removeprefix("env:").split(","))
             assert "EIDOS_SEMANTIC_MODEL_DIR" in child_keys
             assert "EIDOS_SEMANTIC_VARIANT" in child_keys
+            assert "EMBED_ONNX_INTRA_OP_THREADS" in child_keys
+            assert "OMP_NUM_THREADS" in child_keys
+            assert "OPENBLAS_NUM_THREADS" in child_keys
+            assert "MKL_NUM_THREADS" in child_keys
+            assert "TOKENIZERS_PARALLELISM" in child_keys
             assert "EIDOS_NO_UPDATE_CHECK" not in child_keys
             for secret_key in ("EMBED_INTERNAL_TOKEN", "S3_SECRET_ACCESS_KEY", "ADMIN_API_TOKEN", "GITHUB_TOKEN"):
                 assert secret_key not in child_keys
@@ -758,6 +782,10 @@ def test_worker_protocol_edge_cases_and_queue_shutdown(tmp_path: Path) -> None:
     """Cover malformed worker handshakes/responses, queue wait timeout, pool shutdown, and constructor validation."""
     with pytest.raises(ValueError, match="num_workers"):
         EmbeddingWorkerPool(num_workers=0)
+    with pytest.raises(ValueError, match="onnx_intra_op_threads"):
+        EmbeddingWorkerPool(onnx_intra_op_threads=0)
+    with pytest.raises(ValueError, match="onnx_intra_op_threads"):
+        EmbeddingWorkerPool(onnx_intra_op_threads=True)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="max_queue_depth"):
         EmbeddingWorkerPool(max_queue_depth=-1)
     with pytest.raises(ValueError, match="max_batch_size"):
@@ -970,6 +998,26 @@ def test_create_pool_from_env_lifespan_and_cli_entrypoints(tmp_path: Path) -> No
         SvcEmbedSettings(max_text_chars=0)
     with pytest.raises(ValueError, match="max_body_bytes"):
         SvcEmbedSettings(max_body_bytes=0)
+    with pytest.raises(ValueError, match="onnx_intra_op_threads"):
+        SvcEmbedSettings(onnx_intra_op_threads=0)
+    with pytest.raises(ValueError, match="Integer configuration field"):
+        SvcEmbedSettings(onnx_intra_op_threads=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="seed_storage_wait_seconds"):
+        SvcEmbedSettings(seed_storage_wait_seconds=-1.0)
+    with pytest.raises(ValueError, match="seed_storage_wait_seconds"):
+        SvcEmbedSettings(seed_storage_wait_seconds=float("nan"))
+    with pytest.raises(ValueError, match="seed_storage_wait_seconds"):
+        SvcEmbedSettings(seed_storage_wait_seconds=True)  # type: ignore[arg-type]
+
+    # EmbedRequest strict extra="forbid" and total serialized size guard (L-EMB-2).
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+        EmbedRequest.model_validate({"texts": ["ok"], "unexpected": 1})
+    with pytest.raises(ValueError, match="maximum serialized size"):
+        EmbedRequest(texts=["a" * 16_384] * 16)
+    with pytest.raises(ValueError, match="maximum size"):
+        EmbedRequest(texts=["\U0001f600" * 16_384] * 5)
+    with pytest.raises(ValueError, match="UTF-8"):
+        EmbedRequest(texts=["\ud800"])
 
     # Pydantic v2 API schemas validate expected shapes strictly.
     assert HealthResponse(service=SERVICE_NAME, version="0.1.0").status == "ok"
@@ -1006,25 +1054,39 @@ def test_create_pool_from_env_lifespan_and_cli_entrypoints(tmp_path: Path) -> No
         {
             "EMBED_ENABLED": "false",
             "EMBED_WORKERS": "4",
+            "EMBED_ONNX_INTRA_OP_THREADS": "3",
             "EMBED_MAX_QUEUE_DEPTH": "64",
             "EMBED_STARTUP_TIMEOUT_SECONDS": "45.5",
             "EMBED_REQUEST_TIMEOUT_SECONDS": "12.5",
+            "EMBED_SEED_STORAGE_WAIT_SECONDS": "42.5",
             "EIDOS_SEMANTIC_MODEL_DIR": "",
             "EIDOS_SEMANTIC_VARIANT": "fp16",
         }
     )
     assert pool_custom.enabled is False
     assert pool_custom.num_workers == 4
+    assert pool_custom.onnx_intra_op_threads == 3
     assert pool_custom.max_queue_depth == 64
     assert pool_custom.startup_timeout_seconds == 45.5
     assert pool_custom.request_timeout_seconds == 12.5
     assert pool_custom.model_dir is None
     assert pool_custom.variant == "fp16"
+    custom_settings = load_svc_embed_settings(
+        {"EMBED_ONNX_INTRA_OP_THREADS": "3", "EMBED_SEED_STORAGE_WAIT_SECONDS": "42.5"}
+    )
+    assert custom_settings.onnx_intra_op_threads == 3
+    assert custom_settings.seed_storage_wait_seconds == 42.5
 
     with pytest.raises(ValueError, match="EMBED_WORKERS"):
         create_pool_from_env({"EMBED_WORKERS": "abc"})
     with pytest.raises(ValueError, match="EMBED_WORKERS"):
         create_pool_from_env({"EMBED_WORKERS": "0"})
+    with pytest.raises(ValueError, match="EMBED_ONNX_INTRA_OP_THREADS"):
+        load_svc_embed_settings({"EMBED_ONNX_INTRA_OP_THREADS": "0"})
+    with pytest.raises(ValueError, match="EMBED_SEED_STORAGE_WAIT_SECONDS"):
+        load_svc_embed_settings({"EMBED_SEED_STORAGE_WAIT_SECONDS": "-5"})
+    with pytest.raises(ValueError, match="EMBED_SEED_STORAGE_WAIT_SECONDS"):
+        load_svc_embed_settings({"EMBED_SEED_STORAGE_WAIT_SECONDS": "nan"})
     with pytest.raises(ValueError, match="EMBED_REQUEST_TIMEOUT_SECONDS"):
         create_pool_from_env({"EMBED_REQUEST_TIMEOUT_SECONDS": "nope"})
     with pytest.raises(ValueError, match="EMBED_REQUEST_TIMEOUT_SECONDS"):
@@ -1051,6 +1113,7 @@ def test_create_pool_from_env_lifespan_and_cli_entrypoints(tmp_path: Path) -> No
 
     async def _run_lifespan() -> None:
         async with life_app.router.lifespan_context(life_app):
+            await asyncio.wait_for(life_app.state.startup_ready_event.wait(), timeout=10.0)
             assert life_app.state.model_sync_result is not None
             assert life_app.state.model_sync_result.files_downloaded == 1
             assert (model_dir / "weights.onnx").read_bytes() == b"onnx"
@@ -1304,5 +1367,338 @@ for line in sys.stdin:
                 assert ok_after.status_code == 200
         finally:
             await pool_rec.aclose()
+
+    asyncio.run(_run())
+
+
+def test_non_blocking_harrier_lifespan_backoff_deadline_and_dead_on_boot_recovery(tmp_path: Path) -> None:
+    """Verify C3 non-blocking startup, H4 backoff+jitter, M23 single end-to-end deadline, and dead-on-boot recovery."""
+    from svc_embed.api.app import _compute_retry_backoff_seconds
+
+    # 1. H4 follow-up: bounded exponential backoff + jitter stays within [0.5 * exp, exp] <= 60s cap.
+    for attempt, expected_exp in ((0, 5.0), (1, 10.0), (2, 20.0), (3, 40.0), (4, 60.0), (10, 60.0)):
+        samples = [_compute_retry_backoff_seconds(5.0, attempt, max_seconds=60.0) for _ in range(30)]
+        assert all((expected_exp * 0.5) <= s <= expected_exp for s in samples)
+        assert len(set(samples)) > 1  # non-constant jitter
+    assert _compute_retry_backoff_seconds(120.0, 0, max_seconds=60.0) >= 60.0
+
+    def _pid_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    async def _run() -> None:
+        # 2. C3: Slow sync + slow worker startup does NOT block lifespan entry:
+        #    /healthz == 200 immediately, /readyz == 503 & /v1/embed == 503 while warming, then /readyz == 200!
+        sync_gate = asyncio.Event()
+        sync_started = asyncio.Event()
+
+        class _SlowSyncStore(FilesystemSnapshotStore):
+            async def sync_prefix_to_dir(self, prefix: str, target_dir: Path) -> int:
+                sync_started.set()
+                await sync_gate.wait()
+                return await super().sync_prefix_to_dir(prefix, target_dir)
+
+        slow_store = _SlowSyncStore(tmp_path / "slow-store")
+        await slow_store.put_object_bytes("models/v1/weights.onnx", b"onnx")
+        slow_worker_argv = _write_fake_embed_worker(tmp_path / "slow_boot_worker.py", startup_delay_seconds=0.15)
+        slow_pool = EmbeddingWorkerPool(
+            enabled=True,
+            num_workers=1,
+            model_dir=tmp_path / "slow-models",
+            worker_argv=slow_worker_argv,
+            startup_timeout_seconds=10.0,
+        )
+        slow_app = build_svc_embed_app(
+            pool=slow_pool,
+            internal_token="slow-tok",
+            model_store=slow_store,
+            model_s3_prefix="models/v1",
+            warm_on_startup=True,
+        )
+        t_enter = time.monotonic()
+        async with slow_app.router.lifespan_context(slow_app):
+            enter_elapsed = time.monotonic() - t_enter
+            assert enter_elapsed < 0.15, f"Harrier lifespan must yield immediately, blocked for {enter_elapsed:.3f}s"
+            await asyncio.wait_for(sync_started.wait(), timeout=2.0)
+
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=slow_app), base_url="http://test") as client:
+                # Liveness is 200 immediately while sync/warmup run in background.
+                hz = await client.get("/healthz")
+                assert hz.status_code == 200
+                # Readiness & embed remain 503 while startup is in progress.
+                rz_during = await client.get("/readyz")
+                assert rz_during.status_code == 503
+                assert rz_during.json()["ready"] is False
+                emb_during = await client.post(
+                    "/v1/embed",
+                    headers={"Authorization": "Bearer slow-tok"},
+                    json={"texts": ["too early"]},
+                )
+                assert emb_during.status_code == 503
+                assert "initializing" in emb_during.json()["error"].lower()
+
+                # Release slow sync gate and wait for background startup + pool warmup to finish.
+                sync_gate.set()
+                await asyncio.wait_for(slow_app.state.startup_ready_event.wait(), timeout=10.0)
+
+                rz_ready = await client.get("/readyz")
+                assert rz_ready.status_code == 200
+                assert rz_ready.json()["ready"] is True
+                assert rz_ready.json()["workers_ready"] == 1
+                emb_ok = await client.post(
+                    "/v1/embed",
+                    headers={"Authorization": "Bearer slow-tok"},
+                    json={"texts": ["now ready"]},
+                )
+                assert emb_ok.status_code == 200
+        assert slow_pool.workers_ready == 0
+
+        # 2b. C3 clean cancellation on lifespan shutdown while startup task is still blocked mid-sync/boot!
+        cancel_gate = asyncio.Event()
+        cancel_started = asyncio.Event()
+
+        class _HungSyncStore(FilesystemSnapshotStore):
+            async def head_object(self, key: str) -> Any:
+                del key
+                cancel_started.set()
+                await cancel_gate.wait()
+                return None
+
+        cancel_pool = EmbeddingWorkerPool(
+            enabled=True, num_workers=1, model_dir=tmp_path / "cancel-models", worker_argv=slow_worker_argv
+        )
+        cancel_app = build_svc_embed_app(
+            pool=cancel_pool,
+            internal_token="slow-tok",
+            model_store=_HungSyncStore(tmp_path / "hung-store"),
+            model_s3_prefix="models/v1",
+            warm_on_startup=True,
+        )
+        async with cancel_app.router.lifespan_context(cancel_app):
+            await asyncio.wait_for(cancel_started.wait(), timeout=2.0)
+            assert cancel_app.state.startup_task is not None
+            assert not cancel_app.state.startup_task.done()
+        assert cancel_app.state.startup_task is None
+        assert cancel_app.state.startup_in_progress is False
+        assert cancel_pool.workers_ready == 0
+
+        # 3. M23 part 1: Single end-to-end deadline across queue wait + worker RPC (no stacked 390s timeouts).
+        rpc_delay_argv = _write_fake_embed_worker(tmp_path / "rpc_delay.py", delay_seconds=0.22)
+        pool_deadline = EmbeddingWorkerPool(
+            enabled=True,
+            num_workers=1,
+            max_queue_depth=2,
+            worker_argv=rpc_delay_argv,
+            startup_timeout_seconds=10.0,
+            request_timeout_seconds=0.35,
+        )
+        try:
+            assert await pool_deadline.start() == 1
+            first_req = asyncio.create_task(pool_deadline.embed(["first"]))
+            await asyncio.sleep(0.03)
+            # Second request waits ~0.19s in queue, then only has ~0.16s left for a 0.22s RPC -> 504 at ~0.35s total!
+            t_second = time.monotonic()
+            with pytest.raises(EmbeddingPoolError) as exc_dl:
+                await pool_deadline.embed(["second"])
+            second_elapsed = time.monotonic() - t_second
+            assert exc_dl.value.status_code == 504
+            assert second_elapsed < 0.55, f"Stacked timeouts stretched deadline to {second_elapsed:.3f}s (cap 0.35s)"
+            res_first = await first_req
+            assert len(res_first["embeddings_b64"]) == 1
+        finally:
+            await pool_deadline.stop()
+
+        # M23 part 1b: Slow cold worker startup inside embed() is bounded by request_timeout_seconds (504, not 10s!).
+        slow_boot_pid_file = tmp_path / "deadline_boot.pid"
+        slow_boot_argv = _write_custom_worker(
+            tmp_path / "deadline_boot.py",
+            f"""import os, pathlib, time
+pathlib.Path({str(slow_boot_pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+time.sleep(5.0)
+""",
+        )
+        pool_start_dl = EmbeddingWorkerPool(
+            enabled=True,
+            num_workers=1,
+            worker_argv=slow_boot_argv,
+            startup_timeout_seconds=10.0,
+            request_timeout_seconds=0.25,
+        )
+        try:
+            t_s = time.monotonic()
+            with pytest.raises(EmbeddingPoolError) as exc_sdl:
+                await pool_start_dl.embed(["cold-boot"])
+            elapsed_s = time.monotonic() - t_s
+            assert exc_sdl.value.status_code == 504
+            assert elapsed_s < 0.6
+            if slow_boot_pid_file.exists():
+                dead_pid = int(slow_boot_pid_file.read_text(encoding="utf-8"))
+                for _ in range(20):
+                    if not _pid_alive(dead_pid):
+                        break
+                    await asyncio.sleep(0.02)
+                assert not _pid_alive(dead_pid)
+        finally:
+            await pool_start_dl.stop()
+
+        # 4. M23 part 2: Dead-on-boot worker slot self-recovers automatically via trigger_recovery / backoff respawn!
+        ready_marker = tmp_path / "boot_ready.flag"
+        flaky_boot_argv = _write_custom_worker(
+            tmp_path / "flaky_boot.py",
+            f"""import base64, pathlib, struct, sys, orjson
+marker = pathlib.Path({str(ready_marker)!r})
+if not marker.exists():
+    sys.stdout.write(orjson.dumps({{"ready": False, "error": "transient boot failure"}}).decode() + "\\n")
+    sys.stdout.flush()
+    raise SystemExit(1)
+sys.stdout.write(orjson.dumps({{"ready": True, "model_id": "harrier-recovered", "embedding_dim": 4}}).decode() + "\\n")
+sys.stdout.flush()
+for line in sys.stdin:
+    req = orjson.loads(line)
+    if req.get("op") == "shutdown":
+        break
+    emb = base64.b64encode(struct.pack("<4f", 1.0, 0.0, 0.0, 0.0)).decode("ascii")
+    sys.stdout.write(orjson.dumps({{"id": req["id"], "model_id": "harrier-recovered", "embedding_dim": 4, "embeddings_b64": [emb]}}).decode() + "\\n")
+    sys.stdout.flush()
+""",
+        )
+        pool_dob = EmbeddingWorkerPool(
+            enabled=True,
+            num_workers=1,
+            worker_argv=flaky_boot_argv,
+            startup_timeout_seconds=10.0,
+            request_timeout_seconds=5.0,
+        )
+        pool_dob._respawn_retry_delay_seconds = 0.05
+        app_dob = build_svc_embed_app(pool=pool_dob, internal_token="dob-tok", warm_on_startup=False)
+        try:
+            # Initial boot fails (0 ready workers -> dead-on-boot!).
+            assert await pool_dob.start() == 0
+            assert pool_dob.workers_ready == 0
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_dob), base_url="http://test") as client:
+                assert (await client.get("/readyz")).status_code == 503
+                # Clear transient boot failure; deferred backoff / trigger_recovery heals the slot automatically!
+                ready_marker.write_text("ok", encoding="utf-8")
+                healed = False
+                for _ in range(80):
+                    rz = await client.get("/readyz")
+                    if rz.status_code == 200 and rz.json()["workers_ready"] == 1:
+                        healed = True
+                        break
+                    await asyncio.sleep(0.05)
+                assert healed, "Dead-on-boot worker slot failed to self-recover automatically"
+                assert pool_dob.total_restarts >= 1
+                emb_healed = await client.post(
+                    "/v1/embed",
+                    headers={"Authorization": "Bearer dob-tok"},
+                    json={"texts": ["recovered from dead-on-boot"]},
+                )
+                assert emb_healed.status_code == 200
+                assert emb_healed.json()["model_id"] == "harrier-recovered"
+        finally:
+            await pool_dob.stop()
+
+        # 5. M23 regression: with K=2 where one slot fails fast on boot and the other warms slowly (so idle_slots
+        #    contains [dead_slot, ready_slot]), callers MUST prefer the warm ready worker (never pop the dead slot),
+        #    immediate /readyz must respect initial backoff, and concurrent callers queue behind the warm worker until
+        #    the failed slot recovers.
+        fail_first_flag = tmp_path / "fail_first_slot.flag"
+        recover_flag = tmp_path / "recover_dead_slot.flag"
+        partial_boot_argv = _write_custom_worker(
+            tmp_path / "partial_boot_k2.py",
+            f"""import base64, os, pathlib, struct, sys, time, orjson
+fail_first = pathlib.Path({str(fail_first_flag)!r})
+recover = pathlib.Path({str(recover_flag)!r})
+pid = os.getpid()
+is_first = False
+try:
+    fd = os.open(str(fail_first), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    os.close(fd)
+    is_first = True
+except FileExistsError:
+    is_first = False
+
+if is_first or (not recover.exists() and len(list(fail_first.parent.glob("healthy.pid"))) >= 1):
+    # Slot that claimed first-failure (and any respawn before recover_flag is created) fails immediately.
+    if not recover.exists():
+        sys.stdout.write(orjson.dumps({{"ready": False, "error": "slot 0 boot failure"}}).decode() + "\\n")
+        sys.stdout.flush()
+        raise SystemExit(1)
+
+# Healthy slot warms slightly slower so the dead slot finishes _warm first and lands at the head of idle_slots.
+if not recover.exists():
+    time.sleep(0.08)
+    (fail_first.parent / "healthy.pid").write_text(str(pid), encoding="utf-8")
+
+sys.stdout.write(orjson.dumps({{"ready": True, "model_id": "harrier-k2", "embedding_dim": 4}}).decode() + "\\n")
+sys.stdout.flush()
+for line in sys.stdin:
+    req = orjson.loads(line)
+    if req.get("op") == "shutdown":
+        break
+    time.sleep(0.04)
+    emb = base64.b64encode(struct.pack("<4f", 1.0, float(pid), 0.0, 0.0)).decode("ascii")
+    sys.stdout.write(orjson.dumps({{"id": req["id"], "model_id": "harrier-k2", "embedding_dim": 4, "embeddings_b64": [emb]}}).decode() + "\\n")
+    sys.stdout.flush()
+""",
+        )
+        pool_k2_partial = EmbeddingWorkerPool(
+            enabled=True,
+            num_workers=2,
+            max_queue_depth=4,
+            worker_argv=partial_boot_argv,
+            startup_timeout_seconds=10.0,
+            request_timeout_seconds=5.0,
+        )
+        pool_k2_partial._respawn_retry_delay_seconds = 0.25
+        app_k2_partial = build_svc_embed_app(pool=pool_k2_partial, internal_token="k2-tok", warm_on_startup=False)
+        try:
+            assert await pool_k2_partial.start() == 1
+            assert pool_k2_partial.workers_ready == 1
+            # Verify dead slot actually sits at the head of idle_slots ahead of the warm ready slot.
+            assert pool_k2_partial._loop_state is not None
+            idle_snapshot = list(pool_k2_partial._loop_state.idle_slots)
+            assert len(idle_snapshot) == 2
+            assert idle_snapshot[0].is_alive_and_ready is False
+            assert idle_snapshot[1].is_alive_and_ready is True
+            # Immediate trigger_recovery must respect initial backoff (0 scheduled before retry delay elapses).
+            assert pool_k2_partial.trigger_recovery() == 0
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app_k2_partial), base_url="http://test"
+            ) as client:
+                rz_partial = await client.get("/readyz")
+                assert rz_partial.status_code == 200
+                assert rz_partial.json()["workers_ready"] == 1
+
+                # Both sequential and concurrent POST /v1/embed requests must succeed via the warm worker (never 503).
+                hdr = {"Authorization": "Bearer k2-tok"}
+                for i in range(3):
+                    r_seq = await client.post("/v1/embed", headers=hdr, json={"texts": [f"seq-{i}"]})
+                    assert r_seq.status_code == 200
+                r_c1, r_c2 = await asyncio.gather(
+                    client.post("/v1/embed", headers=hdr, json={"texts": ["conc-1"]}),
+                    client.post("/v1/embed", headers=hdr, json={"texts": ["conc-2"]}),
+                )
+                assert r_c1.status_code == 200
+                assert r_c2.status_code == 200
+
+                # Once failure clears, backoff recovery restores both workers (workers_ready == 2).
+                recover_flag.write_text("ok", encoding="utf-8")
+                both_ready = False
+                for _ in range(80):
+                    rz_full = await client.get("/readyz")
+                    if rz_full.status_code == 200 and rz_full.json()["workers_ready"] == 2:
+                        both_ready = True
+                        break
+                    await asyncio.sleep(0.05)
+                assert both_ready, "Second dead-on-boot slot did not recover to workers_ready == 2"
+        finally:
+            await pool_k2_partial.stop()
 
     asyncio.run(_run())

@@ -12,6 +12,7 @@ import type {
   AdminRepoItem,
   ApiTokenRecord,
   AuditEventRecord,
+  BulkImportItemError,
   BulkReposInput,
   BulkReposResult,
   CreateDiscoverySourceInput,
@@ -40,12 +41,37 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 export class ApiIndexError extends Error {
   readonly status: number;
   readonly details?: unknown;
+  readonly errors?: BulkImportItemError[];
 
   constructor(message: string, status: number, details?: unknown) {
     super(message);
     this.name = "ApiIndexError";
     this.status = status;
     this.details = details;
+    if (
+      details &&
+      typeof details === "object" &&
+      Array.isArray((details as Record<string, unknown>).errors)
+    ) {
+      const parsedErrors: BulkImportItemError[] = [];
+      for (const rawItem of (details as Record<string, unknown>).errors as unknown[]) {
+        if (
+          rawItem &&
+          typeof rawItem === "object" &&
+          typeof (rawItem as Record<string, unknown>).error === "string"
+        ) {
+          const rec = rawItem as Record<string, unknown>;
+          parsedErrors.push({
+            ...(typeof rec.index === "number" ? { index: rec.index } : {}),
+            ...(typeof rec.slug === "string" ? { slug: rec.slug } : { slug: null }),
+            error: rec.error as string,
+          });
+        }
+      }
+      if (parsedErrors.length > 0) {
+        this.errors = parsedErrors;
+      }
+    }
   }
 }
 
@@ -80,6 +106,12 @@ export class ApiIndexClient {
     if (!this.apiToken) {
       throw new ApiIndexError("Admin API token is missing.", 401);
     }
+    if (/[^\x21-\x7e]/.test(this.apiToken)) {
+      throw new ApiIndexError(
+        "Invalid API token format: tokens must contain printable ASCII characters only.",
+        401,
+      );
+    }
     return {
       Authorization: `Bearer ${this.apiToken}`,
       "X-Eidos-Actor": this.actor,
@@ -98,22 +130,22 @@ export class ApiIndexClient {
         ? AbortSignal.timeout(this.timeoutMs)
         : undefined);
     let response: Response;
+    let text = "";
     try {
       response = await this.fetchImpl(`${this.baseUrl}${path}`, {
         ...init,
         signal,
         headers,
       });
+      if (response.status === 204) {
+        return {} as T;
+      }
+      text = await response.text();
     } catch (err) {
       const detail = err instanceof Error ? err.message : "upstream unreachable";
       throw new ApiIndexError(`API Index server unreachable: ${detail}`, 503);
     }
 
-    if (response.status === 204) {
-      return {} as T;
-    }
-
-    const text = await response.text();
     let parsed: Record<string, unknown> = {};
     if (text) {
       try {
@@ -351,14 +383,32 @@ export class ApiIndexClient {
     return "job" in res && res.job ? res.job : (res as IndexJobRecord);
   }
 
-  async listTokens(): Promise<{ items: ApiTokenRecord[]; total: number }> {
-    const data = await this.requestJson<{ items?: ApiTokenRecord[]; total?: number }>(
-      "/v1/admin/tokens",
-    );
+  async listTokens(
+    params: {
+      includeRevoked?: boolean;
+      limit?: number;
+      offset?: number;
+    } = {},
+  ): Promise<PaginatedResponse<ApiTokenRecord>> {
+    const qs = new URLSearchParams();
+    if (params.includeRevoked !== undefined) {
+      qs.set("include_revoked", String(params.includeRevoked));
+    }
+    if (params.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params.offset !== undefined) qs.set("offset", String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const data = await this.requestJson<{
+      items?: ApiTokenRecord[];
+      total?: number;
+      limit?: number;
+      offset?: number;
+    }>(`/v1/admin/tokens${suffix}`);
     const items = Array.isArray(data.items) ? data.items : [];
     return {
       items,
       total: typeof data.total === "number" ? data.total : items.length,
+      limit: typeof data.limit === "number" ? data.limit : (params.limit ?? items.length),
+      offset: typeof data.offset === "number" ? data.offset : (params.offset ?? 0),
     };
   }
 

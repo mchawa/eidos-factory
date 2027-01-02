@@ -24,8 +24,9 @@ import pytest
 from compression import zstd
 
 from factory_core.db.types import POLLER_LEADER_LOCK_KEY, SnapshotCreate
-from factory_core.storage import FilesystemSnapshotStore, StorageError, StoredObjectMeta
+from factory_core.storage import FilesystemSnapshotStore, StorageError, StoredObjectMeta, validate_portal_prefix
 from worker_indexer.services.builder import (
+    ORPHAN_GC_LEADER_LOCK_KEY,
     IncrementalSnapshotBuilder,
     OrphanGarbageCollector,
     SnapshotBuildError,
@@ -351,10 +352,11 @@ def test_incremental_seed_build_upload_atomic_commit_and_gc(tmp_path: Path) -> N
         assert snap3.is_latest is True
         assert snap3.has_embeddings is False
         assert snap3.embedding_warning is not None and "[REDACTED]" in snap3.embedding_warning
-        # Because max_snapshots=2, older snapshots were pruned and ONLY pruned keys deleted from SnapshotStore!
+        # Because max_snapshots=2, older snapshot DB rows were pruned while S3 objects remain intact during the
+        # grace window (M11: avoiding 0s-grace race against 300s presigned URLs) until OrphanGarbageCollector sweeps them!
         assert len(out3.pruned_keys) >= 2
         for pruned_key in out3.pruned_keys:
-            assert await snapshot_store.head_object(pruned_key) is None
+            assert await snapshot_store.head_object(pruned_key) is not None
         # Retained snapshots remain intact in SnapshotStore
         assert await snapshot_store.head_object(snap3.zstd_object_key) is not None
         assert await snapshot_store.head_object(snap3.gzip_object_key) is not None
@@ -363,7 +365,9 @@ def test_incremental_seed_build_upload_atomic_commit_and_gc(tmp_path: Path) -> N
         calls = _read_cli_log(log_file)
         assert calls[-2]["prior_seed_marker"] is None
 
-        # 5. Leader-locked grace-aged OrphanGarbageCollector
+        # 5. Leader-locked grace-aged OrphanGarbageCollector (M9: dedicated ORPHAN_GC_LEADER_LOCK_KEY)
+        assert ORPHAN_GC_LEADER_LOCK_KEY != POLLER_LEADER_LOCK_KEY
+        assert ORPHAN_GC_LEADER_LOCK_KEY < 0
         orphan_old_key = "snapshots/repo-999/deadbeef/2.1_none/0123456789abcdef/index.db.zst"
         orphan_recent_key = "snapshots/repo-999/cafebabe/2.1_none/fedcba9876543210/index.db.zst"
         model_key = "models/harrier-oss/model.onnx"
@@ -371,10 +375,12 @@ def test_incremental_seed_build_upload_atomic_commit_and_gc(tmp_path: Path) -> N
         await snapshot_store.put_object_bytes(orphan_recent_key, b"recent-orphan")
         await snapshot_store.put_object_bytes(model_key, b"model-weights")
 
-        # Backdate only orphan_old_key past max(3600, 2 * lease_seconds=600) = 3600s
+        # Backdate orphan_old_key + previously DB-pruned keys past max(3600, 2 * lease_seconds=600) = 3600s
         old_ts = (now_holder[0] - timedelta(seconds=3700)).timestamp()
         recent_ts = (now_holder[0] - timedelta(seconds=120)).timestamp()
         os.utime(snapshot_store.root_dir / orphan_old_key, (old_ts, old_ts))
+        for pruned_key in out3.pruned_keys:
+            os.utime(snapshot_store.root_dir / pruned_key, (old_ts, old_ts))
         os.utime(snapshot_store.root_dir / orphan_recent_key, (recent_ts, recent_ts))
         os.utime(snapshot_store.root_dir / model_key, (old_ts, old_ts))
 
@@ -397,22 +403,27 @@ def test_incremental_seed_build_upload_atomic_commit_and_gc(tmp_path: Path) -> N
             clock=lambda: now_holder[0],
         )
         assert gc.effective_min_age_seconds == 3600
+        assert gc.leader_lock_key == ORPHAN_GC_LEADER_LOCK_KEY
 
-        # When another replica holds POLLER_LEADER_LOCK_KEY, GC skips cleanly
-        async with state_store.leader_lock(POLLER_LEADER_LOCK_KEY) as held:
+        # Holding ORPHAN_GC_LEADER_LOCK_KEY skips GC cleanly; holding POLLER_LEADER_LOCK_KEY does NOT block GC!
+        async with state_store.leader_lock(ORPHAN_GC_LEADER_LOCK_KEY) as held:
             assert held is True
             skipped = await gc.run_once()
             assert skipped.acquired_lock is False
             assert skipped.deleted == 0
             assert await snapshot_store.head_object(orphan_old_key) is not None
 
-        # Once leader lock is available, GC deletes ONLY orphan_old_key
-        res = await gc.run_once()
+        # Even while POLLER_LEADER_LOCK_KEY is held, GC acquires its own lock and deletes aged unreferenced objects!
+        async with state_store.leader_lock(POLLER_LEADER_LOCK_KEY) as poller_held:
+            assert poller_held is True
+            res = await gc.run_once()
         assert res.acquired_lock is True
-        assert res.deleted == 1
+        assert res.deleted == 1 + len(out3.pruned_keys)
         assert res.skipped_recent >= 1
         assert res.skipped_referenced >= 2
         assert await snapshot_store.head_object(orphan_old_key) is None
+        for pruned_key in out3.pruned_keys:
+            assert await snapshot_store.head_object(pruned_key) is None
         assert await snapshot_store.head_object(orphan_recent_key) is not None
         assert await snapshot_store.head_object(model_key) is not None
         assert await snapshot_store.head_object(snap3.zstd_object_key) is not None
@@ -445,8 +456,29 @@ def test_builder_edge_cases_missing_seed_non_sqlite_and_failures(tmp_path: Path)
             mirror_cache=mirror_cache,
             eidos_binary=str(fake_eidos),
             embed_service_url="http://svc-embed:8082/v1/embed",
+            embed_internal_token="test-embed-token",
             semantic_timeout_seconds=1,
         )
+
+        # L-WORKER-6: unset EMBED_INTERNAL_TOKEN skips spawning `eidos index semantic sync` and records warning
+        no_tok_builder = IncrementalSnapshotBuilder(
+            state_store=state_store,
+            snapshot_store=snapshot_store,
+            mirror_cache=mirror_cache,
+            eidos_binary=str(fake_eidos),
+            embed_service_url="http://svc-embed:8082",
+            embed_internal_token=None,
+        )
+        res_notok = await no_tok_builder.build_and_publish(repo)
+        assert res_notok.embedding_warning is not None
+        assert "EMBED_INTERNAL_TOKEN" in res_notok.embedding_warning
+        assert not any(
+            isinstance(entry.get("args"), list)
+            and cast(list[object], entry["args"])[:3] == ["index", "semantic", "sync"]
+            for entry in _read_cli_log(log_file)
+        )
+        await snapshot_store.delete_object(res_notok.snapshot.zstd_object_key)
+        await state_store.prune_branch_snapshots(repo.id, branches=["main"])
 
         # Seeded build with JSON warning from semantic sync
         mode_file.write_text("semantic_warn_json", encoding="utf-8")
@@ -568,8 +600,9 @@ def test_cancel_during_worktree_enter_offloads_cleanup_off_event_loop(tmp_path: 
             branch: str | None = None,
             history_depth: int = 500,
             credential_profile: object = None,
+            job_id: int | str | None = None,
         ) -> Generator[CheckedOutWorktree]:
-            del repo, requested_sha, branch, history_depth, credential_profile
+            del repo, requested_sha, branch, history_depth, credential_profile, job_id
             enter_started.set()
             assert allow_enter_finish.wait(timeout=5.0)
             try:
@@ -678,6 +711,11 @@ def test_portal_build_upload_fail_open_prune_and_gc(tmp_path: Path) -> None:
                     (out_dir / "index.html").write_text("<html></html>", encoding="utf-8")
                     os.symlink(cwd, out_dir / "escape")
                     sys.exit(0)
+                if mode == "portal_v2":
+                    (out_dir / "assets").mkdir(parents=True, exist_ok=True)
+                    (out_dir / "assets" / "portal-a09faa7e733a.js").write_text("console.log('v2');", encoding="utf-8")
+                    (out_dir / "index.html").write_text("<html>Portal v2</html>", encoding="utf-8")
+                    sys.exit(0)
                 (out_dir / "assets").mkdir(parents=True, exist_ok=True)
                 (out_dir / "assets" / "portal-a09faa7e733a.js").write_text("console.log('ok');", encoding="utf-8")
                 (out_dir / "assets" / "portal-f1417114220e.css").write_text("body{{}}", encoding="utf-8")
@@ -753,21 +791,36 @@ def test_portal_build_upload_fail_open_prune_and_gc(tmp_path: Path) -> None:
         assert snap_off is not None and snap_off.portal_prefix is None and snap_off.portal_warning is None
         assert not any(k.startswith("portals/") for k in upload_order)
 
-        # 2. Enable globally; sha_1 builds portal uploading non-HTML assets first and index.html LAST, skipping .map
+        # 2. Enable globally; sha_1 builds immutable content-addressed portal uploading non-HTML first & index.html LAST
         upload_order.clear()
         await state_store.update_server_settings(portal_enabled=True)
         await state_store.enqueue_job(repo.id, trigger_source="admin")
         out_1 = await worker.claim_and_process_one()
         assert out_1 is not None and out_1.status == "succeeded"
         snap_1 = await state_store.get_latest_snapshot(repo.id)
-        assert snap_1 is not None
-        assert snap_1.portal_prefix == f"portals/repo-{repo.id}/{sha_1}"
+        assert snap_1 is not None and snap_1.portal_prefix is not None
+        assert snap_1.portal_prefix.startswith(f"portals/repo-{repo.id}/{sha_1}-")
+        assert validate_portal_prefix(snap_1.portal_prefix, repo_id=repo.id, commit_sha=sha_1) == snap_1.portal_prefix
         assert snap_1.portal_built_at is not None
         assert snap_1.portal_warning is None
         portal_uploads = [k for k in upload_order if k.startswith("portals/")]
         assert portal_uploads[-1].endswith("/index.html")
         assert not any(k.endswith(".map") for k in portal_uploads)
         assert await snapshot_store.head_object(f"{snap_1.portal_prefix}/assets/portal-a09faa7e733a.js") is not None
+
+        # M10: rebuilding the SAME commit with changed portal output emits a NEW immutable prefix without overwriting!
+        first_sha1_prefix = snap_1.portal_prefix
+        mode_file.write_text("portal_v2", encoding="utf-8")
+        await state_store.enqueue_job(repo.id, trigger_source="admin")
+        out_1_v2 = await worker.claim_and_process_one()
+        assert out_1_v2 is not None and out_1_v2.status == "succeeded"
+        snap_1_v2 = await state_store.get_latest_snapshot(repo.id)
+        assert snap_1_v2 is not None and snap_1_v2.portal_prefix is not None
+        assert snap_1_v2.portal_prefix != first_sha1_prefix
+        assert snap_1_v2.portal_prefix.startswith(f"portals/repo-{repo.id}/{sha_1}-")
+        assert await snapshot_store.head_object(f"{first_sha1_prefix}/index.html") is not None
+        assert await snapshot_store.head_object(f"{snap_1_v2.portal_prefix}/index.html") is not None
+        mode_file.write_text("ok", encoding="utf-8")
 
         # Plant a prefix-colliding sibling bundle (`{sha_1}extra/`) to verify trailing '/' boundary safety
         collider_key = f"portals/repo-{repo.id}/{sha_1}extra/index.html"
@@ -802,17 +855,26 @@ def test_portal_build_upload_fail_open_prune_and_gc(tmp_path: Path) -> None:
         assert snap_up_fail.portal_warning is not None and "portal upload failed" in snap_up_fail.portal_warning
         assert not any(k.endswith("/index.html") for k in upload_order)
 
-        # 4. Build sha_2 with portal enabled; max_snapshots=1 prunes sha_1 portal objects without touching collider
-        # Restore sha_1 portal first so pruning actually deletes it
+        # 4. Build sha_2 with portal enabled; max_snapshots=1 prunes sha_1 DB row while keeping S3 portal intact
+        # during the M11 grace window (avoiding breaking active 3600s portal tickets), then aged GC sweeps sha_1!
         await state_store.enqueue_job(repo.id, trigger_source="admin")
         res_restore = await worker.claim_and_process_one()
         assert res_restore is not None and res_restore.status == "succeeded"
+        snap_1_restored = await state_store.get_latest_snapshot(repo.id)
+        assert snap_1_restored is not None and snap_1_restored.portal_prefix is not None
+        sha1_restored_prefix = snap_1_restored.portal_prefix
+
         _run_git(["update-ref", "refs/heads/main", sha_2], cwd=origin)
         await state_store.enqueue_job(repo.id, trigger_source="admin")
         out_2 = await worker.claim_and_process_one()
         assert out_2 is not None and out_2.status == "succeeded"
-        assert await snapshot_store.head_object(f"portals/repo-{repo.id}/{sha_1}/index.html") is None
-        assert await snapshot_store.head_object(f"portals/repo-{repo.id}/{sha_2}/index.html") is not None
+        snap_2 = await state_store.get_latest_snapshot(repo.id)
+        assert snap_2 is not None and snap_2.portal_prefix is not None
+        sha2_prefix = snap_2.portal_prefix
+        assert sha2_prefix.startswith(f"portals/repo-{repo.id}/{sha_2}-")
+        # Immediately after commit, sha_1 portal stays readable during grace window; sha_2 active portal is live
+        assert await snapshot_store.head_object(f"{sha1_restored_prefix}/index.html") is not None
+        assert await snapshot_store.head_object(f"{sha2_prefix}/index.html") is not None
         assert await snapshot_store.head_object(collider_key) is not None
 
         # 5. OrphanGarbageCollector sweeps aged unreferenced portal objects (O(1) 3-segment lookup) + stray keys
@@ -820,12 +882,13 @@ def test_portal_build_upload_fail_open_prune_and_gc(tmp_path: Path) -> None:
         stray_orphan = "portals/stray-top-level.txt"
         await snapshot_store.put_object_bytes(recent_orphan, b"recent")
         await snapshot_store.put_object_bytes(stray_orphan, b"stray")
-        # Also verify prefix boundary: active sha_2 must NOT shield sha_2extra/
-        stale_collider = f"portals/repo-{repo.id}/{sha_2}extra/index.html"
+        # Also verify prefix boundary: active sha2_prefix must NOT shield {sha2_prefix}extra/
+        stale_collider = f"{sha2_prefix}extra/index.html"
         await snapshot_store.put_object_bytes(stale_collider, b"stale-collider")
-        for aged_key in (collider_key, stale_collider, stray_orphan):
+        aged_sha1_objects = await snapshot_store.list_objects(f"{sha1_restored_prefix}/")
+        old_ts = (now_holder[0] - timedelta(hours=3)).timestamp()
+        for aged_key in (collider_key, stale_collider, stray_orphan, *(o.key for o in aged_sha1_objects)):
             aged_path = snapshot_store.root_dir / aged_key
-            old_ts = (now_holder[0] - timedelta(hours=3)).timestamp()
             os.utime(aged_path, (old_ts, old_ts))
 
         gc = OrphanGarbageCollector(
@@ -837,12 +900,13 @@ def test_portal_build_upload_fail_open_prune_and_gc(tmp_path: Path) -> None:
         )
         gc_res = await gc.run_once()
         assert gc_res.acquired_lock is True
-        assert gc_res.deleted >= 3
+        assert gc_res.deleted >= 3 + len(aged_sha1_objects)
+        assert await snapshot_store.head_object(f"{sha1_restored_prefix}/index.html") is None
         assert await snapshot_store.head_object(collider_key) is None
         assert await snapshot_store.head_object(stale_collider) is None
         assert await snapshot_store.head_object(stray_orphan) is None
         assert await snapshot_store.head_object(recent_orphan) is not None
-        assert await snapshot_store.head_object(f"portals/repo-{repo.id}/{sha_2}/index.html") is not None
+        assert await snapshot_store.head_object(f"{sha2_prefix}/index.html") is not None
 
     asyncio.run(_run())
 
@@ -1105,5 +1169,257 @@ def test_seed_from_latest_snapshot_prefers_branch_then_falls_back_to_default(tmp
         )
         seed_id_2, outcome_2 = await builder._seed_from_latest_snapshot(repo, wt_dir, tmp_dir, branch="release/2.x")
         assert seed_id_2 == s_rel.id and outcome_2 == "hit"
+
+    asyncio.run(_run())
+
+
+def test_c1_h6_m16_m38_symlink_wal_purge_fifo_corrupt_quick_check_and_killpg(tmp_path: Path) -> None:
+    """M38 + C1 + H6 + M16: verify _collect_portal_files FIFO rejection, Git-committed symlinks & -wal/-shm/-journal
+    purge before seeding, O_NOFOLLOW + atomic replace seeding, export_clean_sqlite_backup symlink/containment checks,
+    PRAGMA quick_check fallback on corrupt SQLite seeds (with valid 16-byte header) & corrupt exports, and killpg on
+    eidos CLI timeout.
+    """
+    import signal
+    import time
+
+    from worker_indexer.services import builder as builder_mod
+
+    # 1. M38: _collect_portal_files rejects FIFOs / special files!
+    fifo_dir = tmp_path / "portal-fifo"
+    fifo_dir.mkdir()
+    (fifo_dir / "index.html").write_text("<html>ok</html>", encoding="utf-8")
+    os.mkfifo(fifo_dir / "pipe.js")
+    with pytest.raises(StorageError, match="non-regular"):
+        builder_mod._collect_portal_files(fifo_dir, repo_id=1, commit_sha="a" * 40)
+
+    # 2. C1: Reject symlinks on eidos, eidos/.cache, index.db, index.db-wal, and purge committed DB/WAL/SHM/journal!
+    outside_target = tmp_path / "outside-secret.db"
+    outside_target.write_bytes(b"SENSITIVE_HOST_FILE")
+
+    wt_sym_eidos = tmp_path / "wt-sym-eidos"
+    wt_sym_eidos.mkdir()
+    os.symlink(tmp_path, wt_sym_eidos / "eidos")
+    with pytest.raises(SnapshotBuildError, match="symlink"):
+        builder_mod._validate_and_sanitize_worktree_cache(wt_sym_eidos)
+
+    wt_sym_cache = tmp_path / "wt-sym-cache"
+    (wt_sym_cache / "eidos").mkdir(parents=True)
+    os.symlink(tmp_path, wt_sym_cache / "eidos" / ".cache")
+    with pytest.raises(SnapshotBuildError, match="symlink"):
+        builder_mod._validate_and_sanitize_worktree_cache(wt_sym_cache)
+
+    wt_sym_db = tmp_path / "wt-sym-db"
+    (wt_sym_db / "eidos" / ".cache").mkdir(parents=True)
+    os.symlink(outside_target, wt_sym_db / "eidos" / ".cache" / "index.db")
+    with pytest.raises(SnapshotBuildError, match="symlink"):
+        builder_mod._validate_and_sanitize_worktree_cache(wt_sym_db)
+    assert outside_target.read_bytes() == b"SENSITIVE_HOST_FILE"
+
+    wt_sym_wal = tmp_path / "wt-sym-wal"
+    (wt_sym_wal / "eidos" / ".cache").mkdir(parents=True)
+    os.symlink(outside_target, wt_sym_wal / "eidos" / ".cache" / "index.db-wal")
+    with pytest.raises(SnapshotBuildError, match="symlink"):
+        builder_mod._validate_and_sanitize_worktree_cache(wt_sym_wal)
+
+    # Non-directory eidos and eidos/.cache and non-regular index.db (directory/FIFO) are rejected too
+    wt_file_eidos = tmp_path / "wt-file-eidos"
+    wt_file_eidos.mkdir()
+    (wt_file_eidos / "eidos").write_text("not a dir", encoding="utf-8")
+    with pytest.raises(SnapshotBuildError, match="must be a directory"):
+        builder_mod._validate_and_sanitize_worktree_cache(wt_file_eidos)
+
+    wt_file_cache = tmp_path / "wt-file-cache"
+    (wt_file_cache / "eidos").mkdir(parents=True)
+    (wt_file_cache / "eidos" / ".cache").write_text("not a dir", encoding="utf-8")
+    with pytest.raises(SnapshotBuildError, match="must be a directory"):
+        builder_mod._validate_and_sanitize_worktree_cache(wt_file_cache)
+
+    wt_dir_db = tmp_path / "wt-dir-db"
+    (wt_dir_db / "eidos" / ".cache" / "index.db").mkdir(parents=True)
+    with pytest.raises(SnapshotBuildError, match="non-regular"):
+        builder_mod._validate_and_sanitize_worktree_cache(wt_dir_db)
+
+    # export_clean_sqlite_backup rejects symlink src_db, symlink -wal sidecar, and worktree escapes!
+    with pytest.raises(SnapshotBuildError, match="symlink"):
+        export_clean_sqlite_backup(
+            wt_sym_db / "eidos" / ".cache" / "index.db",
+            tmp_path / "out-sym.db",
+            worktree_root=wt_sym_db,
+        )
+    wt_export_wal = tmp_path / "wt-export-wal"
+    (wt_export_wal / "eidos" / ".cache").mkdir(parents=True)
+    valid_src = wt_export_wal / "eidos" / ".cache" / "index.db"
+    conn = sqlite3.connect(str(valid_src))
+    conn.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)")
+    conn.commit()
+    conn.close()
+    # Plant symlink sidecar AFTER closing SQLite so SQLite does not delete it on close
+    os.symlink(outside_target, wt_export_wal / "eidos" / ".cache" / "index.db-wal")
+    with pytest.raises(SnapshotBuildError, match="symlink"):
+        export_clean_sqlite_backup(valid_src, tmp_path / "out-wal-sym.db", worktree_root=wt_export_wal)
+    with pytest.raises(SnapshotBuildError, match="outside worktree root"):
+        export_clean_sqlite_backup(outside_target, tmp_path / "out-esc.db", worktree_root=wt_export_wal)
+    with pytest.raises(SnapshotBuildError, match="symlink"):
+        export_clean_sqlite_backup(wt_sym_db / "eidos" / ".cache" / "index.db", tmp_path / "out-no-root.db")
+    with pytest.raises(SnapshotBuildError, match="regular SQLite"):
+        export_clean_sqlite_backup(wt_dir_db / "eidos" / ".cache" / "index.db", tmp_path / "out-dir-db.db")
+
+    # 3. C1 + H6: Real Git-committed index.db + -wal/-shm/-journal sidecars AND git-committed symlinks + corrupt seed!
+    async def _run() -> None:
+        origin, _shas = _create_bare_origin_with_commits(tmp_path / "origins-c1", "poisoned", count=1)
+        work = tmp_path / "origins-c1" / "poisoned-src"
+        cache_dir = work / "eidos" / ".cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        # Commit a poisoned index.db + -wal/-shm/-journal sidecars AND a git symlink in eidos/!
+        poison_conn = sqlite3.connect(str(cache_dir / "index.db"))
+        poison_conn.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)")
+        poison_conn.execute("INSERT INTO metadata VALUES ('build_seq', 'POISONED_COMMITTED_DB')")
+        poison_conn.commit()
+        poison_conn.close()
+        (cache_dir / "index.db-wal").write_bytes(b"poison-wal")
+        (cache_dir / "index.db-shm").write_bytes(b"poison-shm")
+        (cache_dir / "index.db-journal").write_bytes(b"poison-journal")
+        os.symlink("/etc/hosts", work / "eidos" / "evil-link.md")
+        _run_git(["add", "."], cwd=work)
+        _run_git(["commit", "-m", "commit poisoned cache and symlink"], cwd=work)
+        _run_git(["push", "origin", "main"], cwd=work)
+
+        log_file = tmp_path / "c1-cli.log"
+        mode_file = tmp_path / "c1-mode.txt"
+        fake_eidos = _write_fake_eidos_cli(tmp_path / "c1-eidos", log_file, mode_file)
+        state_store = _new_fake_store()
+        snapshot_store = FilesystemSnapshotStore(tmp_path / "c1-s3")
+        mirror_cache = MirrorCache(tmp_path / "c1-work", allow_local_paths=True)
+        repo = await state_store.create_repo(forge="bare_git", slug="acme/poisoned", clone_url=str(origin))
+
+        # Verify core.symlinks=false prevents OS symlink creation on checkout
+        with mirror_cache.acquire_worktree(repo, job_id=1) as wt:
+            assert not (wt.worktree_path / "eidos" / "evil-link.md").is_symlink()
+
+        builder = IncrementalSnapshotBuilder(
+            state_store=state_store,
+            snapshot_store=snapshot_store,
+            mirror_cache=mirror_cache,
+            eidos_binary=str(fake_eidos),
+        )
+        # First cold build purges repo-committed index.db & sidecars before running eidos!
+        res1 = await builder.build_and_publish(repo, job_id=2)
+        calls = _read_cli_log(log_file)
+        assert calls[0]["prior_seed_marker"] is None  # Poisoned committed DB was purged!
+
+        # H6: Replace latest snapshot with valid SQLite 16-byte header + corrupted B-tree body!
+        valid_db = tmp_path / "valid-seed.db"
+        c = sqlite3.connect(str(valid_db))
+        c.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT)")
+        for i in range(50):
+            c.execute("INSERT INTO items VALUES (?, ?)", (i, "x" * 200))
+        c.commit()
+        c.close()
+        raw_bytes = bytearray(valid_db.read_bytes())
+        assert bytes(raw_bytes[:16]) == b"SQLite format 3\x00"
+        # Corrupt interior B-tree page while preserving 16-byte SQLite magic header!
+        for pos in range(4096, min(len(raw_bytes), 8192)):
+            raw_bytes[pos] = 0xFF
+        await snapshot_store.put_object_bytes(res1.snapshot.zstd_object_key, zstd.compress(bytes(raw_bytes)))
+
+        res2 = await builder.build_and_publish(repo, job_id=3)
+        assert res2.seed_outcome == "corrupt"
+        assert _read_cli_log(log_file)[-1]["prior_seed_marker"] is None
+
+        # H6: Exported SQLite failing PRAGMA quick_check raises SnapshotBuildError before upload!
+        corrupt_src = tmp_path / "corrupt-export.db"
+        corrupt_src.write_bytes(bytes(raw_bytes))
+        with pytest.raises(SnapshotBuildError, match="SQLite backup/metadata inspection failed"):
+            export_clean_sqlite_backup(corrupt_src, tmp_path / "corrupt-out.db")
+
+        # M16: _run_eidos_cli timeout kills grandchild process group!
+        gc_pid_file = tmp_path / "eidos-grandchild.pid"
+        hang_eidos = tmp_path / "hang-eidos"
+        hang_eidos.write_text(
+            textwrap.dedent(
+                f"""\
+                #!{sys.executable}
+                import subprocess, sys, time
+                from pathlib import Path
+                gc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+                Path({str(gc_pid_file)!r}).write_text(str(gc.pid), encoding="utf-8")
+                time.sleep(30)
+                """
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(hang_eidos, 0o755)
+        hang_builder = IncrementalSnapshotBuilder(
+            state_store=state_store,
+            snapshot_store=snapshot_store,
+            mirror_cache=mirror_cache,
+            eidos_binary=str(hang_eidos),
+            build_timeout_seconds=1,
+        )
+        with pytest.raises(TimeoutError):
+            await hang_builder._run_eidos_cli(["index", "sync"], cwd=tmp_path, timeout=1)
+        if gc_pid_file.is_file():
+            gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+            deadline = time.monotonic() + 2.0
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(gc_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            if alive:
+                os.kill(gc_pid, signal.SIGKILL)
+            assert not alive, f"Grandchild PID {gc_pid} survived eidos CLI timeout!"
+
+        # H8: delete_pruned_snapshot_keys expands portals/ prefix and skips unexpected non-portals/ prefixes
+        await snapshot_store.put_object_bytes("portals/repo-99/abcdef01-1234567890abcdef/index.html", b"<html/>")
+        await snapshot_store.put_object_bytes("snapshots/repo-99/abcdef01/keep.zst", b"keep")
+        deleted_list = await builder_mod.delete_pruned_snapshot_keys(
+            snapshot_store,
+            ["portals/repo-99/abcdef01-1234567890abcdef/", "snapshots/repo-99/"],
+        )
+        assert deleted_list == ["portals/repo-99/abcdef01-1234567890abcdef/index.html"]
+        assert await snapshot_store.head_object("snapshots/repo-99/abcdef01/keep.zst") is not None
+
+        # H13: drain_background_cleanups awaits still-running enter_task AND its deferred __exit__ cleanup!
+        enter_go = threading.Event()
+        exit_ran = threading.Event()
+
+        @contextlib.contextmanager
+        def _blocked_enter(*_a: object, **_kw: object) -> Generator[CheckedOutWorktree]:
+            enter_go.wait(timeout=5.0)
+            try:
+                yield CheckedOutWorktree(
+                    repo_id=repo.id,
+                    mirror_path=tmp_path / "m.git",
+                    worktree_path=tmp_path / "wt-fake",
+                    commit_sha="a" * 40,
+                    branch="main",
+                    is_default_head=True,
+                )
+            finally:
+                exit_ran.set()
+
+        orig_acq = mirror_cache.acquire_worktree
+        mirror_cache.acquire_worktree = _blocked_enter  # type: ignore[method-assign]
+        try:
+            t = asyncio.create_task(builder.build_artifacts(repo, export_dir=tmp_path / "exp-drain"))
+            await asyncio.sleep(0.05)
+            t.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t
+            assert len(builder._pending_enter_tasks) == 1
+            drain_task = asyncio.create_task(builder.drain_background_cleanups())
+            await asyncio.sleep(0.05)
+            assert not drain_task.done()
+            enter_go.set()
+            await asyncio.wait_for(drain_task, timeout=2.0)
+            assert exit_ran.is_set()
+            assert len(builder._pending_enter_tasks) == 0
+            assert len(builder._background_cleanup_tasks) == 0
+        finally:
+            mirror_cache.acquire_worktree = orig_acq  # type: ignore[method-assign]
 
     asyncio.run(_run())

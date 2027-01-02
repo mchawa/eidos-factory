@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import re
 from collections.abc import AsyncIterator, Collection, Mapping, Sequence
@@ -37,6 +38,7 @@ from api_index.api.schemas import (
 from api_index.services.auth import AuthError
 from api_index.services.embed_proxy import EmbedProxyError
 from api_index.services.portal import (
+    PortalTicketConfigurationError,
     PortalTicketError,
     build_portal_headers,
     check_raw_portal_path,
@@ -49,8 +51,8 @@ from factory_core.security import validate_branch_name
 from factory_core.storage import (
     ObjectNotFoundError,
     StorageError,
-    portal_object_prefix,
     validate_portal_asset_path,
+    validate_portal_prefix,
 )
 
 _NO_STORE_HEADERS: dict[str, str] = {"Cache-Control": "no-store"}
@@ -141,7 +143,11 @@ async def _stream_portal_asset(
 
     clean_prefix = portal_prefix.strip().rstrip("/")
     object_key = f"{clean_prefix}/{rel_path}"
-    origin = resolve_portal_csp_origin(request, public_api_url=public_api_url)
+    origin = resolve_portal_csp_origin(
+        request,
+        public_api_url=public_api_url,
+        trust_proxy_headers=runtime.trust_proxy_headers,
+    )
 
     if request.method == "HEAD":
         try:
@@ -182,6 +188,8 @@ async def _retained_snapshot_summaries(
     exclude_snapshot_ids: Collection[int] | None = None,
     exclude_commit_schema: tuple[str, str] | None = None,
     default_max_snapshots: int | None = None,
+    branch: str | None = None,
+    schema_version: str | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch compact retained snapshot summaries for one authorized enabled repo."""
     if repo.max_snapshots is not None:
@@ -196,6 +204,8 @@ async def _retained_snapshot_summaries(
         max_per_repo={repo.id: effective_max},
         default_limit=effective_max,
         exclude_snapshot_ids=exclude_snapshot_ids,
+        branch=branch,
+        schema_version=schema_version,
     )
     retained = _dedupe_retained_snapshots(retained_map.get(repo.id, []))
     if exclude_commit_schema is not None:
@@ -388,17 +398,20 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
         max_per_repo = {
             repo.id: (repo.max_snapshots if repo.max_snapshots is not None else default_max) for repo in repos
         }
-        retained_by_repo = await runtime.store.list_snapshots_for_repos(
-            page_ids,
-            max_per_repo=max_per_repo,
-            default_limit=default_max,
+        branch_latest_by_repo, retained_by_repo = await asyncio.gather(
+            runtime.store.get_branch_latest_snapshots_for_repos(page_ids),
+            runtime.store.list_snapshots_for_repos(
+                page_ids,
+                max_per_repo=max_per_repo,
+                default_limit=default_max,
+            ),
         )
         items: list[dict[str, Any]] = []
         for repo in repos:
+            branch_snapshots = branch_latest_by_repo.get(repo.id, [])
             retained = retained_by_repo.get(repo.id, [])
-            branch_snapshots = [snap for snap in retained if snap.is_latest]
             latest_snapshot = next(
-                (snap for snap in retained if snap.is_latest and snap.branch == repo.default_branch),
+                (snap for snap in branch_snapshots if snap.branch == repo.default_branch),
                 None,
             )
             items.append(
@@ -461,14 +474,17 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
             )
 
         is_latest_query = sha.lower() == "latest"
+        avail_branch_filter: str | None = None
         if is_latest_query:
             target_branch = explicit_branch or repo.default_branch
+            avail_branch_filter = target_branch
             snapshot = await runtime.store.get_latest_snapshot(
                 parsed_repo_id,
                 branch=target_branch,
                 schema_version=schema_version,
             )
         else:
+            avail_branch_filter = explicit_branch
             snapshot = await runtime.store.get_snapshot_by_sha(
                 parsed_repo_id,
                 sha.lower(),
@@ -477,7 +493,12 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
             )
 
         if snapshot is None:
-            available_snapshots = await _retained_snapshot_summaries(runtime, repo)
+            available_snapshots = await _retained_snapshot_summaries(
+                runtime,
+                repo,
+                branch=avail_branch_filter,
+                schema_version=schema_version,
+            )
             runtime.metrics.snapshot_downloads.inc(encoding=encoding_raw, outcome="not_found")
             return error_response(
                 "Snapshot not found.",
@@ -496,9 +517,10 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
             wire_bytes = snapshot.gzip_bytes
 
         etag = f'"{snapshot.uncompressed_sha256}"'
-        stream_cache_control = "no-cache" if is_latest_query else "public, max-age=31536000, immutable"
+        stream_cache_control = "no-cache" if is_latest_query else "private, max-age=31536000, immutable"
         common_headers = {
             "ETag": etag,
+            "Vary": "Authorization",
             "X-Eidos-Repo-Id": str(snapshot.repo_id),
             "X-Eidos-Branch": snapshot.branch,
             "X-Eidos-Commit-Sha": snapshot.commit_sha,
@@ -543,6 +565,8 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
                 exclude_snapshot_ids=(snapshot.id,),
                 exclude_commit_schema=(snapshot.commit_sha.lower(), snapshot.schema_version),
                 default_max_snapshots=settings.default_max_snapshots,
+                branch=avail_branch_filter,
+                schema_version=schema_version,
             )
             runtime.metrics.snapshot_downloads.inc(encoding=encoding_raw, outcome="not_found")
             return error_response(
@@ -673,32 +697,37 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
             )
 
         try:
-            expected_prefix = portal_object_prefix(repo_id=repo.id, commit_sha=snapshot.commit_sha)
+            canonical_prefix = validate_portal_prefix(
+                snapshot.portal_prefix.strip(),
+                repo_id=repo.id,
+                commit_sha=snapshot.commit_sha,
+            )
         except StorageError:
             return error_response(
                 "Portal bundle is not available for this repository.",
                 status_code=404,
                 headers=_NO_STORE_HEADERS,
             )
-        if snapshot.portal_prefix.strip().rstrip("/") != expected_prefix:
-            return error_response(
-                "Portal bundle is not available for this repository.",
-                status_code=404,
-                headers=_NO_STORE_HEADERS,
-            )
 
-        ticket, expires_at = runtime.get_portal_signer().sign(
-            repo_id=repo.id,
-            commit_sha=snapshot.commit_sha,
-            ttl_seconds=runtime.portal_ticket_ttl_seconds,
-        )
+        try:
+            ticket, expires_at = runtime.get_portal_signer().sign(
+                repo_id=repo.id,
+                commit_sha=snapshot.commit_sha,
+                portal_prefix=canonical_prefix,
+                ttl_seconds=runtime.portal_ticket_ttl_seconds,
+                max_expires_at=principal.expires_at,
+            )
+        except PortalTicketConfigurationError as exc:
+            return error_response(str(exc), status_code=503, headers=_NO_STORE_HEADERS)
+        except PortalTicketError as exc:
+            return error_response(str(exc), status_code=401, headers=_NO_STORE_HEADERS)
         return orjson_response(
             {
                 "ticket": ticket,
                 "repo_id": repo.id,
                 "branch": snapshot.branch,
                 "commit_sha": snapshot.commit_sha,
-                "portal_prefix": expected_prefix,
+                "portal_prefix": canonical_prefix,
                 "portal_built_at": format_iso(snapshot.portal_built_at),
                 "expires_at": expires_at.isoformat(),
                 "portal_path": f"/v1/portal/{ticket}/",
@@ -799,10 +828,23 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
                 headers=_NO_STORE_HEADERS,
             )
 
+        try:
+            canonical_prefix = validate_portal_prefix(
+                snapshot.portal_prefix.strip(),
+                repo_id=repo.id,
+                commit_sha=snapshot.commit_sha,
+            )
+        except StorageError:
+            return error_response(
+                "Portal bundle is not available for this repository.",
+                status_code=404,
+                headers=_NO_STORE_HEADERS,
+            )
+
         return await _stream_portal_asset(
             request,
             runtime,
-            portal_prefix=snapshot.portal_prefix,
+            portal_prefix=canonical_prefix,
             raw_asset_path=asset_path,
             public_api_url=settings.public_api_url,
         )
@@ -866,7 +908,9 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
             return principal_or_err
         principal = principal_or_err
 
-        rate_err = await enforce_token_rate_limit(principal, runtime)
+        settings = await get_effective_settings(runtime.store)
+
+        rate_err = await enforce_token_rate_limit(principal, runtime, settings=settings)
         if rate_err is not None:
             runtime.metrics.embed_requests.inc(outcome="rate_limited")
             return rate_err
@@ -880,7 +924,6 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
         except ValidationError as exc:
             return error_response(format_validation_error(exc), status_code=400)
 
-        settings = await get_effective_settings(runtime.store)
         if not settings.enable_embeddings:
             runtime.metrics.embed_requests.inc(outcome="disabled")
             return error_response("Remote embeddings are disabled by server settings.", status_code=503)

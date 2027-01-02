@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import logging
 import math
+from typing import Any, cast
 
 import orjson
 import pytest
@@ -123,3 +124,151 @@ def test_configure_json_logging_sanitizes_extra_and_exceptions() -> None:
     buf2 = io.StringIO()
     logger2 = configure_json_logging("svc-embed", level="NOT_A_LEVEL", stream=buf2)
     assert logger2.level == logging.INFO
+    # M24: httpx/httpcore loggers are quieted to WARNING by default
+    assert logging.getLogger("httpx").level == logging.WARNING
+    assert logging.getLogger("httpcore").level == logging.WARNING
+
+    # M24: stricter service log level (ERROR) keeps noisy loggers at least as quiet as service level
+    configure_json_logging("svc-embed", level="ERROR", stream=io.StringIO())
+    assert logging.getLogger("httpx").level == logging.ERROR
+    assert logging.getLogger("httpcore").level == logging.ERROR
+
+
+def test_json_logging_surrogate_safety_and_reserved_field_protection() -> None:
+    """Verify M24: lone UTF-16 surrogates never crash orjson, and extra keys cannot overwrite reserved fields."""
+    buf = io.StringIO()
+    logger = configure_json_logging("svc-\ud800-test", level="INFO", stream=buf)
+    logger.info(
+        "bad surrogate \ud800 in message",
+        extra={
+            "timestamp": "1970-01-01T00:00:00Z",
+            "level": "FAKE",
+            "service": "spoofed-service",
+            "logger": "spoofed-logger",
+            "exception": "spoofed-exc",
+            "safe_extra": "ok-\udc00-val",
+            "nested_surrogate": {"k-\ud801": ["v-\udfff"]},
+        },
+    )
+    try:
+        raise ValueError("exc-\ud800-boom")
+    except ValueError:
+        logger.exception("caught \udc00")
+
+    lines = [line for line in buf.getvalue().splitlines() if line.strip()]
+    assert len(lines) == 2
+
+    entry1 = orjson.loads(lines[0])
+    assert entry1["service"] == "svc-?-test"
+    assert entry1["level"] == "INFO"
+    assert entry1["timestamp"] != "1970-01-01T00:00:00Z"
+    assert entry1["logger"] == "svc-?-test"
+    assert entry1["message"] == "bad surrogate ? in message"
+    assert "exception" not in entry1
+    assert entry1["safe_extra"] == "ok-?-val"
+    assert entry1["nested_surrogate"] == {"k-?": ["v-?"]}
+
+    entry2 = orjson.loads(lines[1])
+    assert entry2["message"] == "caught ?"
+    assert "ValueError: exc-?-boom" in entry2["exception"]
+
+    # Valid non-ASCII UTF-8 (accented chars & emoji) is preserved untouched
+    buf_utf8 = io.StringIO()
+    logger_utf8 = configure_json_logging("api-index", level="INFO", stream=buf_utf8)
+    logger_utf8.info("café 🚀", extra={"tag": "日本語"})
+    entry_utf8 = orjson.loads(buf_utf8.getvalue().strip())
+    assert entry_utf8["message"] == "café 🚀"
+    assert entry_utf8["tag"] == "日本語"
+
+
+def test_metrics_registry_cardinality_cap_finite_histograms_and_thread_safety() -> None:
+    """Verify H2 + L-API-7: max_series cardinality cap, Histogram +/-Inf rejection, and locked render_lines()."""
+    import threading
+
+    with pytest.raises(ValueError, match="max_series"):
+        MetricsRegistry(max_series=0)
+    with pytest.raises(ValueError, match="max_series"):
+        MetricsRegistry(max_series=cast(Any, True))
+
+    reg = MetricsRegistry(max_series=4)
+    assert reg.max_series == 4
+    ctr = reg.counter("req_total", "Requests", labels=("method",))
+    gauge = reg.gauge("active_gauge", "Active", labels=("slot",))
+    hist = reg.histogram("lat_seconds", "Latency", labels=("op",), buckets=(0.1, 1.0))
+
+    # Consume all 4 series slots across Counter, Gauge, Histogram
+    ctr.inc(method="GET")
+    ctr.inc(method="POST")
+    gauge.set(1.0, slot="a")
+    hist.observe(0.05, op="read")
+    assert reg.series_count == 4
+    assert reg.dropped_series_count == 0
+
+    # Existing series still update even at capacity
+    ctr.inc(2.0, method="GET")
+    gauge.inc(3.0, slot="a")
+    gauge.dec(1.0, slot="a")
+    hist.observe(0.5, op="read")
+    assert reg.series_count == 4
+    assert reg.dropped_series_count == 0
+
+    # New series beyond max_series are safely dropped (no OOM, no exception)
+    ctr.inc(method="EVIL_METHOD_1")
+    gauge.set(99.0, slot="overflow_set")
+    gauge.inc(1.0, slot="overflow_inc")
+    hist.observe(0.2, op="overflow_hist")
+    assert reg.series_count == 4
+    assert reg.dropped_series_count == 4
+
+    rendered = reg.render_prometheus()
+    assert 'req_total{method="GET"} 3' in rendered
+    assert 'active_gauge{slot="a"} 3' in rendered
+    assert "EVIL_METHOD_1" not in rendered
+    assert "overflow_set" not in rendered
+    assert "overflow_inc" not in rendered
+    assert "overflow_hist" not in rendered
+
+    # L-API-7: Histogram.observe rejects NaN, +Inf, and -Inf
+    for non_finite in (math.nan, math.inf, -math.inf):
+        with pytest.raises(ValueError, match="finite"):
+            hist.observe(non_finite, op="read")
+
+    # L-API-7: Concurrent writes + direct render_lines() + render_prometheus() never race or deadlock
+    conc_reg = MetricsRegistry(max_series=1024)
+    c_conc = conc_reg.counter("c_conc", "Concurrent counter", labels=("k",))
+    g_conc = conc_reg.gauge("g_conc", "Concurrent gauge", labels=("k",))
+    h_conc = conc_reg.histogram("h_conc", "Concurrent histogram", labels=("k",), buckets=(0.5, 1.0))
+    errors: list[Exception] = []
+
+    def _writer(tid: int) -> None:
+        try:
+            for i in range(60):
+                lbl = f"t{tid}-{i}"
+                c_conc.inc(k=lbl)
+                g_conc.set(float(i), k=lbl)
+                h_conc.observe(0.25, k=lbl)
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def _reader() -> None:
+        try:
+            for _ in range(40):
+                c_conc.render_lines()
+                g_conc.render_lines()
+                h_conc.render_lines()
+                conc_reg.render_prometheus()
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=_writer, args=(0,)),
+        threading.Thread(target=_writer, args=(1,)),
+        threading.Thread(target=_reader),
+        threading.Thread(target=_reader),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+        assert not t.is_alive(), "Deadlock detected during concurrent metrics render"
+    assert errors == []

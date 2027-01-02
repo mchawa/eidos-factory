@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -32,7 +33,11 @@ class ApiIndexRepository(Protocol):
     """Async persistence contract for api-index HTTP routes, auth, webhooks, and admin management."""
 
     async def check_health(self) -> bool:
-        """Return True if PostgreSQL responds cleanly."""
+        """Return True if PostgreSQL responds cleanly and core api-index tables exist."""
+        ...
+
+    def transaction(self) -> AbstractAsyncContextManager[None]:
+        """Execute multiple repository mutations atomically inside a single transaction."""
         ...
 
     # --- Server Settings ---
@@ -103,22 +108,30 @@ class ApiIndexRepository(Protocol):
         self,
         *,
         enabled_only: bool = False,
+        enabled: bool | None = None,
+        forge: ForgeKind | None = None,
         repo_ids: Sequence[int] | None = None,
         search: str | None = None,
         limit: int = 500,
         offset: int = 0,
     ) -> list[RepoRecord]:
-        """List repositories with optional scoping, search, and pagination."""
+        """List repositories with optional scoping, search, forge/enabled filters, and pagination."""
         ...
 
     async def count_repos(
         self,
         *,
         enabled_only: bool = False,
+        enabled: bool | None = None,
+        forge: ForgeKind | None = None,
         repo_ids: Sequence[int] | None = None,
         search: str | None = None,
     ) -> int:
         """Count repositories matching list_repos filters."""
+        ...
+
+    async def get_repo_slugs_by_ids(self, repo_ids: Sequence[int]) -> dict[int, str]:
+        """Batch-fetch {repo_id: slug} for the specified repository IDs."""
         ...
 
     async def update_repo(
@@ -219,6 +232,8 @@ class ApiIndexRepository(Protocol):
         max_per_repo: Mapping[int, int] | None = None,
         default_limit: int = 5,
         exclude_snapshot_ids: Collection[int] | None = None,
+        branch: str | None = None,
+        schema_version: str | None = None,
     ) -> dict[int, list[SnapshotRecord]]:
         """Batch-fetch retained snapshots per repo ordered newest-first, preserving is_latest rows."""
         ...
@@ -255,6 +270,15 @@ class ApiIndexRepository(Protocol):
         offset: int = 0,
     ) -> list[IndexJobRecord]:
         """List index jobs ordered newest-first with optional filtering."""
+        ...
+
+    async def count_jobs(
+        self,
+        *,
+        repo_id: int | None = None,
+        status: JobStatus | None = None,
+    ) -> int:
+        """Count index jobs matching list_jobs filters."""
         ...
 
     async def get_active_jobs_for_repos(self, repo_ids: Sequence[int]) -> dict[int, list[IndexJobRecord]]:
@@ -308,6 +332,14 @@ class ApiIndexRepository(Protocol):
         """List API tokens ordered newest-first."""
         ...
 
+    async def count_api_tokens(
+        self,
+        *,
+        include_revoked: bool = True,
+    ) -> int:
+        """Count API tokens matching list_api_tokens filters."""
+        ...
+
     async def revoke_api_token(
         self,
         token_id: int,
@@ -342,12 +374,23 @@ class ApiIndexRepository(Protocol):
     async def list_audit_events(
         self,
         *,
+        actor: str | None = None,
         target_type: str | None = None,
         action: str | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[AuditEventRecord]:
         """List audit events ordered newest-first."""
+        ...
+
+    async def count_audit_events(
+        self,
+        *,
+        actor: str | None = None,
+        target_type: str | None = None,
+        action: str | None = None,
+    ) -> int:
+        """Count audit events matching list_audit_events filters."""
         ...
 
     # --- Forge Credential Profiles ---
@@ -380,6 +423,15 @@ class ApiIndexRepository(Protocol):
         offset: int = 0,
     ) -> list[ForgeCredentialRecord]:
         """List forge credential profiles ordered by ID."""
+        ...
+
+    async def count_forge_credentials(
+        self,
+        *,
+        forge: DiscoveryForgeKind | None = None,
+        auth_kind: CredentialAuthKind | None = None,
+    ) -> int:
+        """Count forge credential profiles matching list_forge_credentials filters."""
         ...
 
     async def get_forge_credential_usage_counts(self, credential_ids: Sequence[int]) -> dict[int, tuple[int, int]]:
@@ -456,6 +508,15 @@ class ApiIndexRepository(Protocol):
         offset: int = 0,
     ) -> list[DiscoverySourceRecord]:
         """List discovery sources ordered by ID."""
+        ...
+
+    async def count_discovery_sources(
+        self,
+        *,
+        forge: DiscoveryForgeKind | None = None,
+        enabled_only: bool | None = None,
+    ) -> int:
+        """Count discovery sources matching list_discovery_sources filters."""
         ...
 
     async def update_discovery_source(

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+import os
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
@@ -36,6 +37,17 @@ from factory_core.db.types import (
     ensure_utc,
     validate_trigger_source,
 )
+from factory_core.security.guards import validate_branch_name
+
+DEFAULT_DB_POOL_SIZE: int = 5
+DEFAULT_DB_MAX_OVERFLOW: int = 10
+DEFAULT_DB_POOL_RECYCLE: int = 1800
+DEFAULT_PG_KEEPALIVE_CONNECT_ARGS: Mapping[str, int] = {
+    "keepalives": 1,
+    "keepalives_idle": 30,
+    "keepalives_interval": 10,
+    "keepalives_count": 5,
+}
 
 _ENQUEUE_JOB_SQL_NOW = text(
     """
@@ -110,8 +122,11 @@ def normalize_psycopg_url(url: str) -> str:
     normalized = cleaned if scheme == "postgresql+psycopg" else f"postgresql+psycopg://{rest}"
     try:
         parsed = urlsplit(normalized)
+        port = parsed.port
     except ValueError:
         raise ValueError("DATABASE_URL is not a valid PostgreSQL URL.") from None
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("DATABASE_URL port must be between 1 and 65535.")
     if parsed.netloc.count("@") > 1:
         raise ValueError("DATABASE_URL contains an unencoded '@' in userinfo; percent-encode '@' as '%40'.")
     if not parsed.hostname and not parsed.path.strip("/"):
@@ -123,29 +138,84 @@ def _orjson_dumps(value: Any) -> str:
     return orjson.dumps(value).decode("utf-8")
 
 
+def _resolve_int_setting(
+    value: int | None,
+    *,
+    env_var: str,
+    default: int,
+    min_value: int,
+    max_value: int,
+) -> int:
+    if value is not None:
+        if isinstance(value, bool) or not isinstance(value, int) or not (min_value <= value <= max_value):
+            raise ValueError(f"{env_var} must be an integer between {min_value} and {max_value}.")
+        return value
+    raw = os.environ.get(env_var, "").strip()
+    if not raw:
+        return default
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{env_var} must be an integer between {min_value} and {max_value}.") from exc
+    if not (min_value <= parsed <= max_value):
+        raise ValueError(f"{env_var} must be an integer between {min_value} and {max_value}.")
+    return parsed
+
+
 def create_postgres_engine(database_url: str, **kwargs: Any) -> AsyncEngine:
-    """Create a SQLAlchemy AsyncEngine backed by Psycopg v3 and orjson JSONB serialization."""
+    """Create a SQLAlchemy AsyncEngine backed by Psycopg v3, libpq TCP keepalives, and orjson JSONB serialization."""
+    normalized_url = normalize_psycopg_url(database_url)
+    engine_kwargs: dict[str, Any] = dict(kwargs)
+    if normalized_url.startswith(("postgresql+psycopg://", "postgresql://", "postgres://")):
+        merged_connect_args: dict[str, Any] = dict(DEFAULT_PG_KEEPALIVE_CONNECT_ARGS)
+        caller_connect_args = engine_kwargs.get("connect_args")
+        if isinstance(caller_connect_args, Mapping):
+            merged_connect_args.update(caller_connect_args)
+        engine_kwargs["connect_args"] = merged_connect_args
     return create_async_engine(
-        normalize_psycopg_url(database_url),
+        normalized_url,
         json_serializer=_orjson_dumps,
         json_deserializer=orjson.loads,
-        **kwargs,
+        **engine_kwargs,
     )
 
 
 def create_async_db_engine(
     database_url: str,
     *,
-    pool_size: int = 10,
-    max_overflow: int = 20,
+    pool_size: int | None = None,
+    max_overflow: int | None = None,
+    pool_recycle: int | None = None,
     pool_pre_ping: bool = True,
     **kwargs: Any,
 ) -> AsyncEngine:
-    """Create a pooled SQLAlchemy AsyncEngine using Psycopg v3 and orjson JSONB serialization."""
+    """Create a pooled SQLAlchemy AsyncEngine using Psycopg v3, env-configurable pool sizing, and orjson JSONB serialization."""
     engine_kwargs: dict[str, Any] = dict(kwargs)
     if "poolclass" not in engine_kwargs:
-        engine_kwargs.setdefault("pool_size", pool_size)
-        engine_kwargs.setdefault("max_overflow", max_overflow)
+        resolved_pool_size = _resolve_int_setting(
+            pool_size,
+            env_var="DB_POOL_SIZE",
+            default=DEFAULT_DB_POOL_SIZE,
+            min_value=1,
+            max_value=100,
+        )
+        resolved_max_overflow = _resolve_int_setting(
+            max_overflow,
+            env_var="DB_MAX_OVERFLOW",
+            default=DEFAULT_DB_MAX_OVERFLOW,
+            min_value=0,
+            max_value=200,
+        )
+        resolved_pool_recycle = _resolve_int_setting(
+            pool_recycle,
+            env_var="DB_POOL_RECYCLE",
+            default=DEFAULT_DB_POOL_RECYCLE,
+            min_value=-1,
+            max_value=86_400,
+        )
+        engine_kwargs.setdefault("pool_size", resolved_pool_size)
+        engine_kwargs.setdefault("max_overflow", resolved_max_overflow)
+        engine_kwargs.setdefault("pool_recycle", resolved_pool_recycle)
         engine_kwargs.setdefault("pool_pre_ping", pool_pre_ping)
     return create_postgres_engine(database_url, **engine_kwargs)
 
@@ -231,8 +301,17 @@ async def enqueue_index_job_in_session(
     resetting ``attempts = 0``, ``max_attempts = EXCLUDED.max_attempts``, and ``error_message = NULL``.
     """
     valid_source = validate_trigger_source(trigger_source)
-    if not (1 <= max_attempts <= 20):
+    if isinstance(priority, bool) or not isinstance(priority, int) or not (0 <= priority <= 1000):
+        raise ValueError("priority must be an integer between 0 and 1000.")
+    if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or not (1 <= max_attempts <= 20):
         raise ValueError("max_attempts must be between 1 and 20.")
+    cleaned_branch: str | None = None
+    if branch is not None:
+        if not isinstance(branch, str):
+            raise ValueError("Branch name must be a string.")
+        stripped_branch = branch.strip()
+        if stripped_branch:
+            cleaned_branch = validate_branch_name(stripped_branch)
     target_run_after = ensure_utc(run_after)
 
     await session.execute(text("SELECT pg_advisory_xact_lock(:repo_id)"), {"repo_id": repo_id})
@@ -242,7 +321,7 @@ async def enqueue_index_job_in_session(
     if repo_res is None:
         raise KeyError(f"Repository {repo_id} not found.")
     default_branch = repo_res if isinstance(repo_res, str) else str(getattr(repo_res, "default_branch", "main"))
-    target_branch = (branch or default_branch).strip() or default_branch
+    target_branch = cleaned_branch if cleaned_branch is not None else validate_branch_name(default_branch)
 
     params: dict[str, Any] = {
         "repo_id": repo_id,
@@ -262,6 +341,10 @@ async def enqueue_index_job_in_session(
 
 
 __all__ = [
+    "DEFAULT_DB_MAX_OVERFLOW",
+    "DEFAULT_DB_POOL_RECYCLE",
+    "DEFAULT_DB_POOL_SIZE",
+    "DEFAULT_PG_KEEPALIVE_CONNECT_ARGS",
     "audit_to_record",
     "check_db_health",
     "create_async_db_engine",

@@ -76,6 +76,7 @@ export function ConfirmActionButton({
         <AlertDialogFooter>
           <AlertDialogCancel>{cancelLabel}</AlertDialogCancel>
           <AlertDialogAction
+            disabled={disabled}
             onClick={() => {
               setOpen(false);
               onConfirm();

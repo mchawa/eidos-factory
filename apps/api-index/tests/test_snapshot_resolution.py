@@ -233,7 +233,7 @@ def test_closest_merge_base_resolution_all_cases(tmp_path: Path) -> None:
     app = build_api_index_app(store=store, snapshot_store=fs_store)
 
     with TestClient(app) as client:
-        # 1. Exact hit (merge-base = D, mixed case normalized cleanly) -> immutable 200
+        # 1. Exact hit (merge-base = D, mixed case normalized cleanly) -> immutable private 200
         chosen, status, hdrs = _resolve_snapshot_with_api(
             client,
             repo_id=repo_id,
@@ -244,7 +244,8 @@ def test_closest_merge_base_resolution_all_cases(tmp_path: Path) -> None:
         )
         assert chosen == sha_d
         assert status == 200
-        assert hdrs["cache-control"] == "public, max-age=31536000, immutable"
+        assert hdrs["cache-control"] == "private, max-age=31536000, immutable"
+        assert "authorization" in hdrs["vary"].lower()
 
         # 2. Fresh branch ahead of cache (merge-base = F, building) -> 404 -> newest ancestor E
         chosen, status, hdrs = _resolve_snapshot_with_api(
@@ -257,7 +258,8 @@ def test_closest_merge_base_resolution_all_cases(tmp_path: Path) -> None:
         )
         assert chosen == sha_e
         assert status == 200
-        assert hdrs["cache-control"] == "public, max-age=31536000, immutable"
+        assert hdrs["cache-control"] == "private, max-age=31536000, immutable"
+        assert "authorization" in hdrs["vary"].lower()
 
         # 3. Coalesced commit (merge-base = D1 between C and D) -> 404 -> newest cached ancestor C (NOT D!)
         chosen, status, hdrs = _resolve_snapshot_with_api(
@@ -270,7 +272,8 @@ def test_closest_merge_base_resolution_all_cases(tmp_path: Path) -> None:
         )
         assert chosen == sha_c
         assert status == 200
-        assert hdrs["cache-control"] == "public, max-age=31536000, immutable"
+        assert hdrs["cache-control"] == "private, max-age=31536000, immutable"
+        assert "authorization" in hdrs["vary"].lower()
 
         # 4. Stale / long-lived branch (merge-base = B older than C) -> 404 -> oldest compatible C (NOT E!)
         chosen, status, hdrs = _resolve_snapshot_with_api(
@@ -283,7 +286,8 @@ def test_closest_merge_base_resolution_all_cases(tmp_path: Path) -> None:
         )
         assert chosen == sha_c
         assert status == 200
-        assert hdrs["cache-control"] == "public, max-age=31536000, immutable"
+        assert hdrs["cache-control"] == "private, max-age=31536000, immutable"
+        assert "authorization" in hdrs["vary"].lower()
 
         # 5. Shallow --depth 1 clone (no local merge_base / history) -> falls back to latest (E)
         chosen, status, hdrs = _resolve_snapshot_with_api(
@@ -337,7 +341,8 @@ def test_closest_merge_base_resolution_all_cases(tmp_path: Path) -> None:
         )
         assert chosen == sha_e
         assert status == 200
-        assert hdrs["cache-control"] == "public, max-age=31536000, immutable"
+        assert hdrs["cache-control"] == "private, max-age=31536000, immutable"
+        assert "authorization" in hdrs["vary"].lower()
 
         # 6. Zero compatible schema versions -> returns None (never pulls incompatible latest)
         chosen, status, _ = _resolve_snapshot_with_api(
@@ -547,7 +552,7 @@ def test_available_snapshots_bounds_backfill_is_latest_and_openapi_schema(tmp_pa
     raw_spec = fast_yaml.safe_load(openapi_path.read_text(encoding="utf-8"))
     assert isinstance(raw_spec, dict)
     spec = cast(dict[str, Any], raw_spec)
-    assert spec["info"]["version"] == "1.2.0"
+    assert spec["info"]["version"] == "1.3.0"
     schemas = spec["components"]["schemas"]
     assert set(schemas["RetainedSnapshotSummary"]["required"]) == {
         "commit_sha",

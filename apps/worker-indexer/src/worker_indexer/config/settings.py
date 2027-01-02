@@ -35,6 +35,7 @@ DEFAULT_DISCOVERY_HTTP_TIMEOUT_SECONDS = 15.0
 DEFAULT_DISCOVERY_MAX_PAGES = 100
 DEFAULT_DISCOVERY_BASE_BACKOFF_SECONDS = 60
 DEFAULT_DISCOVERY_MAX_BACKOFF_SECONDS = 3600
+DEFAULT_SHUTDOWN_GRACE_SECONDS = 15.0
 
 
 def _parse_bool(raw: str | None, *, default: bool) -> bool:
@@ -117,6 +118,7 @@ class IndexerWorkerConfig(BaseModel):
     discovery_max_pages: int = Field(default=DEFAULT_DISCOVERY_MAX_PAGES, ge=1)
     discovery_base_backoff_seconds: int = Field(default=DEFAULT_DISCOVERY_BASE_BACKOFF_SECONDS, ge=1)
     discovery_max_backoff_seconds: int = Field(default=DEFAULT_DISCOVERY_MAX_BACKOFF_SECONDS, ge=1)
+    shutdown_grace_seconds: float = Field(default=DEFAULT_SHUTDOWN_GRACE_SECONDS, ge=0.0)
     allow_private_clone_hosts: bool = False
     allow_loopback_clone_hosts: bool = False
     embed_service_url: str | None = None
@@ -131,6 +133,7 @@ class IndexerWorkerConfig(BaseModel):
         "reclaim_interval_seconds",
         "discovery_tick_seconds",
         "discovery_http_timeout_seconds",
+        "shutdown_grace_seconds",
     )
     @classmethod
     def _validate_finite_float(cls, value: float) -> float:
@@ -279,6 +282,12 @@ def load_worker_config_from_env(env: Mapping[str, str] | None = None) -> Indexer
             minimum=1,
             name="INDEXER_DISCOVERY_MAX_BACKOFF_SECONDS",
         ),
+        shutdown_grace_seconds=_parse_float(
+            source.get("INDEXER_SHUTDOWN_GRACE_SECONDS"),
+            default=DEFAULT_SHUTDOWN_GRACE_SECONDS,
+            minimum=0.0,
+            name="INDEXER_SHUTDOWN_GRACE_SECONDS",
+        ),
         allow_private_clone_hosts=_parse_bool(source.get("INDEXER_ALLOW_PRIVATE_CLONE_HOSTS"), default=False),
         allow_loopback_clone_hosts=_parse_bool(source.get("INDEXER_ALLOW_LOOPBACK_CLONE_HOSTS"), default=False),
         embed_service_url=embed_service_url,
@@ -310,6 +319,7 @@ __all__ = [
     "DEFAULT_POLL_TICK_SECONDS",
     "DEFAULT_PORTAL_BUILD_TIMEOUT_SECONDS",
     "DEFAULT_RECLAIM_INTERVAL_SECONDS",
+    "DEFAULT_SHUTDOWN_GRACE_SECONDS",
     "MAX_MATCHED_BRANCHES_PER_REPO_LIMIT",
     "MIN_ORPHAN_GC_AGE_SECONDS",
     "IndexerWorkerConfig",

@@ -332,11 +332,29 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
         PostgresWorkerIndexerRepository()
 
     async def _run() -> None:
-        # check_health (session_factory success/failure + engine path)
-        repo_ok, _ = _pg_repo_with([_FakeResult(scalar=1)])
+        # check_health verifies core worker tables exist via to_regclass (session_factory + engine paths)
+        repo_ok, ok_sessions = _pg_repo_with([_FakeResult(scalar=True)])
         assert await repo_ok.check_health() is True
+        health_sql = ok_sessions[0].executed_sql[0]
+        for tbl in ("snapshots", "index_jobs", "repo_poll_state", "repos"):
+            assert f"to_regclass('{tbl}')" in health_sql
+        repo_missing_tables, _ = _pg_repo_with([_FakeResult(scalar=False)])
+        assert await repo_missing_tables.check_health() is False
         repo_down, _ = _pg_repo_with([OperationalError("SELECT 1", {}, Exception("down"))])
         assert await repo_down.check_health() is False
+
+        # H17: check_health enforces bounded timeout via asyncio.wait_for and returns False on stall
+        @asynccontextmanager
+        async def _slow_session_factory() -> AsyncGenerator[Any]:
+            class _SlowSession:
+                async def execute(self, _stmt: Any) -> _FakeResult:
+                    await asyncio.sleep(5.0)
+                    return _FakeResult(scalar=True)
+
+            yield _SlowSession()
+
+        repo_slow = PostgresWorkerIndexerRepository(session_factory=_slow_session_factory)
+        assert await repo_slow.check_health(timeout_seconds=0.05) is False
 
         # Settings, repos LEFT JOIN repo_poll_state, and record_repo_poll_result atomic upsert (ZERO writes to repos!)
         settings_map: dict[str, Any] = {
@@ -402,7 +420,10 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
         got_repo = await pg_basic.get_repo(1)
         assert got_repo is not None and got_repo.portal_enabled is False
         assert len(await pg_basic.list_repos_due_for_poll(now=now)) == 1
-        assert "LEFT OUTER JOIN repo_poll_state" in basic_sessions[2].executed_sql[0]
+        due_sql = basic_sessions[2].executed_sql[0]
+        assert "LEFT OUTER JOIN repo_poll_state" in due_sql
+        assert "coalesce(repos.poll_interval_seconds" in due_sql.lower()
+        assert "> %(coalesce_" in due_sql or "> 0" in due_sql
 
         polled = await pg_basic.record_repo_poll_result(
             1, next_poll_at=now + timedelta(minutes=5), last_remote_sha="a" * 40, failed=True
@@ -817,8 +838,8 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
                 return None
 
             async def execute(self, stmt: Any, _params: Any = None) -> _FakeResult:
-                if "SELECT 1" in str(stmt):
-                    return _FakeResult(scalar=1)
+                if "to_regclass" in str(stmt):
+                    return _FakeResult(scalar=True)
                 if "pg_advisory_unlock" in str(stmt) and self.fail_unlock:
                     raise asyncio.CancelledError
                 return _FakeResult(scalar=True)
@@ -839,6 +860,15 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
         conn_ok = _FakeConn(fail_unlock=False)
         pg_eng_ok = PostgresWorkerIndexerRepository(engine=cast(Any, _FakeEngine(conn_ok)))
         assert await pg_eng_ok.check_health() is True
+
+        class _StalledConn(_FakeConn):
+            async def execute(self, stmt: Any, _params: Any = None) -> _FakeResult:
+                del stmt
+                await asyncio.sleep(5.0)
+                return _FakeResult(scalar=True)
+
+        pg_eng_stalled = PostgresWorkerIndexerRepository(engine=cast(Any, _FakeEngine(_StalledConn(fail_unlock=False))))
+        assert await pg_eng_stalled.check_health(timeout_seconds=0.05) is False
         async with pg_eng_ok.leader_lock() as got_ok:
             assert got_ok is True
         async with pg_eng_ok.repo_lock(42):
@@ -1052,6 +1082,121 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
             details={"source_id": 3, "slug": "acme/disc"},
         )
         assert any("INSERT INTO audit_events" in sql for sess in disc_sessions for sql in sess.executed_sql)
+
+        # H9 + H12: upsert_discovered_repo migrates single-default tracked_branches on rename, preserves custom patterns,
+        # and raises KeyError when repo disappears concurrently during upsert.
+        renamed_single_map = {**owned_repo_map, "default_branch": "develop", "tracked_branches": ["develop"]}
+        custom_multi_map = {**owned_repo_map, "default_branch": "main", "tracked_branches": ["main", "release/*"]}
+        custom_renamed_map = {**custom_multi_map, "default_branch": "develop"}
+        pg_h9, h9_sessions = _pg_repo_with(
+            [
+                _FakeResult(mapping=None),  # conflict -> select existing single-default repo
+                _FakeResult(mapping={**owned_repo_map, "default_branch": "main", "tracked_branches": ["main"]}),
+                _FakeResult(mapping=renamed_single_map),
+                _FakeResult(mapping=None),  # conflict -> select existing multi-branch repo
+                _FakeResult(mapping=custom_multi_map),
+                _FakeResult(mapping=custom_renamed_map),
+                _FakeResult(mapping=None),  # conflict -> repo concurrently deleted before SELECT
+                _FakeResult(mapping=None),
+            ]
+        )
+        res_single = await pg_h9.upsert_discovered_repo(
+            source_id=3,
+            forge="github",
+            slug="acme/disc",
+            default_branch="develop",
+            clone_url="https://github.com/acme/disc.git",
+            token_env=None,
+            webhook_secret_env=None,
+            default_index_enabled=True,
+        )
+        assert res_single.outcome == "updated" and res_single.default_branch_changed is True
+        assert res_single.repo.tracked_branches == ("develop",)
+        assert "tracked_branches" in h9_sessions[0].executed_sql[2]
+
+        res_multi = await pg_h9.upsert_discovered_repo(
+            source_id=3,
+            forge="github",
+            slug="acme/disc",
+            default_branch="develop",
+            clone_url="https://github.com/acme/disc.git",
+            token_env=None,
+            webhook_secret_env=None,
+            default_index_enabled=True,
+        )
+        assert res_multi.outcome == "updated" and res_multi.default_branch_changed is True
+        assert res_multi.repo.tracked_branches == ("main", "release/*")
+
+        with pytest.raises(KeyError, match="deleted concurrently"):
+            await pg_h9.upsert_discovered_repo(
+                source_id=3,
+                forge="github",
+                slug="acme/disc",
+                default_branch="main",
+                clone_url="https://github.com/acme/disc.git",
+                token_env=None,
+                webhook_secret_env=None,
+                default_index_enabled=True,
+            )
+
+        # H13 + L-WORKER-3: cancel_running_job and release_job_lease SQL paths
+        cancel_job_m = IndexJob(
+            id=80,
+            repo_id=1,
+            branch="main",
+            trigger_source="poll",
+            status="running",
+            priority=100,
+            attempts=1,
+            max_attempts=3,
+            run_after=now,
+            worker_id="w-1",
+            created_at=now,
+            updated_at=now,
+        )
+        release_job_m = IndexJob(
+            id=81,
+            repo_id=1,
+            branch="main",
+            trigger_source="poll",
+            status="running",
+            priority=100,
+            attempts=2,
+            max_attempts=3,
+            run_after=now,
+            worker_id="w-1",
+            created_at=now,
+            updated_at=now,
+        )
+        pg_ctrl, ctrl_sessions = _pg_repo_with(
+            [
+                _FakeResult(scalar=1),  # cancel_running_job repo_id
+                _FakeResult(scalar=None),  # advisory lock
+                _FakeResult(scalar=cancel_job_m),  # fenced running row
+                _FakeResult(scalar=None),  # cancel_running_job missing -> False
+                _FakeResult(scalar=1),  # release_job_lease (requeue) repo_id
+                _FakeResult(scalar=None),  # advisory lock
+                _FakeResult(scalar=release_job_m),  # fenced running row
+                _FakeResult(scalar=None),  # no newer queued -> requeue
+                _FakeResult(rowcount=1),  # UPDATE back to queued
+                _FakeResult(scalar=1),  # release_job_lease (superseded) repo_id
+                _FakeResult(scalar=None),
+                _FakeResult(scalar=release_job_m),
+                _FakeResult(scalar=99),  # newer queued -> cancel
+                _FakeResult(scalar=None),  # release_job_lease missing -> False
+            ]
+        )
+        assert await pg_ctrl.cancel_running_job(80, "w-1", 1, "Repository disabled") is True
+        assert cancel_job_m.status == "cancelled" and cancel_job_m.finished_at is not None
+        assert await pg_ctrl.cancel_running_job(999, "w-1", 1, "missing") is False
+
+        assert await pg_ctrl.release_job_lease(81, "w-1", 2, reason="SIGTERM") is True
+        assert "greatest(index_jobs.attempts" in ctrl_sessions[2].executed_sql[4].lower()
+
+        release_job_m.status = "running"
+        assert await pg_ctrl.release_job_lease(81, "w-1", 2, reason="SIGTERM") is True
+        assert release_job_m.status == "cancelled"
+        assert await pg_ctrl.release_job_lease(999, "w-1", 1) is False
 
     asyncio.run(_run())
 

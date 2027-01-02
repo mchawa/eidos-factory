@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
+
 import pytest
 
 from factory_core.security import (
@@ -52,6 +54,19 @@ def test_ssrf_and_secret_env_guards() -> None:
         "https://168.63.129.16/metadata",
         "https://[fd00:ec2::254]/latest",
         "https://[fec0::1]/repo.git",
+        "https://[::ffff:0:169.254.169.254]/latest",  # RFC 2765 SIIT IPv4-translated IPv6
+        "https://[::ffff:0:127.0.0.1]/repo.git",
+        "https://[::ffff:0:10.0.0.1]/repo.git",
+        "https://[::ffff:0:8.8.8.8]/repo.git",
+        "https://sub.metadata.google.internal/computeMetadata/v1/",
+        "https://a.b.metadata.google.internal./computeMetadata/v1/",
+        "https://sub.metadata.goog/computeMetadata/v1/",
+        "https://sub.metadata.azure.com/metadata",
+        "https://sub.metadata.ec2.internal/latest",
+        "https://sub.instance-data.ec2.internal/latest",
+        "https://255.255.255.255/repo.git",
+        "https://0xffffffff/repo.git",
+        "https://[::ffff:255.255.255.255]/repo.git",
         "https://100.64.0.1/repo.git",  # CGNAT trap
         "https://10.0.0.1/repo.git",
         "https://127.0.0.1/repo.git",
@@ -77,11 +92,23 @@ def test_ssrf_and_secret_env_guards() -> None:
         with pytest.raises(ValueError):
             validate_clone_url(bad_url, forge="bare_git")
 
-    # Even with allow_private_host=True, http:// to public 6to4 or mixed Teredo is rejected; private IP/host is allowed
-    with pytest.raises(ValueError):
-        validate_clone_url("http://[2002:0808:0808::1]/repo.git", allow_private_host=True)
-    with pytest.raises(ValueError):
-        validate_clone_url("http://[2001:0000:0808:0808:0000:0000:f5ff:fffe]/repo.git", allow_private_host=True)
+    # Even with allow_private_host=True, SIIT IPv6, metadata subdomains, broadcast, public 6to4, and mixed Teredo are blocked
+    for always_blocked in (
+        "http://[2002:0808:0808::1]/repo.git",
+        "http://[2001:0000:0808:0808:0000:0000:f5ff:fffe]/repo.git",
+        "https://[::ffff:0:169.254.169.254]/latest",
+        "http://[::ffff:0:10.0.0.1]/repo.git",
+        "https://[::ffff:0:8.8.8.8]/repo.git",
+        "https://sub.metadata.google.internal/computeMetadata/v1/",
+        "http://sub.metadata.google.internal/computeMetadata/v1/",
+        "https://sub.metadata.ec2.internal/latest",
+        "https://255.255.255.255/repo.git",
+        "http://255.255.255.255/repo.git",
+        "https://0xffffffff/repo.git",
+        "https://[::ffff:255.255.255.255]/repo.git",
+    ):
+        with pytest.raises(ValueError):
+            validate_clone_url(always_blocked, allow_private_host=True, allow_loopback=True)
     assert validate_clone_url("http://10.1.2.3/org/repo.git", allow_private_host=True) == "http://10.1.2.3/org/repo.git"
     assert (
         validate_clone_url("http://gitea.internal/org/repo.git", allow_private_host=True)
@@ -103,6 +130,20 @@ def test_ssrf_and_secret_env_guards() -> None:
     assert "S3_" in FORBIDDEN_SECRET_ENV_PREFIXES
     assert "EMBED_" in FORBIDDEN_SECRET_ENV_PREFIXES
     assert "PORTAL_" in FORBIDDEN_SECRET_ENV_PREFIXES
+    for expected_prefix in (
+        "AWS_",
+        "GOOGLE_",
+        "AZURE_",
+        "PG",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "ALL_PROXY",
+        "API_INDEX_",
+        "CONSOLE_",
+        "ADMIN_",
+    ):
+        assert expected_prefix in FORBIDDEN_SECRET_ENV_PREFIXES
     assert validate_secret_env_ref("GITHUB_TOKEN", label="token_env") == "GITHUB_TOKEN"
     assert validate_secret_env_ref(None, label="token_env") is None
     assert validate_secret_env_ref("   ", label="token_env") is None
@@ -110,10 +151,13 @@ def test_ssrf_and_secret_env_guards() -> None:
     for denied in (
         "DATABASE_URL",
         "ADMIN_API_TOKEN",
+        "ADMIN_CUSTOM_SECRET",
         "EMBED_INTERNAL_TOKEN",
         "EMBED_UPSTREAM_API_KEY",
         "EMBED_CUSTOM_SECRET",
         "CONSOLE_SESSION_SECRET",
+        "CONSOLE_COOKIE_KEY",
+        "API_INDEX_INTERNAL_KEY",
         "PORTAL_SIGNING_SECRET",
         "PORTAL_TICKET_TTL_SECONDS",
         "PORTAL_CUSTOM_SECRET",
@@ -124,6 +168,17 @@ def test_ssrf_and_secret_env_guards() -> None:
         "S3_SECRET_ACCESS_KEY",
         "RUSTFS_SECRET_KEY",
         "POSTGRES_PASSWORD",
+        "PGPASSWORD",
+        "PGHOST",
+        "PGUSER",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "AZURE_CLIENT_SECRET",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "ALL_PROXY",
         "EIDOS_API_KEY",
         "INDEXER_WORK_DIR",
         "KUBERNETES_SERVICE_HOST",
@@ -332,3 +387,210 @@ def test_branch_pattern_validation_and_glob_matching() -> None:
     assert match_tracked_branches("feature/x", ("main", "release/*")) is False
     assert match_tracked_branches("", ("main",)) is False
     assert match_tracked_branches("main", ()) is False
+
+
+def test_redact_secrets_github_refresh_and_pem_headers() -> None:
+    """Verify L-API-5: redact_secrets scrubs ghr_ refresh tokens, full PEM blocks, and truncated PEM headers."""
+    import time
+
+    from factory_core.security import redact_secrets
+
+    dashes = "-" * 5
+    full_pem = f"{dashes}BEGIN RSA PRIVATE KEY{dashes}\nMIIEowIBAAKCAQEA1234/+=abc\n{dashes}END RSA PRIVATE KEY{dashes}"
+    escaped_pem = full_pem.replace("\n", "\\n")
+    truncated_pem = f"{dashes}BEGIN OPENSSH PRIVATE KEY{dashes}\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU"
+    header_only_pem = f"{dashes}BEGIN EC PRIVATE KEY{dashes}"
+    partial_header_pem = f"{dashes}BEGIN PRIVATE KEY---"
+    encrypted_pem = (
+        f"{dashes}BEGIN RSA PRIVATE KEY{dashes}\n"
+        "Proc-Type: 4,ENCRYPTED\n"
+        "DEK-Info: AES-128-CBC,AABBCCDD\n\n"
+        "MIIEowIBAAKCAQEA1234\n"
+        f"{dashes}END RSA PRIVATE KEY{dashes}"
+    )
+
+    msg = "refresh=ghr_RefreshSecretToken_0123456789 ok=yes"
+    scrubbed_ghr = redact_secrets(msg, ())
+    assert "ghr_RefreshSecretToken" not in scrubbed_ghr
+    assert scrubbed_ghr == "refresh=[REDACTED] ok=yes"
+
+    scrubbed_full = redact_secrets(f"before {full_pem}\nafter text", ())
+    assert "BEGIN RSA PRIVATE KEY" not in scrubbed_full
+    assert "MIIEowIBAAKCAQEA" not in scrubbed_full
+    assert scrubbed_full == "before [REDACTED]\nafter text"
+
+    scrubbed_escaped = redact_secrets(f"key='{escaped_pem}' done", ())
+    assert "BEGIN RSA PRIVATE KEY" not in scrubbed_escaped
+    assert "MIIEowIBAAKCAQEA" not in scrubbed_escaped
+    assert scrubbed_escaped == "key='[REDACTED]' done"
+
+    scrubbed_trunc = redact_secrets(f"err: {truncated_pem}", ())
+    assert "BEGIN OPENSSH PRIVATE KEY" not in scrubbed_trunc
+    assert "b3BlbnNzaC1rZXktdjE" not in scrubbed_trunc
+    assert scrubbed_trunc == "err: [REDACTED]"
+
+    scrubbed_hdr = redact_secrets(f"saw {header_only_pem} in payload", ())
+    assert "BEGIN EC PRIVATE KEY" not in scrubbed_hdr
+    assert scrubbed_hdr == "saw [REDACTED] in payload"
+
+    scrubbed_partial = redact_secrets(f"cut {partial_header_pem}", ())
+    assert "BEGIN PRIVATE KEY" not in scrubbed_partial
+    assert scrubbed_partial == "cut [REDACTED]"
+
+    scrubbed_enc = redact_secrets(f"enc={encrypted_pem} tail", ())
+    assert "Proc-Type" not in scrubbed_enc and "MIIEowIBAAKCAQEA" not in scrubbed_enc
+    assert scrubbed_enc == "enc=[REDACTED] tail"
+
+    # Linear-time guarantee on repeated BEGIN headers without END markers (no quadratic ReDoS)
+    pathological = (f"{dashes}BEGIN PRIVATE KEY{dashes} " * 500) + "tail"
+    t0 = time.perf_counter()
+    res = redact_secrets(pathological, ())
+    assert (time.perf_counter() - t0) < 0.2
+    assert "BEGIN PRIVATE KEY" not in res and res.endswith("tail")
+
+
+def test_validate_safe_regex_redos_and_discovery_validators() -> None:
+    """Verify M21: validate_safe_regex blocks nullable-{1} bypasses, polynomial/exponential ReDoS, and keeps safe filters fast."""
+    import time
+
+    from factory_core.db import (
+        compile_safe_regex,
+        validate_discovery_bounds,
+        validate_discovery_forge,
+        validate_org_or_group,
+        validate_safe_regex,
+        validate_topic_filter,
+    )
+
+    assert validate_safe_regex(None) is None
+    assert validate_safe_regex("   ") is None
+    assert compile_safe_regex("   ") is None
+
+    # Dangerous patterns: nullable {1} bypasses, repeated nullable groups, possessive quantifiers,
+    # exponential nested quantifiers, quantified alternations, and polynomial backtracking.
+    dangerous_patterns = (
+        # Nullable-group {1} consecutive unbounded bypasses (M21)
+        "^a*(){1}a*b",
+        "^a*(?:){1}a*b",
+        r"^a*(\b){1}a*b",
+        "^a*(?:^){1}a*b",
+        "^a*(?P<empty>){1}a*b",
+        "^a*(?:x{0}){1}a*b",
+        "^a*(?:(?#comment)){1}a*b",
+        # Repeated nullable groups
+        "()+",
+        "(?:){2}",
+        r"(\b)+",
+        "(?:^){1,3}",
+        # Polynomial backtracking (unbounded + excessive branching)
+        "a*a{1,32}b",
+        "a{1,32}a*b",
+        "a+a{0,31}b",
+        "a*a{0,1}a{0,1}a{0,1}a{0,1}a{0,1}b",
+        "a*(?:a|aa)(?:a|aa)(?:a|aa)(?:a|aa)(?:a|aa)b",
+        "^a*a{1,32}a*b",
+        "^a*a{1,5}a*a{1,5}b",
+        "^a*(?:a|aa)(?:a|aa)(?:a|aa)a*b",
+        # Exponential / nested / consecutive unbounded / possessive / unsupported extensions
+        ".*.*",
+        "(a+)+$",
+        "(a*)*",
+        "(a?)+",
+        "(?:a?)+b",
+        "(a|aa)+",
+        "(a|a?)+",
+        "(.*a){10}",
+        "a++",
+        "a*+",
+        "a?+",
+        "a{1,2}+",
+        r"(?P=foo)",
+        r"\1",
+        "(?=foo)bar",
+        "(?<=foo)bar",
+        "(?>foo)",
+        "(?(1)a|b)",
+        "(?i)foo",
+        "(?<bad)",
+        "(?Pbad)",
+        "(?P<unclosed",
+        "(?#unclosed",
+        "(?",
+        "a\nb",
+        "a" * 257,
+        "foo\\",
+        "[unclosed",
+        "[bad\\",
+        "(unclosed",
+        "unmatched)",
+        "*leading",
+        "a{65}",
+        "a{1,65}",
+        "a{3,1}",
+        "^.*a.*b",
+        "^[a-z]+-[a-z]+-[a-z]+$",
+        "a*aa*b",
+        "a{1,20}a{1,20}b",
+        "(a|b)(c|d)(e|f)(g|h)(i|j)(k|l)",
+    )
+    for bad in dangerous_patterns:
+        with pytest.raises(ValueError):
+            validate_safe_regex(bad)
+
+    with pytest.raises(ValueError):
+        validate_safe_regex(cast(Any, 123))
+
+    # Legitimate repo filter regexes remain fast (< 10ms on 512-char adversarial target)
+    safe_patterns = (
+        "^acme/(api|web|core)-[a-z0-9_-]+$",
+        r"^(?P<team>[a-z]+)/svc-[0-9]{1,3}$",
+        "^acme/.*-svc$",
+        r"\Aacme/[a-z]+/[a-z]+\Z",
+        "^acme/(api|web)-[a-z]+/[a-z]+$",
+        "^acme/(api|web|core|docs)-[a-z]+/[a-z]+$",
+        "^org/[a-z0-9_-]+/[a-z0-9_-]+$",
+        "^a*aa*b",
+        ".*-deprecated$",
+        "[]a]-svc",
+        "^acme/(?#note)foo$",
+        r"^acme/svc-\d{1,2}?$",
+    )
+    for pat in safe_patterns:
+        compiled = compile_safe_regex(pat)
+        assert compiled is not None
+        t0 = time.perf_counter()
+        compiled.search("a" * 512)
+        assert (time.perf_counter() - t0) < 0.01
+
+    # Discovery validator coverage
+    assert validate_discovery_forge("github") == "github"
+    assert validate_discovery_forge("gitlab") == "gitlab"
+    with pytest.raises(ValueError):
+        validate_discovery_forge("bare_git")
+    assert validate_org_or_group("github", "/Acme-Org/") == "acme-org"
+    assert validate_org_or_group("gitlab", "/Group/Sub_Group/Team/") == "group/sub_group/team"
+    for bad_forge, bad_org in (
+        ("github", ""),
+        ("github", "org/sub"),
+        ("github", "org..bad"),
+        ("gitlab", "group/bad.git"),
+        ("gitlab", "group//sub"),
+    ):
+        with pytest.raises(ValueError):
+            validate_org_or_group(bad_forge, bad_org)
+    with pytest.raises(ValueError):
+        validate_org_or_group("github", cast(Any, 123))
+    assert validate_topic_filter(None) == ()
+    assert validate_topic_filter([" Eidos ", "core", "eidos", ""]) == ("eidos", "core")
+    with pytest.raises(ValueError):
+        validate_topic_filter("eidos")
+    with pytest.raises(ValueError):
+        validate_topic_filter([123])
+    with pytest.raises(ValueError):
+        validate_topic_filter(["bad topic!"])
+    with pytest.raises(ValueError):
+        validate_topic_filter([f"t{i}" for i in range(33)])
+    validate_discovery_bounds(sync_interval_seconds=0)
+    validate_discovery_bounds(sync_interval_seconds=300)
+    with pytest.raises(ValueError):
+        validate_discovery_bounds(sync_interval_seconds=30)

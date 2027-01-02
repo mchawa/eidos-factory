@@ -6,10 +6,12 @@ import asyncio
 import contextlib
 import gzip
 import hashlib
+import inspect
 import logging
 import os
 import re
-import shutil
+import secrets
+import signal
 import sqlite3
 import stat
 import tempfile
@@ -19,12 +21,12 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
+from urllib.parse import quote
 
 import orjson
 from compression import zstd
 
 from factory_core.db.types import (
-    POLLER_LEADER_LOCK_KEY,
     RepoRecord,
     ServerSettingsRecord,
     SnapshotCreate,
@@ -37,9 +39,9 @@ from factory_core.storage import (
     SnapshotStore,
     StorageError,
     portal_object_key,
-    portal_object_prefix,
     snapshot_object_key,
     validate_portal_asset_path,
+    validate_prefix,
 )
 from worker_indexer.config.settings import (
     DEFAULT_BUILD_TIMEOUT_SECONDS,
@@ -59,6 +61,10 @@ _logger = logging.getLogger(__name__)
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 _CHUNK_SIZE = 256 * 1024
 _SAFE_VER_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
+_DB_CACHE_ARTIFACTS: tuple[str, ...] = ("index.db", "index.db-wal", "index.db-shm", "index.db-journal")
+
+# Dedicated negative advisory lock key distinct from POLLER_LEADER_LOCK_KEY (-4540740) & DISCOVERY_LEADER_LOCK_KEY (-4540741).
+ORPHAN_GC_LEADER_LOCK_KEY: int = -4540742
 
 DEFAULT_SEMANTIC_TIMEOUT_SECONDS = 300
 MAX_PORTAL_FILES = 5000
@@ -67,6 +73,52 @@ MAX_PORTAL_TOTAL_BYTES = 100 * 1024 * 1024
 PORTAL_TRANSFER_CONCURRENCY = 16
 
 SeedOutcome = Literal["hit", "miss", "corrupt"]
+
+
+def _kill_process_group(pid: int) -> None:
+    """Kill an entire subprocess process group cleanly on timeout or cancellation."""
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(pid, signal.SIGKILL)
+
+
+async def delete_pruned_snapshot_keys(snapshot_store: SnapshotStore, keys: Sequence[str]) -> list[str]:
+    """Delete pruned snapshot object keys and expand trailing-'/' portals/ prefixes safely."""
+    sem = asyncio.Semaphore(PORTAL_TRANSFER_CONCURRENCY)
+    deleted_keys: list[str] = []
+
+    async def _delete_one(obj_key: str, *, label: str) -> None:
+        async with sem:
+            try:
+                if await snapshot_store.delete_object(obj_key):
+                    deleted_keys.append(obj_key)
+            except (StorageError, OSError) as exc:
+                _logger.warning("Failed to delete pruned %s object '%s': %s", label, obj_key, exc)
+
+    direct_keys: list[str] = []
+    portal_keys: list[str] = []
+    for key in keys:
+        if key.endswith("/"):
+            try:
+                clean_prefix = validate_prefix(key)
+                if not clean_prefix.startswith("portals/"):
+                    _logger.warning("Refusing to prune unexpected prefix '%s'", clean_prefix)
+                    continue
+                objects = await snapshot_store.list_objects(clean_prefix)
+            except (StorageError, OSError) as exc:
+                _logger.warning("Failed to list pruned portal prefix '%s': %s", key, exc)
+                continue
+            for obj in objects:
+                if obj.key.startswith(clean_prefix):
+                    portal_keys.append(obj.key)
+            continue
+        direct_keys.append(key)
+
+    tasks = [_delete_one(k, label="snapshot") for k in direct_keys] + [
+        _delete_one(k, label="portal") for k in portal_keys
+    ]
+    if tasks:
+        await asyncio.gather(*tasks)
+    return deleted_keys
 
 
 class SnapshotBuildError(IndexerError):
@@ -131,11 +183,105 @@ def _sanitize_version(value: str, *, fallback: str) -> str:
     return sanitized or fallback
 
 
+def _verify_sqlite_quick_check(db_path: Path) -> None:
+    """Verify SQLite structural integrity using a read-only URI connection and PRAGMA quick_check."""
+    resolved = db_path.resolve(strict=True)
+    uri = f"file:{quote(str(resolved), safe='/')}?mode=ro"
+    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=30.0)) as conn:
+        rows = conn.execute("PRAGMA quick_check;").fetchall()
+    if len(rows) != 1 or str(rows[0][0]).strip().lower() != "ok":
+        detail = ", ".join(str(r[0]) for r in rows[:5]) if rows else "empty result"
+        raise ValueError(f"SQLite PRAGMA quick_check failed: {detail}")
+
+
+def _validate_and_sanitize_worktree_cache(wt_dir: Path, *, purge_db_files: bool = True) -> Path:
+    """Reject symlinks/escapes on eidos/, eidos/.cache/, and index.db{,-wal,-shm,-journal} and optionally purge repo-committed DB files."""
+    if wt_dir.is_symlink() or not wt_dir.is_dir():
+        raise SnapshotBuildError(f"Worktree directory '{wt_dir}' is missing or a symlink.")
+    wt_root = wt_dir.resolve(strict=True)
+
+    eidos_dir = wt_root / "eidos"
+    if eidos_dir.is_symlink():
+        raise SnapshotBuildError("Refusing symlink at 'eidos' in repository worktree.")
+    if eidos_dir.exists():
+        if not eidos_dir.is_dir():
+            raise SnapshotBuildError("Repository path 'eidos' must be a directory.")
+        if not eidos_dir.resolve(strict=True).is_relative_to(wt_root):
+            raise SnapshotBuildError("Repository path 'eidos' escapes worktree root.")
+
+    cache_dir = eidos_dir / ".cache"
+    if cache_dir.is_symlink():
+        raise SnapshotBuildError("Refusing symlink at 'eidos/.cache' in repository worktree.")
+    if cache_dir.exists():
+        if not cache_dir.is_dir():
+            raise SnapshotBuildError("Repository path 'eidos/.cache' must be a directory.")
+        if not cache_dir.resolve(strict=True).is_relative_to(wt_root):
+            raise SnapshotBuildError("Repository path 'eidos/.cache' escapes worktree root.")
+
+        for name in _DB_CACHE_ARTIFACTS:
+            artifact = cache_dir / name
+            if artifact.is_symlink():
+                raise SnapshotBuildError(f"Refusing symlink at 'eidos/.cache/{name}' in repository worktree.")
+            if artifact.exists():
+                st = os.lstat(artifact)
+                if stat.S_ISLNK(st.st_mode):
+                    raise SnapshotBuildError(f"Refusing symlink at 'eidos/.cache/{name}' in repository worktree.")
+                if not stat.S_ISREG(st.st_mode):
+                    raise SnapshotBuildError(
+                        f"Refusing non-regular file at 'eidos/.cache/{name}' in repository worktree."
+                    )
+                if not artifact.resolve(strict=True).is_relative_to(wt_root):
+                    raise SnapshotBuildError(f"Repository path 'eidos/.cache/{name}' escapes worktree root.")
+                if purge_db_files:
+                    artifact.unlink(missing_ok=True)
+    return cache_dir
+
+
+def _write_seed_atomically(partial_db: Path, wt_dir: Path) -> Path:
+    """Safely create eidos/.cache/ (rejecting symlinks/escapes) and atomically install seed via O_NOFOLLOW + os.replace."""
+    wt_root = wt_dir.resolve(strict=True)
+    cache_dir = _validate_and_sanitize_worktree_cache(wt_root, purge_db_files=True)
+
+    eidos_dir = wt_root / "eidos"
+    if not eidos_dir.exists():
+        os.mkdir(eidos_dir, 0o755)
+    if eidos_dir.is_symlink() or not eidos_dir.is_dir() or not eidos_dir.resolve(strict=True).is_relative_to(wt_root):
+        raise SnapshotBuildError("Unsafe 'eidos' directory in repository worktree.")
+
+    if not cache_dir.exists():
+        os.mkdir(cache_dir, 0o755)
+    if cache_dir.is_symlink() or not cache_dir.is_dir() or not cache_dir.resolve(strict=True).is_relative_to(wt_root):
+        raise SnapshotBuildError("Unsafe 'eidos/.cache' directory in repository worktree.")
+
+    target_db = cache_dir / "index.db"
+    if target_db.is_symlink():
+        raise SnapshotBuildError("Refusing symlink at 'eidos/.cache/index.db' in repository worktree.")
+
+    staging_path = cache_dir / f".seed-{secrets.token_hex(8)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(staging_path), flags, 0o600)
+        with os.fdopen(fd, "wb") as dst_fh, partial_db.open("rb") as src_fh:
+            while True:
+                chunk = src_fh.read(_CHUNK_SIZE)
+                if not chunk:
+                    break
+                dst_fh.write(chunk)
+        if target_db.is_symlink():
+            raise SnapshotBuildError("Refusing symlink at 'eidos/.cache/index.db' in repository worktree.")
+        os.replace(staging_path, target_db)
+        return target_db
+    except BaseException:
+        with contextlib.suppress(OSError):
+            staging_path.unlink(missing_ok=True)
+        raise
+
+
 def _decompress_zstd_to_sqlite(src_zst: Path, dst_db: Path) -> None:
-    """Stream-decompress a zstd snapshot and validate its SQLite 3 file header.
+    """Stream-decompress a zstd snapshot and validate its SQLite 3 header and PRAGMA quick_check.
 
     Explicitly raises ``compression.zstd.ZstdError`` on corrupt zstd frames and
-    ``ValueError`` if the decompressed payload does not start with the SQLite magic header.
+    ``ValueError`` / ``sqlite3.Error`` if the decompressed payload fails header or ``PRAGMA quick_check``.
     """
     header_checked = False
     bytes_written = 0
@@ -152,15 +298,67 @@ def _decompress_zstd_to_sqlite(src_zst: Path, dst_db: Path) -> None:
             bytes_written += len(chunk)
     if not header_checked or bytes_written < len(_SQLITE_MAGIC):
         raise ValueError("Decompressed seed snapshot is empty or truncated.")
+    _verify_sqlite_quick_check(dst_db)
 
 
-def export_clean_sqlite_backup(src_db: Path, dst_db: Path) -> tuple[str, str, bool]:
-    """Export a clean self-contained SQLite copy via online backup() and read schema metadata."""
-    if not src_db.is_file():
+def _validate_sqlite_source_path(src_db: Path, *, worktree_root: Path | None = None) -> Path:
+    """Reject symlinks, non-regular files, and worktree escapes on src_db and its SQLite sidecars."""
+    if worktree_root is not None:
+        if worktree_root.is_symlink() or not worktree_root.is_dir():
+            raise SnapshotBuildError("Worktree root is missing or a symlink.")
+        root_resolved = worktree_root.resolve(strict=True)
+        try:
+            rel = src_db.relative_to(worktree_root)
+        except ValueError:
+            try:
+                rel = src_db.relative_to(root_resolved)
+            except ValueError as exc:
+                raise SnapshotBuildError(f"Refusing SQLite source '{src_db}' outside worktree root.") from exc
+        cur = root_resolved
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise SnapshotBuildError(f"Refusing symlink component '{part}' in SQLite source path.")
+    else:
+        root_resolved = None
+        if src_db.is_symlink():
+            raise SnapshotBuildError(f"Refusing symlink at SQLite source '{src_db}'.")
+
+    if not src_db.exists():
         raise SnapshotBuildError(f"Expected Eidos index database at '{src_db}' was not created.")
+    st = os.lstat(src_db)
+    if stat.S_ISLNK(st.st_mode):
+        raise SnapshotBuildError(f"Refusing symlink at SQLite source '{src_db}'.")
+    if not stat.S_ISREG(st.st_mode):
+        raise SnapshotBuildError(f"Expected regular SQLite file at '{src_db}'.")
+    resolved_src = src_db.resolve(strict=True)
+    if root_resolved is not None and not resolved_src.is_relative_to(root_resolved):
+        raise SnapshotBuildError(f"Refusing SQLite source '{src_db}' escaping worktree root.")
+
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = src_db.parent / f"{src_db.name}{suffix}"
+        if sidecar.is_symlink():
+            raise SnapshotBuildError(f"Refusing symlink at SQLite sidecar '{sidecar.name}'.")
+        if sidecar.exists():
+            sc_st = os.lstat(sidecar)
+            if stat.S_ISLNK(sc_st.st_mode) or not stat.S_ISREG(sc_st.st_mode):
+                raise SnapshotBuildError(f"Refusing unsafe SQLite sidecar '{sidecar.name}'.")
+            if root_resolved is not None and not sidecar.resolve(strict=True).is_relative_to(root_resolved):
+                raise SnapshotBuildError(f"Refusing SQLite sidecar '{sidecar.name}' escaping worktree root.")
+    return resolved_src
+
+
+def export_clean_sqlite_backup(
+    src_db: Path,
+    dst_db: Path,
+    *,
+    worktree_root: Path | None = None,
+) -> tuple[str, str, bool]:
+    """Export a clean self-contained SQLite copy via online backup(), verify PRAGMA quick_check, and read metadata."""
+    resolved_src = _validate_sqlite_source_path(src_db, worktree_root=worktree_root)
     try:
         with (
-            contextlib.closing(sqlite3.connect(str(src_db), timeout=30.0)) as src_conn,
+            contextlib.closing(sqlite3.connect(str(resolved_src), timeout=30.0)) as src_conn,
             contextlib.closing(sqlite3.connect(str(dst_db), timeout=30.0)) as dst_conn,
         ):
             src_conn.backup(dst_conn)
@@ -186,8 +384,9 @@ def export_clean_sqlite_backup(src_db: Path, dst_db: Path) -> tuple[str, str, bo
             if emb_table is not None:
                 count_row = dst_conn.execute("SELECT COUNT(*) FROM spec_embeddings;").fetchone()
                 has_embeddings = bool(count_row and int(count_row[0]) > 0)
-            return schema_version, embedding_schema_version, has_embeddings
-    except sqlite3.Error as exc:
+        _verify_sqlite_quick_check(dst_db)
+        return schema_version, embedding_schema_version, has_embeddings
+    except (sqlite3.Error, ValueError) as exc:
         raise SnapshotBuildError(f"SQLite backup/metadata inspection failed: {exc}") from exc
 
 
@@ -239,9 +438,12 @@ def _collect_portal_files(
     *,
     repo_id: int,
     commit_sha: str,
+    build_id: str | None = None,
 ) -> tuple[tuple[str, Path, str], ...]:
     """Validate a built static portal directory, rejecting symlinks, special files, traversal, and oversized bundles.
 
+    Computes a deterministic content-addressed digest ``build_id`` (unless explicitly supplied) so portal rebuilds
+    emit immutable ``portals/repo-{id}/{commit_sha}-{build_id}/...`` keys without overwriting active portals in place.
     Returns ``(object_key, local_path, content_type)`` tuples ordered with non-HTML assets first and ``index.html`` last.
     """
     if portal_dir.is_symlink():
@@ -249,9 +451,10 @@ def _collect_portal_files(
     if not portal_dir.is_dir():
         raise StorageError(f"Portal output directory '{portal_dir}' was not created.")
     portal_root = portal_dir.resolve(strict=True)
-    non_index_files: list[tuple[str, Path, str]] = []
-    index_entry: tuple[str, Path, str] | None = None
+    staged_non_index: list[tuple[str, Path, str]] = []
+    staged_index: tuple[str, Path, str] | None = None
     total_bytes = 0
+    bundle_hasher = hashlib.sha256()
 
     for raw_dirpath, dirnames, filenames in os.walk(portal_root, topdown=True, followlinks=False):
         dirpath = Path(raw_dirpath)
@@ -283,19 +486,38 @@ def _collect_portal_files(
             total_bytes += st.st_size
             if total_bytes > MAX_PORTAL_TOTAL_BYTES:
                 raise StorageError(f"Portal bundle exceeds maximum total size ({MAX_PORTAL_TOTAL_BYTES} bytes).")
-            if len(non_index_files) + (1 if index_entry is not None else 0) + 1 > MAX_PORTAL_FILES:
+            if len(staged_non_index) + (1 if staged_index is not None else 0) + 1 > MAX_PORTAL_FILES:
                 raise StorageError(f"Portal bundle exceeds maximum file count ({MAX_PORTAL_FILES}).")
-            obj_key = portal_object_key(repo_id=repo_id, commit_sha=commit_sha, relative_path=valid_rel)
-            entry = (obj_key, resolved, content_type)
-            if valid_rel == "index.html":
-                index_entry = entry
-            else:
-                non_index_files.append(entry)
 
-    if index_entry is None:
+            bundle_hasher.update(valid_rel.encode("utf-8"))
+            bundle_hasher.update(b"\x00")
+            file_digest, file_size = _hash_file(resolved)
+            bundle_hasher.update(f"{file_size}:{file_digest}\x00".encode("ascii"))
+
+            staged_entry = (valid_rel, resolved, content_type)
+            if valid_rel == "index.html":
+                staged_index = staged_entry
+            else:
+                staged_non_index.append(staged_entry)
+
+    if staged_index is None:
         raise StorageError("Portal bundle is missing required index.html entrypoint.")
-    non_index_files.append(index_entry)
-    return tuple(non_index_files)
+
+    effective_build_id = build_id if build_id is not None else bundle_hasher.hexdigest()[:16]
+    ordered = [*staged_non_index, staged_index]
+    return tuple(
+        (
+            portal_object_key(
+                repo_id=repo_id,
+                commit_sha=commit_sha,
+                relative_path=valid_rel,
+                build_id=effective_build_id,
+            ),
+            resolved_path,
+            content_type,
+        )
+        for valid_rel, resolved_path, content_type in ordered
+    )
 
 
 class IncrementalSnapshotBuilder:
@@ -332,12 +554,13 @@ class IncrementalSnapshotBuilder:
         self.semantic_timeout_seconds = int(semantic_timeout_seconds)
         self.portal_build_timeout_seconds = int(portal_build_timeout_seconds)
         self._host_env = host_env
-        self._background_cleanup_tasks: set[asyncio.Task[None]] = set()
+        self._pending_enter_tasks: set[asyncio.Task[object]] = set()
+        self._background_cleanup_tasks: set[asyncio.Task[object]] = set()
 
     async def drain_background_cleanups(self) -> None:
-        """Await any deferred off-loop worktree cleanup tasks scheduled after cancellation."""
-        while self._background_cleanup_tasks:
-            pending = tuple(self._background_cleanup_tasks)
+        """Await any in-flight worktree enter tasks and deferred off-loop worktree cleanup tasks."""
+        while self._pending_enter_tasks or self._background_cleanup_tasks:
+            pending = (*self._pending_enter_tasks, *self._background_cleanup_tasks)
             await asyncio.gather(*pending, return_exceptions=True)
 
     def _remote_embed_endpoint(self) -> str | None:
@@ -371,10 +594,12 @@ class IncrementalSnapshotBuilder:
             env=env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
         )
         try:
             stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=float(timeout))
         except BaseException:
+            _kill_process_group(proc.pid)
             with contextlib.suppress(ProcessLookupError):
                 proc.kill()
             with contextlib.suppress(Exception):
@@ -398,6 +623,7 @@ class IncrementalSnapshotBuilder:
         Explicitly catches ``compression.zstd.ZstdError`` (Python 3.14 subclasses Exception directly)
         and fails open to a clean cold build when missing or corrupt.
         """
+        await asyncio.to_thread(_validate_and_sanitize_worktree_cache, worktree_dir, purge_db_files=True)
         target_branch = (branch or repo.default_branch).strip() or repo.default_branch
         latest = await self.state_store.get_latest_snapshot(repo.id, branch=target_branch)
         if latest is None and target_branch != repo.default_branch:
@@ -411,8 +637,7 @@ class IncrementalSnapshotBuilder:
         try:
             await self.snapshot_store.get_object_to_file(latest.zstd_object_key, seed_zst)
             await asyncio.to_thread(_decompress_zstd_to_sqlite, seed_zst, partial_db)
-            target_db.parent.mkdir(parents=True, exist_ok=True)
-            await asyncio.to_thread(shutil.copyfile, partial_db, target_db)
+            await asyncio.to_thread(_write_seed_atomically, partial_db, worktree_dir)
             return latest.id, "hit"
         except ObjectNotFoundError as exc:
             _logger.warning(
@@ -421,7 +646,8 @@ class IncrementalSnapshotBuilder:
                 repo.slug,
                 exc,
             )
-            target_db.unlink(missing_ok=True)
+            if not target_db.is_symlink():
+                target_db.unlink(missing_ok=True)
             return None, "miss"
         except (zstd.ZstdError, StorageError, OSError, sqlite3.Error, ValueError) as exc:
             _logger.warning(
@@ -430,7 +656,8 @@ class IncrementalSnapshotBuilder:
                 repo.slug,
                 exc,
             )
-            target_db.unlink(missing_ok=True)
+            if not target_db.is_symlink():
+                target_db.unlink(missing_ok=True)
             return None, "corrupt"
         finally:
             seed_zst.unlink(missing_ok=True)
@@ -448,13 +675,16 @@ class IncrementalSnapshotBuilder:
         remote_url = self._remote_embed_endpoint()
         if not enable_embeddings or not remote_url:
             return None
+        if not self.embed_internal_token:
+            warning = "remote semantic sync skipped: EMBED_INTERNAL_TOKEN is not configured"
+            _logger.warning("Semantic sync skipped for %s@%s: %s", repo.slug, commit_sha[:12], warning)
+            return warning
 
         extra_env: dict[str, str] = {
             "EIDOS_SEMANTIC_REMOTE_EMBED_URL": remote_url,
             "EIDOS_SEMANTIC_REMOTE_EMBED_DOCS": "true",
+            "EIDOS_INDEX_REMOTE_TOKEN": self.embed_internal_token,
         }
-        if self.embed_internal_token:
-            extra_env["EIDOS_INDEX_REMOTE_TOKEN"] = self.embed_internal_token
 
         try:
             rc, stdout_text, stderr_text = await self._run_eidos_cli(
@@ -503,7 +733,6 @@ class IncrementalSnapshotBuilder:
             return None, (), warning
         if not eidos_dir.is_dir():
             return None, (), "portal build skipped: eidos/ directory not found"
-        prefix = portal_object_prefix(repo_id=repo.id, commit_sha=commit_sha)
         try:
             rc, stdout_text, stderr_text = await self._run_eidos_cli(
                 ["portal", "build", "-p", "eidos", "-o", str(portal_out_dir), "--no-single-file"],
@@ -540,6 +769,7 @@ class IncrementalSnapshotBuilder:
             _logger.warning("Portal bundle rejected for %s@%s: %s", repo.slug, commit_sha[:12], warning)
             return None, (), warning
 
+        prefix = files[-1][0].rsplit("/", 1)[0]
         return prefix, files, None
 
     async def build_artifacts(
@@ -550,6 +780,7 @@ class IncrementalSnapshotBuilder:
         requested_sha: str | None = None,
         branch: str | None = None,
         settings: ServerSettingsRecord | None = None,
+        job_id: int | None = None,
     ) -> BuildArtifacts:
         """Sync mirror, check out ephemeral worktree, seed, sync index, optional portal build, backup SQLite, and compress."""
         started = time.monotonic()
@@ -575,6 +806,15 @@ class IncrementalSnapshotBuilder:
                 )
 
         def _acquire_and_hold() -> contextlib.AbstractContextManager[object]:
+            if job_id is not None and "job_id" in inspect.signature(self.mirror_cache.acquire_worktree).parameters:
+                return self.mirror_cache.acquire_worktree(
+                    repo,
+                    requested_sha=requested_sha,
+                    branch=branch,
+                    history_depth=history_depth,
+                    credential_profile=credential_profile,
+                    job_id=job_id,
+                )
             return self.mirror_cache.acquire_worktree(
                 repo,
                 requested_sha=requested_sha,
@@ -583,32 +823,39 @@ class IncrementalSnapshotBuilder:
                 credential_profile=credential_profile,
             )
 
-        ctx = _acquire_and_hold()
-        enter_task = asyncio.create_task(asyncio.to_thread(ctx.__enter__))
-        try:
-            checked_out = await asyncio.shield(enter_task)
-        except asyncio.CancelledError:
+        repo_lock = self.mirror_cache.repo_async_lock(repo.id)
+        async with repo_lock:
+            ctx = _acquire_and_hold()
+            enter_task: asyncio.Task[object] = asyncio.create_task(asyncio.to_thread(ctx.__enter__))
+            self._pending_enter_tasks.add(enter_task)
+            enter_task.add_done_callback(self._pending_enter_tasks.discard)
+            try:
+                checked_out = await asyncio.shield(enter_task)
+            except asyncio.CancelledError:
 
-            def _exit_ctx() -> None:
-                with contextlib.suppress(BaseException):
-                    ctx.__exit__(None, None, None)
+                def _exit_ctx() -> None:
+                    with contextlib.suppress(BaseException):
+                        ctx.__exit__(None, None, None)
 
-            def _cleanup_on_cancel(done_task: asyncio.Task[object]) -> None:
-                if done_task.cancelled() or done_task.exception() is not None:
-                    return
-                try:
-                    bg_task = asyncio.create_task(asyncio.to_thread(_exit_ctx))
-                except RuntimeError:
-                    _exit_ctx()
-                    return
-                self._background_cleanup_tasks.add(bg_task)
-                bg_task.add_done_callback(self._background_cleanup_tasks.discard)
+                def _cleanup_on_cancel(done_task: asyncio.Task[object]) -> None:
+                    if done_task.cancelled() or done_task.exception() is not None:
+                        return
+                    try:
+                        bg_task: asyncio.Task[object] = asyncio.create_task(asyncio.to_thread(_exit_ctx))
+                    except RuntimeError:
+                        _exit_ctx()
+                        return
+                    self._background_cleanup_tasks.add(bg_task)
+                    bg_task.add_done_callback(self._background_cleanup_tasks.discard)
 
-            enter_task.add_done_callback(_cleanup_on_cancel)
-            raise
+                enter_task.add_done_callback(_cleanup_on_cancel)
+                raise
         try:
             assert isinstance(checked_out, CheckedOutWorktree)
             wt_dir = checked_out.worktree_path
+
+            # Validate worktree eidos/.cache paths & purge any repo-committed SQLite/WAL/SHM/journal files before seeding or running eidos.
+            await asyncio.to_thread(_validate_and_sanitize_worktree_cache, wt_dir, purge_db_files=True)
 
             seed_id, seed_outcome = await self._seed_from_latest_snapshot(
                 repo,
@@ -657,6 +904,7 @@ class IncrementalSnapshotBuilder:
                 export_clean_sqlite_backup,
                 src_db,
                 exported_db,
+                worktree_root=wt_dir,
             )
             (
                 uncompressed_sha256,
@@ -673,7 +921,9 @@ class IncrementalSnapshotBuilder:
             )
             exported_db.unlink(missing_ok=True)
         finally:
-            cleanup_task = asyncio.create_task(asyncio.to_thread(ctx.__exit__, None, None, None))
+            cleanup_task: asyncio.Task[object] = asyncio.create_task(asyncio.to_thread(ctx.__exit__, None, None, None))
+            self._background_cleanup_tasks.add(cleanup_task)
+            cleanup_task.add_done_callback(self._background_cleanup_tasks.discard)
             try:
                 await asyncio.shield(cleanup_task)
             except asyncio.CancelledError:
@@ -821,19 +1071,30 @@ class IncrementalSnapshotBuilder:
         settings: ServerSettingsRecord | None = None,
         pre_upload_fence: Callable[[], Awaitable[bool]] | None = None,
         commit_fn: Callable[[SnapshotCreate, bool], Awaitable[SnapshotRecord | None]] | None = None,
+        job_id: int | None = None,
     ) -> PublishedSnapshotResult:
         """Build snapshot artifacts, verify optional lease fence before upload, upload, and commit atomically."""
         started = time.monotonic()
         self.mirror_cache.tmp_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="eidos-snap-export-", dir=self.mirror_cache.tmp_dir) as raw_tmp:
             export_dir = Path(raw_tmp)
-            artifacts = await self.build_artifacts(
-                repo,
-                export_dir=export_dir,
-                requested_sha=requested_sha,
-                branch=branch,
-                settings=settings,
-            )
+            if job_id is not None and "job_id" in inspect.signature(self.build_artifacts).parameters:
+                artifacts = await self.build_artifacts(
+                    repo,
+                    export_dir=export_dir,
+                    requested_sha=requested_sha,
+                    branch=branch,
+                    settings=settings,
+                    job_id=job_id,
+                )
+            else:
+                artifacts = await self.build_artifacts(
+                    repo,
+                    export_dir=export_dir,
+                    requested_sha=requested_sha,
+                    branch=branch,
+                    settings=settings,
+                )
 
             if pre_upload_fence is not None:
                 still_valid = await pre_upload_fence()
@@ -891,7 +1152,7 @@ class OrphanGarbageCollector:
         snapshot_store: SnapshotStore,
         lease_seconds: int = 300,
         orphan_min_age_seconds: int = MIN_ORPHAN_GC_AGE_SECONDS,
-        leader_lock_key: int = POLLER_LEADER_LOCK_KEY,
+        leader_lock_key: int = ORPHAN_GC_LEADER_LOCK_KEY,
         prefix: str = "snapshots/",
         portal_prefix: str = "portals/",
         clock: Callable[[], datetime] | None = None,
@@ -1009,6 +1270,7 @@ __all__ = [
     "MAX_PORTAL_FILE_BYTES",
     "MAX_PORTAL_TOTAL_BYTES",
     "MIN_ORPHAN_GC_AGE_SECONDS",
+    "ORPHAN_GC_LEADER_LOCK_KEY",
     "PORTAL_TRANSFER_CONCURRENCY",
     "BuildArtifacts",
     "IncrementalSnapshotBuilder",
@@ -1018,5 +1280,6 @@ __all__ = [
     "PublishedSnapshotResult",
     "SeedOutcome",
     "SnapshotBuildError",
+    "delete_pruned_snapshot_keys",
     "export_clean_sqlite_backup",
 ]

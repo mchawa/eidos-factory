@@ -371,7 +371,8 @@ def test_discovery_pagination_filters_backoff_webhooks_and_leader_lock() -> None
             owned_after_err = await store.list_repos_for_discovery_source(1)
             assert all(r.enabled for r in owned_after_err)
 
-            # 4. Phase 3: svc-one branch updated to develop, svc-two archived -> auto-disabled without deleting
+            # 4. Phase 3: svc-one branch renamed main -> develop (H9 migrates tracked_branches & enqueues rebuild!),
+            # svc-two archived -> auto-disabled without deleting
             phase["value"] = "archive_and_update"
             res_upd = await runner.sync_source(store._discovery_sources[1])
             assert res_upd.error is None
@@ -379,7 +380,10 @@ def test_discovery_pagination_filters_backoff_webhooks_and_leader_lock() -> None
             assert res_upd.disabled == 1
             owned = {r.slug: r for r in await store.list_repos_for_discovery_source(1)}
             assert owned["acme/svc-one"].default_branch == "develop"
+            assert owned["acme/svc-one"].tracked_branches == ("develop",)
             assert owned["acme/svc-two"].enabled is False
+            svc_one_jobs = await store.list_jobs(repo_id=owned["acme/svc-one"].id)
+            assert any(j.branch == "develop" for j in svc_one_jobs)
             # Audit events preserved for registration, update, and auto-disable
             audit_actions = [e.action for e in store._audits]
             assert "repo.auto_registered" in audit_actions
@@ -1401,13 +1405,18 @@ def test_discovery_origin_mismatch_and_per_call_app_token_refresh(tmp_path: Path
             "ghs_tok_1",
             "ghs_tok_2_page2",
             "ghs_tok_3_eidos",
-            "ghs_tok_4_hook",
+            "ghs_tok_4_hook_get",
+            "ghs_tok_5_hook_post",
         ]
         mint_calls = 0
+        seen_mint_permissions: list[object] = []
 
         def _token_handler(request: httpx.Request) -> httpx.Response:
             nonlocal mint_calls
+            import orjson
+
             assert str(request.url) == "https://api.tenant.ghe.com/app/installations/602/access_tokens"
+            seen_mint_permissions.append(orjson.loads(request.content).get("permissions"))
             tok = minted_seq[min(mint_calls, len(minted_seq) - 1)]
             mint_calls += 1
             return httpx.Response(
@@ -1489,6 +1498,7 @@ def test_discovery_origin_mismatch_and_per_call_app_token_refresh(tmp_path: Path
                     allowed_secret_envs=allowed_envs,
                     host_env=host_env,
                     github_app_token_manager=token_mgr,
+                    discovery_concurrency=1,
                 )
 
                 # 1. Cross-host origin mismatch MUST fail BEFORE minting any token (mint_calls stays 0)
@@ -1528,7 +1538,16 @@ def test_discovery_origin_mismatch_and_per_call_app_token_refresh(tmp_path: Path
                 assert sync_res.discovered == 1
                 assert sync_res.registered == 1
                 assert sync_res.webhooks_created == 1
-                assert mint_calls == 4  # initial + page2 + eidos + webhook POST (NOT 5 — 403 did not evict!)
+                # L-WORKER-2: initial read + page2 read + eidos read + webhook admin GET + webhook admin POST 401 refresh = 5
+                # (NOT 6 — repo-a 403 did NOT evict the cached read token!)
+                assert mint_calls == 5
+                assert seen_mint_permissions == [
+                    {"contents": "read"},
+                    {"contents": "read"},
+                    {"contents": "read"},
+                    {"contents": "read", "administration": "write"},
+                    {"contents": "read", "administration": "write"},
+                ]
                 assert (
                     "GET",
                     "/repos/tenant-org/repo-a/contents/eidos",
@@ -1547,11 +1566,250 @@ def test_discovery_origin_mismatch_and_per_call_app_token_refresh(tmp_path: Path
                 assert (
                     "POST",
                     "/repos/tenant-org/repo-b/hooks",
-                    "Bearer ghs_tok_4_hook",
+                    "Bearer ghs_tok_5_hook_post",
                 ) in seen_calls
                 # Assert zero token leakage
                 assert all(tok not in repr(sync_res) for tok in minted_seq)
         finally:
             token_mgr.close()
+
+    asyncio.run(_run())
+
+
+def test_discovery_h12_m14_m16_lwrk1_hardening() -> None:
+    """Verify H12 (post-listing DB/concurrency errors: deleted source abort, deleted repo skip, error backoff),
+    M14 (GitHub secondary 403 rate-limit detection + shared asyncio.Event abort across concurrent fan-out),
+    M16 (DNS-resolved IP SSRF validation on discovery HTTP requests), and L-WORKER-1 (strict GitLab project_id validation).
+    """
+    from sqlalchemy.exc import IntegrityError, NoResultFound, OperationalError
+
+    from worker_indexer.services.discovery import DiscoveredRepo
+
+    async def _run() -> None:
+        now = datetime(2027, 1, 2, 12, 0, 0, tzinfo=UTC)
+
+        # 1. L-WORKER-1: strict GitLab forge_project_id validation rejects "..", slashes, 0, negative, and bool!
+        async def _bad_gl_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": "../users/1",
+                        "path_with_namespace": "acme/evil",
+                        "default_branch": "main",
+                        "http_url_to_repo": "https://gitlab.example.com/acme/evil.git",
+                        "archived": False,
+                    }
+                ],
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_bad_gl_handler)) as gl_http:
+            gl = GitLabDiscoveryClient(gl_http)
+            with pytest.raises(ForgeDiscoveryError, match="Invalid GitLab project ID"):
+                await gl.list_repos(
+                    DiscoverySourceRecord(
+                        id=1, forge="gitlab", org_or_group="acme", api_base_url="https://gitlab.example.com"
+                    ),
+                    headers={},
+                    redact_secrets=(),
+                )
+            for bad_id in ("../1", "1/2", "0", "-5", "abc"):
+                with pytest.raises(ForgeDiscoveryError, match="Invalid GitLab project ID"):
+                    gl._project_ref(
+                        DiscoveredRepo(
+                            forge="gitlab",
+                            slug="acme/app",
+                            default_branch="main",
+                            clone_url="https://gitlab.example.com/acme/app.git",
+                            archived=False,
+                            forge_project_id=bad_id,
+                        )
+                    )
+            assert (
+                gl._project_ref(
+                    DiscoveredRepo(
+                        forge="gitlab",
+                        slug="acme/app",
+                        default_branch="main",
+                        clone_url="https://gitlab.example.com/acme/app.git",
+                        archived=False,
+                        forge_project_id="42",
+                    )
+                )
+                == "42"
+            )
+
+        # 2. M14: GitHub secondary 403 rate limit (no Retry-After / X-RateLimit-Remaining: 0) triggers shared abort!
+        eidos_hits: list[str] = []
+
+        async def _secondary_rl_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/orgs/rl-org/repos":
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "full_name": f"rl-org/repo-{i}",
+                            "default_branch": "main",
+                            "clone_url": f"https://github.com/rl-org/repo-{i}.git",
+                            "archived": False,
+                        }
+                        for i in range(6)
+                    ],
+                )
+            if path.endswith("/contents/eidos"):
+                eidos_hits.append(path)
+                return httpx.Response(
+                    403,
+                    json={"message": "You have exceeded a secondary rate limit. Please wait a few minutes."},
+                )
+            return httpx.Response(404)
+
+        async def _no_sleep(_d: float) -> None:
+            return None
+
+        store_rl = _new_fake_store(clock=lambda: now)
+        src_rl = store_rl.add_discovery_source(
+            DiscoverySourceRecord(id=1, forge="github", org_or_group="rl-org", require_eidos_dir=True)
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_secondary_rl_handler)) as rl_http:
+            runner_rl = DiscoveryRunner(
+                state_store=store_rl,
+                github_client=GitHubDiscoveryClient(rl_http, max_retries=0, sleep_fn=_no_sleep),
+                gitlab_client=GitLabDiscoveryClient(rl_http, max_retries=0, sleep_fn=_no_sleep),
+                discovery_concurrency=1,
+                base_backoff_seconds=60,
+                max_backoff_seconds=600,
+                clock=lambda: now,
+                rng=random.Random(0),
+            )
+            res_rl = await runner_rl.sync_source(src_rl)
+            assert res_rl.rate_limited is True
+            # Shared asyncio.Event aborted remaining 5 repos immediately after the 1st repo hit secondary rate limit!
+            assert len(eidos_hits) == 1
+            assert store_rl._discovery_sources[1].next_sync_at is not None
+            assert store_rl._discovery_sources[1].sync_failure_count == 1
+
+        # 3. H12: Post-listing DB/concurrency exceptions:
+        # (a) Deleted discovery source FK violation -> clean abort without crash
+        # (b) Concurrently deleted repo (KeyError / NoResultFound) -> skip repo & continue remaining repos
+        # (c) Post-listing SQLAlchemyError -> caught & advances next_sync_at with error backoff!
+        class _TwoRepoClient:
+            async def list_repos(self, *_a, **_kw):
+                return [
+                    DiscoveredRepo(
+                        forge="github",
+                        slug="acme/vanished",
+                        default_branch="main",
+                        clone_url="https://github.com/acme/vanished.git",
+                        archived=False,
+                    ),
+                    DiscoveredRepo(
+                        forge="github",
+                        slug="acme/survivor",
+                        default_branch="main",
+                        clone_url="https://github.com/acme/survivor.git",
+                        archived=False,
+                    ),
+                ]
+
+            async def has_eidos_dir(self, *_a, **_kw):
+                return True
+
+            async def ensure_push_webhook(self, *_a, **_kw):
+                return "verified"
+
+        # (a) Deleted source FK violation
+        store_fk = _new_fake_store(clock=lambda: now)
+        src_fk = store_fk.add_discovery_source(
+            DiscoverySourceRecord(id=50, forge="github", org_or_group="acme", require_eidos_dir=False)
+        )
+
+        class _FakePgFkOrig(Exception):
+            sqlstate = "23503"
+
+        async def _raise_source_fk(**_kw):
+            raise IntegrityError(
+                "INSERT INTO repos",
+                {},
+                _FakePgFkOrig('violates foreign key constraint "repos_discovery_source_id_fkey"'),
+            )
+
+        store_fk.upsert_discovered_repo = _raise_source_fk  # type: ignore[method-assign]
+        runner_fk = DiscoveryRunner(
+            state_store=store_fk,
+            github_client=_TwoRepoClient(),
+            gitlab_client=_TwoRepoClient(),
+            clock=lambda: now,
+        )
+        res_fk = await runner_fk.sync_source(src_fk)
+        assert res_fk.error is not None and "deleted" in res_fk.error.lower()
+
+        # (b) Concurrently deleted repo (NoResultFound / KeyError) skipped cleanly while survivor registers!
+        store_skip = _new_fake_store(clock=lambda: now)
+        src_skip = store_skip.add_discovery_source(
+            DiscoverySourceRecord(id=51, forge="github", org_or_group="acme", require_eidos_dir=False)
+        )
+        orig_upsert = store_skip.upsert_discovered_repo
+
+        async def _skip_vanished(**kwargs):
+            if kwargs["slug"] == "acme/vanished":
+                raise NoResultFound("repo deleted mid-upsert")
+            return await orig_upsert(**kwargs)
+
+        store_skip.upsert_discovered_repo = _skip_vanished  # type: ignore[method-assign]
+        runner_skip = DiscoveryRunner(
+            state_store=store_skip,
+            github_client=_TwoRepoClient(),
+            gitlab_client=_TwoRepoClient(),
+            clock=lambda: now,
+        )
+        res_skip = await runner_skip.sync_source(src_skip)
+        assert res_skip.error is None
+        assert res_skip.registered == 1
+
+        # (c) Post-listing SQLAlchemyError advances next_sync_at with error backoff!
+        store_err = _new_fake_store(clock=lambda: now)
+        src_err = store_err.add_discovery_source(
+            DiscoverySourceRecord(id=52, forge="github", org_or_group="acme", require_eidos_dir=False)
+        )
+
+        async def _raise_db_err(**_kw):
+            raise OperationalError("INSERT", {}, Exception("connection reset"))
+
+        store_err.upsert_discovered_repo = _raise_db_err  # type: ignore[method-assign]
+        runner_err = DiscoveryRunner(
+            state_store=store_err,
+            github_client=_TwoRepoClient(),
+            gitlab_client=_TwoRepoClient(),
+            base_backoff_seconds=60,
+            max_backoff_seconds=600,
+            clock=lambda: now,
+            rng=random.Random(0),
+        )
+        res_err = await runner_err.sync_source(src_err)
+        assert res_err.error is not None and "connection reset" in res_err.error
+        updated_err_src = store_err._discovery_sources[52]
+        assert updated_err_src.sync_failure_count == 1
+        assert updated_err_src.next_sync_at is not None
+        assert (updated_err_src.next_sync_at - now).total_seconds() >= 60
+
+        # 4. M16: DNS-resolved IP SSRF validation blocks metadata / private / loopback IPs on discovery HTTP requests!
+        import socket
+
+        def _rebind_to_metadata(host: str, port: int, **_kw):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))]
+
+        async def _should_not_run(_req: httpx.Request) -> httpx.Response:
+            raise AssertionError("HTTP request should have been blocked by DNS SSRF check!")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_should_not_run)) as ssrf_http:
+            gh_ssrf = GitHubDiscoveryClient(ssrf_http, dns_resolver=_rebind_to_metadata)
+            with pytest.raises(ForgeDiscoveryError, match="SSRF"):
+                await gh_ssrf.list_repos(
+                    DiscoverySourceRecord(id=99, forge="github", org_or_group="acme"),
+                    headers={},
+                    redact_secrets=(),
+                )
 
     asyncio.run(_run())

@@ -13,7 +13,7 @@ import {
   Settings,
   Trash2,
 } from "lucide-react";
-import { useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   Form,
   useActionData,
@@ -26,6 +26,7 @@ import {
 import type { ConsoleOutletContext } from "./console-layout";
 import type { Route } from "./+types/settings";
 import { ConfirmActionButton } from "~/components/ConfirmActionButton";
+import { ConsoleRouteErrorBoundary } from "~/components/ConsoleErrorPanel";
 import { StatusBadge } from "~/components/StatusBadge";
 import { Alert, AlertDescription } from "~/components/ui/alert";
 import { Badge } from "~/components/ui/badge";
@@ -43,6 +44,7 @@ import { Input } from "~/components/ui/input";
 import { NativeSelect } from "~/components/ui/native-select";
 import {
   Sheet,
+  SheetBody,
   SheetContent,
   SheetDescription,
   SheetHeader,
@@ -59,7 +61,7 @@ import {
 } from "~/components/ui/table";
 import { ApiIndexError, createApiIndexClient, rethrowIfAuthError } from "~/lib/api.server";
 import { formatNumber, formatRelativeAge } from "~/lib/format";
-import { requireAdminSession } from "~/lib/session.server";
+import { assertSameOriginMutation, requireAdminSession } from "~/lib/session.server";
 import type {
   CredentialAuthKind,
   CredentialForge,
@@ -80,6 +82,8 @@ import {
 } from "~/lib/validation";
 
 const AUDIT_PAGE_SIZE = 50;
+
+export { ConsoleRouteErrorBoundary as ErrorBoundary };
 
 export const meta: Route.MetaFunction = ({ loaderData }) => [
   {
@@ -265,6 +269,7 @@ function parseCredentialPayload(
 }
 
 export async function action({ request }: Route.ActionArgs) {
+  assertSameOriginMutation(request);
   const session = requireAdminSession(request);
   const formData = await request.formData();
   const rawIntent = formData.get("intent");
@@ -801,7 +806,7 @@ function CreateCredentialSheet({
 
   return (
     <Sheet open onOpenChange={(open) => !open && onClose()}>
-      <SheetContent className="overflow-y-auto sm:max-w-[520px]">
+      <SheetContent className="sm:max-w-[520px]" closeLabel="Close add credential profile drawer">
         <SheetHeader>
           <SheetTitle>Add Credential Profile</SheetTitle>
           <SheetDescription>
@@ -810,14 +815,15 @@ function CreateCredentialSheet({
           </SheetDescription>
         </SheetHeader>
 
-        {fetcher.data?.error && (
-          <Alert variant="danger" role="alert" className="mt-3">
-            <AlertTriangle />
-            <AlertDescription>{fetcher.data.error}</AlertDescription>
-          </Alert>
-        )}
+        <SheetBody>
+          {fetcher.data?.error && (
+            <Alert variant="danger" role="alert">
+              <AlertTriangle aria-hidden="true" />
+              <AlertDescription>{fetcher.data.error}</AlertDescription>
+            </Alert>
+          )}
 
-        <fetcher.Form method="post" className="mt-4 flex flex-col gap-3.5">
+          <fetcher.Form method="post" className="flex flex-col gap-3.5">
           <input type="hidden" name="intent" value="create_credential" />
           <FieldGroup>
             <Field>
@@ -958,7 +964,7 @@ function CreateCredentialSheet({
             )}
           </FieldGroup>
 
-          <div className="mt-2 flex items-center justify-end gap-2">
+          <div className="mt-2 flex items-center justify-end gap-2 border-t border-border pt-3">
             <Button type="button" variant="outline" size="sm" onClick={onClose}>
               Cancel
             </Button>
@@ -966,7 +972,8 @@ function CreateCredentialSheet({
               {busy ? "Creating…" : "Create Profile"}
             </Button>
           </div>
-        </fetcher.Form>
+          </fetcher.Form>
+        </SheetBody>
       </SheetContent>
     </Sheet>
   );
@@ -997,7 +1004,7 @@ function EditCredentialSheet({
 
   return (
     <Sheet open onOpenChange={(open) => !open && onClose()}>
-      <SheetContent className="overflow-y-auto sm:max-w-[520px]">
+      <SheetContent className="sm:max-w-[520px]" closeLabel="Close edit credential profile drawer">
         <SheetHeader>
           <SheetTitle>Edit Credential Profile</SheetTitle>
           <SheetDescription>
@@ -1007,14 +1014,15 @@ function EditCredentialSheet({
           </SheetDescription>
         </SheetHeader>
 
-        {fetcher.data?.error && (
-          <Alert variant="danger" role="alert" className="mt-3">
-            <AlertTriangle />
-            <AlertDescription>{fetcher.data.error}</AlertDescription>
-          </Alert>
-        )}
+        <SheetBody>
+          {fetcher.data?.error && (
+            <Alert variant="danger" role="alert">
+              <AlertTriangle aria-hidden="true" />
+              <AlertDescription>{fetcher.data.error}</AlertDescription>
+            </Alert>
+          )}
 
-        <fetcher.Form key={credential.id} method="post" className="mt-4 flex flex-col gap-3.5">
+          <fetcher.Form key={credential.id} method="post" className="flex flex-col gap-3.5">
           <input type="hidden" name="intent" value="update_credential" />
           <input type="hidden" name="credential_id" value={String(credential.id)} />
           <input type="hidden" name="forge" value={credential.forge} />
@@ -1152,7 +1160,7 @@ function EditCredentialSheet({
             )}
           </FieldGroup>
 
-          <div className="mt-2 flex items-center justify-end gap-2">
+          <div className="mt-2 flex items-center justify-end gap-2 border-t border-border pt-3">
             <Button type="button" variant="outline" size="sm" onClick={onClose}>
               Cancel
             </Button>
@@ -1160,7 +1168,8 @@ function EditCredentialSheet({
               {busy ? "Saving…" : "Save Profile"}
             </Button>
           </div>
-        </fetcher.Form>
+          </fetcher.Form>
+        </SheetBody>
       </SheetContent>
     </Sheet>
   );
@@ -1191,7 +1200,7 @@ function CreateDiscoverySourceSheet({
 
   return (
     <Sheet open onOpenChange={(open) => !open && onClose()}>
-      <SheetContent className="overflow-y-auto sm:max-w-[520px]">
+      <SheetContent className="sm:max-w-[520px]" closeLabel="Close add discovery source drawer">
         <SheetHeader>
           <SheetTitle>Add Discovery Source</SheetTitle>
           <SheetDescription>
@@ -1200,14 +1209,15 @@ function CreateDiscoverySourceSheet({
           </SheetDescription>
         </SheetHeader>
 
-        {fetcher.data?.error && (
-          <Alert variant="danger" role="alert" className="mt-3">
-            <AlertTriangle />
-            <AlertDescription>{fetcher.data.error}</AlertDescription>
-          </Alert>
-        )}
+        <SheetBody>
+          {fetcher.data?.error && (
+            <Alert variant="danger" role="alert">
+              <AlertTriangle aria-hidden="true" />
+              <AlertDescription>{fetcher.data.error}</AlertDescription>
+            </Alert>
+          )}
 
-        <fetcher.Form method="post" className="mt-4 flex flex-col gap-3.5">
+          <fetcher.Form method="post" className="flex flex-col gap-3.5">
           <input type="hidden" name="intent" value="create_discovery_source" />
           <FieldGroup>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1443,7 +1453,7 @@ function CreateDiscoverySourceSheet({
             </div>
           </FieldGroup>
 
-          <div className="mt-2 flex items-center justify-end gap-2">
+          <div className="mt-2 flex items-center justify-end gap-2 border-t border-border pt-3">
             <Button type="button" variant="outline" size="sm" onClick={onClose}>
               Cancel
             </Button>
@@ -1451,7 +1461,8 @@ function CreateDiscoverySourceSheet({
               {busy ? "Adding…" : "Add Discovery Source"}
             </Button>
           </div>
-        </fetcher.Form>
+          </fetcher.Form>
+        </SheetBody>
       </SheetContent>
     </Sheet>
   );
@@ -1487,7 +1498,7 @@ function EditDiscoverySourceSheet({
 
   return (
     <Sheet open onOpenChange={(open) => !open && onClose()}>
-      <SheetContent className="overflow-y-auto sm:max-w-[520px]">
+      <SheetContent className="sm:max-w-[520px]" closeLabel="Close edit discovery source drawer">
         <SheetHeader>
           <SheetTitle>Edit Discovery Source</SheetTitle>
           <SheetDescription>
@@ -1500,14 +1511,15 @@ function EditDiscoverySourceSheet({
           </SheetDescription>
         </SheetHeader>
 
-        {fetcher.data?.error && (
-          <Alert variant="danger" role="alert" className="mt-3">
-            <AlertTriangle />
-            <AlertDescription>{fetcher.data.error}</AlertDescription>
-          </Alert>
-        )}
+        <SheetBody>
+          {fetcher.data?.error && (
+            <Alert variant="danger" role="alert">
+              <AlertTriangle aria-hidden="true" />
+              <AlertDescription>{fetcher.data.error}</AlertDescription>
+            </Alert>
+          )}
 
-        <fetcher.Form key={source.id} method="post" className="mt-4 flex flex-col gap-3.5">
+          <fetcher.Form key={source.id} method="post" className="flex flex-col gap-3.5">
           <input type="hidden" name="intent" value="update_discovery_source" />
           <input type="hidden" name="source_id" value={String(source.id)} />
           <FieldGroup>
@@ -1741,7 +1753,7 @@ function EditDiscoverySourceSheet({
             </div>
           </FieldGroup>
 
-          <div className="mt-2 flex items-center justify-end gap-2">
+          <div className="mt-2 flex items-center justify-end gap-2 border-t border-border pt-3">
             <Button type="button" variant="outline" size="sm" onClick={onClose}>
               Cancel
             </Button>
@@ -1749,9 +1761,201 @@ function EditDiscoverySourceSheet({
               {busy ? "Saving…" : "Save Changes"}
             </Button>
           </div>
-        </fetcher.Form>
+          </fetcher.Form>
+        </SheetBody>
       </SheetContent>
     </Sheet>
+  );
+}
+
+function CredentialRowActions({
+  credential,
+  totalRefs,
+  onEdit,
+  onFeedback,
+}: {
+  credential: ForgeCredentialRecord;
+  totalRefs: number;
+  onEdit: () => void;
+  onFeedback: (tab: "credentials", kind: "success" | "danger", text: string) => void;
+}) {
+  const deleteFetcher = useFetcher<SettingsActionResult>();
+  const lastDataRef = useRef<SettingsActionResult | undefined>(undefined);
+  const deleting = deleteFetcher.state !== "idle";
+
+  useEffect(() => {
+    if (
+      deleteFetcher.state === "idle" &&
+      deleteFetcher.data &&
+      deleteFetcher.data !== lastDataRef.current
+    ) {
+      lastDataRef.current = deleteFetcher.data;
+      if (deleteFetcher.data.error) {
+        onFeedback("credentials", "danger", deleteFetcher.data.error);
+      } else if (deleteFetcher.data.message) {
+        onFeedback("credentials", "success", deleteFetcher.data.message);
+      }
+    }
+  }, [deleteFetcher.state, deleteFetcher.data, onFeedback]);
+
+  return (
+    <div className="inline-flex items-center justify-end gap-1.5">
+      <Button
+        id={`edit-credential-${credential.id}-btn`}
+        type="button"
+        variant="ghost"
+        size="icon-sm"
+        disabled={deleting}
+        aria-label={`Edit credential profile ${credential.name}`}
+        onClick={onEdit}
+      >
+        <Pencil aria-hidden="true" />
+      </Button>
+      <ConfirmActionButton
+        id={`delete-credential-${credential.id}-btn`}
+        triggerAriaLabel={`Delete credential profile ${credential.name}`}
+        triggerIcon={<Trash2 aria-hidden="true" />}
+        variant="ghost"
+        size="icon-sm"
+        disabled={deleting}
+        dialogTitle={`Delete credential profile '${credential.name}'?`}
+        dialogDescription={
+          totalRefs > 0
+            ? `Currently referenced by ${credential.repos_count} repo(s) and ${credential.discovery_sources_count} discovery source(s). Deletion will be rejected (409) until detached.`
+            : "Removes this unused credential profile from PostgreSQL."
+        }
+        confirmLabel="Delete Profile"
+        onConfirm={() => {
+          const fd = new FormData();
+          fd.set("intent", "delete_credential");
+          fd.set("credential_id", String(credential.id));
+          deleteFetcher.submit(fd, { method: "post" });
+        }}
+      />
+    </div>
+  );
+}
+
+function DiscoverySourceRowActions({
+  source,
+  onEdit,
+  onFeedback,
+}: {
+  source: DiscoverySourceRecord;
+  onEdit: () => void;
+  onFeedback: (tab: "discovery", kind: "success" | "danger", text: string) => void;
+}) {
+  const syncFetcher = useFetcher<SettingsActionResult>();
+  const toggleFetcher = useFetcher<SettingsActionResult>();
+  const deleteFetcher = useFetcher<SettingsActionResult>();
+  const lastSyncRef = useRef<SettingsActionResult | undefined>(undefined);
+  const lastToggleRef = useRef<SettingsActionResult | undefined>(undefined);
+  const lastDeleteRef = useRef<SettingsActionResult | undefined>(undefined);
+
+  useEffect(() => {
+    if (
+      syncFetcher.state === "idle" &&
+      syncFetcher.data &&
+      syncFetcher.data !== lastSyncRef.current
+    ) {
+      lastSyncRef.current = syncFetcher.data;
+      if (syncFetcher.data.error) onFeedback("discovery", "danger", syncFetcher.data.error);
+      else if (syncFetcher.data.message) onFeedback("discovery", "success", syncFetcher.data.message);
+    }
+  }, [syncFetcher.state, syncFetcher.data, onFeedback]);
+
+  useEffect(() => {
+    if (
+      toggleFetcher.state === "idle" &&
+      toggleFetcher.data &&
+      toggleFetcher.data !== lastToggleRef.current
+    ) {
+      lastToggleRef.current = toggleFetcher.data;
+      if (toggleFetcher.data.error) onFeedback("discovery", "danger", toggleFetcher.data.error);
+      else if (toggleFetcher.data.message) onFeedback("discovery", "success", toggleFetcher.data.message);
+    }
+  }, [toggleFetcher.state, toggleFetcher.data, onFeedback]);
+
+  useEffect(() => {
+    if (
+      deleteFetcher.state === "idle" &&
+      deleteFetcher.data &&
+      deleteFetcher.data !== lastDeleteRef.current
+    ) {
+      lastDeleteRef.current = deleteFetcher.data;
+      if (deleteFetcher.data.error) onFeedback("discovery", "danger", deleteFetcher.data.error);
+      else if (deleteFetcher.data.message) onFeedback("discovery", "success", deleteFetcher.data.message);
+    }
+  }, [deleteFetcher.state, deleteFetcher.data, onFeedback]);
+
+  const busy =
+    syncFetcher.state !== "idle" ||
+    toggleFetcher.state !== "idle" ||
+    deleteFetcher.state !== "idle";
+
+  return (
+    <div className="inline-flex items-center justify-end gap-1.5">
+      <Button
+        id={`edit-discovery-${source.id}-btn`}
+        type="button"
+        variant="ghost"
+        size="icon-sm"
+        disabled={busy}
+        aria-label={`Edit discovery source ${source.org_or_group}`}
+        onClick={onEdit}
+      >
+        <Pencil aria-hidden="true" />
+      </Button>
+      <Button
+        id={`sync-discovery-${source.id}-btn`}
+        type="button"
+        variant="outline"
+        size="sm"
+        disabled={busy}
+        onClick={() => {
+          const fd = new FormData();
+          fd.set("intent", "sync_discovery_source");
+          fd.set("source_id", String(source.id));
+          syncFetcher.submit(fd, { method: "post" });
+        }}
+      >
+        <RefreshCw aria-hidden="true" />
+        Sync Now
+      </Button>
+      <Button
+        id={`toggle-discovery-${source.id}-btn`}
+        type="button"
+        variant="ghost"
+        size="sm"
+        disabled={busy}
+        onClick={() => {
+          const fd = new FormData();
+          fd.set("intent", "toggle_discovery_source");
+          fd.set("source_id", String(source.id));
+          fd.set("enabled", source.enabled ? "false" : "true");
+          toggleFetcher.submit(fd, { method: "post" });
+        }}
+      >
+        {source.enabled ? "Pause" : "Resume"}
+      </Button>
+      <ConfirmActionButton
+        id={`delete-discovery-${source.id}-btn`}
+        triggerAriaLabel={`Delete discovery source ${source.org_or_group}`}
+        triggerIcon={<Trash2 aria-hidden="true" />}
+        variant="ghost"
+        size="icon-sm"
+        disabled={busy}
+        dialogTitle={`Delete discovery source ${source.org_or_group}?`}
+        dialogDescription="Removes this discovery source configuration. Previously discovered repositories, snapshots, and audit records are preserved."
+        confirmLabel="Delete Source"
+        onConfirm={() => {
+          const fd = new FormData();
+          fd.set("intent", "delete_discovery_source");
+          fd.set("source_id", String(source.id));
+          deleteFetcher.submit(fd, { method: "post" });
+        }}
+      />
+    </div>
   );
 }
 
@@ -1791,7 +1995,6 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
   const { overview } = useOutletContext<ConsoleOutletContext>();
   const actionData = useActionData<SettingsActionResult>();
   const navigation = useNavigation();
-  const actionFetcher = useFetcher<SettingsActionResult>();
   const [searchParams, setSearchParams] = useSearchParams();
   const [createOpen, setCreateOpen] = useState(false);
   const [editingSource, setEditingSource] = useState<DiscoverySourceRecord | null>(null);
@@ -1807,12 +2010,16 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
   const auditHeadingId = useId();
   const credentialsHeadingId = useId();
   const discoveryHeadingId = useId();
+  const generalTabRef = useRef<HTMLButtonElement>(null);
+  const credentialsTabRef = useRef<HTMLButtonElement>(null);
+  const discoveryTabRef = useRef<HTMLButtonElement>(null);
 
   const rawTab = searchParams.get("tab");
   const activeTab: "settings" | "credentials" | "discovery" =
     rawTab === "discovery" ? "discovery" : rawTab === "credentials" ? "credentials" : "settings";
   const saving = navigation.state === "submitting";
   const totalPages = Math.max(1, Math.ceil(auditTotal / pageSize));
+  const isOutOfRangePage = page > totalPages && page > 1;
   const hasFilters = Boolean(filters.actor || filters.action || filters.targetType);
 
   const intentTab = (intent?: string): "settings" | "credentials" | "discovery" => {
@@ -1821,16 +2028,12 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
     return "discovery";
   };
 
-  useEffect(() => {
-    if (actionFetcher.state === "idle" && actionFetcher.data) {
-      const targetTab = intentTab(actionFetcher.data.intent);
-      if (actionFetcher.data.error) {
-        setBanner({ tab: targetTab, kind: "danger", text: actionFetcher.data.error });
-      } else if (actionFetcher.data.message) {
-        setBanner({ tab: targetTab, kind: "success", text: actionFetcher.data.message });
-      }
-    }
-  }, [actionFetcher.state, actionFetcher.data]);
+  const handleRowFeedback = useCallback(
+    (tab: "credentials" | "discovery", kind: "success" | "danger", text: string) => {
+      setBanner({ tab, kind, text });
+    },
+    [],
+  );
 
   const switchTab = (tab: "settings" | "credentials" | "discovery") => {
     setBanner(null);
@@ -1842,6 +2045,31 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
       next.set("tab", tab);
     }
     setSearchParams(next);
+  };
+
+  const TAB_ORDER: readonly ("settings" | "credentials" | "discovery")[] = [
+    "settings",
+    "credentials",
+    "discovery",
+  ];
+
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+    const currentIdx = TAB_ORDER.indexOf(activeTab);
+    let nextIdx = -1;
+    if (e.key === "ArrowRight") nextIdx = (currentIdx + 1) % TAB_ORDER.length;
+    else if (e.key === "ArrowLeft") nextIdx = (currentIdx - 1 + TAB_ORDER.length) % TAB_ORDER.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = TAB_ORDER.length - 1;
+    if (nextIdx === -1) return;
+    e.preventDefault();
+    const nextTab = TAB_ORDER[nextIdx]!;
+    switchTab(nextTab);
+    const refMap = {
+      settings: generalTabRef,
+      credentials: credentialsTabRef,
+      discovery: discoveryTabRef,
+    } as const;
+    refMap[nextTab].current?.focus();
   };
 
   const activeActionData =
@@ -1885,39 +2113,51 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
           className="inline-flex items-center gap-1 rounded-sm border border-border bg-secondary p-1"
         >
           <Button
+            ref={generalTabRef}
             id="settings-tab-general"
             type="button"
             role="tab"
             aria-selected={activeTab === "settings"}
+            aria-controls="settings-panel-general"
+            tabIndex={activeTab === "settings" ? 0 : -1}
             variant={activeTab === "settings" ? "default" : "ghost"}
             size="sm"
             onClick={() => switchTab("settings")}
+            onKeyDown={handleTabKeyDown}
           >
-            <Settings />
+            <Settings aria-hidden="true" />
             Settings &amp; Audit
           </Button>
           <Button
+            ref={credentialsTabRef}
             id="settings-tab-credentials"
             type="button"
             role="tab"
             aria-selected={activeTab === "credentials"}
+            aria-controls="settings-panel-credentials"
+            tabIndex={activeTab === "credentials" ? 0 : -1}
             variant={activeTab === "credentials" ? "default" : "ghost"}
             size="sm"
             onClick={() => switchTab("credentials")}
+            onKeyDown={handleTabKeyDown}
           >
-            <KeyRound />
+            <KeyRound aria-hidden="true" />
             {credentialsError ? "Credentials (!)" : `Credentials (${formatNumber(credentialsTotal)})`}
           </Button>
           <Button
+            ref={discoveryTabRef}
             id="settings-tab-discovery"
             type="button"
             role="tab"
             aria-selected={activeTab === "discovery"}
+            aria-controls="settings-panel-discovery"
+            tabIndex={activeTab === "discovery" ? 0 : -1}
             variant={activeTab === "discovery" ? "default" : "ghost"}
             size="sm"
             onClick={() => switchTab("discovery")}
+            onKeyDown={handleTabKeyDown}
           >
-            <Radar />
+            <Radar aria-hidden="true" />
             Discovery Sources ({formatNumber(discoveryTotal)})
           </Button>
         </div>
@@ -2029,7 +2269,13 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
       </section>
 
       {activeTab === "settings" ? (
-      <div className="grid grid-cols-1 items-start gap-4 min-[1025px]:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)]">
+      <div
+        id="settings-panel-general"
+        role="tabpanel"
+        aria-labelledby="settings-tab-general"
+        tabIndex={0}
+        className="grid grid-cols-1 items-start gap-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring min-[1025px]:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)]"
+      >
         {/* Global Server Settings Form */}
         <Card>
           <CardHeader>
@@ -2289,7 +2535,30 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
           <TableContainer tabIndex={0} role="region" aria-labelledby={auditHeadingId}>
             {audit.length === 0 ? (
               <Empty>
-                <EmptyDescription>No audit events match the current filter.</EmptyDescription>
+                <EmptyDescription>
+                  {isOutOfRangePage
+                    ? auditTotal > 0
+                      ? `Page ${page} is out of range (${formatNumber(auditTotal)} total across ${totalPages} ${totalPages === 1 ? "page" : "pages"}).`
+                      : `Page ${page} is empty.`
+                    : "No audit events match the current filter."}
+                </EmptyDescription>
+                {isOutOfRangePage && (
+                  <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                    <Button type="button" variant="outline" size="sm" onClick={() => goToPage(1)}>
+                      Back to page 1
+                    </Button>
+                    {totalPages > 1 && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => goToPage(totalPages)}
+                      >
+                        Go to page {totalPages}
+                      </Button>
+                    )}
+                  </div>
+                )}
               </Empty>
             ) : (
               <Table>
@@ -2313,7 +2582,7 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
                       </TableCell>
                       <TableCell>
                         <details>
-                          <summary className="mono cursor-pointer text-[11.5px] text-ink-secondary">
+                          <summary className="mono cursor-pointer rounded-sm text-[11.5px] text-ink-secondary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
                             {Object.keys(ev.details ?? {}).length} key(s)
                           </summary>
                           <pre className="m-0 mt-1.5 max-w-[300px] overflow-x-auto rounded-sm border border-border bg-secondary p-2 font-mono text-[11px] break-words whitespace-pre-wrap">
@@ -2331,18 +2600,23 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
             )}
           </TableContainer>
 
-          {totalPages > 1 && (
+          {(totalPages > 1 || page > 1) && (
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-2.5 text-xs text-muted-foreground">
               <span className="mono">
                 Page {page} of {totalPages} ({formatNumber(auditTotal)} total)
               </span>
               <div className="flex items-center gap-1.5">
+                {isOutOfRangePage && (
+                  <Button type="button" variant="outline" size="sm" onClick={() => goToPage(1)}>
+                    Back to page 1
+                  </Button>
+                )}
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
                   disabled={page <= 1}
-                  onClick={() => goToPage(page - 1)}
+                  onClick={() => goToPage(Math.max(1, Math.min(page - 1, totalPages)))}
                 >
                   Previous
                 </Button>
@@ -2361,6 +2635,13 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
         </Card>
       </div>
       ) : activeTab === "credentials" ? (
+        <div
+          id="settings-panel-credentials"
+          role="tabpanel"
+          aria-labelledby="settings-tab-credentials"
+          tabIndex={0}
+          className="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        >
         <Card>
           <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
             <div>
@@ -2484,38 +2765,12 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
                           {formatRelativeAge(cred.updated_at, serverNowMs)}
                         </TableCell>
                         <TableCell className="text-right">
-                          <div className="inline-flex items-center justify-end gap-1.5">
-                            <Button
-                              id={`edit-credential-${cred.id}-btn`}
-                              type="button"
-                              variant="ghost"
-                              size="icon-sm"
-                              aria-label={`Edit credential profile ${cred.name}`}
-                              onClick={() => setEditingCred(cred)}
-                            >
-                              <Pencil />
-                            </Button>
-                            <ConfirmActionButton
-                              id={`delete-credential-${cred.id}-btn`}
-                              triggerAriaLabel={`Delete credential profile ${cred.name}`}
-                              triggerIcon={<Trash2 />}
-                              variant="ghost"
-                              size="icon-sm"
-                              dialogTitle={`Delete credential profile '${cred.name}'?`}
-                              dialogDescription={
-                                totalRefs > 0
-                                  ? `Currently referenced by ${cred.repos_count} repo(s) and ${cred.discovery_sources_count} discovery source(s). Deletion will be rejected (409) until detached.`
-                                  : "Removes this unused credential profile from PostgreSQL."
-                              }
-                              confirmLabel="Delete Profile"
-                              onConfirm={() => {
-                                const fd = new FormData();
-                                fd.set("intent", "delete_credential");
-                                fd.set("credential_id", String(cred.id));
-                                actionFetcher.submit(fd, { method: "post" });
-                              }}
-                            />
-                          </div>
+                          <CredentialRowActions
+                            credential={cred}
+                            totalRefs={totalRefs}
+                            onEdit={() => setEditingCred(cred)}
+                            onFeedback={handleRowFeedback}
+                          />
                         </TableCell>
                       </TableRow>
                     );
@@ -2525,7 +2780,15 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
             )}
           </TableContainer>
         </Card>
+        </div>
       ) : (
+        <div
+          id="settings-panel-discovery"
+          role="tabpanel"
+          aria-labelledby="settings-tab-discovery"
+          tabIndex={0}
+          className="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        >
         <Card>
           <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
             <div>
@@ -2686,66 +2949,11 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
                           </div>
                         </TableCell>
                         <TableCell className="text-right">
-                          <div className="inline-flex items-center justify-end gap-1.5">
-                            <Button
-                              id={`edit-discovery-${src.id}-btn`}
-                              type="button"
-                              variant="ghost"
-                              size="icon-sm"
-                              aria-label={`Edit discovery source ${src.org_or_group}`}
-                              onClick={() => setEditingSource(src)}
-                            >
-                              <Pencil />
-                            </Button>
-                            <Button
-                              id={`sync-discovery-${src.id}-btn`}
-                              type="button"
-                              variant="outline"
-                              size="sm"
-                              disabled={actionFetcher.state !== "idle"}
-                              onClick={() => {
-                                const fd = new FormData();
-                                fd.set("intent", "sync_discovery_source");
-                                fd.set("source_id", String(src.id));
-                                actionFetcher.submit(fd, { method: "post" });
-                              }}
-                            >
-                              <RefreshCw />
-                              Sync Now
-                            </Button>
-                            <Button
-                              id={`toggle-discovery-${src.id}-btn`}
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              disabled={actionFetcher.state !== "idle"}
-                              onClick={() => {
-                                const fd = new FormData();
-                                fd.set("intent", "toggle_discovery_source");
-                                fd.set("source_id", String(src.id));
-                                fd.set("enabled", src.enabled ? "false" : "true");
-                                actionFetcher.submit(fd, { method: "post" });
-                              }}
-                            >
-                              {src.enabled ? "Pause" : "Resume"}
-                            </Button>
-                            <ConfirmActionButton
-                              id={`delete-discovery-${src.id}-btn`}
-                              triggerAriaLabel={`Delete discovery source ${src.org_or_group}`}
-                              triggerIcon={<Trash2 />}
-                              variant="ghost"
-                              size="icon-sm"
-                              dialogTitle={`Delete discovery source ${src.org_or_group}?`}
-                              dialogDescription="Removes this discovery source configuration. Previously discovered repositories, snapshots, and audit records are preserved."
-                              confirmLabel="Delete Source"
-                              onConfirm={() => {
-                                const fd = new FormData();
-                                fd.set("intent", "delete_discovery_source");
-                                fd.set("source_id", String(src.id));
-                                actionFetcher.submit(fd, { method: "post" });
-                              }}
-                            />
-                          </div>
+                          <DiscoverySourceRowActions
+                            source={src}
+                            onEdit={() => setEditingSource(src)}
+                            onFeedback={handleRowFeedback}
+                          />
                         </TableCell>
                       </TableRow>
                     );
@@ -2755,6 +2963,7 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
             )}
           </TableContainer>
         </Card>
+        </div>
       )}
 
       {createCredOpen && (

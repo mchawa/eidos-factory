@@ -843,3 +843,153 @@ def test_github_app_http_errors_ssrf_monotonic_and_mirror_cache_403_behavior(tmp
         cache.close()
     finally:
         mc_client.close()
+
+
+def test_github_app_permission_scoping_and_dns_ssrf_validation(tmp_path: Path) -> None:
+    """Verify L-WORKER-2 (scoped installation permissions & cache key isolation) and M16 (DNS-resolved IP SSRF guard)."""
+    import socket
+
+    from worker_indexer.services.github_app import (
+        GITHUB_APP_PERMISSIONS_READ,
+        GITHUB_APP_PERMISSIONS_WEBHOOK_ADMIN,
+        validate_resolved_url_ips,
+    )
+
+    pkcs8_pem, _pkcs1_pem, _pub = _generate_ephemeral_rsa_keys(tmp_path, bits=2048)
+    cfg = GitHubAppAuthConfig(app_id=88, installation_id=99, private_key_env="APP_PEM")
+    host_env = {"APP_PEM": pkcs8_pem}
+    now = datetime(2027, 1, 2, 0, 0, 0, tzinfo=UTC)
+
+    sent_payloads: list[dict[str, object]] = []
+
+    def _perm_handler(request: httpx.Request) -> httpx.Response:
+        body = orjson.loads(request.content)
+        sent_payloads.append(body)
+        idx = len(sent_payloads)
+        return httpx.Response(
+            201,
+            json={
+                "token": f"ghs_scoped_{idx}",
+                "expires_at": (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(_perm_handler), follow_redirects=False)
+    mgr = GitHubAppTokenManager(
+        http_client=client,
+        host_env=host_env,
+        allowed_secret_envs={"APP_PEM"},
+        clock=lambda: now,
+    )
+    try:
+        tok_read, hit1 = mgr.get_installation_token(cfg)
+        assert hit1 is False and tok_read == "ghs_scoped_1"
+        assert sent_payloads[-1] == {"permissions": dict(GITHUB_APP_PERMISSIONS_READ)}
+
+        # Separate webhook admin scope mints a distinct cached token!
+        tok_wh, hit2 = mgr.get_installation_token(cfg, permissions=GITHUB_APP_PERMISSIONS_WEBHOOK_ADMIN)
+        assert hit2 is False and tok_wh == "ghs_scoped_2" and tok_wh != tok_read
+        assert sent_payloads[-1] == {"permissions": dict(GITHUB_APP_PERMISSIONS_WEBHOOK_ADMIN)}
+
+        # Read cache still hits tok_read; invalidating webhook scope preserves read cache!
+        mgr.invalidate(cfg, permissions=GITHUB_APP_PERMISSIONS_WEBHOOK_ADMIN)
+        assert mgr.get_installation_token(cfg) == (tok_read, True)
+        tok_wh2, hit3 = mgr.get_installation_token(cfg, permissions=GITHUB_APP_PERMISSIONS_WEBHOOK_ADMIN)
+        assert hit3 is False and tok_wh2 == "ghs_scoped_3"
+    finally:
+        client.close()
+
+    # M16: DNS-resolved IP SSRF validation blocks private/loopback/metadata/SIIT-IPv6 and respects allowlists!
+    def _make_resolver(*ips: str):
+        def _resolve(_host: str, port: int, **_kw):
+            return [
+                (socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port)) for ip in ips
+            ]
+
+        return _resolve
+
+    # Public IP passes
+    validate_resolved_url_ips("https://api.github.com/app", resolver=_make_resolver("140.82.121.6"))
+
+    # Cloud metadata, private, loopback, SIIT IPv6, and mixed public+private all blocked by default!
+    for blocked_ips in (
+        ("169.254.169.254",),
+        ("10.0.0.5",),
+        ("127.0.0.1",),
+        ("140.82.121.6", "10.0.0.5"),
+        ("fd00:ec2::254",),
+        ("::ffff:0:169.254.169.254",),
+    ):
+        with pytest.raises(ValueError, match=r"blocked|private|localhost|SSRF"):
+            validate_resolved_url_ips("https://rebind.example.com/app", resolver=_make_resolver(*blocked_ips))
+
+    # allow_private_host=True allows RFC1918 private IPs while STILL blocking cloud metadata!
+    validate_resolved_url_ips(
+        "https://ghe.corp.example/api/v3",
+        allow_private_host=True,
+        resolver=_make_resolver("10.1.2.3"),
+    )
+    with pytest.raises(ValueError, match=r"blocked|SSRF"):
+        validate_resolved_url_ips(
+            "https://ghe.corp.example/api/v3",
+            allow_private_host=True,
+            resolver=_make_resolver("169.254.169.254"),
+        )
+
+    # GitHubAppTokenManager blocks DNS rebinding to metadata IP BEFORE sending HTTP request!
+    def _must_not_send(_req: httpx.Request) -> httpx.Response:
+        raise AssertionError("Token exchange must not fire when DNS resolves to metadata IP!")
+
+    ssrf_client = httpx.Client(transport=httpx.MockTransport(_must_not_send), follow_redirects=False)
+    ssrf_mgr = GitHubAppTokenManager(
+        http_client=ssrf_client,
+        host_env=host_env,
+        allowed_secret_envs={"APP_PEM"},
+        dns_resolver=_make_resolver("169.254.169.254"),
+    )
+    try:
+        with pytest.raises(GitHubAppAuthError, match="DNS SSRF"):
+            ssrf_mgr.get_installation_token(cfg, api_base_url="https://rebind.example.com")
+    finally:
+        ssrf_client.close()
+
+    # Exercise _SSRFValidatingSyncTransport, _SSRFValidatingAsyncTransport, and invalid permission/DNS edge cases!
+    import asyncio as _asyncio
+
+    from worker_indexer.services.github_app import (
+        _normalize_permissions,
+        _SSRFValidatingAsyncTransport,
+        _SSRFValidatingSyncTransport,
+    )
+
+    with pytest.raises(GitHubAppAuthError, match="non-empty mapping"):
+        _normalize_permissions({})
+    with pytest.raises(GitHubAppAuthError, match="invalid entries"):
+        _normalize_permissions({"contents": "read\n"})
+
+    def _dns_error(_h: str, _p: int, **_kw):
+        raise OSError("NXDOMAIN")
+
+    with pytest.raises(ValueError, match="DNS resolution failed"):
+        validate_resolved_url_ips("https://nxdomain.example.com/x", resolver=_dns_error)
+    with pytest.raises(ValueError, match="no IP addresses"):
+        validate_resolved_url_ips("https://empty.example.com/x", resolver=lambda _h, _p, **_kw: [])
+    # Literal public IP skips DNS resolver cleanly
+    validate_resolved_url_ips("https://140.82.121.6/app", resolver=_dns_error)
+
+    sync_transport = _SSRFValidatingSyncTransport(resolver=_make_resolver("169.254.169.254"))
+    try:
+        with pytest.raises(httpx.ConnectError, match="SSRF DNS validation"):
+            sync_transport.handle_request(httpx.Request("GET", "https://rebind.example.com/app"))
+    finally:
+        sync_transport.close()
+
+    async def _check_async_transport() -> None:
+        async_transport = _SSRFValidatingAsyncTransport(resolver=_make_resolver("10.0.0.1"))
+        try:
+            with pytest.raises(httpx.ConnectError, match="SSRF DNS validation"):
+                await async_transport.handle_async_request(httpx.Request("GET", "https://rebind.example.com/app"))
+        finally:
+            await async_transport.aclose()
+
+    _asyncio.run(_check_async_transport())

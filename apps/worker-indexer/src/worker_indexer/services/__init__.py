@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from worker_indexer.services.builder import (
+    ORPHAN_GC_LEADER_LOCK_KEY,
     BuildArtifacts,
     IncrementalSnapshotBuilder,
     LeaseLostError,
@@ -11,6 +12,7 @@ from worker_indexer.services.builder import (
     PublishedSnapshotResult,
     SeedOutcome,
     SnapshotBuildError,
+    delete_pruned_snapshot_keys,
     export_clean_sqlite_backup,
 )
 from worker_indexer.services.github_app import (
@@ -20,15 +22,19 @@ from worker_indexer.services.github_app import (
     DEFAULT_JWT_IAT_SKEW_SECONDS,
     DEFAULT_JWT_TTL_SECONDS,
     DEFAULT_REFRESH_SKEW_SECONDS,
+    GITHUB_APP_PERMISSIONS_READ,
+    GITHUB_APP_PERMISSIONS_WEBHOOK_ADMIN,
     MAX_GITHUB_API_RESPONSE_BYTES,
     MAX_JWT_LIFETIME_SECONDS,
     MAX_RSA_KEY_BITS,
     CachedInstallationToken,
+    DnsResolver,
     GitHubAppAuthError,
     GitHubAppTokenManager,
     RSAPrivateKey,
     parse_rsa_private_key_pem,
     sign_rs256_jwt,
+    validate_resolved_url_ips,
 )
 from worker_indexer.services.mirror_cache import (
     HARDENED_GIT_FLAGS,
@@ -56,13 +62,17 @@ __all__ = [
     "DEFAULT_JWT_IAT_SKEW_SECONDS",
     "DEFAULT_JWT_TTL_SECONDS",
     "DEFAULT_REFRESH_SKEW_SECONDS",
+    "GITHUB_APP_PERMISSIONS_READ",
+    "GITHUB_APP_PERMISSIONS_WEBHOOK_ADMIN",
     "HARDENED_GIT_FLAGS",
     "MAX_GITHUB_API_RESPONSE_BYTES",
     "MAX_JWT_LIFETIME_SECONDS",
     "MAX_RSA_KEY_BITS",
+    "ORPHAN_GC_LEADER_LOCK_KEY",
     "BuildArtifacts",
     "CachedInstallationToken",
     "CheckedOutWorktree",
+    "DnsResolver",
     "GitHubAppAuthError",
     "GitHubAppTokenManager",
     "IncrementalSnapshotBuilder",
@@ -82,6 +92,7 @@ __all__ = [
     "SeedOutcome",
     "SnapshotBuildError",
     "build_worker_runtime",
+    "delete_pruned_snapshot_keys",
     "export_clean_sqlite_backup",
     "minimal_subprocess_env",
     "parse_rsa_private_key_pem",
@@ -89,4 +100,5 @@ __all__ = [
     "serve_worker_indexer",
     "sign_rs256_jwt",
     "validate_commit_sha",
+    "validate_resolved_url_ips",
 ]

@@ -348,9 +348,30 @@ describe("Validation and formatting helpers", () => {
     expect(parseTrackedBranchesInput("", "trunk")).toEqual({ ok: true, value: ["trunk"] });
 
     expect(validateHttpsCloneUrl("https://github.com/acme/api.git").ok).toBe(true);
+    expect(validateHttpsCloneUrl("http://gitlab.internal:8080/acme/api.git").ok).toBe(true);
+    expect(validateHttpsCloneUrl("http://10.0.0.5/acme/api.git").ok).toBe(true);
+    expect(validateHttpsCloneUrl("http://192.168.1.20/acme/api.git").ok).toBe(true);
+    expect(validateHttpsCloneUrl("http://127.0.0.1:3000/acme/api.git").ok).toBe(true);
+    expect(validateHttpsCloneUrl("http://localhost:3000/acme/api.git").ok).toBe(true);
+    expect(validateHttpsCloneUrl("http://gitea:3000/acme/api.git").ok).toBe(true);
+    expect(validateHttpsCloneUrl("http://github.com/acme/api.git").ok).toBe(false);
+    expect(validateHttpsCloneUrl("http://169.254.169.254/latest/meta-data").ok).toBe(false);
+    expect(validateHttpsCloneUrl("https://sub.metadata.google.internal/a").ok).toBe(false);
+    expect(validateHttpsCloneUrl("http://255.255.255.255/a").ok).toBe(false);
+    expect(validateHttpsCloneUrl("https://github.com/acme/api.git?foo=1").ok).toBe(false);
     expect(validateHttpsCloneUrl("file:///tmp/repo").ok).toBe(false);
     expect(validateHttpsCloneUrl("ssh://git@github.com/acme/api.git").ok).toBe(false);
     expect(validateHttpsCloneUrl("", { required: true }).ok).toBe(false);
+
+    // M32: BulkImport overrideTriggerRebuild lets operator checkbox override manifest value
+    const overridden = parseBulkReposInput(SAMPLE_BULK_YAML, false, {
+      overrideTriggerRebuild: true,
+    });
+    expect(overridden.ok).toBe(true);
+    if (overridden.ok) {
+      expect(overridden.manifestTriggerRebuild).toBe(true);
+      expect(overridden.payload.trigger_rebuild).toBe(false);
+    }
 
     expect(validateDiscoveryApiBaseUrl("https://ghe.acme.internal/api/v3/")).toEqual({
       ok: true,
@@ -390,6 +411,22 @@ describe("Validation and formatting helpers", () => {
     expect(validateEnvVarRef("PORTAL_TICKET_TTL_SECONDS", "token_env").ok).toBe(false);
     expect(validateEnvVarRef("S3_ACCESS_KEY_ID", "token_env").ok).toBe(false);
     expect(validateEnvVarRef("KUBERNETES_SERVICE_HOST", "token_env").ok).toBe(false);
+    // M20 mirrored control-plane & cloud/proxy prefixes
+    for (const forbidden of [
+      "AWS_SECRET_ACCESS_KEY",
+      "GOOGLE_APPLICATION_CREDENTIALS",
+      "AZURE_CLIENT_SECRET",
+      "PGPASSWORD",
+      "HTTP_PROXY",
+      "HTTPS_PROXY",
+      "NO_PROXY",
+      "ALL_PROXY",
+      "API_INDEX_URL",
+      "CONSOLE_PUBLIC_ORIGIN",
+      "ADMIN_SECRET",
+    ]) {
+      expect(validateEnvVarRef(forbidden, "token_env").ok).toBe(false);
+    }
 
     const dashes = "-".repeat(5);
     expect(containsPemMaterial(`${dashes}BEGIN PRIVATE KEY${dashes}`)).toBe(true);

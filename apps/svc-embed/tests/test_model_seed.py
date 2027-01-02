@@ -52,6 +52,8 @@ def _populate_harrier_dir(
         onnx_name: b"onnx-graph-bytes-v1",
         f"{onnx_name}_data": b"onnx-weights-bytes-0123456789abcdef",
     }
+    if variant == "fp32":
+        files[f"{onnx_name}_data_1"] = b"onnx-weights-part1-0123456789abcdef"
     if extra:
         files.update(extra)
     for rel, content in files.items():
@@ -241,6 +243,7 @@ def test_model_seed_atomic_idempotent_and_integrity_verification(tmp_path: Path)
             warm_on_startup=True,
         )
         async with app_ok.router.lifespan_context(app_ok):
+            await asyncio.wait_for(app_ok.state.startup_ready_event.wait(), timeout=10.0)
             sr = app_ok.state.model_sync_result
             assert sr is not None and sr.succeeded is True
             assert sr.manifest_verified is True
@@ -298,6 +301,7 @@ def test_model_seed_atomic_idempotent_and_integrity_verification(tmp_path: Path)
             warm_on_startup=True,
         )
         async with app_bad.router.lifespan_context(app_bad):
+            await asyncio.wait_for(app_bad.state.startup_ready_event.wait(), timeout=10.0)
             sr_bad = app_bad.state.model_sync_result
             assert sr_bad is not None and sr_bad.succeeded is False
             assert sr_bad.manifest_verified is False
@@ -335,6 +339,7 @@ def test_model_seed_atomic_idempotent_and_integrity_verification(tmp_path: Path)
             app_unman.router.lifespan_context(app_unman),
             httpx.AsyncClient(transport=httpx.ASGITransport(app=app_unman), base_url="http://test") as client,
         ):
+            await asyncio.wait_for(app_unman.state.startup_ready_event.wait(), timeout=10.0)
             assert app_unman.state.model_sync_result is not None
             assert app_unman.state.model_sync_result.awaiting_seed is True
             assert (await client.get("/readyz")).status_code == 503
@@ -822,6 +827,7 @@ def test_post_manifest_errors_fail_closed_and_fifo_rejected(tmp_path: Path, monk
             app_list.router.lifespan_context(app_list),
             httpx.AsyncClient(transport=httpx.ASGITransport(app=app_list), base_url="http://test") as client,
         ):
+            await asyncio.wait_for(app_list.state.startup_ready_event.wait(), timeout=10.0)
             sr = app_list.state.model_sync_result
             assert sr is not None and sr.succeeded is False
             assert sr.integrity_error is False
@@ -854,6 +860,7 @@ def test_post_manifest_errors_fail_closed_and_fifo_rejected(tmp_path: Path, monk
             app_os.router.lifespan_context(app_os),
             httpx.AsyncClient(transport=httpx.ASGITransport(app=app_os), base_url="http://test") as client,
         ):
+            await asyncio.wait_for(app_os.state.startup_ready_event.wait(), timeout=10.0)
             sr_os = app_os.state.model_sync_result
             assert sr_os is not None and sr_os.succeeded is False
             assert sr_os.integrity_error is False
@@ -932,6 +939,7 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
             app_race.router.lifespan_context(app_race),
             httpx.AsyncClient(transport=httpx.ASGITransport(app=app_race), base_url="http://test") as client,
         ):
+            await asyncio.wait_for(app_race.state.startup_ready_event.wait(), timeout=10.0)
             assert app_race.state.model_sync_result is not None
             assert app_race.state.model_sync_result.awaiting_seed is True
             assert app_race.state.model_sync_result.integrity_error is False
@@ -994,6 +1002,7 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
             app_boot.router.lifespan_context(app_boot),
             httpx.AsyncClient(transport=httpx.ASGITransport(app=app_boot), base_url="http://test") as client,
         ):
+            await asyncio.wait_for(app_boot.state.startup_ready_event.wait(), timeout=10.0)
             assert app_boot.state.model_sync_result.awaiting_seed is True
             assert (await client.get("/readyz")).status_code == 503
             assert "svc_embed_model_sync_status 0\n" in (await client.get("/metrics")).text
@@ -1025,6 +1034,7 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
             app_cr.router.lifespan_context(app_cr),
             httpx.AsyncClient(transport=httpx.ASGITransport(app=app_cr), base_url="http://test") as client,
         ):
+            await asyncio.wait_for(app_cr.state.startup_ready_event.wait(), timeout=10.0)
             assert app_cr.state.model_sync_result.awaiting_seed is True
             await corrupt_retry_store.put_object_bytes(f"{prefix}/{MODEL_MANIFEST_FILENAME}", b"{corrupt")
             latched = False
@@ -1467,3 +1477,136 @@ def test_manifest_hardening_and_model_seed_resilience_guards(
     )
     assert help_proc.returncode == 0, help_proc.stderr
     assert "--storage-wait-seconds" in help_proc.stdout
+
+
+def test_offline_fail_closed_storage_env_fp32_data1_and_seed_storage_wait_env(tmp_path: Path) -> None:
+    """Verify M22 fail-closed offline storage env, L-EMB-3 fp32 model.onnx_data_1 & required variant files, and L-INF-5 EMBED_SEED_STORAGE_WAIT_SECONDS wiring."""
+
+    async def _run() -> None:
+        # 1. M22: Under HF_HUB_OFFLINE=1 with EMBED_MODEL_S3_PREFIX set, missing/invalid storage env & empty model_dir FAIL CLOSED.
+        res_no_storage_offline = await sync_model_cache_from_store(
+            model_dir=tmp_path / "m-offline-none",
+            env={"HF_HUB_OFFLINE": "1", "EMBED_MODEL_S3_PREFIX": "models/harrier"},
+        )
+        assert res_no_storage_offline.attempted is True
+        assert res_no_storage_offline.succeeded is False
+        assert res_no_storage_offline.integrity_error is True
+        assert res_no_storage_offline.awaiting_seed is False
+
+        res_bad_s3_offline = await sync_model_cache_from_store(
+            model_dir=tmp_path / "m-offline-bad",
+            env={
+                "HF_HUB_OFFLINE": "1",
+                "EMBED_MODEL_S3_PREFIX": "models/harrier",
+                "STORAGE_BACKEND": "s3",
+                "S3_ENDPOINT_URL": "http://rustfs:9000",
+            },
+        )
+        assert res_bad_s3_offline.attempted is True
+        assert res_bad_s3_offline.succeeded is False
+        assert res_bad_s3_offline.integrity_error is True
+        assert res_bad_s3_offline.awaiting_seed is False
+
+        res_empty_dir_offline = await sync_model_cache_from_store(
+            model_dir="",
+            s3_prefix="models/harrier",
+            env={"HF_HUB_OFFLINE": "1"},
+        )
+        assert res_empty_dir_offline.succeeded is False
+        assert res_empty_dir_offline.integrity_error is True
+
+        # App lifespan with HF_HUB_OFFLINE=1 + EMBED_MODEL_S3_PREFIX + missing storage env stays fail-closed (503, gauge -1)!
+        worker_argv = _write_fake_embed_worker(tmp_path / "worker.py")
+        pool_fail = EmbeddingWorkerPool(
+            enabled=True, num_workers=1, model_dir=tmp_path / "m-app-fail", worker_argv=worker_argv
+        )
+        app_fail = build_svc_embed_app(
+            pool=pool_fail,
+            internal_token="tok",
+            host_env={"HF_HUB_OFFLINE": "1", "EMBED_MODEL_S3_PREFIX": "models/harrier"},
+            warm_on_startup=True,
+        )
+        async with (
+            app_fail.router.lifespan_context(app_fail),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app_fail), base_url="http://test") as client,
+        ):
+            await asyncio.wait_for(app_fail.state.startup_ready_event.wait(), timeout=10.0)
+            assert app_fail.state.model_sync_result.integrity_error is True
+            assert pool_fail.workers_ready == 0
+            assert (await client.get("/readyz")).status_code == 503
+            assert "svc_embed_model_sync_status -1\n" in (await client.get("/metrics")).text
+            assert (
+                await client.post("/v1/embed", headers={"Authorization": "Bearer tok"}, json={"texts": ["x"]})
+            ).status_code == 503
+
+        # 2. L-EMB-3: fp32 requires onnx/model.onnx_data_1; stray model.onnx_data_1 rejected in quantized; missing _data rejected.
+        store = FilesystemSnapshotStore(tmp_path / "fp32-store")
+        prefix = "models/fp32-test"
+
+        fp32_ok = tmp_path / "fp32-ok"
+        _populate_harrier_dir(fp32_ok, variant="fp32")
+        res_fp32 = await seed_model_to_store(s3_prefix=prefix, variant="fp32", local_dir=fp32_ok, store=store)
+        assert res_fp32.action == "seeded"
+        assert "onnx/model.onnx_data_1" in {f.path for f in res_fp32.manifest.files}
+
+        fp32_missing_part1 = tmp_path / "fp32-missing-1"
+        _populate_harrier_dir(fp32_missing_part1, variant="fp32")
+        (fp32_missing_part1 / "onnx" / "model.onnx_data_1").unlink()
+        with pytest.raises(ModelSeedError, match=r"model\.onnx_data_1"):
+            await seed_model_to_store(
+                s3_prefix=prefix, variant="fp32", local_dir=fp32_missing_part1, force=True, store=store
+            )
+
+        q_missing_data = tmp_path / "q-missing-data"
+        _populate_harrier_dir(q_missing_data, variant="quantized")
+        (q_missing_data / "onnx" / "model_quantized.onnx_data").unlink()
+        with pytest.raises(ModelSeedError, match=r"missing required 'quantized'"):
+            await seed_model_to_store(
+                s3_prefix=prefix, variant="quantized", local_dir=q_missing_data, force=True, store=store
+            )
+
+        q_with_fp32_data1 = tmp_path / "q-with-fp32-data1"
+        _populate_harrier_dir(
+            q_with_fp32_data1,
+            variant="quantized",
+            extra={"onnx/model.onnx_data_1": b"stray-fp32-shard"},
+        )
+        with pytest.raises(ModelSeedError, match=r"model\.onnx_data_1.*conflict"):
+            await seed_model_to_store(
+                s3_prefix=prefix, variant="quantized", local_dir=q_with_fp32_data1, force=True, store=store
+            )
+
+        # 3. L-INF-5: seed_model_to_store reads and validates EMBED_SEED_STORAGE_WAIT_SECONDS from env when omitted.
+        class _FailOnceBucketStore(FilesystemSnapshotStore):
+            def __init__(self, root_dir: Path) -> None:
+                super().__init__(root_dir)
+                self.calls = 0
+
+            async def ensure_bucket(self) -> None:
+                self.calls += 1
+                raise StorageError("bucket unreachable")
+
+        q_ok = tmp_path / "q-ok"
+        _populate_harrier_dir(q_ok, variant="quantized")
+        fail_store = _FailOnceBucketStore(tmp_path / "wait-env-store")
+        with pytest.raises(StorageError, match="bucket unreachable"):
+            await seed_model_to_store(
+                s3_prefix="models/wait-env",
+                variant="quantized",
+                local_dir=q_ok,
+                store=fail_store,
+                env={"EMBED_SEED_STORAGE_WAIT_SECONDS": "0"},
+            )
+        assert fail_store.calls == 1
+
+        for bad_wait in ("-1", "nan", "inf", "abc"):
+            with pytest.raises(ValueError, match="EMBED_SEED_STORAGE_WAIT_SECONDS"):
+                await seed_model_to_store(
+                    s3_prefix="models/wait-env",
+                    variant="quantized",
+                    local_dir=q_ok,
+                    store=store,
+                    env={"EMBED_SEED_STORAGE_WAIT_SECONDS": bad_wait},
+                )
+
+    asyncio.run(_run())

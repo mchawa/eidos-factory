@@ -71,6 +71,114 @@ HARRIER_ARTIFACT_MANIFEST: dict[str, tuple[int, str]] = {
 _DOWNLOAD_CHUNK_BYTES = 1024 * 1024
 _MAX_REDIRECTS = 5
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+_DEFAULT_CGROUP_V2_CPU_MAX_PATH = Path("/sys/fs/cgroup/cpu.max")
+_DEFAULT_CGROUP_V1_QUOTA_PATH = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+_DEFAULT_CGROUP_V1_PERIOD_PATH = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+
+
+def _read_cgroup_cpu_quota(
+    *,
+    cgroup_v2_path: Path = _DEFAULT_CGROUP_V2_CPU_MAX_PATH,
+    cgroup_v1_quota_path: Path = _DEFAULT_CGROUP_V1_QUOTA_PATH,
+    cgroup_v1_period_path: Path = _DEFAULT_CGROUP_V1_PERIOD_PATH,
+) -> int | None:
+    """Read container CPU quota from cgroup v2 ``cpu.max`` or cgroup v1 CFS quota/period."""
+    try:
+        raw_v2 = cgroup_v2_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        raw_v2 = ""
+    if raw_v2:
+        parts = raw_v2.split()
+        if len(parts) >= 2 and parts[0] != "max":
+            try:
+                quota = int(parts[0])
+                period = int(parts[1])
+            except ValueError:
+                quota = 0
+                period = 0
+            if quota > 0 and period > 0:
+                return max(1, quota // period)
+
+    try:
+        raw_quota = cgroup_v1_quota_path.read_text(encoding="utf-8").strip()
+        raw_period = cgroup_v1_period_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    try:
+        quota_us = int(raw_quota)
+        period_us = int(raw_period)
+    except ValueError:
+        return None
+    if quota_us > 0 and period_us > 0:
+        return max(1, quota_us // period_us)
+    return None
+
+
+def detect_available_cpus(
+    *,
+    cgroup_v2_path: Path = _DEFAULT_CGROUP_V2_CPU_MAX_PATH,
+    cgroup_v1_quota_path: Path = _DEFAULT_CGROUP_V1_QUOTA_PATH,
+    cgroup_v1_period_path: Path = _DEFAULT_CGROUP_V1_PERIOD_PATH,
+) -> int:
+    """Return effective container CPU count bounded by ``os.cpu_count()`` and cgroup v2/v1 quotas."""
+    host_cpus = max(1, os.cpu_count() or 1)
+    quota_cpus = _read_cgroup_cpu_quota(
+        cgroup_v2_path=cgroup_v2_path,
+        cgroup_v1_quota_path=cgroup_v1_quota_path,
+        cgroup_v1_period_path=cgroup_v1_period_path,
+    )
+    if quota_cpus is not None:
+        return max(1, min(host_cpus, quota_cpus))
+    return host_cpus
+
+
+def resolve_onnx_intra_op_threads(
+    *,
+    explicit_threads: int | None = None,
+    num_workers: int | None = None,
+    env: Mapping[str, str] | None = None,
+    cgroup_v2_path: Path = _DEFAULT_CGROUP_V2_CPU_MAX_PATH,
+    cgroup_v1_quota_path: Path = _DEFAULT_CGROUP_V1_QUOTA_PATH,
+    cgroup_v1_period_path: Path = _DEFAULT_CGROUP_V1_PERIOD_PATH,
+) -> int:
+    """Compute per-worker ONNX/BLAS intra-op thread cap from explicit override or cgroup CPUs / workers."""
+    if explicit_threads is not None:
+        if isinstance(explicit_threads, bool) or explicit_threads < 1:
+            raise ValueError("intra_op_threads must be a positive integer >= 1.")
+        return int(explicit_threads)
+
+    source = os.environ if env is None else env
+    raw_explicit = source.get("EMBED_ONNX_INTRA_OP_THREADS", "").strip()
+    if raw_explicit:
+        try:
+            parsed = int(raw_explicit)
+        except ValueError as exc:
+            raise ValueError(
+                f"Environment variable 'EMBED_ONNX_INTRA_OP_THREADS' must be an integer, got {raw_explicit!r}."
+            ) from exc
+        if parsed < 1:
+            raise ValueError(f"Environment variable 'EMBED_ONNX_INTRA_OP_THREADS' must be >= 1, got {parsed}.")
+        return parsed
+
+    if num_workers is not None:
+        if isinstance(num_workers, bool) or num_workers < 1:
+            raise ValueError("num_workers must be >= 1.")
+        workers = int(num_workers)
+    else:
+        raw_workers = source.get("EMBED_WORKERS", "").strip()
+        workers = 2
+        if raw_workers:
+            with contextlib.suppress(ValueError):
+                parsed_workers = int(raw_workers)
+                if parsed_workers >= 1:
+                    workers = parsed_workers
+
+    available_cpus = detect_available_cpus(
+        cgroup_v2_path=cgroup_v2_path,
+        cgroup_v1_quota_path=cgroup_v1_quota_path,
+        cgroup_v1_period_path=cgroup_v1_period_path,
+    )
+    return max(1, available_cpus // workers)
 
 
 class HarrierArtifactError(RuntimeError):
@@ -305,10 +413,14 @@ class HarrierEmbeddingEngine:
         *,
         variant: str | None = None,
         onnx_rel_path: str | None = None,
+        intra_op_threads: int | None = None,
     ) -> None:
+        if intra_op_threads is not None and (isinstance(intra_op_threads, bool) or intra_op_threads < 1):
+            raise ValueError("intra_op_threads must be a positive integer >= 1.")
         self.model_dir = Path(model_dir).resolve()
         self.variant = variant.strip().lower() if isinstance(variant, str) and variant.strip() else None
         self.onnx_rel_path = onnx_rel_path
+        self.intra_op_threads = int(intra_op_threads) if intra_op_threads is not None else None
         self._tokenizer: Any = None
         self._session: Any = None
 
@@ -356,8 +468,9 @@ class HarrierEmbeddingEngine:
             tokenizer = tokenizer.compile()
 
         sess_opts = ort.SessionOptions()
-        cpu_threads = min(8, max(1, (os.cpu_count() or 4) // 2))
+        cpu_threads = resolve_onnx_intra_op_threads(explicit_threads=self.intra_op_threads)
         sess_opts.intra_op_num_threads = cpu_threads
+        sess_opts.inter_op_num_threads = 1
         sess_opts.enable_cpu_mem_arena = False
         sess_opts.enable_mem_pattern = False
         if onnx_path.name == "model.onnx":
@@ -386,8 +499,24 @@ class HarrierEmbeddingEngine:
 
         formatted = [format_harrier_query(t) if is_query else t for t in texts]
         encodings = self._tokenizer.encode_batch(formatted)
-        input_ids = np.array([e.ids for e in encodings], dtype=np.int64)
-        attention_mask = np.array([e.attention_mask for e in encodings], dtype=np.int64)
+        id_rows: list[list[int]] = [list(e.ids) for e in encodings]
+        mask_rows: list[list[int]] = [list(e.attention_mask) for e in encodings]
+        max_len = max((len(row) for row in id_rows), default=0)
+        if max_len == 0:
+            # Defensive guard for custom tokenizers without post-processors when encoding empty strings:
+            # substitute a single attended pad token so ONNX Runtime never receives an empty [B, 0] tensor.
+            id_rows = [[HARRIER_PAD_TOKEN_ID] for _ in id_rows]
+            mask_rows = [[1] for _ in mask_rows]
+        else:
+            for idx in range(len(id_rows)):
+                if not id_rows[idx]:
+                    id_rows[idx] = [HARRIER_PAD_TOKEN_ID] * max_len
+                    mask_rows[idx] = [1] + [0] * (max_len - 1)
+                elif not any(mask_rows[idx]):
+                    # Ensure ReduceSum(attention_mask) >= 1 so lasttoken_gather never indexes -1.
+                    mask_rows[idx][0] = 1
+        input_ids = np.array(id_rows, dtype=np.int64)
+        attention_mask = np.array(mask_rows, dtype=np.int64)
 
         (sentence_embeddings,) = self._session.run(
             ["sentence_embedding"],
@@ -402,7 +531,7 @@ class HarrierEmbeddingEngine:
         if not bool(np.all(np.isfinite(vecs))):
             raise RuntimeError("Harrier ONNX returned non-finite embedding values.")
         norms = np.linalg.norm(vecs, axis=1, keepdims=True)
-        normalized = np.ascontiguousarray(vecs / np.clip(norms, a_min=1e-12, a_max=None), dtype=np.float32)
+        normalized = np.ascontiguousarray(vecs / np.clip(norms, a_min=1e-12, a_max=None), dtype=np.dtype("<f4"))
         return [normalized[i].tobytes() for i in range(normalized.shape[0])]
 
 
@@ -576,8 +705,8 @@ def download_harrier_artifacts(
         dict(expected_manifest) if expected_manifest is not None else dict(HARRIER_ARTIFACT_MANIFEST)
     )
     rel_files = (*METADATA_FILES, *VARIANT_FILES[norm_variant])
-    if not math.isfinite(timeout_seconds):
-        raise ValueError(f"timeout_seconds must be a finite number, got {timeout_seconds!r}.")
+    if isinstance(timeout_seconds, bool) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ValueError(f"timeout_seconds must be a finite positive number, got {timeout_seconds!r}.")
 
     raw_target = Path(target_dir)
     if raw_target.is_symlink():
@@ -591,7 +720,7 @@ def download_harrier_artifacts(
     owned_client: httpx.Client | None = None
     active_client = http_client
     if active_client is None:
-        read_timeout = max(1.0, min(float(timeout_seconds), 300.0))
+        read_timeout = min(float(timeout_seconds), 300.0)
         owned_client = httpx.Client(
             follow_redirects=False,
             timeout=httpx.Timeout(connect=30.0, read=read_timeout, write=30.0, pool=30.0),
@@ -649,6 +778,12 @@ def _parse_worker_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Preferred ONNX precision variant ('quantized', 'fp32', or 'fp16').",
     )
+    parser.add_argument(
+        "--intra-op-threads",
+        type=int,
+        default=None,
+        help="Explicit ONNX Runtime intra-op thread count (defaults to EMBED_ONNX_INTRA_OP_THREADS or cgroup quota / workers).",
+    )
     return parser.parse_args(argv)
 
 
@@ -666,8 +801,12 @@ def main(
         args.variant if args.variant is not None else os.environ.get("EIDOS_SEMANTIC_VARIANT", "quantized")
     ).strip() or None
 
-    active_engine = engine if engine is not None else HarrierEmbeddingEngine(Path(model_dir_raw), variant=variant)
     try:
+        active_engine = (
+            engine
+            if engine is not None
+            else HarrierEmbeddingEngine(Path(model_dir_raw), variant=variant, intra_op_threads=args.intra_op_threads)
+        )
         active_engine.load()
     except Exception as exc:
         _write_jsonl({"ready": False, "error": _safe_error_text(exc)})
@@ -747,8 +886,10 @@ __all__ = [
     "VARIANT_FILES",
     "HarrierArtifactError",
     "HarrierEmbeddingEngine",
+    "detect_available_cpus",
     "detect_installed_variant",
     "download_harrier_artifacts",
     "format_harrier_query",
     "main",
+    "resolve_onnx_intra_op_threads",
 ]

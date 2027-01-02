@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -17,7 +18,6 @@ from sqlalchemy.orm import aliased
 from sqlmodel import col
 
 from factory_core.db.engine import (
-    check_db_health,
     create_session_factory,
     discovery_source_to_record,
     enqueue_index_job_in_session,
@@ -60,6 +60,14 @@ from worker_indexer.repositories.protocol import DiscoveredRepoUpsertResult, Que
 
 _MAX_CLAIM_SCAN_ITERATIONS = 32
 _REPO_PRUNE_LOCK_OFFSET = -1_000_000_000
+_CORE_TABLES_HEALTH_SQL = text(
+    "SELECT ("
+    "to_regclass('snapshots') IS NOT NULL "
+    "AND to_regclass('index_jobs') IS NOT NULL "
+    "AND to_regclass('repo_poll_state') IS NOT NULL "
+    "AND to_regclass('repos') IS NOT NULL"
+    ")"
+)
 
 
 def _repo_prune_lock_key(repo_id: int) -> int:
@@ -125,14 +133,19 @@ class PostgresWorkerIndexerRepository:
     def _open_session(self) -> AbstractAsyncContextManager[Any]:
         return self._session_factory()
 
-    async def check_health(self) -> bool:
-        if self._engine is not None:
-            return await check_db_health(self._engine)
-        try:
+    async def check_health(self, *, timeout_seconds: float = 2.0) -> bool:
+        async def _probe() -> bool:
+            if self._engine is not None:
+                async with self._engine.connect() as conn:
+                    res = await conn.execute(_CORE_TABLES_HEALTH_SQL)
+                    return bool(res.scalar())
             async with self._open_session() as session:
-                res = await session.execute(text("SELECT 1"))
-                return res.scalar() == 1
-        except (SQLAlchemyError, OSError):
+                res = await session.execute(_CORE_TABLES_HEALTH_SQL)
+                return bool(res.scalar())
+
+        try:
+            return await asyncio.wait_for(_probe(), timeout=max(0.05, timeout_seconds))
+        except (SQLAlchemyError, OSError, TimeoutError):
             return False
 
     # --- Settings & Repositories (read-only on api-index tables; writes strictly to repo_poll_state) ---
@@ -155,12 +168,23 @@ class PostgresWorkerIndexerRepository:
 
     async def list_repos_due_for_poll(self, *, now: datetime | None = None, limit: int = 100) -> list[RepoRecord]:
         cutoff = ensure_utc(now) or _utc_now()
+        default_poll_interval_subq = (
+            select(SERVER_SETTINGS_TABLE.c.default_poll_interval_seconds)
+            .where(SERVER_SETTINGS_TABLE.c.id == 1)
+            .scalar_subquery()
+        )
+        effective_poll_interval = func.coalesce(
+            REPOS_TABLE.c.poll_interval_seconds,
+            default_poll_interval_subq,
+            300,
+        )
         stmt = (
             select(*_REPO_WITH_POLL_COLS)
             .select_from(REPOS_TABLE.outerjoin(RepoPollState, col(RepoPollState.repo_id) == REPOS_TABLE.c.id))
             .where(
                 REPOS_TABLE.c.enabled.is_(True),
                 REPOS_TABLE.c.index_enabled.is_(True),
+                effective_poll_interval > 0,
                 or_(col(RepoPollState.next_poll_at).is_(None), col(RepoPollState.next_poll_at) <= cutoff),
             )
             .order_by(col(RepoPollState.next_poll_at).asc().nulls_first(), REPOS_TABLE.c.id.asc())
@@ -777,6 +801,115 @@ class PostgresWorkerIndexerRepository:
             )
             return True
 
+    async def cancel_running_job(
+        self,
+        job_id: int,
+        worker_id: str,
+        attempts: int,
+        reason: str,
+    ) -> bool:
+        err = truncate_error_message(reason)
+        async with self._open_session() as session, session.begin():
+            job_repo_id = (
+                await session.execute(select(col(IndexJob.repo_id)).where(col(IndexJob.id) == job_id))
+            ).scalar_one_or_none()
+            if job_repo_id is None:
+                return False
+            await session.execute(text("SELECT pg_advisory_xact_lock(:repo_id)"), {"repo_id": int(job_repo_id)})
+
+            job = (
+                await session.execute(
+                    select(IndexJob)
+                    .where(
+                        col(IndexJob.id) == job_id,
+                        col(IndexJob.status) == "running",
+                        col(IndexJob.worker_id) == worker_id,
+                        col(IndexJob.attempts) == attempts,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if job is None:
+                return False
+
+            now = _utc_now()
+            job.status = "cancelled"
+            job.error_message = err
+            job.finished_at = now
+            job.lease_expires_at = None
+            job.updated_at = now
+            await session.flush()
+            return True
+
+    async def release_job_lease(
+        self,
+        job_id: int,
+        worker_id: str,
+        attempts: int,
+        *,
+        reason: str = "Worker shutting down; lease released",
+    ) -> bool:
+        err = truncate_error_message(reason)
+        async with self._open_session() as session, session.begin():
+            job_repo_id = (
+                await session.execute(select(col(IndexJob.repo_id)).where(col(IndexJob.id) == job_id))
+            ).scalar_one_or_none()
+            if job_repo_id is None:
+                return False
+            repo_id = int(job_repo_id)
+            await session.execute(text("SELECT pg_advisory_xact_lock(:repo_id)"), {"repo_id": repo_id})
+
+            job = (
+                await session.execute(
+                    select(IndexJob)
+                    .where(
+                        col(IndexJob.id) == job_id,
+                        col(IndexJob.status) == "running",
+                        col(IndexJob.worker_id) == worker_id,
+                        col(IndexJob.attempts) == attempts,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if job is None:
+                return False
+
+            has_queued = (
+                await session.execute(
+                    select(col(IndexJob.id))
+                    .where(
+                        col(IndexJob.repo_id) == repo_id,
+                        col(IndexJob.branch) == job.branch,
+                        col(IndexJob.status) == "queued",
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            now = _utc_now()
+            if has_queued is not None:
+                job.status = "cancelled"
+                job.error_message = truncate_error_message(f"Superseded by newer queued job: {err}")
+                job.finished_at = now
+                job.lease_expires_at = None
+                job.updated_at = now
+                await session.flush()
+                return True
+
+            await session.execute(
+                update(IndexJob)
+                .where(col(IndexJob.id) == job_id)
+                .values(
+                    status="queued",
+                    attempts=func.greatest(col(IndexJob.attempts) - 1, 0),
+                    error_message=err,
+                    worker_id=None,
+                    lease_expires_at=None,
+                    run_after=func.now(),
+                    updated_at=func.now(),
+                )
+            )
+            return True
+
     async def reclaim_expired_jobs(
         self,
         *,
@@ -1124,8 +1257,10 @@ class PostgresWorkerIndexerRepository:
                     )
                 )
                 .mappings()
-                .one()
+                .one_or_none()
             )
+            if existing is None:
+                raise KeyError(f"Repository '{valid_forge}:{norm_slug}' was deleted concurrently during upsert.")
             existing_rec = repo_to_record(existing)
             if existing_rec.discovery_source_id != source_id:
                 return DiscoveredRepoUpsertResult(repo=existing_rec, outcome="skipped_manual")
@@ -1147,8 +1282,14 @@ class PostgresWorkerIndexerRepository:
                 effective_profile_id = None
                 effective_token_env = token_env
 
+            default_branch_changed = existing_rec.default_branch != clean_branch
+            new_tracked_branches = (
+                [clean_branch]
+                if default_branch_changed and existing_rec.tracked_branches == (existing_rec.default_branch,)
+                else list(existing_rec.tracked_branches)
+            )
             metadata_changed = (
-                existing_rec.default_branch != clean_branch
+                default_branch_changed
                 or existing_rec.clone_url != clone_url
                 or existing_rec.token_env != effective_token_env
                 or existing_rec.credential_profile_id != effective_profile_id
@@ -1164,6 +1305,7 @@ class PostgresWorkerIndexerRepository:
                         .where(REPOS_TABLE.c.id == existing_rec.id)
                         .values(
                             default_branch=clean_branch,
+                            tracked_branches=new_tracked_branches,
                             clone_url=clone_url,
                             token_env=effective_token_env,
                             credential_profile_id=effective_profile_id,
@@ -1180,6 +1322,7 @@ class PostgresWorkerIndexerRepository:
             return DiscoveredRepoUpsertResult(
                 repo=repo_to_record(updated),
                 outcome="enabled" if was_disabled else "updated",
+                default_branch_changed=default_branch_changed,
             )
 
     async def disable_discovered_repo(self, repo_id: int, *, source_id: int) -> RepoRecord | None:

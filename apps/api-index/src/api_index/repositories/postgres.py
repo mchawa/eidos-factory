@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager
+import asyncio
+from collections.abc import AsyncGenerator, Callable, Collection, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
@@ -16,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlmodel import col
 
 from api_index.db.models import (
+    API_INDEX_METADATA,
     ApiToken,
     ApiTokenRepo,
     AuditEvent,
@@ -29,7 +32,6 @@ from api_index.db.models import (
 )
 from factory_core.db.engine import (
     audit_to_record,
-    check_db_health,
     create_session_factory,
     discovery_source_to_record,
     enqueue_index_job_in_session,
@@ -155,6 +157,12 @@ def _row_to_repo_record_with_poll(row: Any) -> RepoRecord:
     return repo_to_record(repo_model, poll_state=poll_state)
 
 
+_REQUIRED_CORE_TABLES: tuple[str, ...] = tuple(sorted(API_INDEX_METADATA.tables.keys()))
+_CHECK_CORE_TABLES_SQL = text(
+    "SELECT " + " AND ".join(f"to_regclass('{tbl}') IS NOT NULL" for tbl in _REQUIRED_CORE_TABLES)
+)
+
+
 class PostgresApiIndexRepository:
     """PostgreSQL 18 repository owning strictly api-index persistence queries."""
 
@@ -168,25 +176,72 @@ class PostgresApiIndexRepository:
             raise ValueError("Provide either engine or session_factory.")
         self._engine = engine
         self._session_factory = session_factory or (create_session_factory(engine) if engine is not None else None)
+        self._tx_session: ContextVar[Any | None] = ContextVar(f"api_index_tx_session_{id(self)}", default=None)
 
     def _open_session(self) -> AbstractAsyncContextManager[Any]:
         assert self._session_factory is not None
         return self._session_factory()
 
-    async def check_health(self) -> bool:
-        if self._engine is not None:
-            return await check_db_health(self._engine)
-        try:
+    @asynccontextmanager
+    async def transaction(self) -> AsyncGenerator[None]:
+        """Execute multiple repository mutations atomically inside a single PostgreSQL transaction."""
+        active = self._tx_session.get()
+        if active is not None:
+            async with active.begin_nested():
+                yield
+            return
+        async with self._open_session() as session, session.begin():
+            token = self._tx_session.set(session)
+            try:
+                yield
+            finally:
+                self._tx_session.reset(token)
+
+    @asynccontextmanager
+    async def _session_scope(self, *, write: bool = False) -> AsyncGenerator[Any]:
+        active = self._tx_session.get()
+        if active is not None:
+            if write:
+                async with active.begin_nested():
+                    yield active
+            else:
+                yield active
+            return
+        if write:
+            async with self._open_session() as session, session.begin():
+                yield session
+        else:
             async with self._open_session() as session:
-                res = await session.execute(text("SELECT 1"))
-                return res.scalar() == 1
-        except (SQLAlchemyError, OSError):
+                yield session
+
+    @asynccontextmanager
+    async def _worker_table_guard(self, session: Any) -> AsyncGenerator[None]:
+        """Use a savepoint inside an active transaction so 42P01 does not abort the outer tx."""
+        if self._tx_session.get() is not None:
+            async with session.begin_nested():
+                yield
+        else:
+            yield
+
+    async def _recover_undefined_table(self, session: Any) -> None:
+        if self._tx_session.get() is None:
+            await session.rollback()
+
+    async def check_health(self, *, timeout_seconds: float = 2.0) -> bool:
+        async def _probe() -> bool:
+            async with self._open_session() as session:
+                res = await session.execute(_CHECK_CORE_TABLES_SQL)
+                return bool(res.scalar())
+
+        try:
+            return await asyncio.wait_for(_probe(), timeout=max(0.05, float(timeout_seconds)))
+        except (SQLAlchemyError, OSError, TimeoutError):
             return False
 
     # --- Server Settings ---
 
     async def get_server_settings(self) -> ServerSettingsRecord | None:
-        async with self._open_session() as session:
+        async with self._session_scope(write=False) as session:
             row = (
                 await session.execute(select(ServerSettings).where(col(ServerSettings.id) == 1))
             ).scalar_one_or_none()
@@ -261,7 +316,7 @@ class PostgresApiIndexRepository:
             )
             .returning(ServerSettings)
         )
-        async with self._open_session() as session, session.begin():
+        async with self._session_scope(write=True) as session:
             row = (await session.execute(stmt)).scalar_one()
             return settings_to_record(row)
 
@@ -332,7 +387,7 @@ class PostgresApiIndexRepository:
         )
         now = _utc_now()
         try:
-            async with self._open_session() as session, session.begin():
+            async with self._session_scope(write=True) as session:
                 await self._validate_profile_in_session(
                     session,
                     credential_profile_id=credential_profile_id,
@@ -430,9 +485,11 @@ class PostgresApiIndexRepository:
         if not deduped:
             return []
 
-        results: list[tuple[RepoRecord, bool]] = []
+        ordered_keys = list(deduped.keys())
+        sorted_keys = sorted(ordered_keys, key=lambda pair: (pair[1], pair[0]))
+        by_key: dict[tuple[str, str], tuple[RepoRecord, bool]] = {}
         try:
-            async with self._open_session() as session, session.begin():
+            async with self._session_scope(write=True) as session:
                 profile_ids = sorted(
                     {
                         int(payload["credential_profile_id"])
@@ -453,7 +510,8 @@ class PostgresApiIndexRepository:
                     missing = [pid for pid in profile_ids if pid not in profile_forge_by_id]
                     if missing:
                         raise ValueError(f"Credential profile {missing[0]} not found.")
-                for payload, preserve_tracked, update_auth in deduped.values():
+                for key in sorted_keys:
+                    payload, preserve_tracked, update_auth = deduped[key]
                     pid = payload["credential_profile_id"]
                     if pid is not None and profile_forge_by_id[int(pid)] != payload["forge"]:
                         raise ValueError(
@@ -505,7 +563,7 @@ class PostgresApiIndexRepository:
                     ).returning(Repo, text("(xmax = 0) AS created"))
                     row_tuple = (await session.execute(stmt)).one()
                     model, created = row_tuple[0], bool(row_tuple[1])
-                    results.append((repo_to_record(model), created))
+                    by_key[key] = (repo_to_record(model), created)
         except IntegrityError as exc:
             if _is_foreign_key_violation(exc):
                 raise ValueError("Referenced credential profile does not exist.") from exc
@@ -518,35 +576,37 @@ class PostgresApiIndexRepository:
             if _is_unique_violation(exc):
                 raise ValueError("Repository already exists.") from exc
             raise
-        return results
+        return [by_key[k] for k in ordered_keys]
 
     async def get_repo(self, repo_id: int) -> RepoRecord | None:
-        async with self._open_session() as session:
+        async with self._session_scope(write=False) as session:
             try:
-                row = (await session.execute(self._repo_poll_select().where(col(Repo.id) == repo_id))).one_or_none()
+                async with self._worker_table_guard(session):
+                    row = (await session.execute(self._repo_poll_select().where(col(Repo.id) == repo_id))).one_or_none()
                 return _row_to_repo_record_with_poll(row) if row is not None else None
             except ProgrammingError as exc:
                 if not _is_undefined_table_error(exc):
                     raise
-                await session.rollback()
+                await self._recover_undefined_table(session)
                 fallback = (await session.execute(select(Repo).where(col(Repo.id) == repo_id))).scalar_one_or_none()
                 return repo_to_record(fallback) if fallback is not None else None
 
     async def get_repo_by_forge_slug(self, forge: ForgeKind, slug: str) -> RepoRecord | None:
         valid_forge = validate_forge(forge)
         norm_slug = normalize_repo_slug(slug)
-        async with self._open_session() as session:
+        async with self._session_scope(write=False) as session:
             try:
-                row = (
-                    await session.execute(
-                        self._repo_poll_select().where(col(Repo.forge) == valid_forge, col(Repo.slug) == norm_slug)
-                    )
-                ).one_or_none()
+                async with self._worker_table_guard(session):
+                    row = (
+                        await session.execute(
+                            self._repo_poll_select().where(col(Repo.forge) == valid_forge, col(Repo.slug) == norm_slug)
+                        )
+                    ).one_or_none()
                 return _row_to_repo_record_with_poll(row) if row is not None else None
             except ProgrammingError as exc:
                 if not _is_undefined_table_error(exc):
                     raise
-                await session.rollback()
+                await self._recover_undefined_table(session)
                 fallback = (
                     await session.execute(
                         select(Repo).where(col(Repo.forge) == valid_forge, col(Repo.slug) == norm_slug)
@@ -558,6 +618,8 @@ class PostgresApiIndexRepository:
         self,
         *,
         enabled_only: bool = False,
+        enabled: bool | None = None,
+        forge: ForgeKind | None = None,
         repo_ids: Sequence[int] | None = None,
         search: str | None = None,
         limit: int = 500,
@@ -565,10 +627,14 @@ class PostgresApiIndexRepository:
     ) -> list[RepoRecord]:
         if repo_ids is not None and len(repo_ids) == 0:
             return []
+        valid_forge = validate_forge(forge) if forge is not None else None
+        effective_enabled = enabled if enabled is not None else (True if enabled_only else None)
 
         def _apply_filters(stmt: Any) -> Any:
-            if enabled_only:
-                stmt = stmt.where(col(Repo.enabled).is_(True))
+            if effective_enabled is not None:
+                stmt = stmt.where(col(Repo.enabled).is_(effective_enabled))
+            if valid_forge is not None:
+                stmt = stmt.where(col(Repo.forge) == valid_forge)
             if repo_ids is not None:
                 stmt = stmt.where(col(Repo.id).in_(list(repo_ids)))
             if search and search.strip():
@@ -576,14 +642,15 @@ class PostgresApiIndexRepository:
                 stmt = stmt.where(col(Repo.slug).ilike(f"%{escaped}%", escape="\\"))
             return stmt.order_by(col(Repo.id).asc()).offset(offset).limit(limit)
 
-        async with self._open_session() as session:
+        async with self._session_scope(write=False) as session:
             try:
-                rows = (await session.execute(_apply_filters(self._repo_poll_select()))).all()
+                async with self._worker_table_guard(session):
+                    rows = (await session.execute(_apply_filters(self._repo_poll_select()))).all()
                 return [_row_to_repo_record_with_poll(r) for r in rows]
             except ProgrammingError as exc:
                 if not _is_undefined_table_error(exc):
                     raise
-                await session.rollback()
+                await self._recover_undefined_table(session)
                 fallback_rows = (await session.execute(_apply_filters(select(Repo)))).scalars().all()
                 return [repo_to_record(r) for r in fallback_rows]
 
@@ -591,21 +658,36 @@ class PostgresApiIndexRepository:
         self,
         *,
         enabled_only: bool = False,
+        enabled: bool | None = None,
+        forge: ForgeKind | None = None,
         repo_ids: Sequence[int] | None = None,
         search: str | None = None,
     ) -> int:
         if repo_ids is not None and len(repo_ids) == 0:
             return 0
+        valid_forge = validate_forge(forge) if forge is not None else None
+        effective_enabled = enabled if enabled is not None else (True if enabled_only else None)
         stmt = select(func.count(col(Repo.id)))
-        if enabled_only:
-            stmt = stmt.where(col(Repo.enabled).is_(True))
+        if effective_enabled is not None:
+            stmt = stmt.where(col(Repo.enabled).is_(effective_enabled))
+        if valid_forge is not None:
+            stmt = stmt.where(col(Repo.forge) == valid_forge)
         if repo_ids is not None:
             stmt = stmt.where(col(Repo.id).in_(list(repo_ids)))
         if search and search.strip():
             escaped = _escape_ilike(search.strip())
             stmt = stmt.where(col(Repo.slug).ilike(f"%{escaped}%", escape="\\"))
-        async with self._open_session() as session:
+        async with self._session_scope(write=False) as session:
             return int((await session.execute(stmt)).scalar_one() or 0)
+
+    async def get_repo_slugs_by_ids(self, repo_ids: Sequence[int]) -> dict[int, str]:
+        unique_ids = sorted({int(rid) for rid in repo_ids})
+        if not unique_ids:
+            return {}
+        stmt = select(col(Repo.id), col(Repo.slug)).where(col(Repo.id).in_(unique_ids))
+        async with self._session_scope(write=False) as session:
+            rows = (await session.execute(stmt)).all()
+            return {int(rid): str(slug) for rid, slug in rows if rid is not None}
 
     async def update_repo(
         self,
@@ -647,7 +729,7 @@ class PostgresApiIndexRepository:
             poll_interval_seconds=None if clear_poll_interval_seconds else poll_interval_seconds,
         )
         try:
-            async with self._open_session() as session, session.begin():
+            async with self._session_scope(write=True) as session:
                 row = (
                     await session.execute(select(Repo).where(col(Repo.id) == repo_id).with_for_update())
                 ).scalar_one_or_none()
@@ -746,7 +828,7 @@ class PostgresApiIndexRepository:
 
     async def delete_repo(self, repo_id: int) -> bool:
         """Delete a repo and clean worker-indexer rows (index_jobs, snapshots, repo_poll_state) in the same tx."""
-        async with self._open_session() as session, session.begin():
+        async with self._session_scope(write=True) as session:
             # Serialize repo deletion against every repo-scoped writer (enqueue_job, commit_snapshot, poll_state).
             await session.execute(text("SELECT pg_advisory_xact_lock(:repo_id)"), {"repo_id": repo_id})
             res = cast(CursorResult[Any], await session.execute(delete(Repo).where(col(Repo.id) == repo_id)))
@@ -768,9 +850,16 @@ class PostgresApiIndexRepository:
 
     async def get_snapshot(self, snapshot_id: int) -> SnapshotRecord | None:
         stmt = select(snapshots_table).where(snapshots_table.c.id == snapshot_id)
-        async with self._open_session() as session:
-            row = (await session.execute(stmt)).mappings().one_or_none()
-            return snapshot_to_record(row) if row is not None else None
+        async with self._session_scope(write=False) as session:
+            try:
+                async with self._worker_table_guard(session):
+                    row = (await session.execute(stmt)).mappings().one_or_none()
+                return snapshot_to_record(row) if row is not None else None
+            except ProgrammingError as exc:
+                if not _is_undefined_table_error(exc):
+                    raise
+                await self._recover_undefined_table(session)
+                return None
 
     async def get_latest_snapshot(
         self,
@@ -806,9 +895,16 @@ class PostgresApiIndexRepository:
                 )
                 .limit(1)
             )
-        async with self._open_session() as session:
-            row = (await session.execute(stmt)).mappings().one_or_none()
-            return snapshot_to_record(row) if row is not None else None
+        async with self._session_scope(write=False) as session:
+            try:
+                async with self._worker_table_guard(session):
+                    row = (await session.execute(stmt)).mappings().one_or_none()
+                return snapshot_to_record(row) if row is not None else None
+            except ProgrammingError as exc:
+                if not _is_undefined_table_error(exc):
+                    raise
+                await self._recover_undefined_table(session)
+                return None
 
     async def get_snapshot_by_sha(
         self,
@@ -845,9 +941,16 @@ class PostgresApiIndexRepository:
                 desc(snapshots_table.c.id),
             )
         stmt = stmt.limit(1)
-        async with self._open_session() as session:
-            row = (await session.execute(stmt)).mappings().one_or_none()
-            return snapshot_to_record(row) if row is not None else None
+        async with self._session_scope(write=False) as session:
+            try:
+                async with self._worker_table_guard(session):
+                    row = (await session.execute(stmt)).mappings().one_or_none()
+                return snapshot_to_record(row) if row is not None else None
+            except ProgrammingError as exc:
+                if not _is_undefined_table_error(exc):
+                    raise
+                await self._recover_undefined_table(session)
+                return None
 
     async def list_snapshots(
         self,
@@ -876,14 +979,28 @@ class PostgresApiIndexRepository:
                 )
             )
         stmt = stmt.order_by(desc(snapshots_table.c.built_at), desc(snapshots_table.c.id)).limit(clamped_limit)
-        async with self._open_session() as session:
-            rows = (await session.execute(stmt)).mappings().all()
-            return [snapshot_to_record(s) for s in rows]
+        async with self._session_scope(write=False) as session:
+            try:
+                async with self._worker_table_guard(session):
+                    rows = (await session.execute(stmt)).mappings().all()
+                return [snapshot_to_record(s) for s in rows]
+            except ProgrammingError as exc:
+                if not _is_undefined_table_error(exc):
+                    raise
+                await self._recover_undefined_table(session)
+                return []
 
     async def count_indexed_repos(self) -> int:
         stmt = select(func.count(func.distinct(snapshots_table.c.repo_id))).where(snapshots_table.c.is_latest.is_(True))
-        async with self._open_session() as session:
-            return int((await session.execute(stmt)).scalar_one() or 0)
+        async with self._session_scope(write=False) as session:
+            try:
+                async with self._worker_table_guard(session):
+                    return int((await session.execute(stmt)).scalar_one() or 0)
+            except ProgrammingError as exc:
+                if not _is_undefined_table_error(exc):
+                    raise
+                await self._recover_undefined_table(session)
+                return 0
 
     async def get_latest_snapshots_for_repos(self, repo_ids: Sequence[int]) -> dict[int, SnapshotRecord]:
         unique_ids = sorted(set(int(rid) for rid in repo_ids))
@@ -898,9 +1015,16 @@ class PostgresApiIndexRepository:
                 snapshots_table.c.branch == col(Repo.default_branch),
             )
         )
-        async with self._open_session() as session:
-            rows = (await session.execute(stmt)).mappings().all()
-            return {int(row["repo_id"]): snapshot_to_record(row) for row in rows}
+        async with self._session_scope(write=False) as session:
+            try:
+                async with self._worker_table_guard(session):
+                    rows = (await session.execute(stmt)).mappings().all()
+                return {int(row["repo_id"]): snapshot_to_record(row) for row in rows}
+            except ProgrammingError as exc:
+                if not _is_undefined_table_error(exc):
+                    raise
+                await self._recover_undefined_table(session)
+                return {}
 
     async def get_branch_latest_snapshots_for_repos(self, repo_ids: Sequence[int]) -> dict[int, list[SnapshotRecord]]:
         unique_ids = sorted(set(int(rid) for rid in repo_ids))
@@ -915,11 +1039,18 @@ class PostgresApiIndexRepository:
             .order_by(snapshots_table.c.repo_id.asc(), snapshots_table.c.branch.asc())
         )
         grouped: dict[int, list[SnapshotRecord]] = {rid: [] for rid in unique_ids}
-        async with self._open_session() as session:
-            rows = (await session.execute(stmt)).mappings().all()
-            for row in rows:
-                grouped.setdefault(int(row["repo_id"]), []).append(snapshot_to_record(row))
-        return grouped
+        async with self._session_scope(write=False) as session:
+            try:
+                async with self._worker_table_guard(session):
+                    rows = (await session.execute(stmt)).mappings().all()
+                for row in rows:
+                    grouped.setdefault(int(row["repo_id"]), []).append(snapshot_to_record(row))
+                return grouped
+            except ProgrammingError as exc:
+                if not _is_undefined_table_error(exc):
+                    raise
+                await self._recover_undefined_table(session)
+                return grouped
 
     async def list_snapshots_for_repos(
         self,
@@ -928,6 +1059,8 @@ class PostgresApiIndexRepository:
         max_per_repo: Mapping[int, int] | None = None,
         default_limit: int = 5,
         exclude_snapshot_ids: Collection[int] | None = None,
+        branch: str | None = None,
+        schema_version: str | None = None,
     ) -> dict[int, list[SnapshotRecord]]:
         unique_ids = sorted(set(int(rid) for rid in repo_ids))
         if not unique_ids:
@@ -942,6 +1075,7 @@ class PostgresApiIndexRepository:
             for rid in unique_ids
         }
         excluded_ids = sorted(set(int(sid) for sid in exclude_snapshot_ids)) if exclude_snapshot_ids else []
+        clean_branch = branch.strip() if isinstance(branch, str) and branch.strip() else None
         is_default_branch = case((snapshots_table.c.branch == col(Repo.default_branch), 1), else_=0).desc()
         row_num = (
             func.row_number()
@@ -963,6 +1097,10 @@ class PostgresApiIndexRepository:
         )
         if excluded_ids:
             inner = inner.where(snapshots_table.c.id.notin_(excluded_ids))
+        if clean_branch is not None:
+            inner = inner.where(snapshots_table.c.branch == clean_branch)
+        if schema_version is not None:
+            inner = inner.where(snapshots_table.c.schema_version == schema_version)
         ranked = inner.subquery("ranked_snapshots")
 
         repos_by_limit: dict[int, list[int]] = {}
@@ -986,12 +1124,19 @@ class PostgresApiIndexRepository:
             .order_by(ranked.c.repo_id.asc(), desc(ranked.c.built_at), desc(ranked.c.id))
         )
         grouped: dict[int, list[SnapshotRecord]] = {rid: [] for rid in unique_ids}
-        async with self._open_session() as session:
-            rows = (await session.execute(stmt)).mappings().all()
-            for row in rows:
-                rec = snapshot_to_record(row)
-                grouped[rec.repo_id].append(rec)
-        return grouped
+        async with self._session_scope(write=False) as session:
+            try:
+                async with self._worker_table_guard(session):
+                    rows = (await session.execute(stmt)).mappings().all()
+                for row in rows:
+                    rec = snapshot_to_record(row)
+                    grouped[rec.repo_id].append(rec)
+                return grouped
+            except ProgrammingError as exc:
+                if not _is_undefined_table_error(exc):
+                    raise
+                await self._recover_undefined_table(session)
+                return grouped
 
     async def count_snapshots_for_repos(self, repo_ids: Sequence[int]) -> dict[int, int]:
         unique_ids = sorted(set(int(rid) for rid in repo_ids))
@@ -1003,11 +1148,18 @@ class PostgresApiIndexRepository:
             .group_by(snapshots_table.c.repo_id)
         )
         counts = {rid: 0 for rid in unique_ids}
-        async with self._open_session() as session:
-            rows = (await session.execute(stmt)).all()
-            for rid, cnt in rows:
-                counts[int(rid)] = int(cnt)
-        return counts
+        async with self._session_scope(write=False) as session:
+            try:
+                async with self._worker_table_guard(session):
+                    rows = (await session.execute(stmt)).all()
+                for rid, cnt in rows:
+                    counts[int(rid)] = int(cnt)
+                return counts
+            except ProgrammingError as exc:
+                if not _is_undefined_table_error(exc):
+                    raise
+                await self._recover_undefined_table(session)
+                return counts
 
     # --- Index Jobs (Core Queries + Shared Pure-SQL Coalescing Enqueue) ---
 
@@ -1022,7 +1174,7 @@ class PostgresApiIndexRepository:
         max_attempts: int = 3,
         run_after: datetime | None = None,
     ) -> IndexJobRecord:
-        async with self._open_session() as session, session.begin():
+        async with self._session_scope(write=True) as session:
             return await enqueue_index_job_in_session(
                 session,
                 repo_id=repo_id,
@@ -1036,9 +1188,16 @@ class PostgresApiIndexRepository:
 
     async def get_job(self, job_id: int) -> IndexJobRecord | None:
         stmt = select(index_jobs_table).where(index_jobs_table.c.id == job_id)
-        async with self._open_session() as session:
-            row = (await session.execute(stmt)).mappings().one_or_none()
-            return job_to_record(row) if row is not None else None
+        async with self._session_scope(write=False) as session:
+            try:
+                async with self._worker_table_guard(session):
+                    row = (await session.execute(stmt)).mappings().one_or_none()
+                return job_to_record(row) if row is not None else None
+            except ProgrammingError as exc:
+                if not _is_undefined_table_error(exc):
+                    raise
+                await self._recover_undefined_table(session)
+                return None
 
     async def list_jobs(
         self,
@@ -1058,9 +1217,39 @@ class PostgresApiIndexRepository:
         stmt = (
             stmt.order_by(desc(index_jobs_table.c.created_at), desc(index_jobs_table.c.id)).offset(offset).limit(limit)
         )
-        async with self._open_session() as session:
-            rows = (await session.execute(stmt)).mappings().all()
-            return [job_to_record(j) for j in rows]
+        async with self._session_scope(write=False) as session:
+            try:
+                async with self._worker_table_guard(session):
+                    rows = (await session.execute(stmt)).mappings().all()
+                return [job_to_record(j) for j in rows]
+            except ProgrammingError as exc:
+                if not _is_undefined_table_error(exc):
+                    raise
+                await self._recover_undefined_table(session)
+                return []
+
+    async def count_jobs(
+        self,
+        *,
+        repo_id: int | None = None,
+        status: JobStatus | None = None,
+    ) -> int:
+        if status is not None:
+            validate_job_status(status)
+        stmt = select(func.count(index_jobs_table.c.id))
+        if repo_id is not None:
+            stmt = stmt.where(index_jobs_table.c.repo_id == repo_id)
+        if status is not None:
+            stmt = stmt.where(index_jobs_table.c.status == status)
+        async with self._session_scope(write=False) as session:
+            try:
+                async with self._worker_table_guard(session):
+                    return int((await session.execute(stmt)).scalar_one() or 0)
+            except ProgrammingError as exc:
+                if not _is_undefined_table_error(exc):
+                    raise
+                await self._recover_undefined_table(session)
+                return 0
 
     async def get_active_jobs_for_repos(self, repo_ids: Sequence[int]) -> dict[int, list[IndexJobRecord]]:
         unique_ids = sorted(set(int(rid) for rid in repo_ids))
@@ -1080,11 +1269,18 @@ class PostgresApiIndexRepository:
             )
         )
         grouped: dict[int, list[IndexJobRecord]] = {rid: [] for rid in unique_ids}
-        async with self._open_session() as session:
-            rows = (await session.execute(stmt)).mappings().all()
-            for row in rows:
-                grouped.setdefault(int(row["repo_id"]), []).append(job_to_record(row))
-        return grouped
+        async with self._session_scope(write=False) as session:
+            try:
+                async with self._worker_table_guard(session):
+                    rows = (await session.execute(stmt)).mappings().all()
+                for row in rows:
+                    grouped.setdefault(int(row["repo_id"]), []).append(job_to_record(row))
+                return grouped
+            except ProgrammingError as exc:
+                if not _is_undefined_table_error(exc):
+                    raise
+                await self._recover_undefined_table(session)
+                return grouped
 
     async def retry_job(self, job_id: int) -> IndexJobRecord:
         job = await self.get_job(job_id)
@@ -1104,10 +1300,16 @@ class PostgresApiIndexRepository:
         )
 
     async def cancel_job(self, job_id: int, *, reason: str = "Cancelled by admin") -> IndexJobRecord:
-        async with self._open_session() as session, session.begin():
-            job_repo_id = (
-                await session.execute(select(index_jobs_table.c.repo_id).where(index_jobs_table.c.id == job_id))
-            ).scalar_one_or_none()
+        async with self._session_scope(write=True) as session:
+            try:
+                async with self._worker_table_guard(session):
+                    job_repo_id = (
+                        await session.execute(select(index_jobs_table.c.repo_id).where(index_jobs_table.c.id == job_id))
+                    ).scalar_one_or_none()
+            except ProgrammingError as exc:
+                if not _is_undefined_table_error(exc):
+                    raise
+                raise KeyError(f"Index job {job_id} not found.") from None
             if job_repo_id is None:
                 raise KeyError(f"Index job {job_id} not found.")
             await session.execute(text("SELECT pg_advisory_xact_lock(:repo_id)"), {"repo_id": int(job_repo_id)})
@@ -1149,7 +1351,7 @@ class PostgresApiIndexRepository:
 
     async def get_queue_stats(self) -> QueueStats:
         now = _utc_now()
-        async with self._open_session() as session:
+        async with self._session_scope(write=False) as session:
             repos_total = int((await session.execute(select(func.count(col(Repo.id))))).scalar_one() or 0)
             repos_enabled = int(
                 (
@@ -1157,7 +1359,16 @@ class PostgresApiIndexRepository:
                 ).scalar_one()
                 or 0
             )
-            snapshots_total = int((await session.execute(select(func.count(snapshots_table.c.id)))).scalar_one() or 0)
+            try:
+                async with self._worker_table_guard(session):
+                    snapshots_total = int(
+                        (await session.execute(select(func.count(snapshots_table.c.id)))).scalar_one() or 0
+                    )
+            except ProgrammingError as exc:
+                if not _is_undefined_table_error(exc):
+                    raise
+                await self._recover_undefined_table(session)
+                snapshots_total = 0
             active_tokens = int(
                 (
                     await session.execute(
@@ -1169,13 +1380,20 @@ class PostgresApiIndexRepository:
                 ).scalar_one()
                 or 0
             )
-            job_rows = (
-                await session.execute(
-                    select(index_jobs_table.c.status, func.count(index_jobs_table.c.id)).group_by(
-                        index_jobs_table.c.status
-                    )
-                )
-            ).all()
+            try:
+                async with self._worker_table_guard(session):
+                    job_rows = (
+                        await session.execute(
+                            select(index_jobs_table.c.status, func.count(index_jobs_table.c.id)).group_by(
+                                index_jobs_table.c.status
+                            )
+                        )
+                    ).all()
+            except ProgrammingError as exc:
+                if not _is_undefined_table_error(exc):
+                    raise
+                await self._recover_undefined_table(session)
+                job_rows = []
             counts = {"queued": 0, "running": 0, "succeeded": 0, "failed": 0, "cancelled": 0}
             for st, cnt in job_rows:
                 counts[str(st)] = int(cnt)
@@ -1233,7 +1451,7 @@ class PostgresApiIndexRepository:
         unique_repo_ids = tuple(sorted(set(repo_ids))) if valid_scope == "selected_repos" else ()
         now = _utc_now()
         try:
-            async with self._open_session() as session, session.begin():
+            async with self._session_scope(write=True) as session:
                 if unique_repo_ids:
                     found_ids = set(
                         (await session.execute(select(col(Repo.id)).where(col(Repo.id).in_(list(unique_repo_ids)))))
@@ -1264,10 +1482,20 @@ class PostgresApiIndexRepository:
                 await session.flush()
                 return token_to_record(row, unique_repo_ids)
         except IntegrityError as exc:
-            raise ValueError("An API token with this hash already exists.") from exc
+            if _is_unique_violation(exc):
+                raise ValueError("An API token with this hash already exists.") from exc
+            if _is_foreign_key_violation(exc):
+                raise KeyError("One or more referenced repositories were not found.") from exc
+            if _is_check_violation(exc):
+                cname = _integrity_constraint_name(exc)
+                suffix = f" ({cname})" if cname else ""
+                raise ValueError(
+                    f"Invalid API token configuration: database check constraint violated{suffix}."
+                ) from exc
+            raise
 
     async def get_api_token(self, token_id: int) -> ApiTokenRecord | None:
-        async with self._open_session() as session:
+        async with self._session_scope(write=False) as session:
             row = (await session.execute(select(ApiToken).where(col(ApiToken.id) == token_id))).scalar_one_or_none()
             if row is None:
                 return None
@@ -1277,7 +1505,7 @@ class PostgresApiIndexRepository:
 
     async def get_api_token_by_hash(self, token_hash: str) -> ApiTokenRecord | None:
         clean_hash = token_hash.strip().lower()
-        async with self._open_session() as session:
+        async with self._session_scope(write=False) as session:
             row = (
                 await session.execute(select(ApiToken).where(col(ApiToken.token_hash) == clean_hash))
             ).scalar_one_or_none()
@@ -1298,11 +1526,22 @@ class PostgresApiIndexRepository:
         if not include_revoked:
             stmt = stmt.where(col(ApiToken.revoked_at).is_(None))
         stmt = stmt.order_by(desc(col(ApiToken.created_at)), desc(col(ApiToken.id))).offset(offset).limit(limit)
-        async with self._open_session() as session:
+        async with self._session_scope(write=False) as session:
             rows = (await session.execute(stmt)).scalars().all()
             ids = [r.id for r in rows if r.id is not None]
             repo_map = await self._load_token_repo_ids(session, ids)
             return [token_to_record(r, repo_map.get(r.id or 0, ())) for r in rows]
+
+    async def count_api_tokens(
+        self,
+        *,
+        include_revoked: bool = True,
+    ) -> int:
+        stmt = select(func.count(col(ApiToken.id)))
+        if not include_revoked:
+            stmt = stmt.where(col(ApiToken.revoked_at).is_(None))
+        async with self._session_scope(write=False) as session:
+            return int((await session.execute(stmt)).scalar_one() or 0)
 
     async def revoke_api_token(
         self,
@@ -1311,7 +1550,7 @@ class PostgresApiIndexRepository:
         revoked_at: datetime | None = None,
     ) -> ApiTokenRecord | None:
         when = ensure_utc(revoked_at) or _utc_now()
-        async with self._open_session() as session, session.begin():
+        async with self._session_scope(write=True) as session:
             row = (
                 await session.execute(select(ApiToken).where(col(ApiToken.id) == token_id).with_for_update())
             ).scalar_one_or_none()
@@ -1331,7 +1570,7 @@ class PostgresApiIndexRepository:
         used_at: datetime | None = None,
     ) -> None:
         when = ensure_utc(used_at) or _utc_now()
-        async with self._open_session() as session, session.begin():
+        async with self._session_scope(write=True) as session:
             await session.execute(update(ApiToken).where(col(ApiToken.id) == token_id).values(last_used_at=when))
 
     # --- Audit Events ---
@@ -1346,7 +1585,7 @@ class PostgresApiIndexRepository:
         details: Mapping[str, Any] | None = None,
     ) -> AuditEventRecord:
         now = _utc_now()
-        async with self._open_session() as session, session.begin():
+        async with self._session_scope(write=True) as session:
             row = AuditEvent(
                 actor=actor.strip() or "system",
                 action=action.strip(),
@@ -1362,20 +1601,42 @@ class PostgresApiIndexRepository:
     async def list_audit_events(
         self,
         *,
+        actor: str | None = None,
         target_type: str | None = None,
         action: str | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[AuditEventRecord]:
         stmt = select(AuditEvent)
+        if actor and actor.strip():
+            escaped = _escape_ilike(actor.strip())
+            stmt = stmt.where(col(AuditEvent.actor).ilike(f"%{escaped}%", escape="\\"))
         if target_type is not None:
             stmt = stmt.where(col(AuditEvent.target_type) == target_type)
         if action is not None:
             stmt = stmt.where(col(AuditEvent.action) == action)
         stmt = stmt.order_by(desc(col(AuditEvent.created_at)), desc(col(AuditEvent.id))).offset(offset).limit(limit)
-        async with self._open_session() as session:
+        async with self._session_scope(write=False) as session:
             rows = (await session.execute(stmt)).scalars().all()
             return [audit_to_record(ev) for ev in rows]
+
+    async def count_audit_events(
+        self,
+        *,
+        actor: str | None = None,
+        target_type: str | None = None,
+        action: str | None = None,
+    ) -> int:
+        stmt = select(func.count(col(AuditEvent.id)))
+        if actor and actor.strip():
+            escaped = _escape_ilike(actor.strip())
+            stmt = stmt.where(col(AuditEvent.actor).ilike(f"%{escaped}%", escape="\\"))
+        if target_type is not None:
+            stmt = stmt.where(col(AuditEvent.target_type) == target_type)
+        if action is not None:
+            stmt = stmt.where(col(AuditEvent.action) == action)
+        async with self._session_scope(write=False) as session:
+            return int((await session.execute(stmt)).scalar_one() or 0)
 
     # --- Forge Credential Profiles ---
 
@@ -1397,7 +1658,7 @@ class PostgresApiIndexRepository:
         valid_kind = validate_credential_auth_kind(auth_kind)
         now = _utc_now()
         try:
-            async with self._open_session() as session, session.begin():
+            async with self._session_scope(write=True) as session:
                 row = ForgeCredential(
                     name=clean_name,
                     forge=valid_forge,
@@ -1426,7 +1687,7 @@ class PostgresApiIndexRepository:
             raise
 
     async def get_forge_credential(self, credential_id: int) -> ForgeCredentialRecord | None:
-        async with self._open_session() as session:
+        async with self._session_scope(write=False) as session:
             row = (
                 await session.execute(select(ForgeCredential).where(col(ForgeCredential.id) == credential_id))
             ).scalar_one_or_none()
@@ -1446,9 +1707,23 @@ class PostgresApiIndexRepository:
         if auth_kind is not None:
             stmt = stmt.where(col(ForgeCredential.auth_kind) == validate_credential_auth_kind(auth_kind))
         stmt = stmt.order_by(col(ForgeCredential.id).asc()).offset(offset).limit(limit)
-        async with self._open_session() as session:
+        async with self._session_scope(write=False) as session:
             rows = (await session.execute(stmt)).scalars().all()
             return [forge_credential_to_record(row) for row in rows]
+
+    async def count_forge_credentials(
+        self,
+        *,
+        forge: DiscoveryForgeKind | None = None,
+        auth_kind: CredentialAuthKind | None = None,
+    ) -> int:
+        stmt = select(func.count(col(ForgeCredential.id)))
+        if forge is not None:
+            stmt = stmt.where(col(ForgeCredential.forge) == validate_credential_forge(forge))
+        if auth_kind is not None:
+            stmt = stmt.where(col(ForgeCredential.auth_kind) == validate_credential_auth_kind(auth_kind))
+        async with self._session_scope(write=False) as session:
+            return int((await session.execute(stmt)).scalar_one() or 0)
 
     async def get_forge_credential_usage_counts(self, credential_ids: Sequence[int]) -> dict[int, tuple[int, int]]:
         unique_ids = sorted({int(cid) for cid in credential_ids})
@@ -1456,7 +1731,7 @@ class PostgresApiIndexRepository:
             return {}
         counts_repos = {cid: 0 for cid in unique_ids}
         counts_sources = {cid: 0 for cid in unique_ids}
-        async with self._open_session() as session:
+        async with self._session_scope(write=False) as session:
             repo_rows = (
                 await session.execute(
                     select(col(Repo.credential_profile_id), func.count(col(Repo.id)))
@@ -1483,7 +1758,7 @@ class PostgresApiIndexRepository:
         unique_ids = sorted({int(cid) for cid in credential_ids})
         if not unique_ids:
             return {}
-        async with self._open_session() as session:
+        async with self._session_scope(write=False) as session:
             rows = (
                 (await session.execute(select(ForgeCredential).where(col(ForgeCredential.id).in_(unique_ids))))
                 .scalars()
@@ -1516,7 +1791,7 @@ class PostgresApiIndexRepository:
     ) -> ForgeCredentialRecord:
         merged_name = name
         try:
-            async with self._open_session() as session, session.begin():
+            async with self._session_scope(write=True) as session:
                 row = (
                     await session.execute(
                         select(ForgeCredential).where(col(ForgeCredential.id) == credential_id).with_for_update()
@@ -1598,7 +1873,7 @@ class PostgresApiIndexRepository:
 
     async def delete_forge_credential(self, credential_id: int) -> bool:
         try:
-            async with self._open_session() as session, session.begin():
+            async with self._session_scope(write=True) as session:
                 row = (
                     await session.execute(
                         select(ForgeCredential).where(col(ForgeCredential.id) == credential_id).with_for_update()
@@ -1667,7 +1942,7 @@ class PostgresApiIndexRepository:
         validate_discovery_bounds(sync_interval_seconds=sync_interval_seconds)
         now = _utc_now()
         try:
-            async with self._open_session() as session, session.begin():
+            async with self._session_scope(write=True) as session:
                 await self._validate_profile_in_session(
                     session,
                     credential_profile_id=credential_profile_id,
@@ -1711,7 +1986,7 @@ class PostgresApiIndexRepository:
             raise
 
     async def get_discovery_source(self, source_id: int) -> DiscoverySourceRecord | None:
-        async with self._open_session() as session:
+        async with self._session_scope(write=False) as session:
             row = (
                 await session.execute(select(DiscoverySource).where(col(DiscoverySource.id) == source_id))
             ).scalar_one_or_none()
@@ -1731,9 +2006,23 @@ class PostgresApiIndexRepository:
         if enabled_only is not None:
             stmt = stmt.where(col(DiscoverySource.enabled).is_(enabled_only))
         stmt = stmt.order_by(col(DiscoverySource.id).asc()).offset(offset).limit(limit)
-        async with self._open_session() as session:
+        async with self._session_scope(write=False) as session:
             rows = (await session.execute(stmt)).scalars().all()
             return [discovery_source_to_record(row) for row in rows]
+
+    async def count_discovery_sources(
+        self,
+        *,
+        forge: DiscoveryForgeKind | None = None,
+        enabled_only: bool | None = None,
+    ) -> int:
+        stmt = select(func.count(col(DiscoverySource.id)))
+        if forge is not None:
+            stmt = stmt.where(col(DiscoverySource.forge) == validate_discovery_forge(forge))
+        if enabled_only is not None:
+            stmt = stmt.where(col(DiscoverySource.enabled).is_(enabled_only))
+        async with self._session_scope(write=False) as session:
+            return int((await session.execute(stmt)).scalar_one() or 0)
 
     async def update_discovery_source(
         self,
@@ -1765,7 +2054,7 @@ class PostgresApiIndexRepository:
         clean_inc = None if clear_include_regex else validate_safe_regex(include_regex, label="include_regex")
         clean_exc = None if clear_exclude_regex else validate_safe_regex(exclude_regex, label="exclude_regex")
         try:
-            async with self._open_session() as session, session.begin():
+            async with self._session_scope(write=True) as session:
                 row = (
                     await session.execute(
                         select(DiscoverySource).where(col(DiscoverySource.id) == source_id).with_for_update()
@@ -1838,7 +2127,7 @@ class PostgresApiIndexRepository:
             raise
 
     async def delete_discovery_source(self, source_id: int) -> bool:
-        async with self._open_session() as session, session.begin():
+        async with self._session_scope(write=True) as session:
             res = cast(
                 CursorResult[Any],
                 await session.execute(delete(DiscoverySource).where(col(DiscoverySource.id) == source_id)),
@@ -1847,7 +2136,7 @@ class PostgresApiIndexRepository:
 
     async def request_discovery_source_sync(self, source_id: int) -> DiscoverySourceRecord:
         now = _utc_now()
-        async with self._open_session() as session, session.begin():
+        async with self._session_scope(write=True) as session:
             row = (
                 await session.execute(
                     select(DiscoverySource).where(col(DiscoverySource.id) == source_id).with_for_update()

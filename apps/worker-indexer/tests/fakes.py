@@ -216,10 +216,14 @@ class InMemoryWorkerIndexerRepository:
 
     async def list_repos_due_for_poll(self, *, now: datetime | None = None, limit: int = 100) -> list[RepoRecord]:
         cutoff = ensure_utc(now) or self._now()
+        default_interval = self._settings.default_poll_interval_seconds if self._settings is not None else 300
         due = [
             repo
             for repo in self._repos.values()
-            if repo.enabled and repo.index_enabled and (repo.next_poll_at is None or repo.next_poll_at <= cutoff)
+            if repo.enabled
+            and repo.index_enabled
+            and (repo.poll_interval_seconds if repo.poll_interval_seconds is not None else default_interval) > 0
+            and (repo.next_poll_at is None or repo.next_poll_at <= cutoff)
         ]
         due.sort(key=lambda r: (r.next_poll_at is not None, r.next_poll_at or cutoff, r.id))
         return due[:limit]
@@ -675,6 +679,62 @@ class InMemoryWorkerIndexerRepository:
         )
         return True
 
+    async def cancel_running_job(
+        self,
+        job_id: int,
+        worker_id: str,
+        attempts: int,
+        reason: str,
+    ) -> bool:
+        job = self._jobs.get(job_id)
+        if job is None or job.status != "running" or job.worker_id != worker_id or job.attempts != attempts:
+            return False
+        now = self._now()
+        self._jobs[job_id] = replace(
+            job,
+            status="cancelled",
+            error_message=truncate_error_message(reason),
+            finished_at=now,
+            lease_expires_at=None,
+            updated_at=now,
+        )
+        return True
+
+    async def release_job_lease(
+        self,
+        job_id: int,
+        worker_id: str,
+        attempts: int,
+        *,
+        reason: str = "Worker shutting down; lease released",
+    ) -> bool:
+        job = self._jobs.get(job_id)
+        if job is None or job.status != "running" or job.worker_id != worker_id or job.attempts != attempts:
+            return False
+        now = self._now()
+        err = truncate_error_message(reason)
+        if self._find_queued_job_for_repo(job.repo_id, job.branch) is not None:
+            self._jobs[job_id] = replace(
+                job,
+                status="cancelled",
+                error_message=truncate_error_message(f"Superseded by newer queued job: {err}"),
+                finished_at=now,
+                lease_expires_at=None,
+                updated_at=now,
+            )
+            return True
+        self._jobs[job_id] = replace(
+            job,
+            status="queued",
+            attempts=max(0, job.attempts - 1),
+            error_message=err,
+            worker_id=None,
+            lease_expires_at=None,
+            run_after=now,
+            updated_at=now,
+        )
+        return True
+
     async def reclaim_expired_jobs(
         self,
         *,
@@ -927,8 +987,14 @@ class InMemoryWorkerIndexerRepository:
         else:
             effective_profile_id = None
             effective_token_env = token_env
+        default_branch_changed = existing.default_branch != clean_branch
+        new_tracked_branches = (
+            (clean_branch,)
+            if default_branch_changed and existing.tracked_branches == (existing.default_branch,)
+            else existing.tracked_branches
+        )
         metadata_changed = (
-            existing.default_branch != clean_branch
+            default_branch_changed
             or existing.clone_url != clone_url
             or existing.token_env != effective_token_env
             or existing.credential_profile_id != effective_profile_id
@@ -939,6 +1005,7 @@ class InMemoryWorkerIndexerRepository:
         updated = replace(
             existing,
             default_branch=clean_branch,
+            tracked_branches=new_tracked_branches,
             clone_url=clone_url,
             token_env=effective_token_env,
             credential_profile_id=effective_profile_id,
@@ -947,7 +1014,11 @@ class InMemoryWorkerIndexerRepository:
             updated_at=now,
         )
         self._repos[existing_id] = updated
-        return DiscoveredRepoUpsertResult(repo=updated, outcome="enabled" if was_disabled else "updated")
+        return DiscoveredRepoUpsertResult(
+            repo=updated,
+            outcome="enabled" if was_disabled else "updated",
+            default_branch_changed=default_branch_changed,
+        )
 
     async def disable_discovered_repo(self, repo_id: int, *, source_id: int) -> RepoRecord | None:
         existing = self._repos.get(repo_id)

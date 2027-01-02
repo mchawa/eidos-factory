@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from collections.abc import Mapping
 from typing import Any
@@ -18,8 +19,11 @@ from api_index.config.settings import (
     DEFAULT_EMBED_PROXY_TIMEOUT_SECONDS,
     parse_positive_float_env,
 )
+from factory_core.security import redact_secrets
 
 DEFAULT_EMBED_REQUEST_TIMEOUT_SECONDS = DEFAULT_EMBED_PROXY_TIMEOUT_SECONDS
+
+_logger = logging.getLogger(__name__)
 
 
 class EmbedProxyError(RuntimeError):
@@ -147,7 +151,11 @@ class EmbedProxyClient:
             return self._http_client
         loop = asyncio.get_running_loop()
         if self._owned_client is None or self._owned_client.is_closed or self._owned_loop is not loop:
-            self._owned_client = httpx.AsyncClient(timeout=self._timeout_seconds, follow_redirects=False)
+            self._owned_client = httpx.AsyncClient(
+                timeout=self._timeout_seconds,
+                follow_redirects=False,
+                trust_env=False,
+            )
             self._owned_loop = loop
         return self._owned_client
 
@@ -182,9 +190,11 @@ class EmbedProxyClient:
                 follow_redirects=False,
             )
         except httpx.TimeoutException as exc:
+            _logger.warning("Embedding service request timed out: %s", redact_secrets(str(exc)))
             raise EmbedProxyError("Embedding service request timed out.", status_code=504) from exc
         except httpx.HTTPError as exc:
-            raise EmbedProxyError(f"Embedding service unreachable: {exc}", status_code=503) from exc
+            _logger.warning("Embedding service unreachable: %s", redact_secrets(str(exc)))
+            raise EmbedProxyError("Embedding service is temporarily unavailable.", status_code=503) from exc
 
         retry_after = response.headers.get("retry-after")
         if response.status_code == 200:
@@ -205,20 +215,33 @@ class EmbedProxyClient:
             return validated.model_dump()
 
         if response.status_code == 503:
-            msg = _extract_error_message(response, "Embedding service is temporarily unavailable.")
-            raise EmbedProxyError(msg, status_code=503, retry_after=retry_after)
+            _logger.warning(
+                "Embedding service returned HTTP 503: %s",
+                redact_secrets(_extract_error_message(response, "unavailable")),
+            )
+            raise EmbedProxyError(
+                "Embedding service is temporarily unavailable.", status_code=503, retry_after=retry_after
+            )
         if response.status_code == 504:
-            msg = _extract_error_message(response, "Embedding service request timed out.")
-            raise EmbedProxyError(msg, status_code=504)
+            _logger.warning(
+                "Embedding service returned HTTP 504: %s",
+                redact_secrets(_extract_error_message(response, "timeout")),
+            )
+            raise EmbedProxyError("Embedding service request timed out.", status_code=504)
         if response.status_code in (400, 413, 422):
             status = 413 if response.status_code == 413 else 400
             msg = _extract_error_message(response, "Invalid embedding request.")
             raise EmbedProxyError(msg, status_code=status)
         if response.status_code in (401, 403):
-            raise EmbedProxyError("Embedding service rejected internal authentication.", status_code=503)
+            _logger.warning("Embedding service rejected internal authentication (HTTP %s).", response.status_code)
+            raise EmbedProxyError("Embedding service is temporarily unavailable.", status_code=503)
 
-        msg = _extract_error_message(response, f"Embedding service returned HTTP {response.status_code}.")
-        raise EmbedProxyError(msg, status_code=503)
+        _logger.warning(
+            "Embedding service returned unexpected HTTP %s: %s",
+            response.status_code,
+            redact_secrets(_extract_error_message(response, f"HTTP {response.status_code}")),
+        )
+        raise EmbedProxyError("Embedding service is temporarily unavailable.", status_code=503)
 
     async def check_health(
         self,
@@ -243,12 +266,13 @@ class EmbedProxyClient:
         try:
             response = await client.get(url, timeout=effective_timeout, follow_redirects=False)
         except httpx.HTTPError as exc:
+            _logger.warning("svc-embed /readyz health check failed: %s", redact_secrets(str(exc)))
             return EmbedHealthStatus(
                 enabled=embeddings_enabled_setting,
                 configured=True,
                 healthy=False,
                 ready=False,
-                error=f"svc-embed unreachable: {exc}",
+                error="svc-embed unreachable",
             )
 
         payload: dict[str, Any] = {}

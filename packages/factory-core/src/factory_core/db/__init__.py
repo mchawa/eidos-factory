@@ -11,6 +11,10 @@ from factory_core.db.alembic_helpers import (
     run_upgrade,
 )
 from factory_core.db.engine import (
+    DEFAULT_DB_MAX_OVERFLOW,
+    DEFAULT_DB_POOL_RECYCLE,
+    DEFAULT_DB_POOL_SIZE,
+    DEFAULT_PG_KEEPALIVE_CONNECT_ARGS,
     audit_to_record,
     check_db_health,
     create_async_db_engine,
@@ -85,6 +89,10 @@ from factory_core.db.types import (
 )
 
 __all__ = [
+    "DEFAULT_DB_MAX_OVERFLOW",
+    "DEFAULT_DB_POOL_RECYCLE",
+    "DEFAULT_DB_POOL_SIZE",
+    "DEFAULT_PG_KEEPALIVE_CONNECT_ARGS",
     "DISCOVERY_LEADER_LOCK_KEY",
     "MAX_DISCOVERY_REGEX_LEN",
     "MAX_DISCOVERY_REGEX_TARGET_LEN",

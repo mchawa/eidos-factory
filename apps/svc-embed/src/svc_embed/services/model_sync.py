@@ -412,9 +412,11 @@ async def sync_model_cache_from_store(
       path safety, remote presence, sizes, and SHA-256 checksums across ALL files before committing via atomic
       ``os.replace`` and pruning stale local files. Any failure returns ``succeeded=False, manifest_verified=False,
       integrity_error=True`` so ``svc-embed`` refuses to serve broken weights without tearing existing caches.
-    - In air-gapped mode (``HF_HUB_OFFLINE=1`` or ``require_manifest=True``), a missing manifest or pre-manifest
-      transient storage outage returns ``awaiting_seed=True, integrity_error=False`` so ``svc-embed`` keeps
-      ``/readyz`` and ``/v1/embed`` fail-closed (``503``) while retrying until ``model-seed`` completes.
+    - In air-gapped mode (``HF_HUB_OFFLINE=1`` or ``require_manifest=True``), missing or invalid storage
+      configuration (or an empty ``EIDOS_SEMANTIC_MODEL_DIR``) fails closed with ``integrity_error=True`` instead
+      of silently skipping sync, while a missing manifest or pre-manifest transient storage/filesystem outage
+      returns ``awaiting_seed=True, integrity_error=False`` so ``svc-embed`` keeps ``/readyz`` and ``/v1/embed``
+      fail-closed (``503``) while retrying until ``model-seed`` completes.
     - When ``HF_HUB_OFFLINE`` is not ``1`` and ``require_manifest`` is not ``True``, pre-manifest storage outages
       remain fail-open so pre-mounted ``/models`` volumes continue working.
     """
@@ -431,7 +433,27 @@ async def sync_model_cache_from_store(
             prefix=None,
             target_dir=resolved_dir_raw or None,
         )
+    effective_require_manifest = (
+        require_manifest if require_manifest is not None else source.get("HF_HUB_OFFLINE", "").strip() == "1"
+    )
     if not resolved_dir_raw:
+        if effective_require_manifest:
+            warning = (
+                "EMBED_MODEL_S3_PREFIX is set under HF_HUB_OFFLINE=1 but EIDOS_SEMANTIC_MODEL_DIR is empty; "
+                "failing closed."
+            )
+            _logger.error(warning)
+            return ModelSyncResult(
+                attempted=False,
+                succeeded=False,
+                files_downloaded=0,
+                prefix=resolved_prefix,
+                target_dir=None,
+                warning=warning,
+                manifest_verified=False,
+                integrity_error=True,
+                awaiting_seed=False,
+            )
         warning = "EMBED_MODEL_S3_PREFIX is set but EIDOS_SEMANTIC_MODEL_DIR is empty; skipping model cache sync."
         _logger.warning(warning)
         return ModelSyncResult(
@@ -443,9 +465,6 @@ async def sync_model_cache_from_store(
             warning=warning,
         )
 
-    effective_require_manifest = (
-        require_manifest if require_manifest is not None else source.get("HF_HUB_OFFLINE", "").strip() == "1"
-    )
     raw_expected_variant = (
         expected_variant if expected_variant is not None else source.get("EIDOS_SEMANTIC_VARIANT", "")
     )
@@ -477,6 +496,23 @@ async def sync_model_cache_from_store(
     active_store = store
     if active_store is None:
         if not _has_storage_env_configured(source):
+            if effective_require_manifest:
+                warning = (
+                    "EMBED_MODEL_S3_PREFIX is set under HF_HUB_OFFLINE=1 without S3/storage environment variables; "
+                    "failing closed instead of falling back to local model directory."
+                )
+                _logger.error(warning)
+                return ModelSyncResult(
+                    attempted=True,
+                    succeeded=False,
+                    files_downloaded=0,
+                    prefix=resolved_prefix,
+                    target_dir=str(target_dir),
+                    warning=warning,
+                    manifest_verified=False,
+                    integrity_error=True,
+                    awaiting_seed=False,
+                )
             warning = (
                 "EMBED_MODEL_S3_PREFIX is set without S3/storage environment variables; "
                 "falling back to local model directory."
@@ -494,6 +530,22 @@ async def sync_model_cache_from_store(
             owned_store = create_snapshot_store_from_env(source)
             active_store = owned_store
         except (StorageError, OSError, ValueError) as exc:
+            if effective_require_manifest:
+                warning = (
+                    f"Failed to initialize SnapshotStore for model sync under HF_HUB_OFFLINE=1 (failing closed): {exc}"
+                )
+                _logger.error(warning)
+                return ModelSyncResult(
+                    attempted=True,
+                    succeeded=False,
+                    files_downloaded=0,
+                    prefix=resolved_prefix,
+                    target_dir=str(target_dir),
+                    warning=warning,
+                    manifest_verified=False,
+                    integrity_error=True,
+                    awaiting_seed=False,
+                )
             warning = f"Failed to initialize SnapshotStore for model sync: {exc}"
             _logger.warning(warning)
             return ModelSyncResult(
@@ -608,9 +660,9 @@ async def sync_model_cache_from_store(
                 integrity_error=False,
                 awaiting_seed=True,
             )
-        if effective_require_manifest and isinstance(exc, StorageError):
+        if effective_require_manifest:
             warning = (
-                f"Transient storage error while checking '{MODEL_MANIFEST_FILENAME}' under prefix "
+                f"Transient storage/filesystem error while checking '{MODEL_MANIFEST_FILENAME}' under prefix "
                 f"'{norm_prefix}' (awaiting storage/seed readiness): {exc}"
             )
             _logger.warning(warning)

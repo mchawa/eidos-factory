@@ -41,6 +41,7 @@ from api_index.services.auth import (
 from api_index.services.embed_proxy import EmbedHealthStatus, EmbedProxyClient, EmbedProxyError
 from api_index.services.portal import (
     PortalTicket,
+    PortalTicketConfigurationError,
     PortalTicketError,
     PortalTicketLogFilter,
     PortalTicketSigner,
@@ -51,6 +52,9 @@ from api_index.services.webhooks import (
     ForgeWebhookAuthError,
     ForgeWebhookError,
     PushEvent,
+    WebhookDeliveryCache,
+    extract_webhook_delivery_id,
+    validate_webhook_auth_headers,
     verify_and_parse_github_push,
     verify_and_parse_gitlab_push,
 )
@@ -76,6 +80,7 @@ __all__ = [
     "HealthResponse",
     "OrjsonResponse",
     "PortalTicket",
+    "PortalTicketConfigurationError",
     "PortalTicketError",
     "PortalTicketLogFilter",
     "PortalTicketRequest",
@@ -93,13 +98,16 @@ __all__ = [
     "TokenAuthenticator",
     "TokenCreateRequest",
     "TokenRateLimiter",
+    "WebhookDeliveryCache",
     "build_api_index_app",
     "build_api_index_runtime_from_env",
+    "extract_webhook_delivery_id",
     "generate_api_token",
     "hash_api_token",
     "install_portal_access_log_filter",
     "load_api_index_settings_from_env",
     "serve_api_index",
+    "validate_webhook_auth_headers",
     "verify_and_parse_github_push",
     "verify_and_parse_gitlab_push",
 ]

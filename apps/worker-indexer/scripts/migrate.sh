@@ -2,7 +2,7 @@
 set -eu
 
 MAX_ATTEMPTS="${MIGRATE_MAX_ATTEMPTS:-30}"
-SLEEP_SECONDS="${MIGRATE_RETRY_SLEEP_SECONDS:-2}"
+DELAY_SECONDS="${MIGRATE_RETRY_DELAY_SECONDS:-${MIGRATE_RETRY_SLEEP_SECONDS:-2}}"
 attempt=1
 
 while [ "$attempt" -le "$MAX_ATTEMPTS" ]; do
@@ -13,7 +13,7 @@ while [ "$attempt" -le "$MAX_ATTEMPTS" ]; do
     echo "worker-indexer migration failed after ${MAX_ATTEMPTS} attempts." >&2
     exit 1
   fi
-  echo "worker-indexer migration attempt ${attempt}/${MAX_ATTEMPTS} failed; retrying in ${SLEEP_SECONDS}s..." >&2
+  echo "worker-indexer migration attempt ${attempt}/${MAX_ATTEMPTS} failed; retrying in ${DELAY_SECONDS}s..." >&2
   attempt=$((attempt + 1))
-  sleep "$SLEEP_SECONDS"
+  sleep "$DELAY_SECONDS"
 done

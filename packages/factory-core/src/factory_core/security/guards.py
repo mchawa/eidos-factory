@@ -22,9 +22,11 @@ _METADATA_HOSTS: frozenset[str] = frozenset(
 )
 _METADATA_IPS: frozenset[str] = frozenset({"100.100.100.200", "168.63.129.16"})
 _IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
+_IPV4_BROADCAST = ipaddress.IPv4Address("255.255.255.255")
 _IPV4_CGNAT = ipaddress.IPv4Network("100.64.0.0/10")
 _IPV6_DEPRECATED_SITE_LOCAL = ipaddress.IPv6Network("fec0::/10")
 _IMDSV2_IPV6_NETWORK = ipaddress.IPv6Network("fd00:ec2::/64")
+_SIIT_IPV4_TRANSLATED = ipaddress.IPv6Network("::ffff:0:0:0/96")
 _NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
 _NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
 _INTERNAL_HOST_SUFFIXES: tuple[str, ...] = (".svc", ".svc.cluster.local", ".internal", ".local")
@@ -56,11 +58,22 @@ FORBIDDEN_SECRET_ENV_PREFIXES: tuple[str, ...] = (
     "S3_",
     "RUSTFS_",
     "POSTGRES_",
+    "PG",
     "EIDOS_",
     "EMBED_",
     "INDEXER_",
     "PORTAL_",
     "KUBERNETES_",
+    "AWS_",
+    "GOOGLE_",
+    "AZURE_",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "API_INDEX_",
+    "CONSOLE_",
+    "ADMIN_",
 )
 
 _ENV_VAR_NAME_RE = re.compile(r"\A[A-Z][A-Z0-9_]{0,127}\Z")
@@ -125,7 +138,7 @@ def _parse_ip_including_non_canonical(hostname: str) -> ipaddress.IPv4Address | 
 
 
 def _extract_embedded_ipv4(ip: ipaddress.IPv6Address) -> list[ipaddress.IPv4Address]:
-    """Extract embedded IPv4 addresses across mapped, compatible, 6to4, Teredo, and NAT64 IPv6 encodings."""
+    """Extract embedded IPv4 addresses across mapped, SIIT, compatible, 6to4, Teredo, and NAT64 IPv6 encodings."""
     embedded: list[ipaddress.IPv4Address] = []
     if ip.ipv4_mapped is not None:
         embedded.append(ip.ipv4_mapped)
@@ -133,7 +146,7 @@ def _extract_embedded_ipv4(ip: ipaddress.IPv6Address) -> list[ipaddress.IPv4Addr
         embedded.append(ip.sixtofour)
     if ip.teredo is not None:
         embedded.extend(ip.teredo)
-    if ip in _NAT64_WELL_KNOWN or ip in _NAT64_LOCAL:
+    if ip in _NAT64_WELL_KNOWN or ip in _NAT64_LOCAL or ip in _SIIT_IPV4_TRANSLATED:
         embedded.append(ipaddress.IPv4Address(ip.packed[12:16]))
     # Deprecated IPv4-compatible IPv6 (::a.b.c.d), excluding unspecified :: and loopback ::1.
     if ip.packed[:12] == b"\x00" * 12 and not ip.is_unspecified and not ip.is_loopback:
@@ -142,11 +155,11 @@ def _extract_embedded_ipv4(ip: ipaddress.IPv6Address) -> list[ipaddress.IPv4Addr
 
 
 def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_loopback: bool) -> bool:
-    """Return True if IP (or embedded IPv4 inside IPv6) targets metadata, link-local, 0/8, unspecified, multicast, or disallowed loopback."""
+    """Return True if IP (or embedded IPv4 inside IPv6) targets metadata, broadcast, SIIT, link-local, 0/8, unspecified, multicast, or disallowed loopback."""
     if isinstance(ip, ipaddress.IPv4Address):
-        if str(ip) in _METADATA_IPS or ip in _IPV4_THIS_NETWORK:
+        if str(ip) in _METADATA_IPS or ip in _IPV4_THIS_NETWORK or ip == _IPV4_BROADCAST:
             return True
-    elif ip in _IMDSV2_IPV6_NETWORK or ip in _IPV6_DEPRECATED_SITE_LOCAL:
+    elif ip in _IMDSV2_IPV6_NETWORK or ip in _IPV6_DEPRECATED_SITE_LOCAL or ip in _SIIT_IPV4_TRANSLATED:
         return True
     else:
         for v4 in _extract_embedded_ipv4(ip):
@@ -155,6 +168,11 @@ def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_l
     if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
         return True
     return bool(ip.is_loopback and not allow_loopback)
+
+
+def _is_metadata_host(hostname: str) -> bool:
+    """Return True for known cloud metadata hosts and any subdomain under them (e.g. sub.metadata.google.internal)."""
+    return hostname in _METADATA_HOSTS or any(hostname.endswith(f".{meta}") for meta in _METADATA_HOSTS)
 
 
 def _is_v4_private_or_non_global(v4: ipaddress.IPv4Address) -> bool:
@@ -246,7 +264,7 @@ def validate_clone_url(
     hostname = parsed.hostname.lower().rstrip(".")
     if not hostname:
         raise ValueError("'clone_url' must include a valid hostname.")
-    if hostname in _METADATA_HOSTS:
+    if _is_metadata_host(hostname):
         raise ValueError(f"'clone_url' host '{hostname}' is a blocked cloud metadata endpoint.")
     if not all(ord(ch) < 128 for ch in hostname):
         raise ValueError("'clone_url' hostname must be ASCII.")
@@ -570,17 +588,26 @@ def redact_secret(text: str, secret: str) -> str:
 
 
 _JWT_LIKE_RE = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*)?")
-_GITHUB_TOKEN_RE = re.compile(r"gh[spou]_[A-Za-z0-9_]+")
+_GITHUB_TOKEN_RE = re.compile(r"gh[spour]_[A-Za-z0-9_]+")
 _GITHUB_FINE_GRAINED_PAT_RE = re.compile(r"github_pat_[A-Za-z0-9_]+")
 _GITLAB_TOKEN_RE = re.compile(r"glpat-[A-Za-z0-9._-]+")
+_PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-{0,5}"
+    r"(?:(?:\\r|\\n|\r|\n)+(?:(?:Proc-Type|DEK-Info):[ \t]*[A-Za-z0-9,._:-]+|[A-Za-z0-9+/=]+)"
+    r"|[ \t]+[A-Za-z0-9+/=]{16,})*"
+    r"(?:(?:\\r|\\n|[\r\n\t ])+(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-{0,5}"
+    r"|-----END [A-Z0-9 ]{0,40}(?=\r|\n|\\r|\\n|$)))?",
+    re.IGNORECASE,
+)
 
 
-def redact_secrets(text: str, secrets_to_scrub: Collection[str]) -> str:
-    """Scrub multiple secret values (longest-first) plus JWT-like, GitHub token/PAT, and GitLab PAT patterns."""
+def redact_secrets(text: str, secrets_to_scrub: Collection[str] = ()) -> str:
+    """Scrub multiple secret values (longest-first) plus PEM private keys, JWT-like, GitHub token/PAT, and GitLab PAT patterns."""
     out = text
     unique = sorted({item for item in secrets_to_scrub if item}, key=len, reverse=True)
     for secret in unique:
         out = redact_secret(out, secret)
+    out = _PEM_PRIVATE_KEY_RE.sub("[REDACTED]", out)
     out = _JWT_LIKE_RE.sub("[REDACTED]", out)
     out = _GITHUB_TOKEN_RE.sub("[REDACTED]", out)
     out = _GITHUB_FINE_GRAINED_PAT_RE.sub("[REDACTED]", out)

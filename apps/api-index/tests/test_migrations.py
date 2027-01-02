@@ -270,6 +270,10 @@ def test_api_index_alembic_migrations_offline_sql_and_model_parity(
     migrate_sh_text = _MIGRATE_SH.read_text(encoding="utf-8")
     assert "python -m api_index.db.migrate" in migrate_sh_text
     assert "ensure_bucket" in migrate_sh_text
+    assert "MIGRATE_RETRY_DELAY_SECONDS" in migrate_sh_text
+    assert "MIGRATE_RETRY_SLEEP_SECONDS" in migrate_sh_text
+    assert "S3_AUTO_CREATE_BUCKET" in migrate_sh_text
+    assert "SKIP_BUCKET_ENSURE" in migrate_sh_text
     makemig_text = _MAKEMIGRATIONS_SH.read_text(encoding="utf-8")
     assert "apps/api-index/alembic/alembic.ini" in makemig_text
     assert "revision --autogenerate" in makemig_text

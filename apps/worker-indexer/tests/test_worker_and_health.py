@@ -18,7 +18,6 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from factory_core.db.types import (
-    POLLER_LEADER_LOCK_KEY,
     RepoRecord,
     ServerSettingsRecord,
     SnapshotCreate,
@@ -28,6 +27,7 @@ from factory_core.storage import FilesystemSnapshotStore, StorageError
 from worker_indexer.api.health import HealthResponse, IndexerMetrics, ReadyResponse, build_indexer_health_app
 from worker_indexer.config.settings import IndexerWorkerConfig, load_worker_config_from_env
 from worker_indexer.services.builder import (
+    ORPHAN_GC_LEADER_LOCK_KEY,
     BuildArtifacts,
     IncrementalSnapshotBuilder,
     OrphanGarbageCollector,
@@ -111,8 +111,9 @@ def test_worker_fencing_before_upload_mid_build_and_at_commit(tmp_path: Path) ->
             requested_sha: str | None = None,
             branch: str | None = None,
             settings: ServerSettingsRecord | None = None,
+            job_id: int | None = None,
         ) -> BuildArtifacts:
-            del requested_sha, branch, settings
+            del requested_sha, branch, settings, job_id
             await state_store.cancel_job(job1.id, reason="admin cancelled before upload")
             return _dummy_artifacts(export_dir, repo.id, "1" * 40)
 
@@ -142,8 +143,9 @@ def test_worker_fencing_before_upload_mid_build_and_at_commit(tmp_path: Path) ->
             requested_sha: str | None = None,
             branch: str | None = None,
             settings: ServerSettingsRecord | None = None,
+            job_id: int | None = None,
         ) -> BuildArtifacts:
-            del repo, export_dir, requested_sha, branch, settings
+            del repo, export_dir, requested_sha, branch, settings, job_id
             build_started.set()
             await asyncio.sleep(5.0)
             raise AssertionError("should have been cancelled by heartbeat")
@@ -176,8 +178,9 @@ def test_worker_fencing_before_upload_mid_build_and_at_commit(tmp_path: Path) ->
             requested_sha: str | None = None,
             branch: str | None = None,
             settings: ServerSettingsRecord | None = None,
+            job_id: int | None = None,
         ) -> BuildArtifacts:
-            del requested_sha, branch, settings
+            del requested_sha, branch, settings, job_id
             return _dummy_artifacts(export_dir, repo.id, "2" * 40)
 
         builder.build_artifacts = _fast_build
@@ -219,8 +222,9 @@ def test_worker_retries_exponential_backoff_reclaim_and_concurrency(tmp_path: Pa
             requested_sha: str | None = None,
             branch: str | None = None,
             settings: ServerSettingsRecord | None = None,
+            job_id: int | None = None,
         ) -> BuildArtifacts:
-            del repo, export_dir, requested_sha, branch, settings
+            del repo, export_dir, requested_sha, branch, settings, job_id
             raise SnapshotBuildError("transient git failure")
 
         builder.build_artifacts = _always_fail
@@ -272,9 +276,10 @@ def test_worker_retries_exponential_backoff_reclaim_and_concurrency(tmp_path: Pa
             requested_sha: str | None = None,
             branch: str | None = None,
             settings: ServerSettingsRecord | None = None,
+            job_id: int | None = None,
         ) -> BuildArtifacts:
             nonlocal active_builds, max_parallel
-            del requested_sha, branch, settings
+            del requested_sha, branch, settings, job_id
             active_builds += 1
             max_parallel = max(max_parallel, active_builds)
             try:
@@ -589,9 +594,9 @@ def test_worker_edge_cases_disabled_repo_gc_outcomes_and_validation(tmp_path: Pa
         with pytest.raises(ValueError, match="lease_seconds"):
             IndexerWorker(state_store=state_store, snapshot_store=snapshot_store, builder=builder, lease_seconds=0)
 
-        # Disabled repo job fails cleanly
+        # L-WORKER-3: disabled & deleted repo jobs transition immediately to terminal 'cancelled' without retrying 3x!
         disabled_repo = await state_store.create_repo(forge="github", slug="acme/off", index_enabled=False)
-        await state_store.enqueue_job(disabled_repo.id, max_attempts=1, trigger_source="admin")
+        j_off = await state_store.enqueue_job(disabled_repo.id, max_attempts=3, trigger_source="admin")
         worker_no_gc = IndexerWorker(
             state_store=state_store,
             snapshot_store=snapshot_store,
@@ -600,8 +605,20 @@ def test_worker_edge_cases_disabled_repo_gc_outcomes_and_validation(tmp_path: Pa
         )
         assert await worker_no_gc.run_orphan_gc_once() == 0
         out_off = await worker_no_gc.claim_and_process_one()
-        assert out_off is not None and out_off.status == "failed"
+        assert out_off is not None and out_off.status == "cancelled"
         assert out_off.error is not None and "disabled" in out_off.error
+        j_off_after = await state_store.get_job(j_off.id)
+        assert j_off_after is not None and j_off_after.status == "cancelled" and j_off_after.attempts == 1
+
+        # Deleted repo also cancels immediately without retrying
+        del_repo = await state_store.create_repo(forge="github", slug="acme/gone")
+        j_del = await state_store.enqueue_job(del_repo.id, max_attempts=3, trigger_source="admin")
+        del state_store._repos[del_repo.id]
+        out_del = await worker_no_gc.claim_and_process_one()
+        assert out_del is not None and out_del.status == "cancelled"
+        assert out_del.error is not None and "no longer exists" in out_del.error
+        j_del_after = await state_store.get_job(j_del.id)
+        assert j_del_after is not None and j_del_after.status == "cancelled" and j_del_after.attempts == 1
 
         # Pruned-key delete failure is logged without crashing
         orig_del = snapshot_store.delete_object
@@ -613,7 +630,7 @@ def test_worker_edge_cases_disabled_repo_gc_outcomes_and_validation(tmp_path: Pa
         await worker_no_gc._delete_pruned_keys(["snapshots/repo-1/abc/index.db.zst"])
         snapshot_store.delete_object = orig_del  # type: ignore[method-assign]
 
-        # Orphan GC outcomes: skipped_not_leader, completed with deletion, and error
+        # Orphan GC outcomes: skipped_not_leader (using dedicated ORPHAN_GC_LEADER_LOCK_KEY), completed, and error
         old_key = "snapshots/repo-77/deadbeef/2.0_none/1111111111111111/index.db.zst"
         await snapshot_store.put_object_bytes(old_key, b"orphan")
         old_ts = (now - timedelta(seconds=4000)).timestamp()
@@ -632,7 +649,7 @@ def test_worker_edge_cases_disabled_repo_gc_outcomes_and_validation(tmp_path: Pa
             orphan_gc=gc,
             worker_id="w-gc",
         )
-        async with state_store.leader_lock(POLLER_LEADER_LOCK_KEY):
+        async with state_store.leader_lock(ORPHAN_GC_LEADER_LOCK_KEY):
             assert await worker_gc.run_orphan_gc_once() == 0
         assert await worker_gc.run_orphan_gc_once() == 1
 
@@ -733,15 +750,19 @@ def test_config_cli_entrypoint_and_dockerfile(tmp_path: Path) -> None:
     assert "--host" in proc.stdout
     assert "--port" in proc.stdout
 
-    # Dockerfile guardrails
+    # Dockerfile guardrails (C1: /app and /opt/eidos owned root:root 0755/0644; only /home/factory & /work chowned 1000:1000)
     dockerfile = Path(__file__).resolve().parents[1] / "Dockerfile"
     content = dockerfile.read_text(encoding="utf-8")
     assert "FROM python:3.14-slim-bookworm" in content
     assert "ARG UV_VERSION=0.13.13" in content
     assert "git ca-certificates" in content
-    assert 'RUN uv tool install "eidos-ai==1.4.0"' in content
+    assert 'uv tool install "eidos-ai==1.4.0"' in content
     assert "[semantic]" not in content
-    assert content.index("USER 1000:1000") < content.index('RUN uv tool install "eidos-ai==1.4.0"')
+    assert "chown -R root:root /app /opt/eidos" in content
+    assert "chmod -R a+rX,go-w /app /opt/eidos" in content
+    assert "chown -R 1000:1000 /home/factory /work" in content
+    assert "chown -R 1000:1000 /app" not in content
+    assert content.index("USER 1000:1000") < content.index("CMD ")
     assert 'UV_TOOL_DIR="/opt/eidos/uv-tools"' in content
     assert 'UV_TOOL_BIN_DIR="/opt/eidos/bin"' in content
     assert "COPY apps/worker-indexer/alembic apps/worker-indexer/alembic" in content
@@ -812,8 +833,9 @@ def test_worker_post_commit_pruning_holds_repo_lock_and_uses_published_branch(tm
             requested_sha: str | None = None,
             branch: str | None = None,
             settings: ServerSettingsRecord | None = None,
+            job_id: int | None = None,
         ) -> BuildArtifacts:
-            del requested_sha, settings
+            del requested_sha, settings, job_id
             art = _dummy_artifacts(export_dir, repo.id, "1" * 40)
             return replace(
                 art,
@@ -824,7 +846,8 @@ def test_worker_post_commit_pruning_holds_repo_lock_and_uses_published_branch(tm
 
         builder.build_artifacts = _build_release
 
-        # Intercept snapshot_store.delete_object to prove repo_lock blocks a concurrent claim_next_job for the SAME repo!
+        # Intercept snapshot_store.delete_object to prove repo_lock blocks a concurrent claim_next_job for the SAME repo
+        # when immediate_storage_delete=True, while default mode defers S3 deletion to OrphanGarbageCollector (M11)!
         claim_during_delete: list[Any] = []
         orig_delete = snapshot_store.delete_object
 
@@ -839,6 +862,7 @@ def test_worker_post_commit_pruning_holds_repo_lock_and_uses_published_branch(tm
             snapshot_store=snapshot_store,
             builder=builder,
             worker_id="w-lock-prune",
+            immediate_storage_delete=True,
         )
         outcome = await worker.claim_and_process_one()
         assert outcome is not None and outcome.status == "succeeded"
@@ -847,5 +871,143 @@ def test_worker_post_commit_pruning_holds_repo_lock_and_uses_published_branch(tm
         # Once repo_lock is released, the queued 'main' job is immediately claimable!
         next_claimed = await state_store.claim_next_job("concurrent-worker", lease_seconds=60)
         assert next_claimed is not None and next_claimed.branch == "main"
+
+    asyncio.run(_run())
+
+
+def test_worker_sigterm_grace_drain_lease_release_and_m15_post_commit_resilience(tmp_path: Path) -> None:
+    """Verify H13/M38 (SIGTERM stops new claims, grace drain window, cancelled active-job lease release in DB,
+    and enter_task drain before mirror_cache.close) and M15 (heartbeat stops before post-commit pruning, and
+    post-commit pruning failure never flips a committed succeeded job to failed/retried).
+    """
+
+    async def _run() -> None:
+        state_store = _new_fake_store()
+        snapshot_store = FilesystemSnapshotStore(tmp_path / "bucket")
+        mirror_cache = MirrorCache(tmp_path / "work", allow_local_paths=True)
+        r1 = await state_store.create_repo(forge="github", slug="acme/sigterm-repo")
+        r2 = await state_store.create_repo(forge="github", slug="acme/m15-repo")
+
+        # 1. H13/M38: Active job cancelled after grace window releases lease immediately back to queued!
+        j1 = await state_store.enqueue_job(r1.id, trigger_source="admin", max_attempts=3)
+        j_queued = await state_store.enqueue_job(r2.id, trigger_source="admin", max_attempts=3)
+        build_started = asyncio.Event()
+
+        builder = IncrementalSnapshotBuilder(
+            state_store=state_store,
+            snapshot_store=snapshot_store,
+            mirror_cache=mirror_cache,
+        )
+
+        async def _blocking_build(
+            repo: RepoRecord,
+            *,
+            export_dir: Path,
+            requested_sha: str | None = None,
+            branch: str | None = None,
+            settings: ServerSettingsRecord | None = None,
+            job_id: int | None = None,
+        ) -> BuildArtifacts:
+            del repo, export_dir, requested_sha, branch, settings, job_id
+            build_started.set()
+            await asyncio.sleep(30.0)
+            raise AssertionError("should have been cancelled by stop()")
+
+        builder.build_artifacts = _blocking_build
+        daemon = IndexerWorker(
+            state_store=state_store,
+            snapshot_store=snapshot_store,
+            builder=builder,
+            worker_id="w-sigterm",
+            max_concurrency=1,
+            claim_poll_seconds=0.02,
+            poller_enabled=False,
+            discovery_enabled=False,
+            shutdown_grace_seconds=0.05,
+        )
+        daemon.start()
+        await asyncio.wait_for(build_started.wait(), timeout=2.0)
+
+        # Graceful stop stops claiming new jobs, waits 0.05s grace, cancels active job, and releases DB lease!
+        await daemon.stop()
+        j1_after = await state_store.get_job(j1.id)
+        j2_after = await state_store.get_job(j_queued.id)
+        assert j1_after is not None
+        assert j1_after.status == "queued"
+        assert j1_after.worker_id is None
+        assert j1_after.lease_expires_at is None
+        assert j1_after.attempts == 0  # Rolling restart did not burn a retry attempt!
+        assert j2_after is not None and j2_after.status == "queued"
+
+        # 2. H13: Graceful drain window allows a fast in-flight job to complete without cancellation!
+        fast_started = asyncio.Event()
+
+        async def _quick_build(
+            repo: RepoRecord,
+            *,
+            export_dir: Path,
+            requested_sha: str | None = None,
+            branch: str | None = None,
+            settings: ServerSettingsRecord | None = None,
+            job_id: int | None = None,
+        ) -> BuildArtifacts:
+            del requested_sha, branch, settings, job_id
+            fast_started.set()
+            await asyncio.sleep(0.05)
+            return _dummy_artifacts(export_dir, repo.id, "3" * 40)
+
+        builder.build_artifacts = _quick_build
+        daemon_drain = IndexerWorker(
+            state_store=state_store,
+            snapshot_store=snapshot_store,
+            builder=builder,
+            worker_id="w-drain",
+            max_concurrency=1,
+            claim_poll_seconds=0.02,
+            poller_enabled=False,
+            discovery_enabled=False,
+            shutdown_grace_seconds=2.0,
+        )
+        daemon_drain.start()
+        await asyncio.wait_for(fast_started.wait(), timeout=2.0)
+        await daemon_drain.stop()
+        j1_drained = await state_store.get_job(j1.id)
+        assert j1_drained is not None and j1_drained.status == "succeeded"
+
+        # 3. M15: Heartbeat stops BEFORE post-commit pruning, and post-commit prune error NEVER fails committed job!
+        heartbeats_during_prune = 0
+        in_prune = False
+        orig_hb = state_store.heartbeat_job
+
+        async def _spy_hb(job_id: int, worker_id: str, attempts: int, *, lease_seconds: int = 300) -> bool:
+            nonlocal heartbeats_during_prune
+            if in_prune:
+                heartbeats_during_prune += 1
+            return await orig_hb(job_id, worker_id, attempts, lease_seconds=lease_seconds)
+
+        async def _failing_prune(repo_id: int, *, max_snapshots: int, branch: str | None = None) -> list[str]:
+            nonlocal in_prune
+            del repo_id, max_snapshots, branch
+            in_prune = True
+            try:
+                await asyncio.sleep(0.06)
+                raise RuntimeError("transient prune DB glitch")
+            finally:
+                in_prune = False
+
+        state_store.heartbeat_job = _spy_hb  # type: ignore[method-assign]
+        state_store.prune_old_snapshots = _failing_prune  # type: ignore[method-assign]
+        m15_worker = IndexerWorker(
+            state_store=state_store,
+            snapshot_store=snapshot_store,
+            builder=builder,
+            worker_id="w-m15",
+            heartbeat_interval_seconds=0.02,
+        )
+        out_m15 = await m15_worker.claim_and_process_one()
+        assert out_m15 is not None and out_m15.status == "succeeded" and out_m15.snapshot is not None
+        assert heartbeats_during_prune == 0
+        j2_done = await state_store.get_job(j_queued.id)
+        assert j2_done is not None and j2_done.status == "succeeded"
 
     asyncio.run(_run())

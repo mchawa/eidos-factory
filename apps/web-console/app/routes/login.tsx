@@ -9,6 +9,7 @@ import { Field, FieldGroup, FieldLabel } from "~/components/ui/field";
 import { Input } from "~/components/ui/input";
 import { ApiIndexError, createApiIndexClient } from "~/lib/api.server";
 import {
+  assertSameOriginMutation,
   createSessionCookie,
   isSessionSecretConfigured,
   readAdminSession,
@@ -55,9 +56,10 @@ export async function action({ request }: Route.ActionArgs) {
       {
         error: `CONSOLE_SESSION_SECRET must be configured with at least ${MIN_SESSION_SECRET_LENGTH} characters (fail-closed).`,
       },
-      { status: 503 },
+      { status: 503, headers: { "Cache-Control": "no-store" } },
     );
   }
+  assertSameOriginMutation(request);
 
   const formData = await request.formData();
   const actor = sanitizeActor(String(formData.get("actor") ?? ""));
@@ -65,7 +67,16 @@ export async function action({ request }: Route.ActionArgs) {
   const next = safeNextPath(String(formData.get("next") ?? "/"));
 
   if (!token) {
-    return Response.json({ error: "An admin API token is required." }, { status: 400 });
+    return Response.json(
+      { error: "An admin API token is required." },
+      { status: 400, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+  if (/[^\x21-\x7e]/.test(token)) {
+    return Response.json(
+      { error: "Invalid API token format. Tokens must contain printable ASCII characters only." },
+      { status: 400, headers: { "Cache-Control": "no-store" } },
+    );
   }
 
   // Verify credentials directly against api-index /v1/admin/overview before minting session cookie.
@@ -76,13 +87,13 @@ export async function action({ request }: Route.ActionArgs) {
     if (err instanceof ApiIndexError && (err.status === 401 || err.status === 403)) {
       return Response.json(
         { error: "Invalid or non-admin API token. Supply ADMIN_API_TOKEN or a DB admin token." },
-        { status: 401 },
+        { status: 401, headers: { "Cache-Control": "no-store" } },
       );
     }
     const detail = err instanceof Error ? err.message : "API Index server unreachable.";
     return Response.json(
       { error: `Unable to verify token against API Index: ${detail}` },
-      { status: 503 },
+      { status: 503, headers: { "Cache-Control": "no-store" } },
     );
   }
 
@@ -94,12 +105,13 @@ export async function action({ request }: Route.ActionArgs) {
       err instanceof SessionConfigError
         ? err.message
         : "Session encryption secret is misconfigured.";
-    return Response.json({ error: msg }, { status: 503 });
+    return Response.json({ error: msg }, { status: 503, headers: { "Cache-Control": "no-store" } });
   }
 
   return redirect(next, {
     headers: {
       "Set-Cookie": setCookie,
+      "Cache-Control": "no-store",
     },
   });
 }

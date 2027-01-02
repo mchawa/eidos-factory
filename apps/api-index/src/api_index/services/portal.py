@@ -7,7 +7,6 @@ import hashlib
 import hmac
 import logging
 import re
-import secrets
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -25,6 +24,7 @@ from factory_core.storage import (
     is_immutable_portal_asset,
     portal_object_prefix,
     validate_portal_asset_path,
+    validate_portal_prefix,
 )
 
 _logger = logging.getLogger(__name__)
@@ -42,6 +42,10 @@ _MIN_TICKET_TTL_SECONDS = 60
 
 class PortalTicketError(RuntimeError):
     """Raised when a portal capability ticket is invalid, malformed, tampered, or expired."""
+
+
+class PortalTicketConfigurationError(PortalTicketError):
+    """Raised when neither PORTAL_SIGNING_SECRET nor ADMIN_API_TOKEN is configured for ticket signing."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,37 +84,58 @@ class PortalTicketSigner:
     ) -> None:
         cleaned_primary = (signing_secret or "").strip()
         cleaned_fallback = (fallback_secret or "").strip()
-        self._ephemeral = False
-        self._warned_ephemeral = False
+        self._key: bytes | None = None
         if cleaned_primary:
             self._key = hmac.new(cleaned_primary.encode("utf-8"), _TICKET_SUBKEY_INFO, hashlib.sha256).digest()
         elif cleaned_fallback:
             self._key = hmac.new(cleaned_fallback.encode("utf-8"), _TICKET_SUBKEY_INFO, hashlib.sha256).digest()
         else:
-            self._key = secrets.token_bytes(32)
-            self._ephemeral = True
+            _logger.warning(
+                "PORTAL_SIGNING_SECRET and ADMIN_API_TOKEN are both unset; refusing "
+                "ephemeral per-process portal signing key fallback; portal ticket minting is disabled (HTTP 503) "
+                "to prevent multi-replica signing divergence."
+            )
         self._default_ttl_seconds = max(_MIN_TICKET_TTL_SECONDS, min(_MAX_TICKET_TTL_SECONDS, int(default_ttl_seconds)))
+
+    @property
+    def is_configured(self) -> bool:
+        """Return True when a deterministic signing secret (PORTAL_SIGNING_SECRET or ADMIN_API_TOKEN) is active."""
+        return self._key is not None
 
     def sign(
         self,
         *,
         repo_id: int,
         commit_sha: str,
+        portal_prefix: str | None = None,
         ttl_seconds: int | None = None,
         now_unix: int | None = None,
+        max_expires_at: datetime | None = None,
     ) -> tuple[str, datetime]:
         """Mint a signed capability ticket returning ``(ticket_string, expires_at_utc)``."""
-        if self._ephemeral and not self._warned_ephemeral:
-            self._warned_ephemeral = True
-            _logger.warning(
-                "PORTAL_SIGNING_SECRET and ADMIN_API_TOKEN are unset; using an ephemeral per-process portal signing key."
+        if self._key is None:
+            raise PortalTicketConfigurationError(
+                "Portal ticket signing is not configured; set PORTAL_SIGNING_SECRET or ADMIN_API_TOKEN."
             )
-        prefix = portal_object_prefix(repo_id=repo_id, commit_sha=commit_sha)
+        if portal_prefix is not None:
+            prefix = validate_portal_prefix(portal_prefix, repo_id=repo_id, commit_sha=commit_sha)
+        else:
+            prefix = portal_object_prefix(repo_id=repo_id, commit_sha=commit_sha)
         clean_sha = commit_sha.strip().lower()
         ttl = self._default_ttl_seconds if ttl_seconds is None else int(ttl_seconds)
         ttl = max(_MIN_TICKET_TTL_SECONDS, min(_MAX_TICKET_TTL_SECONDS, ttl))
         now_sec = int(time.time()) if now_unix is None else int(now_unix)
         exp_sec = now_sec + ttl
+        if max_expires_at is not None:
+            max_utc = (
+                max_expires_at.astimezone(UTC)
+                if max_expires_at.tzinfo is not None
+                else max_expires_at.replace(tzinfo=UTC)
+            )
+            max_exp_sec = int(max_utc.timestamp())
+            if max_exp_sec <= now_sec:
+                raise PortalTicketError("Issuing API token has already expired.")
+            exp_sec = min(exp_sec, max_exp_sec)
         payload = {"v": 1, "r": int(repo_id), "p": prefix, "s": clean_sha, "e": exp_sec}
         payload_b64 = _b64url_encode(orjson.dumps(payload))
         sig = hmac.new(self._key, f"{_TICKET_VERSION}.{payload_b64}".encode("ascii"), hashlib.sha256).digest()
@@ -119,6 +144,8 @@ class PortalTicketSigner:
 
     def verify(self, ticket: str, *, now_unix: int | None = None) -> PortalTicket:
         """Verify ticket signature, structure, expiration, and canonical portal prefix in constant time."""
+        if self._key is None:
+            raise PortalTicketError("Invalid or expired portal ticket.")
         if not isinstance(ticket, str) or not ticket or len(ticket) > _TICKET_MAX_LEN:
             raise PortalTicketError("Invalid or expired portal ticket.")
         parts = ticket.split(".")
@@ -158,15 +185,15 @@ class PortalTicketSigner:
             raise PortalTicketError("Invalid or expired portal ticket.")
 
         try:
-            expected_prefix = portal_object_prefix(repo_id=repo_id, commit_sha=commit_sha)
+            canonical_prefix = validate_portal_prefix(portal_prefix, repo_id=repo_id, commit_sha=commit_sha)
         except StorageError as exc:
             raise PortalTicketError("Invalid or expired portal ticket.") from exc
-        if portal_prefix != expected_prefix:
+        if portal_prefix != canonical_prefix:
             raise PortalTicketError("Invalid or expired portal ticket.")
 
         return PortalTicket(
             repo_id=repo_id,
-            portal_prefix=expected_prefix,
+            portal_prefix=canonical_prefix,
             commit_sha=commit_sha.strip().lower(),
             expires_at=exp,
         )
@@ -271,32 +298,37 @@ def resolve_safe_origin_from_url(raw_url: str | None) -> str | None:
     return _canonicalize_origin(parsed.scheme, parsed.netloc)
 
 
-def resolve_safe_request_origin(request: Request) -> str | None:
+def resolve_safe_request_origin(request: Request, *, trust_proxy_headers: bool = False) -> str | None:
     """Build a strictly validated http(s)://host[:port] origin string safe for CSP directives.
 
-    Honors TLS-terminating reverse-proxy headers (``X-Forwarded-Proto: https`` and validated
-    ``X-Forwarded-Host``) while failing closed to ``None`` on malformed or injected host headers.
+    Only honors ``X-Forwarded-Proto`` / ``X-Forwarded-Host`` when ``trust_proxy_headers=True``,
+    failing closed to ``None`` on malformed or injected host headers.
     """
     scheme = request.url.scheme.lower()
     if scheme not in ("http", "https"):
         return None
-    fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
-    if fwd_proto == "https":
-        scheme = "https"
-    raw_fwd_host = request.headers.get("x-forwarded-host")
-    if raw_fwd_host is not None and raw_fwd_host.strip():
-        netloc = raw_fwd_host.split(",", 1)[0].strip()
-    else:
-        netloc = request.url.netloc
+    netloc = request.url.netloc
+    if trust_proxy_headers:
+        fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+        if fwd_proto == "https":
+            scheme = "https"
+        raw_fwd_host = request.headers.get("x-forwarded-host")
+        if raw_fwd_host is not None and raw_fwd_host.strip():
+            netloc = raw_fwd_host.split(",", 1)[0].strip()
     return _canonicalize_origin(scheme, netloc)
 
 
-def resolve_portal_csp_origin(request: Request, *, public_api_url: str | None = None) -> str | None:
-    """Resolve the CSP origin for api-index portal HTML, preferring server_settings.public_api_url."""
+def resolve_portal_csp_origin(
+    request: Request,
+    *,
+    public_api_url: str | None = None,
+    trust_proxy_headers: bool = False,
+) -> str | None:
+    """Resolve the CSP origin for api-index portal HTML, always preferring server_settings.public_api_url first."""
     configured = resolve_safe_origin_from_url(public_api_url)
     if configured is not None:
         return configured
-    return resolve_safe_request_origin(request)
+    return resolve_safe_request_origin(request, trust_proxy_headers=trust_proxy_headers)
 
 
 def redact_portal_ticket_in_text(text: str) -> str:
@@ -413,6 +445,7 @@ def build_portal_headers(
 
 __all__ = [
     "PortalTicket",
+    "PortalTicketConfigurationError",
     "PortalTicketError",
     "PortalTicketLogFilter",
     "PortalTicketSigner",

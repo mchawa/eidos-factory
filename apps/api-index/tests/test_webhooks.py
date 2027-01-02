@@ -18,11 +18,15 @@ from api_index.services.webhooks import (
     ForgeConfigurationError,
     ForgeWebhookAuthError,
     ForgeWebhookError,
+    WebhookDeliveryCache,
     extract_unverified_repo_slug,
+    extract_webhook_delivery_id,
+    validate_webhook_auth_headers,
     verify_and_parse_github_push,
     verify_and_parse_gitlab_push,
 )
-from factory_core.storage import FilesystemSnapshotStore
+from factory_core.db.types import SnapshotCreate
+from factory_core.storage import FilesystemSnapshotStore, snapshot_object_key
 
 if TYPE_CHECKING:
     from fakes import InMemoryApiIndexRepository
@@ -244,8 +248,8 @@ def test_github_and_gitlab_push_webhooks_verify_and_coalesce_jobs(tmp_path: Path
         assert gl_ok.json()["repo_id"] == gl_repo.id
 
 
-def test_webhook_rejects_disallowed_or_missing_secret_env(tmp_path: Path) -> None:
-    """Webhook secret env vars outside ALLOWED_SECRET_ENVS or forbidden denylist are rejected with 403/503."""
+def test_webhook_rejects_disallowed_or_missing_secret_env(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """H1: Pre-auth secret resolution failures return uniform 401 (never 403/503 oracle) and log details server-side."""
     store = InMemoryApiIndexRepository()
     fs_store = FilesystemSnapshotStore(tmp_path / "snaps")
     asyncio.run(
@@ -256,10 +260,19 @@ def test_webhook_rejects_disallowed_or_missing_secret_env(tmp_path: Path) -> Non
             webhook_secret_env="DATABASE_URL",
         )
     )
+    asyncio.run(
+        store.create_repo(
+            forge="github",
+            slug="acme/missing-secret-repo",
+            default_branch="main",
+            webhook_secret_env="UNSET_REPO_HOOK_SECRET",
+        )
+    )
     app = build_api_index_app(
         store=store,
         snapshot_store=fs_store,
-        host_env={"DATABASE_URL": "postgresql://leak"},
+        host_env={"DATABASE_URL": "postgresql://leak", "GITHUB_WEBHOOK_SECRET": "gh-global-secret"},
+        allowed_secret_envs=frozenset({"GITHUB_WEBHOOK_SECRET", "UNSET_REPO_HOOK_SECRET"}),
     )
     payload = orjson.dumps(
         {
@@ -268,22 +281,65 @@ def test_webhook_rejects_disallowed_or_missing_secret_env(tmp_path: Path) -> Non
             "repository": {"full_name": "acme/disallowed"},
         }
     )
-    with TestClient(app) as client:
-        # Forbidden control-plane env var -> 403 (never reads DATABASE_URL!)
+    missing_secret_payload = orjson.dumps(
+        {
+            "ref": "refs/heads/main",
+            "after": "1234567890abcdef1234567890abcdef12345678",
+            "repository": {"full_name": "acme/missing-secret-repo"},
+        }
+    )
+    unregistered_payload = orjson.dumps(
+        {
+            "ref": "refs/heads/main",
+            "after": "1234567890abcdef1234567890abcdef12345678",
+            "repository": {"full_name": "acme/unregistered"},
+        }
+    )
+    with caplog.at_level("WARNING", logger="api_index.api.routes_webhooks"), TestClient(app) as client:
+        # Forbidden control-plane env var -> uniform 401 (never reads DATABASE_URL, no 403 oracle!)
         resp_forbidden = client.post(
             "/webhooks/github",
             content=payload,
             headers={"X-GitHub-Event": "push", "X-Hub-Signature-256": _sign_github(payload, "postgresql://leak")},
         )
-        assert resp_forbidden.status_code == 403
+        assert resp_forbidden.status_code == 401
+        assert "DATABASE_URL" not in resp_forbidden.text
 
-        # Unconfigured global GitLab secret -> 503
+        # Missing per-repo secret env -> identical 401 body as bad signature on unregistered repo (zero body oracle!)
+        resp_missing_repo_secret = client.post(
+            "/webhooks/github",
+            content=missing_secret_payload,
+            headers={
+                "X-GitHub-Event": "push",
+                "X-Hub-Signature-256": _sign_github(missing_secret_payload, "dummy"),
+            },
+        )
+        resp_bad_sig_unregistered = client.post(
+            "/webhooks/github",
+            content=unregistered_payload,
+            headers={
+                "X-GitHub-Event": "push",
+                "X-Hub-Signature-256": _sign_github(unregistered_payload, "dummy"),
+            },
+        )
+        assert resp_missing_repo_secret.status_code == 401
+        assert resp_bad_sig_unregistered.status_code == 401
+        assert resp_forbidden.json() == {"error": "Webhook authentication failed."}
+        assert resp_missing_repo_secret.json() == resp_bad_sig_unregistered.json() == resp_forbidden.json()
+
+        # Unconfigured global GitLab secret -> uniform 401 (no 503 oracle!)
         resp_missing = client.post(
             "/webhooks/gitlab",
             content=b"{}",
             headers={"X-Gitlab-Event": "Push Hook", "X-Gitlab-Token": "any"},
         )
-        assert resp_missing.status_code == 503
+        assert resp_missing.status_code == 401
+        assert resp_missing.json() == {"error": "Webhook authentication failed."}
+        assert "GITLAB_WEBHOOK_TOKEN" not in resp_missing.text
+
+    assert any("DATABASE_URL" in rec.getMessage() for rec in caplog.records)
+    assert any("UNSET_REPO_HOOK_SECRET" in rec.getMessage() for rec in caplog.records)
+    assert any("GITLAB_WEBHOOK_TOKEN" in rec.getMessage() for rec in caplog.records)
 
     # Signed malformed JSON payload -> 400
     app_malformed = build_api_index_app(
@@ -299,6 +355,271 @@ def test_webhook_rejects_disallowed_or_missing_secret_env(tmp_path: Path) -> Non
             headers={"X-GitHub-Event": "push", "X-Hub-Signature-256": _sign_github(bad_body, "gh-sec")},
         )
         assert resp_bad.status_code == 400
+
+
+def test_webhook_preauth_db_avoidance_slug_validation_dedup_shortcircuit_and_concurrent_delete(
+    tmp_path: Path,
+) -> None:
+    """Verify H1 (no DB lookup on missing/malformed auth or NUL/invalid slug), M5 (concurrent delete KeyError),
+    and L-API-4 (bounded TTL delivery dedup + already-indexed SHA short-circuit).
+    """
+
+    class _SpyWebhookStore(InMemoryApiIndexRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self.slug_lookups: list[tuple[str, str]] = []
+            self.enqueue_calls = 0
+            self.raise_key_error_on_enqueue = False
+
+        async def get_repo_by_forge_slug(self, forge, slug):  # type: ignore[override]
+            self.slug_lookups.append((forge, slug))
+            return await super().get_repo_by_forge_slug(forge, slug)
+
+        async def enqueue_job(self, repo_id, **kwargs):  # type: ignore[override]
+            self.enqueue_calls += 1
+            if self.raise_key_error_on_enqueue:
+                raise KeyError(f"Repository {repo_id} not found.")
+            return await super().enqueue_job(repo_id, **kwargs)
+
+    store = _SpyWebhookStore()
+    fs_store = FilesystemSnapshotStore(tmp_path / "snaps")
+    repo = asyncio.run(store.create_repo(forge="github", slug="acme/hardened", default_branch="main"))
+    gl_repo = asyncio.run(store.create_repo(forge="gitlab", slug="acme/gl-hardened", default_branch="main"))
+
+    # Seed an already-indexed latest snapshot on main for acme/hardened
+    indexed_sha = "1" * 40
+    digest = hashlib.sha256(b"idx").hexdigest()
+    asyncio.run(
+        store.commit_snapshot(
+            SnapshotCreate(
+                repo_id=repo.id,
+                commit_sha=indexed_sha,
+                branch="main",
+                schema_version="4",
+                embedding_schema_version="",
+                uncompressed_sha256=digest,
+                uncompressed_bytes=3,
+                zstd_object_key=snapshot_object_key(
+                    repo_id=repo.id,
+                    commit_sha=indexed_sha,
+                    schema_version="4",
+                    embedding_schema_version="",
+                    uncompressed_sha256=digest,
+                    encoding="zstd",
+                ),
+                zstd_sha256=digest,
+                zstd_bytes=3,
+                gzip_object_key=snapshot_object_key(
+                    repo_id=repo.id,
+                    commit_sha=indexed_sha,
+                    schema_version="4",
+                    embedding_schema_version="",
+                    uncompressed_sha256=digest,
+                    encoding="gzip",
+                ),
+                gzip_sha256=digest,
+                gzip_bytes=3,
+            ),
+            update_latest=True,
+        )
+    )
+
+    mono_now = [100.0]
+    dedup_cache = WebhookDeliveryCache(max_entries=2, ttl_seconds=60.0, monotonic_clock=lambda: mono_now[0])
+    host_env = {"GITHUB_WEBHOOK_SECRET": "gh-sec", "GITLAB_WEBHOOK_TOKEN": "gl-tok"}
+    app = build_api_index_app(
+        store=store,
+        snapshot_store=fs_store,
+        host_env=host_env,
+        allowed_secret_envs=frozenset(host_env.keys()),
+        webhook_dedup_cache=dedup_cache,
+    )
+
+    # Unit checks for validate_webhook_auth_headers, extract_unverified_repo_slug, extract_webhook_delivery_id, cache
+    for bad_gh_sig in ("", "sha256=", "sha256=short", "md5=" + "a" * 64, "sha256=" + "g" * 64):
+        with pytest.raises(ForgeWebhookAuthError):
+            validate_webhook_auth_headers("github", {"X-Hub-Signature-256": bad_gh_sig})
+    for bad_gl_tok in ("", "   ", "tok\x00bad", "tok\nbad"):
+        with pytest.raises(ForgeWebhookAuthError):
+            validate_webhook_auth_headers("gitlab", {"X-Gitlab-Token": bad_gl_tok})
+    assert (
+        extract_unverified_repo_slug("github", orjson.dumps({"repository": {"full_name": "acme/bad\x00slug"}})) is None
+    )
+    assert extract_unverified_repo_slug("github", orjson.dumps({"repository": {"full_name": "../etc/passwd"}})) is None
+    assert extract_webhook_delivery_id("github", {"X-GitHub-Delivery": "deliv-1"}) == "deliv-1"
+    assert extract_webhook_delivery_id("github", {"X-GitHub-Delivery": "bad\x00id"}) is None
+    assert extract_webhook_delivery_id("gitlab", {"X-Gitlab-Event-UUID": "uuid-1"}) == "uuid-1"
+
+    with TestClient(app) as client:
+        valid_body = orjson.dumps(
+            {
+                "ref": "refs/heads/main",
+                "after": "2" * 40,
+                "repository": {"full_name": "acme/hardened"},
+            }
+        )
+        # 1. Missing or malformed signature / blank token rejected 401 with ZERO DB queries!
+        store.slug_lookups.clear()
+        assert (
+            client.post("/webhooks/github", content=valid_body, headers={"X-GitHub-Event": "push"}).status_code == 401
+        )
+        assert (
+            client.post(
+                "/webhooks/github",
+                content=valid_body,
+                headers={"X-GitHub-Event": "push", "X-Hub-Signature-256": "sha256=not64hex"},
+            ).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                "/webhooks/gitlab",
+                content=valid_body,
+                headers={"X-Gitlab-Event": "Push Hook", "X-Gitlab-Token": "   "},
+            ).status_code
+            == 401
+        )
+        assert store.slug_lookups == []
+
+        # 2. NUL-byte / traversal slug never reaches PostgreSQL lookup; signed invalid slug returns 400!
+        nul_body = orjson.dumps(
+            {
+                "ref": "refs/heads/main",
+                "after": "2" * 40,
+                "repository": {"full_name": "acme/evil\x00slug"},
+            }
+        )
+        assert (
+            client.post(
+                "/webhooks/github",
+                content=nul_body,
+                headers={"X-GitHub-Event": "push", "X-Hub-Signature-256": _sign_github(nul_body, "wrong")},
+            ).status_code
+            == 401
+        )
+        assert store.slug_lookups == []
+
+        assert (
+            client.post(
+                "/webhooks/github",
+                content=nul_body,
+                headers={"X-GitHub-Event": "push", "X-Hub-Signature-256": _sign_github(nul_body, "gh-sec")},
+            ).status_code
+            == 400
+        )
+        assert store.slug_lookups == []
+
+        # 3. L-API-4: Push SHA already matching branch's latest snapshot short-circuits without enqueueing!
+        already_body = orjson.dumps(
+            {
+                "ref": "refs/heads/main",
+                "after": indexed_sha,
+                "repository": {"full_name": "acme/hardened"},
+            }
+        )
+        store.enqueue_calls = 0
+        resp_already = client.post(
+            "/webhooks/github",
+            content=already_body,
+            headers={
+                "X-GitHub-Event": "push",
+                "X-Hub-Signature-256": _sign_github(already_body, "gh-sec"),
+                "X-GitHub-Delivery": "delivery-already-1",
+            },
+        )
+        assert resp_already.status_code == 200
+        assert resp_already.json()["reason"] == "already_indexed"
+        assert store.enqueue_calls == 0
+
+        # 4. L-API-4: Unauthenticated request CANNOT poison a delivery ID; verified delivery deduplicates within TTL!
+        assert (
+            client.post(
+                "/webhooks/github",
+                content=valid_body,
+                headers={
+                    "X-GitHub-Event": "push",
+                    "X-Hub-Signature-256": _sign_github(valid_body, "wrong"),
+                    "X-GitHub-Delivery": "delivery-real-1",
+                },
+            ).status_code
+            == 401
+        )
+        resp_first = client.post(
+            "/webhooks/github",
+            content=valid_body,
+            headers={
+                "X-GitHub-Event": "push",
+                "X-Hub-Signature-256": _sign_github(valid_body, "gh-sec"),
+                "X-GitHub-Delivery": "delivery-real-1",
+            },
+        )
+        assert resp_first.status_code == 202
+        assert store.enqueue_calls == 1
+
+        resp_dup = client.post(
+            "/webhooks/github",
+            content=valid_body,
+            headers={
+                "X-GitHub-Event": "push",
+                "X-Hub-Signature-256": _sign_github(valid_body, "gh-sec"),
+                "X-GitHub-Delivery": "delivery-real-1",
+            },
+        )
+        assert resp_dup.status_code == 200
+        assert resp_dup.json()["reason"] == "duplicate_delivery"
+        assert store.enqueue_calls == 1
+
+        # After TTL expires, same delivery ID is accepted again; cache stays bounded to max_entries=2
+        mono_now[0] += 61.0
+        resp_after_ttl = client.post(
+            "/webhooks/github",
+            content=valid_body,
+            headers={
+                "X-GitHub-Event": "push",
+                "X-Hub-Signature-256": _sign_github(valid_body, "gh-sec"),
+                "X-GitHub-Delivery": "delivery-real-1",
+            },
+        )
+        assert resp_after_ttl.status_code == 202
+        assert dedup_cache.size <= 2
+
+        # GitLab X-Gitlab-Event-UUID dedup
+        gl_body = orjson.dumps(
+            {
+                "object_kind": "push",
+                "ref": "refs/heads/main",
+                "after": "3" * 40,
+                "project": {"path_with_namespace": gl_repo.slug},
+            }
+        )
+        gl_1 = client.post(
+            "/webhooks/gitlab",
+            content=gl_body,
+            headers={"X-Gitlab-Event": "Push Hook", "X-Gitlab-Token": "gl-tok", "X-Gitlab-Event-UUID": "gl-uuid-1"},
+        )
+        assert gl_1.status_code == 202
+        gl_2 = client.post(
+            "/webhooks/gitlab",
+            content=gl_body,
+            headers={"X-Gitlab-Event": "Push Hook", "X-Gitlab-Token": "gl-tok", "X-Gitlab-Event-UUID": "gl-uuid-1"},
+        )
+        assert gl_2.status_code == 200
+        assert gl_2.json()["reason"] == "duplicate_delivery"
+
+        # 5. M5: Concurrent repo deletion (KeyError on enqueue_job) returns clean 200 ignored (never 500)!
+        store.raise_key_error_on_enqueue = True
+        resp_conc_del = client.post(
+            "/webhooks/github",
+            content=valid_body,
+            headers={
+                "X-GitHub-Event": "push",
+                "X-Hub-Signature-256": _sign_github(valid_body, "gh-sec"),
+                "X-GitHub-Delivery": "delivery-conc-del",
+            },
+        )
+        store.raise_key_error_on_enqueue = False
+        assert resp_conc_del.status_code == 200
+        assert resp_conc_del.json()["reason"] == "repository_not_registered"
 
 
 def test_webhook_parsers_unit_edge_cases() -> None:

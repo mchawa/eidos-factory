@@ -13,11 +13,11 @@ When `EMBED_BACKEND=openai_compat` is active, `svc-embed` skips local ONNX worke
 
 ### Local Harrier ONNX worker pool (`EMBED_BACKEND=harrier`)
 
-Each worker in `EmbeddingWorkerPool` is an independent persistent `python -m svc_embed.services.harrier --model-dir <PATH>` subprocess invoked with `shell=False` and an allowlisted minimal environment (`PATH`, `HOME`, `TMPDIR`, `LANG`, `TERM`, plus `EIDOS_SEMANTIC_MODEL_DIR`, `EIDOS_SEMANTIC_VARIANT`, and optional `HF_HUB_OFFLINE`), stripping `EMBED_INTERNAL_TOKEN` and S3 credentials.
+Each worker in `EmbeddingWorkerPool` is an independent persistent `python -m svc_embed.services.harrier --model-dir <PATH>` subprocess invoked with `shell=False` and an allowlisted minimal environment (`PATH`, `HOME`, `TMPDIR`, `LANG`, `TERM`, plus `EIDOS_SEMANTIC_MODEL_DIR`, `EIDOS_SEMANTIC_VARIANT`, optional `HF_HUB_OFFLINE`, cgroup-aware `EMBED_ONNX_INTRA_OP_THREADS`/`OMP_NUM_THREADS`/`OPENBLAS_NUM_THREADS`/`MKL_NUM_THREADS`, and `TOKENIZERS_PARALLELISM=false`), stripping `EMBED_INTERNAL_TOKEN` and S3 credentials.
 
-- **True concurrency**: idle workers are dispatched from a per-pool slot pool rather than serialized behind a single global pipe lock, so all `K` workers process batches in parallel.
+- **True concurrency**: idle workers are dispatched from a per-pool slot pool rather than serialized behind a single global pipe lock, so all `K` workers process batches in parallel with bounded per-worker ONNX intra-op threads and `inter_op_num_threads=1`.
 - **Bounded memory & pipe safety**: each subprocess is spawned with a `4 MiB` `asyncio.StreamReader` limit (preventing `64 KiB` truncation failures on 16-item float32 batches) and a continuous background stderr drain bounded to a `4 KiB` ring buffer so verbose runtime logs cannot deadlock stdio pipes.
-- **Backpressure & recovery**: when all `K` workers are busy, up to `EMBED_MAX_QUEUE_DEPTH` callers wait in FIFO order; additional callers fail fast with HTTP `503` and `Retry-After: 1`. Mid-request worker crashes trigger automatic respawn and a single transparent retry, while per-request timeouts (`EMBED_REQUEST_TIMEOUT_SECONDS`) return HTTP `504`, kill the hung subprocess, and respawn a clean replacement asynchronously.
+- **Non-blocking startup, backpressure & recovery**: Harrier model sync and worker warmup execute in a supervised background task so `/healthz` returns `200` immediately while `/readyz` returns `503` until ready. When all `K` workers are busy, up to `EMBED_MAX_QUEUE_DEPTH` callers wait in FIFO order; additional callers fail fast with HTTP `503` and `Retry-After: 1`. A single end-to-end deadline (`EMBED_REQUEST_TIMEOUT_SECONDS`) bounds queue wait, startup, and RPC (`504` + kill/respawn); mid-request worker crashes trigger automatic respawn and a single transparent retry, and dead-on-boot slots self-recover automatically via bounded backoff respawn.
 
 ### Model-agnostic OpenAI-compatible HTTP backend (`EMBED_BACKEND=openai_compat`)
 

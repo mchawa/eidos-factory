@@ -66,10 +66,11 @@
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `EMBED_STARTUP_TIMEOUT_SECONDS` | `120` | Subprocess launch and JSON readiness handshake timeout |
-| `EMBED_MODEL_SYNC_RETRY_SECONDS` | `5` | Background retry interval while awaiting `model-manifest.json` seeding or RustFS readiness |
+| `EMBED_ONNX_INTRA_OP_THREADS` | *(auto)* | Optional explicit ONNX Runtime / BLAS intra-op thread count per Harrier worker (`>= 1`; defaults to container cgroup v2/v1 CPU quota bounded by `os.cpu_count()` divided by `EMBED_WORKERS`, min `1`; `inter_op_num_threads` is fixed at `1`) |
+| `EMBED_MODEL_SYNC_RETRY_SECONDS` | `5` | Initial background retry delay (bounded exponential backoff with jitter up to `60s`) while awaiting `model-manifest.json` seeding or RustFS readiness |
 | `EIDOS_SEMANTIC_MODEL_DIR` | `/models` | Local directory containing Harrier ONNX model artifacts |
 | `EIDOS_SEMANTIC_VARIANT` | `quantized` | Model precision variant passed via `--variant` and `model_seed` (validated against `model-manifest.json`) |
-| `HF_HUB_OFFLINE` | `1` (Compose/K8s) | When `1`, runs air-gapped and requires SHA-256 `model-manifest.json` verification when `EMBED_MODEL_S3_PREFIX` is set |
+| `HF_HUB_OFFLINE` | `1` (Compose/K8s) | When `1`, runs air-gapped and fails closed when `EMBED_MODEL_S3_PREFIX` is set with missing/invalid storage env or unverified `model-manifest.json` |
 | `EMBED_MODEL_S3_PREFIX` | *(unset)* | Optional RustFS/S3 object prefix seeded by `model_seed` and synced into `EIDOS_SEMANTIC_MODEL_DIR` on startup (skipped in `openai_compat` mode) |
 | `EMBED_SEED_LOCAL_DIR` | *(unset)* | Optional pre-staged local directory for `model_seed` offline imports |
 | `EMBED_SEED_STAGING_DIR` | temp dir | Optional working directory for direct HTTPS Harrier ONNX downloads during `model_seed` |

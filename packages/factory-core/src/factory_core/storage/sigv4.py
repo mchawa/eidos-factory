@@ -7,7 +7,7 @@ import hmac
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from urllib.parse import SplitResult, parse_qsl, quote, unquote, urlsplit, urlunsplit
+from urllib.parse import SplitResult, quote, unquote, urlsplit, urlunsplit
 
 EMPTY_PAYLOAD_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD"
@@ -61,10 +61,37 @@ def _canonical_uri(path: str) -> str:
     return encoded if encoded.startswith("/") else f"/{encoded}"
 
 
+def _parse_query_params(query: str) -> list[tuple[str, str]]:
+    """Parse a raw URL query string via RFC 3986 percent-decoding (preserving literal '+' instead of space)."""
+    if not query:
+        return []
+    pairs: list[tuple[str, str]] = []
+    for part in query.split("&"):
+        if not part:
+            continue
+        if "=" in part:
+            raw_k, raw_v = part.split("=", 1)
+            pairs.append((unquote(raw_k), unquote(raw_v)))
+        else:
+            pairs.append((unquote(part), ""))
+    return pairs
+
+
 def _canonical_query_string(params: list[tuple[str, str]]) -> str:
     encoded_pairs = [(_uri_encode(k), _uri_encode(v)) for k, v in params]
     encoded_pairs.sort(key=lambda pair: (pair[0], pair[1]))
     return "&".join(f"{k}={v}" for k, v in encoded_pairs)
+
+
+_MANAGED_SIGV4_HEADERS: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "host",
+        "x-amz-date",
+        "x-amz-content-sha256",
+        "x-amz-security-token",
+    }
+)
 
 
 def _normalize_header_value(value: str) -> str:
@@ -109,13 +136,23 @@ def sign_s3_request(
 
     canonical_map: dict[str, str] = {}
     out_headers: dict[str, str] = {}
+    grouped_values: dict[str, list[str]] = {}
+    out_key_names: dict[str, str] = {}
     if headers:
         for k, v in headers.items():
             lower_k = k.lower().strip()
-            if not lower_k or lower_k == "authorization":
+            if not lower_k or lower_k in _MANAGED_SIGV4_HEADERS:
                 continue
-            canonical_map[lower_k] = _normalize_header_value(v)
-            out_headers[k] = v
+            norm_v = _normalize_header_value(v)
+            if lower_k not in grouped_values:
+                grouped_values[lower_k] = [norm_v]
+                out_key_names[lower_k] = k.strip()
+            else:
+                grouped_values[lower_k].append(norm_v)
+    for lower_k, vals in grouped_values.items():
+        merged = ",".join(sorted(vals)) if len(vals) > 1 else vals[0]
+        canonical_map[lower_k] = merged
+        out_headers[out_key_names[lower_k]] = merged
 
     canonical_map["host"] = host
     canonical_map["x-amz-date"] = amz_date
@@ -131,7 +168,7 @@ def sign_s3_request(
     canonical_headers = "".join(f"{k}:{canonical_map[k]}\n" for k in sorted_keys)
     signed_headers = ";".join(sorted_keys)
 
-    query_params = parse_qsl(parsed.query, keep_blank_values=True)
+    query_params = _parse_query_params(parsed.query)
     canonical_request = "\n".join(
         [
             method.upper(),
@@ -179,7 +216,7 @@ def presign_s3_get_url(
     host = _canonical_host(parsed)
     credential_scope = f"{date_stamp}/{credentials.region}/{_SERVICE}/aws4_request"
 
-    params: list[tuple[str, str]] = list(parse_qsl(parsed.query, keep_blank_values=True))
+    params: list[tuple[str, str]] = _parse_query_params(parsed.query)
     if extra_query_params:
         for k, v in extra_query_params.items():
             params.append((k, v))

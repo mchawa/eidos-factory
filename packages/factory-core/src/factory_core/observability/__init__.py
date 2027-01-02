@@ -4,6 +4,7 @@ from factory_core.observability.logging import JsonLogFormatter, configure_json_
 from factory_core.observability.metrics import (
     CONTENT_TYPE_PROMETHEUS,
     DEFAULT_HISTOGRAM_BUCKETS,
+    DEFAULT_MAX_SERIES,
     Counter,
     Gauge,
     Histogram,
@@ -13,6 +14,7 @@ from factory_core.observability.metrics import (
 __all__ = [
     "CONTENT_TYPE_PROMETHEUS",
     "DEFAULT_HISTOGRAM_BUCKETS",
+    "DEFAULT_MAX_SERIES",
     "Counter",
     "Gauge",
     "Histogram",

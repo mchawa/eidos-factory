@@ -170,6 +170,7 @@ export interface AdminRepoItem {
   updated_at: string;
   latest_snapshot?: SnapshotRecord | null;
   branch_snapshots?: SnapshotRecord[];
+  snapshots?: SnapshotRecord[];
   snapshot_count?: number;
   active_job?: IndexJobRecord | null;
   active_jobs?: IndexJobRecord[];
@@ -232,7 +233,9 @@ export interface AdminOverviewPayload {
   snapshots_total: number;
   jobs_queued: number;
   jobs_running: number;
+  jobs_succeeded?: number;
   jobs_failed: number;
+  jobs_cancelled?: number;
   tokens_active: number;
   storage: StorageHealthSummary;
   embed_service: EmbedServiceHealthSummary;
@@ -294,12 +297,18 @@ export interface BulkReposInput {
   trigger_rebuild?: boolean;
 }
 
+export interface BulkImportItemError {
+  index?: number;
+  slug?: string | null;
+  error: string;
+}
+
 export interface BulkReposResult {
   created: number;
   updated: number;
   jobs_enqueued?: number;
   items?: AdminRepoItem[];
-  errors?: Array<{ index?: number; slug?: string; error: string }>;
+  errors?: BulkImportItemError[];
 }
 
 export interface RebuildRepoInput {

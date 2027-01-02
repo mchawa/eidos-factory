@@ -3,15 +3,17 @@ import {
   CheckCircle2,
   KeyRound,
   Plus,
+  Search,
   Shield,
   ShieldAlert,
   Trash2,
 } from "lucide-react";
-import { useEffect, useId, useMemo, useState } from "react";
-import { useFetcher } from "react-router";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useFetcher, useSearchParams } from "react-router";
 
 import type { Route } from "./+types/tokens";
 import { ConfirmActionButton } from "~/components/ConfirmActionButton";
+import { ConsoleRouteErrorBoundary } from "~/components/ConsoleErrorPanel";
 import { CopySnippetButton } from "~/components/CopySnippetButton";
 import { StatusBadge } from "~/components/StatusBadge";
 import { Alert, AlertDescription } from "~/components/ui/alert";
@@ -21,7 +23,6 @@ import {
   Card,
   CardAction,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
 } from "~/components/ui/card";
@@ -55,7 +56,7 @@ import {
 } from "~/components/ui/table";
 import { ApiIndexError, createApiIndexClient, rethrowIfAuthError } from "~/lib/api.server";
 import { formatNumber, formatRelativeAge } from "~/lib/format";
-import { requireAdminSession } from "~/lib/session.server";
+import { assertSameOriginMutation, requireAdminSession } from "~/lib/session.server";
 import type {
   AdminRepoItem,
   ApiTokenRecord,
@@ -65,22 +66,58 @@ import type {
 } from "~/lib/types";
 import { parseIntStrict } from "~/lib/validation";
 
-export const meta: Route.MetaFunction = ({ loaderData }) => [
-  {
-    title:
-      loaderData && Array.isArray(loaderData.tokens)
-        ? `API Tokens (${loaderData.tokens.length}) — Eidos Remote Index Console`
-        : "API Tokens — Eidos Remote Index Console",
-  },
-  {
-    name: "description",
-    content:
-      "Create and revoke PostgreSQL SHA-256 repo-scoped read and admin API tokens with reveal-once delivery.",
-  },
-];
+export { ConsoleRouteErrorBoundary as ErrorBoundary };
+
+const TOKEN_PAGE_SIZE = 50;
+const REPO_SELECTOR_PAGE_SIZE = 50;
+
+export type TokenStatusFilter = "all" | "active";
+
+const NO_STORE_HEADERS = {
+  "Cache-Control": "no-store",
+  Pragma: "no-cache",
+} as const;
+
+export const meta: Route.MetaFunction = ({ loaderData }) => {
+  const count =
+    loaderData && typeof loaderData.total === "number"
+      ? loaderData.total
+      : loaderData && Array.isArray(loaderData.tokens)
+        ? loaderData.tokens.length
+        : null;
+  return [
+    {
+      title:
+        count !== null
+          ? `API Tokens (${count}) — Eidos Remote Index Console`
+          : "API Tokens — Eidos Remote Index Console",
+    },
+    {
+      name: "description",
+      content:
+        "Create and revoke PostgreSQL SHA-256 repo-scoped read and admin API tokens with reveal-once delivery.",
+    },
+  ];
+};
 
 export async function loader({ request }: Route.LoaderArgs) {
   const session = requireAdminSession(request);
+  const url = new URL(request.url);
+  const rawStatus = (url.searchParams.get("status") ?? "").trim().toLowerCase();
+  const statusFilter: TokenStatusFilter = rawStatus === "active" ? "active" : "all";
+  const page = Math.max(
+    1,
+    parseIntStrict(url.searchParams.get("page"), { min: 1, defaultValue: 1 }) ?? 1,
+  );
+  const offset = (page - 1) * TOKEN_PAGE_SIZE;
+
+  const repoQuery = (url.searchParams.get("repo_q") ?? "").trim();
+  const repoPage = Math.max(
+    1,
+    parseIntStrict(url.searchParams.get("repo_page"), { min: 1, defaultValue: 1 }) ?? 1,
+  );
+  const repoOffset = (repoPage - 1) * REPO_SELECTOR_PAGE_SIZE;
+
   const client = createApiIndexClient({
     apiToken: session.token,
     actor: session.actor,
@@ -88,18 +125,36 @@ export async function loader({ request }: Route.LoaderArgs) {
 
   try {
     const [tokensRes, reposRes] = await Promise.all([
-      client.listTokens(),
-      client.listRepos({ limit: 500, offset: 0 }).catch(() => ({
-        items: [] as AdminRepoItem[],
-        total: 0,
-        limit: 500,
-        offset: 0,
-      })),
+      client.listTokens({
+        includeRevoked: statusFilter !== "active",
+        limit: TOKEN_PAGE_SIZE,
+        offset,
+      }),
+      client
+        .listRepos({
+          q: repoQuery || undefined,
+          limit: REPO_SELECTOR_PAGE_SIZE,
+          offset: repoOffset,
+        })
+        .catch(() => ({
+          items: [] as AdminRepoItem[],
+          total: 0,
+          limit: REPO_SELECTOR_PAGE_SIZE,
+          offset: repoOffset,
+        })),
     ]);
 
     return {
       tokens: tokensRes.items,
+      total: tokensRes.total,
+      page,
+      pageSize: TOKEN_PAGE_SIZE,
+      statusFilter,
       repos: reposRes.items,
+      reposTotal: reposRes.total,
+      repoPage,
+      repoPageSize: REPO_SELECTOR_PAGE_SIZE,
+      repoQuery,
       serverNowMs: Date.now(),
     };
   } catch (err) {
@@ -116,6 +171,7 @@ export interface TokensActionResult {
 }
 
 export async function action({ request }: Route.ActionArgs) {
+  assertSameOriginMutation(request);
   const session = requireAdminSession(request);
   const formData = await request.formData();
   const intent = String(formData.get("intent") ?? "").trim();
@@ -130,13 +186,16 @@ export async function action({ request }: Route.ActionArgs) {
       if (!name || name.length > 120) {
         return Response.json(
           { error: "Token name is required (1..120 characters)." },
-          { status: 400 },
+          { status: 400, headers: NO_STORE_HEADERS },
         );
       }
 
       const roleRaw = String(formData.get("role") ?? "read").trim();
       if (roleRaw !== "read" && roleRaw !== "admin") {
-        return Response.json({ error: "role must be 'read' or 'admin'." }, { status: 400 });
+        return Response.json(
+          { error: "role must be 'read' or 'admin'." },
+          { status: 400, headers: NO_STORE_HEADERS },
+        );
       }
       const role: ApiTokenRole = roleRaw;
 
@@ -144,7 +203,7 @@ export async function action({ request }: Route.ActionArgs) {
       if (scopeRaw !== "all_repos" && scopeRaw !== "selected_repos") {
         return Response.json(
           { error: "scope_mode must be 'all_repos' or 'selected_repos'." },
-          { status: 400 },
+          { status: 400, headers: NO_STORE_HEADERS },
         );
       }
       const scopeMode: ApiTokenScopeMode = scopeRaw;
@@ -152,7 +211,7 @@ export async function action({ request }: Route.ActionArgs) {
       if (role === "admin" && scopeMode === "selected_repos") {
         return Response.json(
           { error: "Admin tokens must use 'all_repos' scope." },
-          { status: 400 },
+          { status: 400, headers: NO_STORE_HEADERS },
         );
       }
 
@@ -162,7 +221,10 @@ export async function action({ request }: Route.ActionArgs) {
         for (const rawId of rawIds) {
           const parsed = parseIntStrict(rawId, { min: 1 });
           if (parsed === null) {
-            return Response.json({ error: "Invalid repository ID selected." }, { status: 400 });
+            return Response.json(
+              { error: "Invalid repository ID selected." },
+              { status: 400, headers: NO_STORE_HEADERS },
+            );
           }
           if (!repoIds.includes(parsed)) {
             repoIds.push(parsed);
@@ -171,7 +233,7 @@ export async function action({ request }: Route.ActionArgs) {
         if (repoIds.length === 0) {
           return Response.json(
             { error: "Select at least one repository when using 'selected_repos' scope." },
-            { status: 400 },
+            { status: 400, headers: NO_STORE_HEADERS },
           );
         }
       }
@@ -183,7 +245,7 @@ export async function action({ request }: Route.ActionArgs) {
         if (parsedRate === null) {
           return Response.json(
             { error: "rate_limit_rpm must be blank or an integer between 1 and 100000." },
-            { status: 400 },
+            { status: 400, headers: NO_STORE_HEADERS },
           );
         }
         rateLimitRpm = parsedRate;
@@ -196,7 +258,7 @@ export async function action({ request }: Route.ActionArgs) {
         if (parsedDays === null) {
           return Response.json(
             { error: "expires_in_days must be blank or an integer between 1 and 3650." },
-            { status: 400 },
+            { status: 400, headers: NO_STORE_HEADERS },
           );
         }
         expiresAt = new Date(Date.now() + parsedDays * 86_400_000).toISOString();
@@ -211,32 +273,44 @@ export async function action({ request }: Route.ActionArgs) {
         expires_at: expiresAt,
       });
 
-      return {
-        ok: true,
-        message: `Created ${role} API token '${created.token.name}'. Copy the plaintext secret below now — it will never be shown again.`,
-        createdToken: created,
-      } satisfies TokensActionResult;
+      return Response.json(
+        {
+          ok: true,
+          message: `Created ${role} API token '${created.token.name}'. Copy the plaintext secret below now — it will never be shown again.`,
+          createdToken: created,
+        } satisfies TokensActionResult,
+        { status: 200, headers: NO_STORE_HEADERS },
+      );
     }
 
     if (intent === "revoke_token") {
       const tokenId = parseIntStrict(formData.get("token_id"), { min: 1 });
       if (tokenId === null) {
-        return Response.json({ error: "token_id must be a positive integer." }, { status: 400 });
+        return Response.json(
+          { error: "token_id must be a positive integer." },
+          { status: 400, headers: NO_STORE_HEADERS },
+        );
       }
       await client.revokeToken(tokenId);
-      return {
-        ok: true,
-        message: `Revoked API token #${tokenId}.`,
-      } satisfies TokensActionResult;
+      return Response.json(
+        {
+          ok: true,
+          message: `Revoked API token #${tokenId}.`,
+        } satisfies TokensActionResult,
+        { status: 200, headers: NO_STORE_HEADERS },
+      );
     }
 
-    return Response.json({ error: `Unsupported action: ${intent}` }, { status: 400 });
+    return Response.json(
+      { error: `Unsupported action: ${intent}` },
+      { status: 400, headers: NO_STORE_HEADERS },
+    );
   } catch (err) {
     rethrowIfAuthError(err, request);
     const message = err instanceof ApiIndexError ? err.message : "Token operation failed.";
     return Response.json(
       { error: message },
-      { status: err instanceof ApiIndexError ? err.status : 500 },
+      { status: err instanceof ApiIndexError ? err.status : 500, headers: NO_STORE_HEADERS },
     );
   }
 }
@@ -250,21 +324,84 @@ function getTokenStatus(token: ApiTokenRecord, nowMs: number): "active" | "revok
   return "active";
 }
 
+function TokenRowRevokeButton({
+  token,
+  isRevoked,
+  onFeedback,
+}: {
+  token: ApiTokenRecord;
+  isRevoked: boolean;
+  onFeedback: (kind: "success" | "danger", text: string) => void;
+}) {
+  const revokeFetcher = useFetcher<TokensActionResult>();
+  const lastDataRef = useRef<TokensActionResult | undefined>(undefined);
+  const busy = revokeFetcher.state !== "idle";
+
+  useEffect(() => {
+    if (
+      revokeFetcher.state === "idle" &&
+      revokeFetcher.data &&
+      revokeFetcher.data !== lastDataRef.current
+    ) {
+      lastDataRef.current = revokeFetcher.data;
+      if (revokeFetcher.data.error) {
+        onFeedback("danger", revokeFetcher.data.error);
+      } else if (revokeFetcher.data.message) {
+        onFeedback("success", revokeFetcher.data.message);
+      }
+    }
+  }, [revokeFetcher.state, revokeFetcher.data, onFeedback]);
+
+  return (
+    <ConfirmActionButton
+      id={`revoke-token-${token.id}-btn`}
+      triggerLabel={isRevoked ? "Revoked" : busy ? "Revoking…" : "Revoke"}
+      triggerIcon={<Trash2 data-icon="inline-start" aria-hidden="true" />}
+      variant="destructive"
+      size="sm"
+      disabled={isRevoked || busy}
+      dialogTitle={`Revoke API token '${token.name}'?`}
+      dialogDescription="Immediately invalidates this token for all snapshot, embedding, and admin requests. This cannot be undone."
+      confirmLabel="Revoke Token"
+      onConfirm={() => {
+        const fd = new FormData();
+        fd.set("intent", "revoke_token");
+        fd.set("token_id", String(token.id));
+        revokeFetcher.submit(fd, { method: "post", action: "/tokens" });
+      }}
+    />
+  );
+}
+
 function CreateTokenSheet({
-  repos,
+  initialRepos,
+  initialReposTotal,
+  repoPageSize,
   onCreated,
   onClose,
 }: {
-  repos: AdminRepoItem[];
+  initialRepos: AdminRepoItem[];
+  initialReposTotal: number;
+  repoPageSize: number;
   onCreated: (created: CreateTokenResult, message: string) => void;
   onClose: () => void;
 }) {
   const fetcher = useFetcher<TokensActionResult>();
+  const repoFetcher = useFetcher<Awaited<ReturnType<typeof loader>>>();
   const [role, setRole] = useState<ApiTokenRole>("read");
   const [scopeMode, setScopeMode] = useState<ApiTokenScopeMode>("all_repos");
   const [selectedRepoIds, setSelectedRepoIds] = useState<Set<number>>(new Set());
   const [repoSearch, setRepoSearch] = useState("");
+  const [activeRepoQuery, setActiveRepoQuery] = useState("");
+  const [activeRepoPage, setActiveRepoPage] = useState(1);
   const busy = fetcher.state !== "idle";
+
+  const activeRepos = repoFetcher.data?.repos ?? initialRepos;
+  const activeReposTotal = repoFetcher.data?.reposTotal ?? initialReposTotal;
+  const effectivePageSize = repoFetcher.data?.repoPageSize ?? repoPageSize;
+  const repoTotalPages = Math.max(1, Math.ceil(activeReposTotal / effectivePageSize));
+  const isServerPaginated = activeReposTotal > activeRepos.length || activeRepoPage > 1 || Boolean(activeRepoQuery);
+  const loadingRepos = repoFetcher.state === "loading";
 
   useEffect(() => {
     if (fetcher.state === "idle" && fetcher.data?.ok && fetcher.data.createdToken) {
@@ -276,13 +413,22 @@ function CreateTokenSheet({
     }
   }, [fetcher.state, fetcher.data, onCreated, onClose]);
 
+  const loadRepoPage = (query: string, nextPage: number) => {
+    const qs = new URLSearchParams();
+    if (query.trim()) qs.set("repo_q", query.trim());
+    if (nextPage > 1) qs.set("repo_page", String(nextPage));
+    setActiveRepoQuery(query.trim());
+    setActiveRepoPage(nextPage);
+    repoFetcher.load(`/tokens${qs.toString() ? `?${qs.toString()}` : ""}`);
+  };
+
   const filteredRepos = useMemo(() => {
     const q = repoSearch.trim().toLowerCase();
-    if (!q) return repos;
-    return repos.filter(
+    if (!q || isServerPaginated) return activeRepos;
+    return activeRepos.filter(
       (r) => r.slug.toLowerCase().includes(q) || String(r.id) === q,
     );
-  }, [repos, repoSearch]);
+  }, [activeRepos, repoSearch, isServerPaginated]);
 
   const toggleRepo = (id: number) => {
     setSelectedRepoIds((prev) => {
@@ -381,14 +527,43 @@ function CreateTokenSheet({
                     <input key={id} type="hidden" name="repo_ids" value={String(id)} />
                   ))}
                   <div className="flex flex-wrap items-center gap-2">
+                    <FieldLabel htmlFor="token-repo-search" className="sr-only">
+                      Filter repositories by slug
+                    </FieldLabel>
                     <Input
                       id="token-repo-search"
                       type="search"
+                      aria-label="Filter repositories by slug"
                       className="h-8 flex-1 font-mono text-xs"
                       placeholder="Filter repositories by slug…"
                       value={repoSearch}
-                      onChange={(e) => setRepoSearch(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setRepoSearch(val);
+                        if (val === "" && activeRepoQuery !== "") {
+                          loadRepoPage("", 1);
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && isServerPaginated) {
+                          e.preventDefault();
+                          loadRepoPage(repoSearch, 1);
+                        }
+                      }}
                     />
+                    {isServerPaginated && (
+                      <Button
+                        id="token-repo-search-btn"
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={loadingRepos}
+                        onClick={() => loadRepoPage(repoSearch, 1)}
+                      >
+                        <Search data-icon="inline-start" aria-hidden="true" />
+                        Search
+                      </Button>
+                    )}
                     <Button
                       type="button"
                       variant="outline"
@@ -401,7 +576,7 @@ function CreateTokenSheet({
                         })
                       }
                     >
-                      Select All
+                      {isServerPaginated ? "Select Page" : "Select All"}
                     </Button>
                     <Button
                       type="button"
@@ -412,24 +587,27 @@ function CreateTokenSheet({
                       Clear
                     </Button>
                   </div>
-                  <div className="max-h-48 overflow-y-auto overscroll-contain rounded-sm border border-border bg-secondary p-2">
+                  <div
+                    className="max-h-48 overflow-y-auto overscroll-contain rounded-sm border border-border bg-secondary p-2"
+                    aria-busy={loadingRepos}
+                  >
                     {filteredRepos.length === 0 ? (
                       <p className="m-0 py-2 text-center text-xs text-muted-foreground">
-                        No repositories available.
+                        {loadingRepos ? "Searching repositories…" : "No repositories available."}
                       </p>
                     ) : (
                       <div className="flex flex-col gap-1">
                         {filteredRepos.map((repo) => (
                           <label
                             key={repo.id}
-                            className="flex cursor-pointer items-center justify-between gap-2 rounded-sm px-2 py-1 text-xs hover:bg-accent"
+                            className="flex min-h-6 cursor-pointer items-center justify-between gap-2 rounded-sm px-2 py-1 text-xs hover:bg-accent"
                           >
                             <span className="flex min-w-0 items-center gap-2">
                               <input
                                 type="checkbox"
                                 checked={selectedRepoIds.has(repo.id)}
                                 onChange={() => toggleRepo(repo.id)}
-                                className="accent-primary"
+                                className="size-4 accent-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                               />
                               <span className="mono truncate text-foreground">{repo.slug}</span>
                             </span>
@@ -441,6 +619,34 @@ function CreateTokenSheet({
                       </div>
                     )}
                   </div>
+                  {isServerPaginated && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-muted-foreground">
+                      <span className="mono">
+                        Page {activeRepoPage} of {repoTotalPages} ({formatNumber(activeReposTotal)}{" "}
+                        repos)
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={loadingRepos || activeRepoPage <= 1}
+                          onClick={() => loadRepoPage(activeRepoQuery, activeRepoPage - 1)}
+                        >
+                          Prev
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={loadingRepos || activeRepoPage >= repoTotalPages}
+                          onClick={() => loadRepoPage(activeRepoQuery, activeRepoPage + 1)}
+                        >
+                          Next
+                        </Button>
+                      </div>
+                    </div>
+                  )}
                 </FieldSet>
               )}
 
@@ -488,7 +694,7 @@ function CreateTokenSheet({
                     selectedRepoIds.size === 0)
                 }
               >
-                <KeyRound data-icon="inline-start" />
+                <KeyRound data-icon="inline-start" aria-hidden="true" />
                 {busy ? "Creating…" : "Create Token"}
               </Button>
             </div>
@@ -500,28 +706,48 @@ function CreateTokenSheet({
 }
 
 export default function ApiTokensPage({ loaderData }: Route.ComponentProps) {
-  const { tokens, repos, serverNowMs } = loaderData;
-  const revokeFetcher = useFetcher<TokensActionResult>();
+  const {
+    tokens,
+    total = tokens.length,
+    page = 1,
+    pageSize = TOKEN_PAGE_SIZE,
+    statusFilter = "all",
+    repos,
+    reposTotal = repos.length,
+    repoPageSize = REPO_SELECTOR_PAGE_SIZE,
+    serverNowMs,
+  } = loaderData;
+  const [, setSearchParams] = useSearchParams();
   const [createOpen, setCreateOpen] = useState(false);
   const [revealedToken, setRevealedToken] = useState<CreateTokenResult | null>(null);
   const [banner, setBanner] = useState<{ kind: "success" | "danger"; text: string } | null>(null);
   const tokensHeadingId = useId();
 
-  useEffect(() => {
-    if (revokeFetcher.state === "idle" && revokeFetcher.data) {
-      if (revokeFetcher.data.error) {
-        setBanner({ kind: "danger", text: revokeFetcher.data.error });
-      } else if (revokeFetcher.data.message) {
-        setBanner({ kind: "success", text: revokeFetcher.data.message });
-      }
-    }
-  }, [revokeFetcher.state, revokeFetcher.data]);
+  const handleRowFeedback = useCallback((kind: "success" | "danger", text: string) => {
+    setBanner({ kind, text });
+  }, []);
 
   const repoSlugMap = useMemo(() => {
     const map = new Map<number, string>();
     for (const r of repos) map.set(r.id, r.slug);
     return map;
   }, [repos]);
+
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const isOutOfRangePage = page > totalPages && page > 1;
+
+  const setStatusFilter = (nextStatus: TokenStatusFilter) => {
+    const next = new URLSearchParams();
+    if (nextStatus === "active") next.set("status", "active");
+    setSearchParams(next);
+  };
+
+  const goToPage = (nextPage: number) => {
+    const next = new URLSearchParams();
+    if (statusFilter === "active") next.set("status", "active");
+    if (nextPage > 1) next.set("page", String(nextPage));
+    setSearchParams(next);
+  };
 
   return (
     <>
@@ -543,7 +769,7 @@ export default function ApiTokensPage({ loaderData }: Route.ComponentProps) {
           size="sm"
           onClick={() => setCreateOpen(true)}
         >
-          <Plus data-icon="inline-start" />
+          <Plus data-icon="inline-start" aria-hidden="true" />
           Create API Token
         </Button>
       </div>
@@ -554,7 +780,11 @@ export default function ApiTokensPage({ loaderData }: Route.ComponentProps) {
           variant={banner.kind}
           role={banner.kind === "danger" ? "alert" : "status"}
         >
-          {banner.kind === "success" ? <CheckCircle2 /> : <AlertTriangle />}
+          {banner.kind === "success" ? (
+            <CheckCircle2 aria-hidden="true" />
+          ) : (
+            <AlertTriangle aria-hidden="true" />
+          )}
           <AlertDescription>{banner.text}</AlertDescription>
         </Alert>
       )}
@@ -569,7 +799,7 @@ export default function ApiTokensPage({ loaderData }: Route.ComponentProps) {
         >
           <CardHeader>
             <CardTitle className="text-warning">
-              <ShieldAlert />
+              <ShieldAlert aria-hidden="true" />
               Reveal-Once Secret for &ldquo;{revealedToken.token.name}&rdquo;
             </CardTitle>
             <CardAction>
@@ -586,7 +816,7 @@ export default function ApiTokensPage({ loaderData }: Route.ComponentProps) {
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
             <Alert variant="warning" role="status">
-              <AlertTriangle />
+              <AlertTriangle aria-hidden="true" />
               <AlertDescription>
                 Copy this plaintext token now. Only its SHA-256 hash is stored in PostgreSQL — it
                 cannot be retrieved again after closing this panel.
@@ -623,15 +853,39 @@ export default function ApiTokensPage({ loaderData }: Route.ComponentProps) {
         </Card>
       )}
 
+      {/* Status Filter Pills */}
+      <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter tokens by status">
+        <Button
+          id="tokens-filter-all"
+          type="button"
+          size="sm"
+          aria-pressed={statusFilter === "all"}
+          variant={statusFilter === "all" ? "default" : "outline"}
+          onClick={() => setStatusFilter("all")}
+        >
+          All Tokens
+        </Button>
+        <Button
+          id="tokens-filter-active"
+          type="button"
+          size="sm"
+          aria-pressed={statusFilter === "active"}
+          variant={statusFilter === "active" ? "default" : "outline"}
+          onClick={() => setStatusFilter("active")}
+        >
+          Active Only
+        </Button>
+      </div>
+
       <Card>
         <CardHeader>
           <CardTitle id={tokensHeadingId}>
-            <KeyRound />
-            Managed API Tokens ({formatNumber(tokens.length)})
+            <KeyRound aria-hidden="true" />
+            Managed API Tokens ({formatNumber(total)})
           </CardTitle>
           <CardAction>
             <Badge variant="success">
-              <Shield />
+              <Shield aria-hidden="true" />
               SHA-256 hashed at rest
             </Badge>
           </CardAction>
@@ -641,9 +895,31 @@ export default function ApiTokensPage({ loaderData }: Route.ComponentProps) {
           {tokens.length === 0 ? (
             <Empty>
               <EmptyDescription>
-                No DB-managed API tokens created yet. Click Create API Token to provision a scoped
-                read or admin token.
+                {isOutOfRangePage
+                  ? total > 0
+                    ? `Page ${page} is out of range (${formatNumber(total)} total across ${totalPages} ${totalPages === 1 ? "page" : "pages"}).`
+                    : `Page ${page} is empty.`
+                  : statusFilter === "active"
+                    ? "No active API tokens match this filter."
+                    : "No DB-managed API tokens created yet. Click Create API Token to provision a scoped read or admin token."}
               </EmptyDescription>
+              {isOutOfRangePage && (
+                <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                  <Button type="button" variant="outline" size="sm" onClick={() => goToPage(1)}>
+                    Back to page 1
+                  </Button>
+                  {totalPages > 1 && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => goToPage(totalPages)}
+                    >
+                      Go to page {totalPages}
+                    </Button>
+                  )}
+                </div>
+              )}
             </Empty>
           ) : (
             <Table>
@@ -662,9 +938,6 @@ export default function ApiTokensPage({ loaderData }: Route.ComponentProps) {
                 {tokens.map((tok) => {
                   const status = getTokenStatus(tok, serverNowMs);
                   const isRevoked = Boolean(tok.revoked_at);
-                  const scopedSlugs = tok.repo_ids.map(
-                    (rid) => repoSlugMap.get(rid) ?? `#${rid}`,
-                  );
 
                   return (
                     <TableRow key={tok.id}>
@@ -687,17 +960,17 @@ export default function ApiTokensPage({ loaderData }: Route.ComponentProps) {
                             <Badge variant="info">
                               {tok.repo_ids.length} repo{tok.repo_ids.length === 1 ? "" : "s"}
                             </Badge>
-                            {scopedSlugs.slice(0, 2).map((slug) => (
+                            {tok.repo_ids.slice(0, 2).map((rid) => (
                               <span
-                                key={slug}
+                                key={rid}
                                 className="mono text-[11px] text-muted-foreground"
                               >
-                                {slug}
+                                {repoSlugMap.get(rid) ?? `#${rid}`}
                               </span>
                             ))}
-                            {scopedSlugs.length > 2 && (
+                            {tok.repo_ids.length > 2 && (
                               <span className="mono text-[11px] text-muted-foreground">
-                                +{scopedSlugs.length - 2} more
+                                +{tok.repo_ids.length - 2} more
                               </span>
                             )}
                           </div>
@@ -720,22 +993,10 @@ export default function ApiTokensPage({ loaderData }: Route.ComponentProps) {
                         </div>
                       </TableCell>
                       <TableCell>
-                        <ConfirmActionButton
-                          id={`revoke-token-${tok.id}-btn`}
-                          triggerLabel={isRevoked ? "Revoked" : "Revoke"}
-                          triggerIcon={<Trash2 data-icon="inline-start" />}
-                          variant="destructive"
-                          size="sm"
-                          disabled={isRevoked || revokeFetcher.state !== "idle"}
-                          dialogTitle={`Revoke API token '${tok.name}'?`}
-                          dialogDescription="Immediately invalidates this token for all snapshot, embedding, and admin requests. This cannot be undone."
-                          confirmLabel="Revoke Token"
-                          onConfirm={() => {
-                            const fd = new FormData();
-                            fd.set("intent", "revoke_token");
-                            fd.set("token_id", String(tok.id));
-                            revokeFetcher.submit(fd, { method: "post", action: "/tokens" });
-                          }}
+                        <TokenRowRevokeButton
+                          token={tok}
+                          isRevoked={isRevoked}
+                          onFeedback={handleRowFeedback}
                         />
                       </TableCell>
                     </TableRow>
@@ -745,11 +1006,46 @@ export default function ApiTokensPage({ loaderData }: Route.ComponentProps) {
             </Table>
           )}
         </TableContainer>
+
+        {(totalPages > 1 || page > 1) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-2.5 text-xs text-muted-foreground">
+            <span className="mono">
+              Page {page} of {totalPages} ({formatNumber(total)} total)
+            </span>
+            <div className="flex items-center gap-1.5">
+              {isOutOfRangePage && (
+                <Button type="button" variant="outline" size="sm" onClick={() => goToPage(1)}>
+                  Back to page 1
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={page <= 1}
+                onClick={() => goToPage(Math.max(1, Math.min(page - 1, totalPages)))}
+              >
+                Previous
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={page >= totalPages}
+                onClick={() => goToPage(page + 1)}
+              >
+                Next
+              </Button>
+            </div>
+          </div>
+        )}
       </Card>
 
       {createOpen && (
         <CreateTokenSheet
-          repos={repos}
+          initialRepos={repos}
+          initialReposTotal={reposTotal}
+          repoPageSize={repoPageSize}
           onCreated={(created, message) => {
             setRevealedToken(created);
             setBanner({ kind: "success", text: message });

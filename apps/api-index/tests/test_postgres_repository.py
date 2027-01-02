@@ -16,13 +16,13 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 
 from api_index.db.migrate import run_downgrade, run_upgrade
-from api_index.db.models import ApiToken, AuditEvent, DiscoverySource, Repo, ServerSettings
+from api_index.db.models import ApiToken, AuditEvent, DiscoverySource, ForgeCredential, Repo, ServerSettings
 from api_index.db.seed import seed_server_defaults, seed_server_defaults_in_session
 from api_index.repositories import PostgresApiIndexRepository
 from api_index.repositories.postgres import _is_undefined_table_error
 from api_index.services.auth import TokenAuthenticator, generate_api_token
 from factory_core.db.engine import create_async_db_engine
-from factory_core.db.types import JobStateConflictError, RepoUpsertInput
+from factory_core.db.types import CredentialInUseError, JobStateConflictError, RepoUpsertInput
 
 
 class _FakeResult:
@@ -138,11 +138,26 @@ def test_postgres_api_index_repository_sql_paths() -> None:
     now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=UTC)
 
     async def _run() -> None:
-        # 1. check_health (session_factory path + error path)
-        repo_ok, _ = _make_repo([_FakeResult(scalar=1)])
+        # 1. check_health (verifies all 7 API_INDEX_METADATA core tables via to_regclass, missing table -> False, error -> False)
+        repo_ok, sess_ok = _make_repo([_FakeResult(scalar=True)])
         assert await repo_ok.check_health() is True
-        repo_err, _ = _make_repo([OperationalError("SELECT 1", {}, Exception("down"))])
+        assert sess_ok.compiled_sql
+        for core_tbl in (
+            "api_token_repos",
+            "api_tokens",
+            "audit_events",
+            "discovery_sources",
+            "forge_credentials",
+            "repos",
+            "server_settings",
+        ):
+            assert f"to_regclass('{core_tbl}') IS NOT NULL" in sess_ok.compiled_sql[0]
+        repo_missing_tbl, _ = _make_repo([_FakeResult(scalar=False)])
+        assert await repo_missing_tbl.check_health() is False
+        repo_err, _ = _make_repo([OperationalError("SELECT", {}, Exception("down"))])
         assert await repo_err.check_health() is False
+        repo_timeout, _ = _make_repo([TimeoutError("pg stalled")])
+        assert await repo_timeout.check_health() is False
 
         # 2. ServerSettings get, atomic ON CONFLICT DO UPDATE (incl. portal_enabled), and seed_server_defaults
         s_model = ServerSettings(id=1, portal_enabled=True, updated_at=now)
@@ -804,6 +819,225 @@ def test_postgres_api_index_repository_sql_paths() -> None:
             await repo_ds.request_discovery_source_sync(999)
         assert await repo_ds.delete_discovery_source(1) is True
         assert await repo_ds.delete_discovery_source(999) is False
+
+        # 8. Wave 1 SQL paths: H3 filters/counts/slug batching, M2 branch+schema_version, M3 42P01 across all
+        # cross-service snapshot/job queries, M5 transaction(), M6 deterministic bulk_upsert sort + narrowed token errors.
+        r_a = Repo(id=1, forge="github", slug="acme/aaa", default_branch="main", created_at=now, updated_at=now)
+        r_z = Repo(id=2, forge="github", slug="acme/zzz", default_branch="main", created_at=now, updated_at=now)
+
+        # M6: bulk_upsert_repos sorts inputs deterministically by (slug, forge) before SQL while preserving caller order!
+        repo_sort, sess_sort = _make_repo([_FakeResult(one=(r_a, True)), _FakeResult(one=(r_z, False))])
+        sorted_out = await repo_sort.bulk_upsert_repos(
+            [
+                RepoUpsertInput(forge="github", slug="acme/zzz"),
+                RepoUpsertInput(forge="github", slug="acme/aaa"),
+            ]
+        )
+        assert [r.slug for r, _ in sorted_out] == ["acme/zzz", "acme/aaa"]
+        assert [is_new for _, is_new in sorted_out] == [False, True]
+        assert sess_sort.compiled_params[0]["slug"] == "acme/aaa"
+        assert sess_sort.compiled_params[1]["slug"] == "acme/zzz"
+
+        # M6: create_api_token narrows IntegrityError by SQLSTATE (23505 -> duplicate, 23503 -> KeyError, 23514 -> check, else re-raise)
+        for pg_err, expected_exc, match_str in (
+            (psycopg.errors.UniqueViolation("duplicate token hash"), ValueError, "already exists"),
+            (psycopg.errors.ForeignKeyViolation("missing repo fk"), KeyError, "not found"),
+            (psycopg.errors.CheckViolation("api_tokens_role_check"), ValueError, "check constraint"),
+        ):
+            repo_ie, _ = _make_repo([])
+
+            async def _raise_ie(self: _RecordingSession, _err: BaseException = pg_err) -> None:
+                raise IntegrityError("INSERT", {}, _err)
+
+            _RecordingSession.flush = _raise_ie  # type: ignore[method-assign]
+            try:
+                with pytest.raises(expected_exc, match=match_str):
+                    await repo_ie.create_api_token(name="tok", token_prefix=pref, token_hash=thash, role="read")
+            finally:
+                _RecordingSession.flush = orig_flush  # type: ignore[method-assign]
+
+        repo_ie_other, _ = _make_repo([])
+
+        async def _raise_not_null(self: _RecordingSession) -> None:
+            raise IntegrityError("INSERT", {}, psycopg.errors.NotNullViolation("null value in column name"))
+
+        _RecordingSession.flush = _raise_not_null  # type: ignore[method-assign]
+        try:
+            with pytest.raises(IntegrityError):
+                await repo_ie_other.create_api_token(name="tok", token_prefix=pref, token_hash=thash, role="read")
+        finally:
+            _RecordingSession.flush = orig_flush  # type: ignore[method-assign]
+
+        # H3: SQL filters/counts & get_repo_slugs_by_ids + M2 branch/schema_version on list_snapshots_for_repos
+        repo_h3, sess_h3 = _make_repo(
+            [
+                _FakeResult(rows=[(r_a, None, None, None, None, None, None)]),  # list_repos(forge=, enabled=False)
+                _FakeResult(scalar=1),  # count_repos(forge=, enabled=False)
+                _FakeResult(rows=[(1, "acme/aaa"), (2, "acme/zzz")]),  # get_repo_slugs_by_ids
+                _FakeResult(scalar=4),  # count_jobs
+                _FakeResult(scalar=2),  # count_api_tokens(include_revoked=False)
+                _FakeResult(scalars=[ev_m]),  # list_audit_events(actor="OPS")
+                _FakeResult(scalar=3),  # count_audit_events(actor="OPS", target_type="repo", action="repo.create")
+                _FakeResult(scalar=1),  # count_forge_credentials
+                _FakeResult(scalar=2),  # count_discovery_sources
+                _FakeResult(mappings_rows=[snap_row]),  # list_snapshots_for_repos(branch="main", schema_version="4")
+            ]
+        )
+        assert len(await repo_h3.list_repos(forge="github", enabled=False)) == 1
+        assert "repos.forge =" in sess_h3.compiled_sql[0] and "repos.enabled IS false" in sess_h3.compiled_sql[0]
+        assert await repo_h3.count_repos(forge="github", enabled=False) == 1
+        assert await repo_h3.get_repo_slugs_by_ids([]) == {}
+        assert await repo_h3.get_repo_slugs_by_ids([1, 2]) == {1: "acme/aaa", 2: "acme/zzz"}
+        assert await repo_h3.count_jobs(repo_id=1, status="queued") == 4
+        assert await repo_h3.count_api_tokens(include_revoked=False) == 2
+        assert len(await repo_h3.list_audit_events(actor="OPS")) == 1
+        assert "ILIKE" in sess_h3.compiled_sql[5] and "audit_events.actor" in sess_h3.compiled_sql[5]
+        assert await repo_h3.count_audit_events(actor="OPS", target_type="repo", action="repo.create") == 3
+        assert await repo_h3.count_forge_credentials(forge="github", auth_kind="pat") == 1
+        assert await repo_h3.count_discovery_sources(forge="github", enabled_only=True) == 2
+        snaps_m2 = await repo_h3.list_snapshots_for_repos([10], branch="main", schema_version="4")
+        assert len(snaps_m2[10]) == 1
+        assert "snapshots.branch =" in sess_h3.compiled_sql[-1]
+        assert "snapshots.schema_version =" in sess_h3.compiled_sql[-1]
+
+        # M5: transaction() shares session across nested calls and rolls back on error
+        repo_tx, _ = _make_repo([_FakeResult(scalar=1), _FakeResult(scalar=1)])
+        async with repo_tx.transaction():
+            assert repo_tx._tx_session.get() is not None
+            async with repo_tx.transaction():
+                assert await repo_tx.count_repos() == 1
+        assert repo_tx._tx_session.get() is None
+
+        # M3: 42P01 (UndefinedTable) gracefully returns empty/None/0 across ALL cross-service snapshot/job read methods
+        pg_42p01 = ProgrammingError("SELECT", {}, psycopg.errors.UndefinedTable('relation "snapshots" does not exist'))
+        repo_42p01, _ = _make_repo(
+            [
+                pg_42p01,  # get_snapshot
+                pg_42p01,  # get_latest_snapshot
+                pg_42p01,  # get_snapshot_by_sha
+                pg_42p01,  # list_snapshots
+                pg_42p01,  # count_indexed_repos
+                pg_42p01,  # get_latest_snapshots_for_repos
+                pg_42p01,  # get_branch_latest_snapshots_for_repos
+                pg_42p01,  # list_snapshots_for_repos
+                pg_42p01,  # count_snapshots_for_repos
+                pg_42p01,  # get_job
+                pg_42p01,  # list_jobs
+                pg_42p01,  # count_jobs
+                pg_42p01,  # get_active_jobs_for_repos
+                pg_42p01,  # cancel_job -> KeyError
+                _FakeResult(scalar=2),  # get_queue_stats: repos_total
+                _FakeResult(scalar=1),  # get_queue_stats: repos_enabled
+                pg_42p01,  # get_queue_stats: snapshots missing
+                _FakeResult(scalar=3),  # get_queue_stats: active_tokens
+                pg_42p01,  # get_queue_stats: index_jobs missing
+            ]
+        )
+        assert await repo_42p01.get_snapshot(1) is None
+        assert await repo_42p01.get_latest_snapshot(10) is None
+        assert await repo_42p01.get_snapshot_by_sha(10, "a" * 40) is None
+        assert await repo_42p01.list_snapshots(10) == []
+        assert await repo_42p01.count_indexed_repos() == 0
+        assert await repo_42p01.get_latest_snapshots_for_repos([10]) == {}
+        assert await repo_42p01.get_branch_latest_snapshots_for_repos([10]) == {10: []}
+        assert await repo_42p01.list_snapshots_for_repos([10]) == {10: []}
+        assert await repo_42p01.count_snapshots_for_repos([10]) == {10: 0}
+        assert await repo_42p01.get_job(1) is None
+        assert await repo_42p01.list_jobs() == []
+        assert await repo_42p01.count_jobs() == 0
+        assert await repo_42p01.get_active_jobs_for_repos([10]) == {10: []}
+        with pytest.raises(KeyError):
+            await repo_42p01.cancel_job(1)
+        stats_42p01 = await repo_42p01.get_queue_stats()
+        assert stats_42p01.repos_total == 2 and stats_42p01.active_tokens == 3
+        assert stats_42p01.snapshots_total == 0 and stats_42p01.jobs_queued == 0
+
+        # Non-42P01 ProgrammingError MUST NOT be swallowed by worker-table queries
+        repo_re_raise, _ = _make_repo([undef_col_err, undef_col_err])
+        with pytest.raises(ProgrammingError):
+            await repo_re_raise.list_snapshots(10)
+        with pytest.raises(ProgrammingError):
+            await repo_re_raise.list_jobs()
+
+        # 9. Forge Credentials SQL paths (create, dup/check errors, get, list, usage_counts, by_ids, update, delete)
+        cred_m = ForgeCredential(
+            id=7,
+            name="gh-pat",
+            forge="github",
+            auth_kind="pat",
+            api_base_url="https://api.github.com",
+            token_env="GITHUB_TOKEN",
+            created_at=now,
+            updated_at=now,
+        )
+        repo_fc_create, _ = _make_repo([])
+        created_fc = await repo_fc_create.create_forge_credential(
+            name="gh-pat",
+            forge="github",
+            auth_kind="pat",
+            api_base_url="https://api.github.com",
+            token_env="GITHUB_TOKEN",
+        )
+        assert created_fc.name == "gh-pat" and created_fc.token_env == "GITHUB_TOKEN"
+
+        for fc_err, match_pat in (
+            (psycopg.errors.UniqueViolation("dup"), "already exists"),
+            (psycopg.errors.CheckViolation("forge_credentials_config_check"), "check constraint"),
+        ):
+            repo_fc_err, _ = _make_repo([])
+
+            async def _raise_fc(self: _RecordingSession, _e: BaseException = fc_err) -> None:
+                raise IntegrityError("INSERT", {}, _e)
+
+            _RecordingSession.flush = _raise_fc  # type: ignore[method-assign]
+            try:
+                with pytest.raises(ValueError, match=match_pat):
+                    await repo_fc_err.create_forge_credential(
+                        name="gh-pat", forge="github", auth_kind="pat", token_env="GITHUB_TOKEN"
+                    )
+            finally:
+                _RecordingSession.flush = orig_flush  # type: ignore[method-assign]
+
+        repo_fc, _ = _make_repo(
+            [
+                _FakeResult(scalar=cred_m),  # get_forge_credential
+                _FakeResult(scalar=None),  # get_forge_credential missing
+                _FakeResult(scalars=[cred_m]),  # list_forge_credentials
+                _FakeResult(rows=[(7, 2)]),  # usage_counts repos
+                _FakeResult(rows=[(7, 1)]),  # usage_counts sources
+                _FakeResult(scalars=[cred_m]),  # get_forge_credentials_by_ids
+                _FakeResult(scalar=cred_m),  # update_forge_credential
+                _FakeResult(scalar=None),  # update_forge_credential missing
+                _FakeResult(scalar=None),  # delete_forge_credential missing
+                _FakeResult(scalar=cred_m),  # delete_forge_credential in-use row
+                _FakeResult(scalar=1),  # delete_forge_credential repos count
+                _FakeResult(scalar=0),  # delete_forge_credential sources count
+                _FakeResult(scalar=cred_m),  # delete_forge_credential ok row
+                _FakeResult(scalar=0),  # delete_forge_credential repos count
+                _FakeResult(scalar=0),  # delete_forge_credential sources count
+                _FakeResult(rowcount=1),  # delete_forge_credential DELETE
+            ]
+        )
+        assert (await repo_fc.get_forge_credential(7)) is not None
+        assert (await repo_fc.get_forge_credential(999)) is None
+        assert len(await repo_fc.list_forge_credentials(forge="github", auth_kind="pat")) == 1
+        assert await repo_fc.get_forge_credential_usage_counts([]) == {}
+        assert await repo_fc.get_forge_credential_usage_counts([7, 8]) == {7: (2, 1), 8: (0, 0)}
+        assert await repo_fc.get_forge_credentials_by_ids([]) == {}
+        assert (await repo_fc.get_forge_credentials_by_ids([7]))[7].name == "gh-pat"
+        upd_fc = await repo_fc.update_forge_credential(
+            7,
+            name="gh-pat-renamed",
+            clear_api_base_url=True,
+            token_env="GITHUB_TOKEN",
+        )
+        assert upd_fc.name == "gh-pat-renamed" and upd_fc.api_base_url is None
+        with pytest.raises(KeyError):
+            await repo_fc.update_forge_credential(999, name="missing")
+        assert await repo_fc.delete_forge_credential(999) is False
+        with pytest.raises(CredentialInUseError):
+            await repo_fc.delete_forge_credential(7)
+        assert await repo_fc.delete_forge_credential(7) is True
 
     asyncio.run(_run())
 

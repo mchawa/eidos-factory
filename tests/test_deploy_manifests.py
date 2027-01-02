@@ -93,14 +93,19 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert "COPY apps/svc-embed/openapi.yaml apps/svc-embed/openapi.yaml" in embed_df
     assert "alembic" not in embed_df.lower()
 
-    # worker-indexer Dockerfile: git + plain eidos-ai==1.4.0 (NO [semantic]) in /opt/eidos AFTER USER 1000:1000; copies alembic/ & scripts/.
+    # worker-indexer Dockerfile: git + plain eidos-ai==1.4.0 (NO [semantic]) installed root-owned in /opt/eidos with root-owned /app before dropping to USER 1000:1000 (only /home/factory and /work writable); copies alembic/ & scripts/.
     indexer_df = _strip_dockerfile_comments((REPO_ROOT / "apps/worker-indexer/Dockerfile").read_text(encoding="utf-8"))
     assert re.search(r"\bgit\b", indexer_df) is not None
     assert "eidos-ai[semantic]" not in indexer_df
     indexer_install = re.search(r'uv tool install\s+"?eidos-ai==1\.4\.0"?', indexer_df)
     assert indexer_install is not None
     assert "/opt/eidos/bin" in indexer_df
-    assert indexer_df.index("USER 1000:1000") < indexer_install.start()
+    user_pos = indexer_df.index("USER 1000:1000")
+    assert indexer_install.start() < user_pos
+    assert "chown -R root:root /app /opt/eidos" in indexer_df[:user_pos]
+    assert "chmod -R a+rX,go-w /app /opt/eidos" in indexer_df[:user_pos]
+    assert "chown -R 1000:1000 /home/factory /work" in indexer_df[:user_pos]
+    assert "chown -R 1000:1000 /app" not in indexer_df
     assert "COPY apps/worker-indexer/alembic apps/worker-indexer/alembic" in indexer_df
     assert "COPY apps/worker-indexer/scripts apps/worker-indexer/scripts" in indexer_df
 
@@ -142,13 +147,15 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         "Table-free factory-core must not own alembic.ini"
     )
 
-    # Web Console Dockerfile: Node 22 + pnpm 12.21.0 + UID 1000:1000 + scoped COPY + react-router-serve.
+    # Web Console Dockerfile: Node 22 + pnpm 12.21.0 + UID 1000:1000 + scoped COPY + custom server.mjs (zero react-router-serve).
     web_df = (REPO_ROOT / "apps/web-console/Dockerfile").read_text(encoding="utf-8")
     assert "FROM node:22-slim" in web_df
     assert "pnpm@12.21.0" in web_df
     assert "USER 1000:1000" in web_df
     assert "EXPOSE 3000" in web_df
-    assert "react-router-serve" in web_df
+    assert "react-router-serve" not in web_df
+    assert "COPY apps/web-console/server.mjs ./server.mjs" in web_df
+    assert 'CMD ["node", "./server.mjs", "./build/server/index.js"]' in web_df
     assert "COPY apps/web-console/ ./" not in web_df
     assert "COPY apps/web-console/app ./app" in web_df
 

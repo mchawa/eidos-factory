@@ -238,6 +238,10 @@ def test_shared_db_engine_dsn_redaction_and_alembic_helpers(tmp_path: Path, monk
         "postgresql://user@",
         "postgresql://:5432/",
         "postgresql://u:s3cr3t@[::1/db",
+        "postgresql://u:s3cr3t@db:0/eidos",
+        "postgresql://u:s3cr3t@db:65536/eidos",
+        "postgresql://u:s3cr3t@db:99999/eidos",
+        "postgresql://u:s3cr3t@db:notaport/eidos",
         "postgresql://eidos:p@s3cr3t99@db.internal:5432/eidos_factory",
     ):
         with pytest.raises(ValueError, match="DATABASE_URL") as exc_info:
@@ -843,8 +847,91 @@ def test_shared_db_engine_dsn_redaction_and_alembic_helpers(tmp_path: Path, monk
             await enqueue_index_job_in_session(sess_missing, repo_id=999)
         with pytest.raises(ValueError, match="max_attempts"):
             await enqueue_index_job_in_session(sess_missing, repo_id=7, max_attempts=0)
+        with pytest.raises(ValueError, match="max_attempts"):
+            await enqueue_index_job_in_session(sess_missing, repo_id=7, max_attempts=cast(Any, True))
+        for bad_priority in (-1, 1001, True, "50"):
+            with pytest.raises(ValueError, match="priority"):
+                await enqueue_index_job_in_session(sess_missing, repo_id=7, priority=cast(Any, bad_priority))
+        for bad_branch in ("-evil", "a..b", "bad\x00branch", 123):
+            with pytest.raises(ValueError, match=r"[Bb]ranch"):
+                await enqueue_index_job_in_session(sess_missing, repo_id=7, branch=cast(Any, bad_branch))
 
     asyncio.run(_run_async_checks())
+
+
+def test_db_engine_pool_config_and_keepalives(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify M25 + L-WORKER-5: env-configurable pool sizing (5/10/1800 defaults) and PostgreSQL TCP keepalives."""
+    from factory_core.db import (
+        DEFAULT_DB_MAX_OVERFLOW,
+        DEFAULT_DB_POOL_RECYCLE,
+        DEFAULT_DB_POOL_SIZE,
+        DEFAULT_PG_KEEPALIVE_CONNECT_ARGS,
+    )
+
+    assert DEFAULT_DB_POOL_SIZE == 5
+    assert DEFAULT_DB_MAX_OVERFLOW == 10
+    assert DEFAULT_DB_POOL_RECYCLE == 1800
+    assert DEFAULT_PG_KEEPALIVE_CONNECT_ARGS == {
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 5,
+    }
+
+    captured: list[dict[str, Any]] = []
+    real_create = factory_db.engine.create_async_engine
+
+    def _spy_create_async_engine(url: str, **kwargs: Any) -> Any:
+        captured.append({"url": url, **kwargs})
+        return real_create(url, **kwargs)
+
+    monkeypatch.setattr("factory_core.db.engine.create_async_engine", _spy_create_async_engine)
+    for var in ("DB_POOL_SIZE", "DB_MAX_OVERFLOW", "DB_POOL_RECYCLE"):
+        monkeypatch.delenv(var, raising=False)
+
+    # Defaults: pool_size=5, max_overflow=10, pool_recycle=1800 + libpq TCP keepalives
+    create_async_db_engine("postgresql://u:p@localhost:5432/eidos")
+    assert captured[-1]["pool_size"] == 5
+    assert captured[-1]["max_overflow"] == 10
+    assert captured[-1]["pool_recycle"] == 1800
+    assert captured[-1]["connect_args"] == DEFAULT_PG_KEEPALIVE_CONNECT_ARGS
+
+    # Env overrides
+    monkeypatch.setenv("DB_POOL_SIZE", "8")
+    monkeypatch.setenv("DB_MAX_OVERFLOW", "16")
+    monkeypatch.setenv("DB_POOL_RECYCLE", "900")
+    caller_connect = {"keepalives_idle": 45, "application_name": "api-index"}
+    create_async_db_engine("postgresql://u:p@localhost:5432/eidos", connect_args=caller_connect)
+    assert captured[-1]["pool_size"] == 8
+    assert captured[-1]["max_overflow"] == 16
+    assert captured[-1]["pool_recycle"] == 900
+    assert captured[-1]["connect_args"] == {
+        "keepalives": 1,
+        "keepalives_idle": 45,
+        "keepalives_interval": 10,
+        "keepalives_count": 5,
+        "application_name": "api-index",
+    }
+    assert caller_connect == {"keepalives_idle": 45, "application_name": "api-index"}
+
+    # Explicit kwargs win over env vars
+    create_async_db_engine("postgresql://u:p@localhost:5432/eidos", pool_size=3, max_overflow=4, pool_recycle=600)
+    assert captured[-1]["pool_size"] == 3
+    assert captured[-1]["max_overflow"] == 4
+    assert captured[-1]["pool_recycle"] == 600
+
+    # Invalid pool env / explicit values fail fast
+    monkeypatch.setenv("DB_POOL_SIZE", "not-an-int")
+    with pytest.raises(ValueError, match="DB_POOL_SIZE"):
+        create_async_db_engine("postgresql://u:p@localhost:5432/eidos")
+    monkeypatch.setenv("DB_POOL_SIZE", "0")
+    with pytest.raises(ValueError, match="DB_POOL_SIZE"):
+        create_async_db_engine("postgresql://u:p@localhost:5432/eidos")
+    monkeypatch.delenv("DB_POOL_SIZE", raising=False)
+    with pytest.raises(ValueError, match="DB_POOL_SIZE"):
+        create_async_db_engine("postgresql://u:p@localhost:5432/eidos", pool_size=cast(Any, True))
+    with pytest.raises(ValueError, match="DB_POOL_RECYCLE"):
+        create_async_db_engine("postgresql://u:p@localhost:5432/eidos", pool_recycle=-5)
 
 
 @pytest.mark.postgres

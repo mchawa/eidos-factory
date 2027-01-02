@@ -208,11 +208,55 @@ def test_discovery_sources_crud_validation_audit_and_sync(tmp_path: Path) -> Non
         assert sync_body["discovery_source"]["sync_requested_at"] is not None
         assert client.post("/v1/admin/discovery-sources/999/sync", headers=admin_headers).status_code == 404
 
-        # 7. Delete preserves audit events (and sets repo.discovery_source_id=NULL)
+        # 7. Link a repo + committed snapshot to gh_id, then delete: ON DELETE SET NULL must preserve BOTH repo & snapshot!
+        import hashlib
+
+        from factory_core.db.types import SnapshotCreate
+
+        linked_repo = asyncio.run(
+            store.create_repo(
+                forge="github",
+                slug="acme-eng/api-linked",
+                discovery_source_id=gh_id,
+            )
+        )
+        snap_digest = hashlib.sha256(b"snapshot-bytes").hexdigest()
+        linked_snap = asyncio.run(
+            store.commit_snapshot(
+                SnapshotCreate(
+                    repo_id=linked_repo.id,
+                    commit_sha="a" * 40,
+                    branch="main",
+                    schema_version="4",
+                    embedding_schema_version="",
+                    uncompressed_sha256=snap_digest,
+                    uncompressed_bytes=14,
+                    zstd_object_key=f"snapshots/repo-{linked_repo.id}/{'a' * 40}.zst",
+                    zstd_sha256=snap_digest,
+                    zstd_bytes=14,
+                    gzip_object_key=f"snapshots/repo-{linked_repo.id}/{'a' * 40}.gz",
+                    gzip_sha256=snap_digest,
+                    gzip_bytes=14,
+                ),
+                update_latest=True,
+            )
+        )
+        before_del = client.get(f"/v1/admin/repos/{linked_repo.id}", headers=admin_headers)
+        assert before_del.status_code == 200
+        assert before_del.json()["discovery_source_id"] == gh_id
+        assert len(before_del.json()["snapshots"]) == 1
+
         del_resp = client.delete(f"/v1/admin/discovery-sources/{gh_id}", headers=admin_headers)
         assert del_resp.status_code == 200
         assert del_resp.json() == {"deleted": True, "discovery_source_id": gh_id}
         assert client.delete(f"/v1/admin/discovery-sources/{gh_id}", headers=admin_headers).status_code == 404
+
+        after_del = client.get(f"/v1/admin/repos/{linked_repo.id}", headers=admin_headers)
+        assert after_del.status_code == 200
+        assert after_del.json()["discovery_source_id"] is None
+        assert len(after_del.json()["snapshots"]) == 1
+        assert after_del.json()["snapshots"][0]["id"] == linked_snap.id
+        assert after_del.json()["snapshots"][0]["commit_sha"] == "a" * 40
 
         # 8. Every mutation wrote audit_events attributed to ops@acme.test
         audits = client.get("/v1/admin/audit?target_type=discovery_source", headers=admin_headers).json()["items"]

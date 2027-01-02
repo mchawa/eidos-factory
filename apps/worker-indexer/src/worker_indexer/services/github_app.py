@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
+import ipaddress
 import logging
 import math
 import secrets
+import socket
 import threading
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -53,7 +58,156 @@ _PKCS8_HEADER = "-----BEGIN PRIVATE KEY-----"
 _PKCS8_FOOTER = "-----END PRIVATE KEY-----"
 _ENCRYPTED_MARKERS = ("ENCRYPTED PRIVATE KEY", "PROC-TYPE: 4,ENCRYPTED", "DEK-INFO:")
 
-_CacheKey = tuple[str, int, int, str, str]
+GITHUB_APP_PERMISSIONS_READ: Mapping[str, str] = MappingProxyType({"contents": "read"})
+GITHUB_APP_PERMISSIONS_WEBHOOK_ADMIN: Mapping[str, str] = MappingProxyType(
+    {"contents": "read", "administration": "write"}
+)
+
+DnsResolver = Callable[..., list[Any]]
+_CacheKey = tuple[str, int, int, str, str, tuple[tuple[str, str], ...]]
+
+
+def _normalize_permissions(permissions: Mapping[str, str] | None) -> tuple[tuple[str, str], ...]:
+    """Validate and canonicalize GitHub App installation token permissions for minting & cache keys."""
+    source = GITHUB_APP_PERMISSIONS_READ if permissions is None else permissions
+    if not isinstance(source, Mapping) or not source:
+        raise GitHubAppAuthError("GitHub App token permissions must be a non-empty mapping.")
+    normalized: list[tuple[str, str]] = []
+    for raw_key, raw_val in source.items():
+        if not isinstance(raw_key, str) or not isinstance(raw_val, str):
+            raise GitHubAppAuthError("GitHub App token permission keys and values must be strings.")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_key + raw_val):
+            raise GitHubAppAuthError("GitHub App token permissions contain invalid entries.")
+        key = raw_key.strip().lower()
+        val = raw_val.strip().lower()
+        if not key or not val:
+            raise GitHubAppAuthError("GitHub App token permissions contain invalid entries.")
+        normalized.append((key, val))
+    normalized.sort()
+    return tuple(normalized)
+
+
+def validate_resolved_url_ips(
+    url: str,
+    *,
+    allow_private_host: bool = False,
+    allow_loopback: bool = False,
+    resolver: DnsResolver | None = None,
+) -> None:
+    """Resolve URL hostname via DNS and enforce SSRF IP policy across every returned A/AAAA record."""
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid URL '{url}': {exc}") from exc
+
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"Invalid HTTP(S) URL for DNS SSRF validation: {url!r}")
+
+    origin_url = f"{scheme}://{parsed.netloc}"
+    validate_clone_url(
+        origin_url,
+        allow_local_paths=False,
+        allow_private_host=allow_private_host,
+        allow_loopback=allow_loopback,
+    )
+
+    hostname = parsed.hostname.lower().rstrip(".")
+    # Literal IP addresses were already validated by validate_clone_url above.
+    try:
+        ipaddress.ip_address(hostname)
+        return
+    except ValueError:
+        pass
+
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    resolve_fn = socket.getaddrinfo if resolver is None else resolver
+    try:
+        addr_infos = resolve_fn(hostname, effective_port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"DNS resolution failed for host '{hostname}': {exc}") from exc
+
+    resolved_ips: list[str] = []
+    seen_ips: set[str] = set()
+    for info in addr_infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        ip_str = str(sockaddr[0]).split("%", 1)[0].strip()
+        if ip_str and ip_str not in seen_ips:
+            seen_ips.add(ip_str)
+            resolved_ips.append(ip_str)
+
+    if not resolved_ips:
+        raise ValueError(f"DNS resolution returned no IP addresses for host '{hostname}'.")
+
+    for ip_str in resolved_ips:
+        ip_host = f"[{ip_str}]" if ":" in ip_str else ip_str
+        ip_url = f"{scheme}://{ip_host}"
+        validate_clone_url(
+            ip_url,
+            allow_local_paths=False,
+            allow_private_host=allow_private_host,
+            allow_loopback=allow_loopback,
+        )
+
+
+class _SSRFValidatingSyncTransport(httpx.HTTPTransport):
+    """Synchronous HTTPTransport enforcing DNS-resolved IP SSRF validation before connecting."""
+
+    def __init__(
+        self,
+        *,
+        allow_private_host: bool = False,
+        allow_loopback: bool = False,
+        resolver: DnsResolver | None = None,
+    ) -> None:
+        super().__init__()
+        self._allow_private_host = allow_private_host
+        self._allow_loopback = allow_loopback
+        self._resolver = resolver
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        try:
+            validate_resolved_url_ips(
+                str(request.url),
+                allow_private_host=self._allow_private_host,
+                allow_loopback=self._allow_loopback,
+                resolver=self._resolver,
+            )
+        except ValueError as exc:
+            raise httpx.ConnectError(f"Blocked by SSRF DNS validation: {exc}") from exc
+        return super().handle_request(request)
+
+
+class _SSRFValidatingAsyncTransport(httpx.AsyncHTTPTransport):
+    """Async HTTPTransport enforcing non-blocking DNS-resolved IP SSRF validation before connecting."""
+
+    def __init__(
+        self,
+        *,
+        allow_private_host: bool = False,
+        allow_loopback: bool = False,
+        resolver: DnsResolver | None = None,
+    ) -> None:
+        super().__init__()
+        self._allow_private_host = allow_private_host
+        self._allow_loopback = allow_loopback
+        self._resolver = resolver
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        try:
+            await asyncio.to_thread(
+                validate_resolved_url_ips,
+                str(request.url),
+                allow_private_host=self._allow_private_host,
+                allow_loopback=self._allow_loopback,
+                resolver=self._resolver,
+            )
+        except ValueError as exc:
+            raise httpx.ConnectError(f"Blocked by SSRF DNS validation: {exc}") from exc
+        return await super().handle_async_request(request)
 
 
 class GitHubAppAuthError(RuntimeError):
@@ -360,6 +514,7 @@ class GitHubAppTokenManager:
         monotonic_clock: Callable[[], float] | None = None,
         allow_private_host: bool = False,
         allow_loopback: bool = False,
+        dns_resolver: DnsResolver | None = None,
     ) -> None:
         if (
             isinstance(timeout_seconds, bool)
@@ -375,9 +530,23 @@ class GitHubAppTokenManager:
         ):
             raise ValueError("refresh_skew_seconds must be a non-negative integer.")
 
+        self.allow_private_host = bool(allow_private_host)
+        self.allow_loopback = bool(allow_loopback)
+        self._dns_resolver = dns_resolver
         self._owns_client = http_client is None
         self._client = (
-            http_client if http_client is not None else httpx.Client(timeout=timeout_seconds, follow_redirects=False)
+            http_client
+            if http_client is not None
+            else httpx.Client(
+                timeout=timeout_seconds,
+                follow_redirects=False,
+                trust_env=False,
+                transport=_SSRFValidatingSyncTransport(
+                    allow_private_host=self.allow_private_host,
+                    allow_loopback=self.allow_loopback,
+                    resolver=dns_resolver,
+                ),
+            )
         )
         self.timeout_seconds = float(timeout_seconds)
         self.refresh_skew_seconds = refresh_skew_seconds
@@ -392,8 +561,6 @@ class GitHubAppTokenManager:
         self._host_env = host_env
         self._clock = clock or (lambda: datetime.now(UTC))
         self._monotonic_clock = monotonic_clock or time.monotonic
-        self.allow_private_host = bool(allow_private_host)
-        self.allow_loopback = bool(allow_loopback)
 
         self._map_lock = threading.Lock()
         self._key_locks: dict[_CacheKey, threading.Lock] = {}
@@ -411,7 +578,13 @@ class GitHubAppTokenManager:
     def _monotonic_now(self) -> float:
         return float(self._monotonic_clock())
 
-    def _cache_key(self, config: GitHubAppAuthConfig, api_base_url: str) -> _CacheKey:
+    def _cache_key(
+        self,
+        config: GitHubAppAuthConfig,
+        api_base_url: str,
+        *,
+        permissions: Mapping[str, str] | None = None,
+    ) -> _CacheKey:
         return (
             _normalize_api_base_url(
                 api_base_url,
@@ -422,6 +595,7 @@ class GitHubAppTokenManager:
             config.installation_id,
             config.key_source_kind,
             config.key_ref,
+            _normalize_permissions(permissions),
         )
 
     def _lock_for(self, key: _CacheKey) -> threading.Lock:
@@ -461,6 +635,7 @@ class GitHubAppTokenManager:
         config: GitHubAppAuthConfig,
         *,
         api_base_url: str,
+        permissions: tuple[tuple[str, str], ...],
         now: datetime,
         mono_now: float,
     ) -> CachedInstallationToken:
@@ -473,6 +648,18 @@ class GitHubAppTokenManager:
             secrets_to_scrub.append(app_jwt)
 
             url = f"{api_base_url}/app/installations/{config.installation_id}/access_tokens"
+            if self._dns_resolver is not None or (
+                not self._owns_client and not isinstance(getattr(self._client, "_transport", None), httpx.MockTransport)
+            ):
+                try:
+                    validate_resolved_url_ips(
+                        url,
+                        allow_private_host=self.allow_private_host,
+                        allow_loopback=self.allow_loopback,
+                        resolver=self._dns_resolver,
+                    )
+                except ValueError as exc:
+                    raise GitHubAppAuthError(f"Blocked GitHub API host via DNS SSRF validation: {exc}") from None
             headers = {
                 "Accept": "application/vnd.github+json",
                 "Authorization": f"Bearer {app_jwt}",
@@ -483,6 +670,7 @@ class GitHubAppTokenManager:
                 "POST",
                 url,
                 headers=headers,
+                json={"permissions": dict(permissions)},
                 timeout=self.timeout_seconds,
                 follow_redirects=False,
             ) as resp:
@@ -597,10 +785,12 @@ class GitHubAppTokenManager:
         config: GitHubAppAuthConfig,
         *,
         api_base_url: str = DEFAULT_GITHUB_API_BASE_URL,
+        permissions: Mapping[str, str] | None = None,
     ) -> tuple[str, bool]:
         """Return ``(installation_token, from_cache)``, proactively refreshing before expiry."""
-        key = self._cache_key(config, api_base_url)
+        key = self._cache_key(config, api_base_url, permissions=permissions)
         norm_base = key[0]
+        canonical_perms = key[5]
         now = self._now()
         mono_now = self._monotonic_now()
 
@@ -621,6 +811,7 @@ class GitHubAppTokenManager:
             fresh = self._exchange_installation_token(
                 config,
                 api_base_url=norm_base,
+                permissions=canonical_perms,
                 now=now,
                 mono_now=mono_now,
             )
@@ -634,9 +825,10 @@ class GitHubAppTokenManager:
         *,
         api_base_url: str = DEFAULT_GITHUB_API_BASE_URL,
         expected_token: str | None = None,
+        permissions: Mapping[str, str] | None = None,
     ) -> None:
         """Evict a cached installation token (race-safe when expected_token is provided)."""
-        key = self._cache_key(config, api_base_url)
+        key = self._cache_key(config, api_base_url, permissions=permissions)
         with self._map_lock:
             current = self._cache.get(key)
             if current is None:
@@ -652,13 +844,17 @@ __all__ = [
     "DEFAULT_JWT_IAT_SKEW_SECONDS",
     "DEFAULT_JWT_TTL_SECONDS",
     "DEFAULT_REFRESH_SKEW_SECONDS",
+    "GITHUB_APP_PERMISSIONS_READ",
+    "GITHUB_APP_PERMISSIONS_WEBHOOK_ADMIN",
     "MAX_GITHUB_API_RESPONSE_BYTES",
     "MAX_JWT_LIFETIME_SECONDS",
     "MAX_RSA_KEY_BITS",
     "CachedInstallationToken",
+    "DnsResolver",
     "GitHubAppAuthError",
     "GitHubAppTokenManager",
     "RSAPrivateKey",
     "parse_rsa_private_key_pem",
     "sign_rs256_jwt",
+    "validate_resolved_url_ips",
 ]

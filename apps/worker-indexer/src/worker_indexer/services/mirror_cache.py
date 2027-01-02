@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import os
 import re
 import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -41,6 +43,7 @@ _logger = logging.getLogger(__name__)
 _ALLOWLISTED_ENV_KEYS: tuple[str, ...] = ("PATH", "HOME", "TMPDIR", "LANG", "TERM")
 _COMMIT_SHA_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
 _MIRROR_DIR_RE = re.compile(r"\Arepo-([0-9]+)\.git\Z")
+_SAFE_JOB_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z")
 
 HARDENED_GIT_FLAGS: tuple[str, ...] = (
     "-c",
@@ -51,9 +54,49 @@ HARDENED_GIT_FLAGS: tuple[str, ...] = (
     "core.hooksPath=/dev/null",
     "-c",
     "core.fsmonitor=false",
+    "-c",
+    "core.symlinks=false",
 )
 
 DEFAULT_GIT_TIMEOUT_SECONDS = 120
+
+
+def _kill_process_group(pid: int) -> None:
+    """Terminate an entire subprocess session process group safely."""
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(pid, signal.SIGKILL)
+
+
+def _is_corrupt_mirror_error(detail: str) -> bool:
+    """Return True if git stderr/stdout indicates a corrupt bare mirror, packfile, or stale lockfile."""
+    lowered = detail.lower()
+    if ".lock" in lowered and any(
+        m in lowered for m in ("unable to create", "file exists", "cannot lock", "could not lock")
+    ):
+        return True
+    return any(
+        marker in lowered
+        for marker in (
+            "cannot lock ref",
+            "could not lock config file",
+            "not a git repository",
+            "index-pack failed",
+            "inflate returned",
+            "bad object",
+            "corrupt loose object",
+            "corrupt pack",
+            "packfile is corrupt",
+            "packed object",
+            "did not receive expected object",
+            "missing blob",
+            "missing tree",
+            "missing commit",
+            "invalid sha1 pointer",
+            "unable to read sha1",
+            "fatal: bad ref",
+            "truncated pack",
+        )
+    )
 
 
 class IndexerError(RuntimeError):
@@ -225,14 +268,65 @@ class MirrorCache:
         )
 
         self._lock = threading.Lock()
+        self._repo_thread_locks: dict[int, threading.Lock] = {}
+        self._repo_async_locks: dict[tuple[int, int], asyncio.Lock] = {}
         self._lru: OrderedDict[int, Path] = OrderedDict()
         self._in_use: dict[int, int] = {}
+        self._sweep_startup_orphans()
         self._scan_existing_mirrors()
 
     def close(self) -> None:
         """Close the owned GitHubAppTokenManager HTTP pool if constructed internally."""
         if self._owns_token_manager:
             self.github_app_token_manager.close()
+
+    def _repo_thread_lock(self, repo_id: int) -> threading.Lock:
+        with self._lock:
+            lock = self._repo_thread_locks.get(repo_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._repo_thread_locks[repo_id] = lock
+            return lock
+
+    def repo_async_lock(self, repo_id: int) -> asyncio.Lock:
+        """Return an in-process per-repo asyncio.Lock serializing mirror sync and worktree checkout."""
+        loop_id = id(asyncio.get_running_loop())
+        key = (loop_id, int(repo_id))
+        with self._lock:
+            lock = self._repo_async_locks.get(key)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._repo_async_locks[key] = lock
+            return lock
+
+    @staticmethod
+    def _remove_path_best_effort(path: Path) -> None:
+        try:
+            if path.is_symlink() or not path.is_dir():
+                path.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(path, ignore_errors=True)
+        except OSError:
+            pass
+
+    def _sweep_startup_orphans(self) -> None:
+        """Remove orphan worktrees/, tmp/, and incomplete staging/quarantine mirror dirs left by crashes."""
+        for directory in (self.worktrees_dir, self.tmp_dir):
+            if not directory.is_dir():
+                continue
+            for child in list(directory.iterdir()):
+                self._remove_path_best_effort(child)
+
+        if self.mirrors_dir.is_dir():
+            for child in list(self.mirrors_dir.iterdir()):
+                if child.is_symlink():
+                    self._remove_path_best_effort(child)
+                    continue
+                match = _MIRROR_DIR_RE.fullmatch(child.name)
+                if match and child.is_dir() and (child / "HEAD").is_file():
+                    continue
+                # Remove leftover .init-repo-*, .corrupt-repo-*, .evict-repo-*, or partial repo-*.git missing HEAD
+                self._remove_path_best_effort(child)
 
     def _scan_existing_mirrors(self) -> None:
         """Populate LRU order from existing mirrors on disk ordered oldest-mtime first."""
@@ -241,7 +335,7 @@ class MirrorCache:
             return
         for child in self.mirrors_dir.iterdir():
             match = _MIRROR_DIR_RE.fullmatch(child.name)
-            if not match or not child.is_dir():
+            if not match or not child.is_dir() or not (child / "HEAD").is_file():
                 continue
             repo_id = int(match.group(1))
             try:
@@ -264,10 +358,8 @@ class MirrorCache:
         return candidate
 
     def total_mirror_disk_bytes(self) -> int:
-        """Return total disk usage in bytes across all cached bare mirrors."""
-        with self._lock:
-            paths = list(self._lru.values())
-        return sum(_directory_size_bytes(path) for path in paths)
+        """Return total disk usage in bytes across all directories under mirrors_dir."""
+        return _directory_size_bytes(self.mirrors_dir)
 
     def cached_repo_ids(self) -> list[int]:
         """Return cached repository IDs ordered from least-recently-used to most-recently-used."""
@@ -293,14 +385,73 @@ class MirrorCache:
             self._lru[repo_id] = path
             self._lru.move_to_end(repo_id)
 
-    def evict_lru_if_needed(self, *, protect_repo_id: int | None = None) -> list[int]:
-        """Evict oldest unused bare mirrors until total mirror disk usage fits max_mirror_disk_bytes."""
-        evicted: list[int] = []
+    def _quarantine_mirror(self, repo_id: int, mirror: Path) -> None:
+        """Atomically move a corrupt bare mirror aside and remove it outside self._lock."""
         with self._lock:
-            sizes: dict[int, int] = {rid: _directory_size_bytes(path) for rid, path in self._lru.items()}
-            total = sum(sizes.values())
-            if total <= self.max_mirror_disk_bytes:
-                return evicted
+            self._lru.pop(repo_id, None)
+        if not mirror.exists() and not mirror.is_symlink():
+            return
+        quarantine = self.mirrors_dir / f".corrupt-repo-{repo_id}-{secrets.token_hex(4)}"
+        try:
+            os.replace(mirror, quarantine)
+        except OSError:
+            self._remove_path_best_effort(mirror)
+            return
+        self._remove_path_best_effort(quarantine)
+
+    def evict_lru_if_needed(self, *, protect_repo_id: int | None = None) -> list[int]:
+        """Evict oldest unused bare mirrors until total mirrors_dir disk usage fits max_mirror_disk_bytes.
+
+        Runs recursive disk measurement and rmtree strictly outside ``self._lock``.
+        """
+        # 1. Snapshot LRU entries under lock, then scan & measure sizes outside lock.
+        with self._lock:
+            lru_snapshot = list(self._lru.items())
+
+        discovered_untracked: list[tuple[int, Path]] = []
+        extra_bytes = 0
+        known_ids = {rid for rid, _p in lru_snapshot}
+        if self.mirrors_dir.is_dir():
+            try:
+                children = list(self.mirrors_dir.iterdir())
+            except OSError:
+                children = []
+            for child in children:
+                if child.is_symlink():
+                    continue
+                match = _MIRROR_DIR_RE.fullmatch(child.name)
+                if match and child.is_dir():
+                    rid = int(match.group(1))
+                    if rid not in known_ids:
+                        discovered_untracked.append((rid, child.resolve()))
+                        known_ids.add(rid)
+                elif not child.name.startswith(".evict-"):
+                    if child.is_dir():
+                        extra_bytes += _directory_size_bytes(child)
+                    else:
+                        with contextlib.suppress(OSError):
+                            extra_bytes += child.stat(follow_symlinks=False).st_size
+
+        candidate_paths: list[tuple[int, Path]] = [*discovered_untracked, *lru_snapshot]
+        sizes: dict[int, int] = {rid: _directory_size_bytes(path) for rid, path in candidate_paths}
+        total = extra_bytes + sum(sizes.values())
+        if total <= self.max_mirror_disk_bytes:
+            if discovered_untracked:
+                with self._lock:
+                    for rid, path in discovered_untracked:
+                        if rid not in self._lru:
+                            self._lru[rid] = path
+                            self._lru.move_to_end(rid, last=False)
+            return []
+
+        # 2. Select victims and atomically detach them under lock; perform recursive rmtree outside lock.
+        evicted: list[int] = []
+        to_delete: list[tuple[int, Path, int]] = []
+        with self._lock:
+            for rid, path in discovered_untracked:
+                if rid not in self._lru:
+                    self._lru[rid] = path
+                    self._lru.move_to_end(rid, last=False)
 
             for rid in list(self._lru.keys()):
                 if total <= self.max_mirror_disk_bytes:
@@ -309,15 +460,24 @@ class MirrorCache:
                     continue
                 path = self._lru.pop(rid)
                 mirror_bytes = sizes.get(rid, 0)
-                shutil.rmtree(path, ignore_errors=True)
+                tombstone = self.mirrors_dir / f".evict-repo-{rid}-{secrets.token_hex(4)}"
+                try:
+                    os.replace(path, tombstone)
+                    delete_target = tombstone
+                except OSError:
+                    delete_target = path
+                to_delete.append((rid, delete_target, mirror_bytes))
                 total = max(0, total - mirror_bytes)
                 evicted.append(rid)
-                _logger.info(
-                    "Evicted LRU bare mirror for repo_id=%s (%d bytes freed; remaining=%d bytes)",
-                    rid,
-                    mirror_bytes,
-                    total,
-                )
+
+        for rid, delete_target, mirror_bytes in to_delete:
+            shutil.rmtree(delete_target, ignore_errors=True)
+            _logger.info(
+                "Evicted LRU bare mirror for repo_id=%s (%d bytes freed; remaining=%d bytes)",
+                rid,
+                mirror_bytes,
+                total,
+            )
         return evicted
 
     @staticmethod
@@ -486,9 +646,17 @@ class MirrorCache:
         if remote_fetch and not is_local_source:
             git_flags.extend(["-c", "protocol.file.allow=never"])
 
-        env = minimal_subprocess_env(host_env=self._host_env, extra={"GIT_TERMINAL_PROMPT": "0"})
+        env = minimal_subprocess_env(
+            host_env=self._host_env,
+            extra={
+                "GIT_TERMINAL_PROMPT": "0",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_CONFIG_NOSYSTEM": "1",
+            },
+        )
         askpass_tmp: tempfile.TemporaryDirectory[str] | None = None
         effective_timeout = self.git_timeout_seconds if timeout is None else timeout
+        proc: subprocess.Popen[str] | None = None
 
         try:
             if secret:
@@ -510,24 +678,39 @@ class MirrorCache:
                 env["GIT_ASKPASS"] = str(script_path)
                 env["EIDOS_GIT_ASKPASS_TOKEN"] = secret
 
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 [self.git_binary, *git_flags, *args],
                 cwd=cwd,
                 env=env,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 shell=False,
-                timeout=effective_timeout,
-                check=False,
+                start_new_session=True,
             )
-            return proc.returncode, proc.stdout, proc.stderr
+            stdout_text, stderr_text = proc.communicate(timeout=effective_timeout)
+            return int(proc.returncode or 0), stdout_text, stderr_text
         except subprocess.TimeoutExpired:
+            if proc is not None:
+                _kill_process_group(proc.pid)
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    proc.communicate(timeout=5)
             raise MirrorCacheError(f"git {' '.join(args[:3])} timed out after {effective_timeout}s.") from None
         except OSError as exc:
             safe_msg = redact_secret(str(exc), secret)
             raise MirrorCacheError(f"git execution error: {safe_msg}") from exc
+        except BaseException:
+            if proc is not None and proc.poll() is None:
+                _kill_process_group(proc.pid)
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=5)
+            raise
         finally:
             if askpass_tmp is not None:
                 with contextlib.suppress(OSError):
@@ -663,6 +846,29 @@ class MirrorCache:
                 return parts[0].strip().lower()
         return None
 
+    @staticmethod
+    def _scratch_ref_for_job(job_id: int | str | None) -> str:
+        """Build a unique flat scratch ref under refs/eidos/ preventing concurrent job and D/F conflicts."""
+        if job_id is not None:
+            raw = str(job_id).strip()
+            if not _SAFE_JOB_ID_RE.fullmatch(raw):
+                raise MirrorCacheError(f"Invalid job_id for scratch ref: {job_id!r}")
+            return f"refs/eidos/job-{raw}"
+        return f"refs/eidos/job-ephemeral-{secrets.token_hex(6)}"
+
+    def _init_mirror_atomically(self, repo: RepoRecord, mirror: Path, source: str) -> None:
+        """Initialize a new bare mirror in a staging dir and atomically rename after adding origin."""
+        if mirror.exists() or mirror.is_symlink():
+            self._quarantine_mirror(repo.id, mirror)
+        staging = Path(tempfile.mkdtemp(prefix=f".init-repo-{repo.id}-", dir=self.mirrors_dir))
+        try:
+            self.run_git(["init", "--bare", str(staging)], repo=repo)
+            self.run_git(["remote", "add", "--", "origin", source], cwd=staging, repo=repo)
+            os.replace(staging, mirror)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+
     def sync_mirror(
         self,
         repo: RepoRecord,
@@ -671,6 +877,7 @@ class MirrorCache:
         branch: str | None = None,
         history_depth: int = 500,
         credential_profile: ForgeCredentialRecord | None = None,
+        job_id: int | str | None = None,
     ) -> tuple[Path, str, bool, list[int]]:
         """Sync shallow bare mirror for repo and resolve target commit SHA + branch-head flag."""
         if isinstance(history_depth, bool) or history_depth < 1:
@@ -689,56 +896,88 @@ class MirrorCache:
 
         mirror = self.mirror_path(repo.id)
         mirror.parent.mkdir(parents=True, exist_ok=True)
+        scratch_ref = self._scratch_ref_for_job(job_id)
 
-        if not (mirror / "HEAD").is_file():
-            self.run_git(["init", "--bare", str(mirror)], repo=repo)
-            self.run_git(["remote", "add", "--", "origin", source], cwd=mirror, repo=repo)
-        else:
-            self.run_git(["remote", "set-url", "--", "origin", source], cwd=mirror, repo=repo)
+        self._pin_repo(repo.id)
+        try:
+            with self._repo_thread_lock(repo.id):
+                for attempt in range(2):
+                    existed_before = (mirror / "HEAD").is_file()
+                    try:
+                        if not existed_before:
+                            self._init_mirror_atomically(repo, mirror, source)
+                        else:
+                            self.run_git(["remote", "set-url", "--", "origin", source], cwd=mirror, repo=repo)
+                        # Track mirror in LRU immediately so even a failed initial fetch counts toward disk budget.
+                        self._touch_mirror(repo.id, mirror)
 
-        # Fetch directly from source into a single flat scratch ref so Git never opportunistically writes
-        # hierarchical refs/remotes/origin/* tracking refs (avoiding D/F conflicts like 'release' -> 'release/2.x').
-        scratch_ref = "refs/eidos/target"
-        refspec = f"+refs/heads/{target_branch}:{scratch_ref}"
-        self.run_git(
-            ["fetch", "--depth", str(history_depth), "--no-tags", "--", source, refspec],
-            cwd=mirror,
-            repo=repo,
-            remote_fetch=True,
-            is_local_source=is_local_source,
-            credential_profile=credential_profile,
-        )
+                        # Fetch into a unique flat per-job scratch ref so concurrent builds or branch replacements
+                        # never cause Git D/F conflicts or ref clobbering.
+                        refspec = f"+refs/heads/{target_branch}:{scratch_ref}"
+                        try:
+                            self.run_git(
+                                ["fetch", "--depth", str(history_depth), "--no-tags", "--", source, refspec],
+                                cwd=mirror,
+                                repo=repo,
+                                remote_fetch=True,
+                                is_local_source=is_local_source,
+                                credential_profile=credential_profile,
+                            )
 
-        if requested_sha:
-            safe_req = validate_commit_sha(requested_sha)
-            try:
-                resolved = self.run_git(["rev-parse", "--verify", f"{safe_req}^{{commit}}"], cwd=mirror, repo=repo)
-            except MirrorCacheError:
-                self.run_git(
-                    ["fetch", "--depth", "1", "--no-tags", "--", source, safe_req],
-                    cwd=mirror,
-                    repo=repo,
-                    remote_fetch=True,
-                    is_local_source=is_local_source,
-                    credential_profile=credential_profile,
-                )
-                resolved = self.run_git(["rev-parse", "--verify", f"{safe_req}^{{commit}}"], cwd=mirror, repo=repo)
-            resolved_sha = validate_commit_sha(resolved)
-            try:
-                branch_head = validate_commit_sha(
-                    self.run_git(["rev-parse", "--verify", scratch_ref], cwd=mirror, repo=repo)
-                )
-                is_branch_head = resolved_sha == branch_head
-            except MirrorCacheError:
-                is_branch_head = False
-        else:
-            resolved = self.run_git(["rev-parse", "--verify", scratch_ref], cwd=mirror, repo=repo)
-            resolved_sha = validate_commit_sha(resolved)
-            is_branch_head = True
+                            if requested_sha:
+                                safe_req = validate_commit_sha(requested_sha)
+                                try:
+                                    resolved = self.run_git(
+                                        ["rev-parse", "--verify", f"{safe_req}^{{commit}}"], cwd=mirror, repo=repo
+                                    )
+                                except MirrorCacheError:
+                                    self.run_git(
+                                        ["fetch", "--depth", "1", "--no-tags", "--", source, safe_req],
+                                        cwd=mirror,
+                                        repo=repo,
+                                        remote_fetch=True,
+                                        is_local_source=is_local_source,
+                                        credential_profile=credential_profile,
+                                    )
+                                    resolved = self.run_git(
+                                        ["rev-parse", "--verify", f"{safe_req}^{{commit}}"], cwd=mirror, repo=repo
+                                    )
+                                resolved_sha = validate_commit_sha(resolved)
+                                try:
+                                    branch_head = validate_commit_sha(
+                                        self.run_git(["rev-parse", "--verify", scratch_ref], cwd=mirror, repo=repo)
+                                    )
+                                    is_branch_head = resolved_sha == branch_head
+                                except MirrorCacheError:
+                                    is_branch_head = False
+                            else:
+                                resolved = self.run_git(["rev-parse", "--verify", scratch_ref], cwd=mirror, repo=repo)
+                                resolved_sha = validate_commit_sha(resolved)
+                                is_branch_head = True
+                        finally:
+                            if (mirror / "HEAD").is_file():
+                                with contextlib.suppress(MirrorCacheError, OSError):
+                                    self.run_git(["update-ref", "-d", scratch_ref], cwd=mirror, repo=repo)
 
-        self._touch_mirror(repo.id, mirror)
-        evicted = self.evict_lru_if_needed(protect_repo_id=repo.id)
-        return mirror, resolved_sha, is_branch_head, evicted
+                        self._touch_mirror(repo.id, mirror)
+                        evicted = self.evict_lru_if_needed(protect_repo_id=repo.id)
+                        return mirror, resolved_sha, is_branch_head, evicted
+                    except MirrorCacheError as exc:
+                        if attempt == 0 and _is_corrupt_mirror_error(str(exc)):
+                            _logger.warning(
+                                "Corrupt bare mirror or stale lockfile detected for repo_id=%s; quarantining and re-cloning: %s",
+                                repo.id,
+                                exc,
+                            )
+                            self._quarantine_mirror(repo.id, mirror)
+                            continue
+                        if mirror.exists():
+                            self._touch_mirror(repo.id, mirror)
+                            self.evict_lru_if_needed(protect_repo_id=repo.id)
+                        raise
+            raise MirrorCacheError(f"Failed to sync bare mirror for repo_id={repo.id}.")
+        finally:
+            self._unpin_repo(repo.id)
 
     @contextlib.contextmanager
     def checkout_worktree(self, repo: RepoRecord, mirror: Path, commit_sha: str) -> Generator[Path]:
@@ -751,22 +990,34 @@ class MirrorCache:
 
         self._pin_repo(repo.id)
         try:
-            self.run_git(["worktree", "prune"], cwd=mirror, repo=repo)
-            self.run_git(
-                ["worktree", "add", "--detach", "--force", str(wt_dir), safe_sha],
-                cwd=mirror,
-                repo=repo,
-            )
+            with self._repo_thread_lock(repo.id):
+                try:
+                    self.run_git(["worktree", "prune"], cwd=mirror, repo=repo)
+                    self.run_git(
+                        ["worktree", "add", "--detach", "--force", str(wt_dir), safe_sha],
+                        cwd=mirror,
+                        repo=repo,
+                    )
+                except MirrorCacheError as exc:
+                    if _is_corrupt_mirror_error(str(exc)):
+                        _logger.warning(
+                            "Corrupt bare mirror detected during worktree checkout for repo_id=%s; quarantining: %s",
+                            repo.id,
+                            exc,
+                        )
+                        self._quarantine_mirror(repo.id, mirror)
+                    raise
             yield wt_dir
         finally:
-            with contextlib.suppress(MirrorCacheError, OSError):
-                if (mirror / "HEAD").is_file():
-                    self.run_git(["worktree", "remove", "--force", str(wt_dir)], cwd=mirror, repo=repo)
-            with contextlib.suppress(OSError):
-                shutil.rmtree(wt_dir, ignore_errors=True)
-            with contextlib.suppress(MirrorCacheError, OSError):
-                if (mirror / "HEAD").is_file():
-                    self.run_git(["worktree", "prune"], cwd=mirror, repo=repo)
+            with self._repo_thread_lock(repo.id):
+                with contextlib.suppress(MirrorCacheError, OSError):
+                    if (mirror / "HEAD").is_file():
+                        self.run_git(["worktree", "remove", "--force", str(wt_dir)], cwd=mirror, repo=repo)
+                with contextlib.suppress(OSError):
+                    shutil.rmtree(wt_dir, ignore_errors=True)
+                with contextlib.suppress(MirrorCacheError, OSError):
+                    if (mirror / "HEAD").is_file():
+                        self.run_git(["worktree", "prune"], cwd=mirror, repo=repo)
             self._unpin_repo(repo.id)
 
     @contextlib.contextmanager
@@ -778,6 +1029,7 @@ class MirrorCache:
         branch: str | None = None,
         history_depth: int = 500,
         credential_profile: ForgeCredentialRecord | None = None,
+        job_id: int | str | None = None,
     ) -> Generator[CheckedOutWorktree]:
         """Pin repo mirror, sync shallow mirror, check out ephemeral detached worktree, and clean up in finally."""
         self._pin_repo(repo.id)
@@ -790,6 +1042,7 @@ class MirrorCache:
                 branch=target_branch,
                 history_depth=history_depth,
                 credential_profile=credential_profile,
+                job_id=job_id,
             )
             with self.checkout_worktree(repo, mirror, resolved_sha) as wt_dir:
                 yield CheckedOutWorktree(

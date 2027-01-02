@@ -389,11 +389,20 @@ def test_mirror_cache_and_poller_edge_cases(tmp_path: Path) -> None:
         cache_restarted = MirrorCache(tmp_path / "work", allow_local_paths=True)
         assert r_deep.id in cache_restarted.cached_repo_ids()
 
-        # Poller skips poll_interval_seconds=0 and marks missing remote branch as failed
+        # M12: list_repos_due_for_poll excludes poll_interval_seconds=0 so disabled repos never starve active repos!
         poller = RepoPoller(state_store=state_store, mirror_cache=cache_restarted, poll_concurrency=2)
         res = await poller.poll_once()
-        assert r_disabled_poll.id in res.skipped_disabled_repo_ids
+        assert r_disabled_poll.id not in res.enqueued_repo_ids
+        assert r_disabled_poll.id not in res.failed_repo_ids
         assert r_missing_branch.id in res.failed_repo_ids
+
+        # Defensive guard in _poll_single_repo still returns ("disabled", repo_id) if called directly
+        status_dis, rid_dis = await poller._poll_single_repo(
+            r_disabled_poll,
+            default_interval_seconds=300,
+            semaphore=asyncio.Semaphore(1),
+        )
+        assert (status_dis, rid_dis) == ("disabled", r_disabled_poll.id)
 
         # run_forever exits cleanly when stop_event is set
         stop_event = asyncio.Event()
@@ -678,10 +687,60 @@ def test_poller_branch_cap_zero_match_glob_stale_pruning_and_batch_lookup(tmp_pa
         assert sorted(cap_state.branch_heads.keys()) == ["main", "release/1.x", "release/2.x"]
         assert "indexer_poller_branches_capped_total 2" in metrics.registry.render_prometheus()
 
-        # 'release/deleted' snapshot & S3 objects were pruned; 'release/4.x' (capped) and 'main' survived!
+        # 'release/deleted' DB snapshot was pruned while S3 objects stay intact during the M11 grace window!
+        # 'release/4.x' (capped) and 'main' survived intact!
         remaining_snaps = await base_store.get_branch_latest_snapshots_for_repo(repo_cap.id)
         assert set(remaining_snaps.keys()) == {"main", "release/4.x"}
-        assert not (snap_store.root_dir / f"snapshots/repo-{repo_cap.id}/reldel.zst").exists()
+        assert (snap_store.root_dir / f"snapshots/repo-{repo_cap.id}/reldel.zst").exists()
+        assert (snap_store.root_dir / f"snapshots/repo-{repo_cap.id}/rel4.zst").exists()
+
+        # H8 + M38: stale-branch portal prefix deletion via shared delete_pruned_snapshot_keys (immediate_storage_delete=True)
+        stale_portal_prefix = f"portals/repo-{repo_cap.id}/{'e' * 40}-deadbeef01234567"
+        stale_portal_index = f"{stale_portal_prefix}/index.html"
+        stale_portal_asset = f"{stale_portal_prefix}/assets/app-12345678.js"
+        stale_zkey = f"snapshots/repo-{repo_cap.id}/staleportal.zst"
+        stale_gkey = f"snapshots/repo-{repo_cap.id}/staleportal.gz"
+        await snap_store.put_object_bytes(stale_zkey, b"z")
+        await snap_store.put_object_bytes(stale_gkey, b"g")
+        await snap_store.put_object_bytes(stale_portal_index, b"<html>stale</html>")
+        await snap_store.put_object_bytes(stale_portal_asset, b"console.log(1);")
+        await base_store.commit_snapshot(
+            SnapshotCreate(
+                repo_id=repo_cap.id,
+                commit_sha="e" * 40,
+                branch="release/stale-portal",
+                schema_version="4",
+                embedding_schema_version="",
+                uncompressed_sha256="2" * 64,
+                uncompressed_bytes=1,
+                zstd_object_key=stale_zkey,
+                zstd_sha256="2" * 64,
+                zstd_bytes=1,
+                gzip_object_key=stale_gkey,
+                gzip_sha256="2" * 64,
+                gzip_bytes=1,
+                portal_prefix=stale_portal_prefix,
+                portal_built_at=now_holder[0],
+            ),
+            update_latest=True,
+        )
+        now_holder[0] += timedelta(seconds=120)
+        poller_imm = RepoPoller(
+            state_store=base_store,
+            mirror_cache=cache,
+            snapshot_store=snap_store,
+            metrics=metrics,
+            poll_concurrency=2,
+            jitter_fraction=0.0,
+            max_matched_branches_per_repo=3,
+            immediate_storage_delete=True,
+            clock=lambda: now_holder[0],
+        )
+        await poller_imm.poll_once()
+        assert await snap_store.head_object(stale_zkey) is None
+        assert await snap_store.head_object(stale_gkey) is None
+        assert await snap_store.head_object(stale_portal_index) is None
+        assert await snap_store.head_object(stale_portal_asset) is None
         assert (snap_store.root_dir / f"snapshots/repo-{repo_cap.id}/rel4.zst").exists()
 
         # repo_zero cleared stale last_remote_sha, stayed healthy (poll_failure_count == 0), branch_heads == {}
@@ -857,3 +916,161 @@ def test_mirror_cache_and_poller_credential_profiles(tmp_path: Path) -> None:
         asyncio.run(_run())
     finally:
         tok_mgr.close()
+
+
+def test_mirror_cache_h7_h10_m12_m16_lwrk4_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify H7 (startup orphan sweep, atomic staging init, failed-fetch LRU tracking, corrupt-pack/lock quarantine),
+    H10 (unique per-job scratch refs cleaned up in finally & per-repo locks), M12 (polling-disabled repos never starve
+    active repos), M16 (GIT_CONFIG_GLOBAL/NOSYSTEM, core.symlinks=false, process-group kill on timeout), and L-WORKER-4
+    (evict_lru_if_needed runs recursive scan/rmtree outside self._lock).
+    """
+    import signal
+
+    origins_dir = tmp_path / "origins"
+    origin, shas = _create_bare_repo(origins_dir, "hardened", payload_kb=16, commits=2)
+
+    # 1. H7: Startup sweeps orphan worktrees/, tmp/, .init-repo-*, .corrupt-repo-*, and headless repo-*.git dirs
+    work_dir = tmp_path / "work"
+    (work_dir / "worktrees" / "orphan-wt").mkdir(parents=True)
+    (work_dir / "worktrees" / "orphan-wt" / "file.txt").write_text("stale", encoding="utf-8")
+    (work_dir / "tmp" / "eidos-askpass-stale").mkdir(parents=True)
+    (work_dir / "mirrors" / ".init-repo-99-abc").mkdir(parents=True)
+    (work_dir / "mirrors" / "repo-88.git").mkdir(parents=True)  # headless partial mirror!
+
+    cache = MirrorCache(work_dir, max_mirror_disk_mb=64, allow_local_paths=True)
+    assert list(cache.worktrees_dir.iterdir()) == []
+    assert list(cache.tmp_dir.iterdir()) == []
+    assert not (cache.mirrors_dir / ".init-repo-99-abc").exists()
+    assert not (cache.mirrors_dir / "repo-88.git").exists()
+
+    # 2. H10: Unique per-job scratch ref `refs/eidos/job-{job_id}` cleaned up in finally!
+    store = _new_fake_store()
+    repo = asyncio.run(store.create_repo(forge="bare_git", slug="org/hardened", clone_url=str(origin)))
+    mirror, resolved_sha, is_head, _ = cache.sync_mirror(repo, job_id=777)
+    assert resolved_sha == shas[-1] and is_head is True
+    refs_out = _run_git(["for-each-ref", "refs/eidos/"], cwd=mirror)
+    assert refs_out == "", f"Expected per-job scratch ref cleaned up, found: {refs_out!r}"
+
+    # Invalid job_id rejected cleanly
+    with pytest.raises(MirrorCacheError, match="Invalid job_id"):
+        cache.sync_mirror(repo, job_id="../evil")
+
+    # 3. H7: Stale lockfile & corrupt packfile auto-quarantine and re-clone cleanly!
+    (mirror / "config.lock").write_text("stale-lock", encoding="utf-8")
+    mirror_after_lock, sha_after_lock, _, _ = cache.sync_mirror(repo, job_id=778)
+    assert sha_after_lock == shas[-1]
+    assert not (mirror_after_lock / "config.lock").exists()
+    assert not any(p.name.startswith(".corrupt-") for p in cache.mirrors_dir.iterdir())
+
+    # Corrupt HEAD inside bare mirror -> auto-quarantine & clean re-clone!
+    (mirror_after_lock / "HEAD").write_text("corrupt-not-a-ref\n", encoding="utf-8")
+    _, sha_after_corrupt, _, _ = cache.sync_mirror(repo, job_id=779)
+    assert sha_after_corrupt == shas[-1]
+
+    # 4. H7: Atomic staging init leaves zero partial mirror dirs if `git init` fails; failed initial fetch tracked in LRU!
+    bad_origin_repo = asyncio.run(
+        store.create_repo(forge="bare_git", slug="org/bad-fetch", clone_url=str(tmp_path / "does-not-exist.git"))
+    )
+    with pytest.raises(MirrorCacheError):
+        cache.sync_mirror(bad_origin_repo, job_id=780)
+    assert bad_origin_repo.id in cache.cached_repo_ids()
+    assert cache.total_mirror_disk_bytes() > 0
+
+    # 5. M16: GIT_CONFIG_GLOBAL=/dev/null, GIT_CONFIG_NOSYSTEM=1, core.symlinks=false, AND killpg on timeout!
+    env_log = tmp_path / "git-env.json"
+    child_pid_file = tmp_path / "grandchild.pid"
+    spy_git = tmp_path / "spy-git-m16"
+    spy_git.write_text(
+        textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import os, subprocess, sys, time
+            from pathlib import Path
+            import orjson
+
+            Path({str(env_log)!r}).write_bytes(orjson.dumps({{
+                "argv": sys.argv[1:],
+                "GIT_CONFIG_GLOBAL": os.environ.get("GIT_CONFIG_GLOBAL"),
+                "GIT_CONFIG_NOSYSTEM": os.environ.get("GIT_CONFIG_NOSYSTEM"),
+                "GIT_TERMINAL_PROMPT": os.environ.get("GIT_TERMINAL_PROMPT"),
+            }}))
+            if "hang-pgroup" in " ".join(sys.argv[1:]):
+                grandchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+                Path({str(child_pid_file)!r}).write_text(str(grandchild.pid), encoding="utf-8")
+                time.sleep(30)
+            print("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\trefs/heads/main")
+            """
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(spy_git, 0o755)
+    m16_cache = MirrorCache(tmp_path / "m16-work", git_binary=str(spy_git), git_timeout_seconds=1)
+    r_env = asyncio.run(store.create_repo(forge="github", slug="acme/env-check", enabled=False))
+    assert m16_cache.ls_remote_head(r_env) == "a" * 40
+    import orjson
+
+    captured = orjson.loads(env_log.read_bytes())
+    assert captured["GIT_CONFIG_GLOBAL"] == "/dev/null"
+    assert captured["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert captured["GIT_TERMINAL_PROMPT"] == "0"
+    assert "core.symlinks=false" in captured["argv"]
+
+    r_hang = asyncio.run(store.create_repo(forge="github", slug="acme/hang-pgroup", enabled=False))
+    with pytest.raises(MirrorCacheError, match="timed out"):
+        m16_cache.ls_remote_head(r_hang, timeout=1)
+    if child_pid_file.is_file():
+        gc_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        # Give OS a moment to reap killed process group member; kill(pid, 0) must raise ProcessLookupError!
+        deadline = time.monotonic() + 2.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(gc_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        if alive:
+            os.kill(gc_pid, signal.SIGKILL)
+        assert not alive, f"Grandchild PID {gc_pid} survived git timeout (process group not killed!)"
+
+    # 6. L-WORKER-4: evict_lru_if_needed measures disk usage & deletes OUTSIDE self._lock!
+    lock_was_free_during_scan: list[bool] = []
+    import worker_indexer.services.mirror_cache as mc_mod
+
+    orig_dir_size = mc_mod._directory_size_bytes
+
+    def _spy_dir_size(root: Path) -> int:
+        acquired = cache._lock.acquire(blocking=False)
+        if acquired:
+            cache._lock.release()
+        lock_was_free_during_scan.append(acquired)
+        return orig_dir_size(root)
+
+    monkeypatch.setattr(mc_mod, "_directory_size_bytes", _spy_dir_size)
+    cache.evict_lru_if_needed()
+    monkeypatch.undo()
+    assert lock_was_free_during_scan and all(lock_was_free_during_scan)
+
+    # 7. M12: Polling-disabled repos (poll_interval_seconds=0, next_poll_at=None) NEVER starve active repos even with batch_limit=1!
+    async def _check_m12() -> None:
+        m12_store = _new_fake_store()
+        await m12_store.update_server_settings(default_poll_interval_seconds=60)
+        for idx in range(5):
+            await m12_store.create_repo(
+                forge="bare_git",
+                slug=f"org/disabled-{idx}",
+                clone_url=str(origin),
+                poll_interval_seconds=0,
+            )
+        active = await m12_store.create_repo(
+            forge="bare_git",
+            slug="org/active-one",
+            clone_url=str(origin),
+            poll_interval_seconds=60,
+        )
+        poller = RepoPoller(state_store=m12_store, mirror_cache=cache, batch_limit=1, jitter_fraction=0.0)
+        res = await poller.poll_once()
+        assert res.enqueued_repo_ids == (active.id,)
+
+    asyncio.run(_check_m12())

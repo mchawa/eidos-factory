@@ -123,7 +123,14 @@ class IndexJob(WorkerIndexerSQLModel, table=True):
             unique=True,
             postgresql_where=text("status = 'running'"),
         ),
-        Index("idx_index_jobs_claim", "status", "run_after", "priority", "id"),
+        Index(
+            "idx_index_jobs_claim",
+            "status",
+            "run_after",
+            "priority",
+            "id",
+            postgresql_where=text("status = 'queued'"),
+        ),
         Index(
             "idx_index_jobs_lease",
             "status",
@@ -131,6 +138,7 @@ class IndexJob(WorkerIndexerSQLModel, table=True):
             postgresql_where=text("status = 'running'"),
         ),
         Index("idx_index_jobs_repo_created", "repo_id", desc("created_at")),
+        Index("idx_index_jobs_snapshot_id", "snapshot_id"),
     )
 
     id: int | None = Field(default=None, sa_column=Column(BigInteger(), primary_key=True, autoincrement=True))

@@ -66,7 +66,7 @@ export const SAMPLE_BULK_YAML = [
 ].join("\n");
 
 export type BulkParseResult =
-  | { ok: true; payload: BulkReposInput }
+  | { ok: true; payload: BulkReposInput; manifestTriggerRebuild?: boolean }
   | { ok: false; error: string };
 
 function stripYamlInlineComment(raw: string): string {
@@ -350,6 +350,17 @@ function validateRepoEntry(entry: unknown, index: number): { ok: true; repo: Rep
   const indexEnabled = parseBool(obj.index_enabled, true, "index_enabled");
   if (typeof indexEnabled === "string") return { ok: false, error: indexEnabled };
 
+  let itemTriggerRebuild: boolean | undefined;
+  if (obj.trigger_rebuild !== undefined && obj.trigger_rebuild !== null) {
+    if (typeof obj.trigger_rebuild !== "boolean") {
+      return {
+        ok: false,
+        error: `${prefix} (${slugRes.value}): 'trigger_rebuild' must be a boolean.`,
+      };
+    }
+    itemTriggerRebuild = obj.trigger_rebuild;
+  }
+
   let portalEnabled: boolean | null | undefined;
   if (obj.portal_enabled === undefined) {
     portalEnabled = undefined;
@@ -527,6 +538,7 @@ function validateRepoEntry(entry: unknown, index: number): { ok: true; repo: Rep
       enabled,
       index_enabled: indexEnabled,
       ...(portalEnabled !== undefined ? { portal_enabled: portalEnabled } : {}),
+      ...(itemTriggerRebuild !== undefined ? { trigger_rebuild: itemTriggerRebuild } : {}),
       history_depth: depthRes.value,
       max_snapshots: maxSnapsRes.value,
       poll_interval_seconds: pollRes.value,
@@ -540,6 +552,7 @@ function validateRepoEntry(entry: unknown, index: number): { ok: true; repo: Rep
 export function parseBulkReposInput(
   raw: string,
   defaultTriggerRebuild = false,
+  opts: { overrideTriggerRebuild?: boolean } = {},
 ): BulkParseResult {
   const trimmed = raw.trim();
   if (!trimmed) {
@@ -606,11 +619,15 @@ export function parseBulkReposInput(
     repos.push(res.repo);
   }
 
-  const triggerRebuild =
-    typeof triggerRebuildFromDoc === "boolean" ? triggerRebuildFromDoc : defaultTriggerRebuild;
+  const manifestTriggerRebuild =
+    typeof triggerRebuildFromDoc === "boolean" ? triggerRebuildFromDoc : undefined;
+  const triggerRebuild = opts.overrideTriggerRebuild
+    ? defaultTriggerRebuild
+    : (manifestTriggerRebuild ?? defaultTriggerRebuild);
 
   return {
     ok: true,
+    manifestTriggerRebuild,
     payload: {
       repos,
       trigger_rebuild: triggerRebuild,

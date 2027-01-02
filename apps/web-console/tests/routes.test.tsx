@@ -16,9 +16,11 @@ import type {
 } from "../app/lib/types";
 import ConsoleLayout, { shouldRevalidate } from "../app/routes/console-layout";
 import { loader as healthzLoader } from "../app/routes/healthz";
+import * as rootModule from "../app/root";
 import LoginPage from "../app/routes/login";
 import JobsQueuePage, {
   action as jobsAction,
+  ErrorBoundary as JobsErrorBoundary,
   loader as jobsLoader,
   meta as jobsMeta,
 } from "../app/routes/jobs";
@@ -36,17 +38,20 @@ import {
 } from "../app/routes/repo-snapshots";
 import ReposOverviewPage, {
   action as reposAction,
+  ErrorBoundary as ReposErrorBoundary,
   loader as reposLoader,
   meta as reposMeta,
 } from "../app/routes/repos";
 import ServerSettingsPage, {
   action as settingsAction,
   discoveryStatusTone,
+  ErrorBoundary as SettingsErrorBoundary,
   loader as settingsLoader,
   meta as settingsMeta,
 } from "../app/routes/settings";
 import ApiTokensPage, {
   action as tokensAction,
+  ErrorBoundary as TokensErrorBoundary,
   loader as tokensLoader,
   meta as tokensMeta,
 } from "../app/routes/tokens";
@@ -444,7 +449,11 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
           }
         }
         return fn({
-          request: new Request(url, { method: "POST", headers: { Cookie: cookie }, body: fd }),
+          request: new Request(url, {
+            method: "POST",
+            headers: { Cookie: cookie, Origin: new URL(url).origin },
+            body: fd,
+          }),
           params: {},
           context: {},
         } as never);
@@ -584,7 +593,7 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
       })) as Response;
       expect(adminSelectedErr.status).toBe(400);
 
-      const createdTok = await postForm(tokensAction, "http://console.local/tokens", {
+      const createdTokRes = (await postForm(tokensAction, "http://console.local/tokens", {
         intent: "create_token",
         name: "ci-reader",
         role: "read",
@@ -592,18 +601,25 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
         repo_ids: ["1"],
         rate_limit_rpm: "90",
         expires_in_days: "30",
-      });
-      expect(createdTok).toMatchObject({
+      })) as Response;
+      expect(createdTokRes).toBeInstanceOf(Response);
+      expect(createdTokRes.status).toBe(200);
+      expect(createdTokRes.headers.get("Cache-Control")).toBe("no-store");
+      expect(await createdTokRes.json()).toMatchObject({
         ok: true,
         createdToken: { plaintext_token: "eidos_rk_reveal_once_sample_value" },
       });
 
-      expect(
-        await postForm(tokensAction, "http://console.local/tokens", {
-          intent: "revoke_token",
-          token_id: "7",
-        }),
-      ).toMatchObject({ ok: true, message: expect.stringContaining("#7") });
+      const revokedTokRes = (await postForm(tokensAction, "http://console.local/tokens", {
+        intent: "revoke_token",
+        token_id: "7",
+      })) as Response;
+      expect(revokedTokRes).toBeInstanceOf(Response);
+      expect(revokedTokRes.headers.get("Cache-Control")).toBe("no-store");
+      expect(await revokedTokRes.json()).toMatchObject({
+        ok: true,
+        message: expect.stringContaining("#7"),
+      });
 
       // Settings & Audit loader + PUT /v1/admin/settings + validation
       const settingsLoaded = await settingsLoader({
@@ -1190,7 +1206,7 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
       const res = await reposAction({
         request: new Request("http://console.local/", {
           method: "POST",
-          headers: { Cookie: cookie },
+          headers: { Cookie: cookie, Origin: "http://console.local" },
           body: fd,
         }),
         params: {},
@@ -1227,7 +1243,7 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
       const res = await reposAction({
         request: new Request("http://console.local/", {
           method: "POST",
-          headers: { Cookie: cookie },
+          headers: { Cookie: cookie, Origin: "http://console.local" },
           body: fd,
         }),
         params: {},
@@ -1415,7 +1431,27 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
       expect(capturedCalls[0]!.headers.get("cookie")).toBeNull();
       expect(capturedCalls[0]!.headers.get("authorization")).toBeNull();
 
-      // Reverse-proxy / TLS-termination HTTPS CSP origin derivation
+      // M8: X-Forwarded-Proto/Host ignored by default unless CONSOLE_TRUST_PROXY_HEADERS=true
+      const untrustedFwdResp = await portalProxyLoader(
+        makeArgs(
+          `http://web-console:3000/portal/${sampleTicket}/`,
+          { ticket: sampleTicket, "*": "" },
+          "/portal/:ticket/*",
+          {
+            headers: {
+              "X-Forwarded-Proto": "https",
+              "X-Forwarded-Host": "spoofed.acme.example",
+            },
+          },
+        ),
+      );
+      expect(untrustedFwdResp.status).toBe(200);
+      const untrustedFwdCsp = untrustedFwdResp.headers.get("Content-Security-Policy") ?? "";
+      expect(untrustedFwdCsp).toContain("script-src 'unsafe-inline' http://web-console:3000;");
+      expect(untrustedFwdCsp).not.toContain("spoofed.acme.example");
+
+      // Reverse-proxy / TLS-termination HTTPS CSP origin derivation when CONSOLE_TRUST_PROXY_HEADERS=true
+      process.env.CONSOLE_TRUST_PROXY_HEADERS = "true";
       const fwdHttpsResp = await portalProxyLoader(
         makeArgs(
           `http://web-console:3000/portal/${sampleTicket}/`,
@@ -1435,6 +1471,7 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
       expect(fwdHttpsCsp).toContain("style-src 'unsafe-inline' https://console.acme.example;");
       expect(fwdHttpsCsp).toContain("connect-src https://console.acme.example;");
       expect(fwdHttpsCsp).not.toContain("http://web-console:3000");
+      delete process.env.CONSOLE_TRUST_PROXY_HEADERS;
 
       // CONSOLE_COOKIE_SECURE=true upgrades scheme to https: even without X-Forwarded-Proto
       process.env.CONSOLE_COOKIE_SECURE = "true";
@@ -1452,6 +1489,7 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
 
       // CONSOLE_PUBLIC_ORIGIN takes precedence over internal request host and forwarded headers
       process.env.CONSOLE_PUBLIC_ORIGIN = "https://portal.acme.example";
+      process.env.CONSOLE_TRUST_PROXY_HEADERS = "true";
       const publicOriginResp = await portalProxyLoader(
         makeArgs(
           `http://web-console:3000/portal/${sampleTicket}/`,
@@ -1465,8 +1503,9 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
       expect(publicOriginCsp).toContain("connect-src https://portal.acme.example;");
       expect(publicOriginCsp).not.toContain("spoofed.internal");
       delete process.env.CONSOLE_PUBLIC_ORIGIN;
+      delete process.env.CONSOLE_TRUST_PROXY_HEADERS;
 
-      // Host-header injection in X-Forwarded-Host fails closed to origin-less CSP
+      // Host-header injection in X-Forwarded-Host fails closed to origin-less CSP when proxy headers trusted
       expect(
         resolvePortalProxyOrigin(
           new Request("http://web-console:3000/portal/v1.a.b/", {
@@ -1475,7 +1514,7 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
               "X-Forwarded-Host": "evil.example; script-src *",
             },
           }),
-          {},
+          { CONSOLE_TRUST_PROXY_HEADERS: "true" },
         ),
       ).toBeNull();
       expect(
@@ -1483,7 +1522,7 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
           new Request("http://web-console:3000/portal/v1.a.b/", {
             headers: { "X-Forwarded-Proto": "https", Host: "console.host.example" },
           }),
-          {},
+          { CONSOLE_TRUST_PROXY_HEADERS: "true" },
         ),
       ).toBe("https://console.host.example");
 
@@ -1743,7 +1782,7 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
       const badRebuildRes = (await reposAction({
         request: new Request("http://console.local/", {
           method: "POST",
-          headers: { Cookie: cookie },
+          headers: { Cookie: cookie, Origin: "http://console.local" },
           body: badRebuildFd,
         }),
         params: {},
@@ -1951,7 +1990,7 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
         await settingsAction({
           request: new Request("http://console.local/settings", {
             method: "POST",
-            headers: { Cookie: cookie },
+            headers: { Cookie: cookie, Origin: "http://console.local" },
             body: createFd,
           }),
           params: {},
@@ -1966,7 +2005,7 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
       const delRes = (await settingsAction({
         request: new Request("http://console.local/settings", {
           method: "POST",
-          headers: { Cookie: cookie },
+          headers: { Cookie: cookie, Origin: "http://console.local" },
           body: delFd,
         }),
         params: {},
@@ -1988,7 +2027,7 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
         await settingsAction({
           request: new Request("http://console.local/settings", {
             method: "POST",
-            headers: { Cookie: cookie },
+            headers: { Cookie: cookie, Origin: "http://console.local" },
             body: discFd,
           }),
           params: {},
@@ -2731,4 +2770,408 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
       else process.env.API_INDEX_URL = origApiUrl;
     }
   });
+
+  it("rejects cross-origin and missing-Origin POST actions with 403 across all mutating routes (H15)", async () => {
+    await withAdminCookie(async (cookie) => {
+      const routes: Array<{
+        name: string;
+        fn: (args: never) => Promise<unknown>;
+        url: string;
+        fields: Record<string, string>;
+      }> = [
+        { name: "repos", fn: reposAction, url: "http://console.local/", fields: { intent: "delete_repo", repo_id: "1" } },
+        { name: "jobs", fn: jobsAction, url: "http://console.local/jobs", fields: { intent: "cancel_job", job_id: "42" } },
+        { name: "tokens", fn: tokensAction, url: "http://console.local/tokens", fields: { intent: "revoke_token", token_id: "7" } },
+        {
+          name: "settings-credential",
+          fn: settingsAction,
+          url: "http://console.local/settings",
+          fields: { intent: "delete_credential", credential_id: "7" },
+        },
+      ];
+
+      const badHeadersList: Array<Record<string, string>> = [
+        { Cookie: cookie },
+        { Cookie: cookie, Origin: "http://evil.console.local" },
+        { Cookie: cookie, "Sec-Fetch-Site": "same-site", Origin: "http://docs.console.local" },
+      ];
+      for (const r of routes) {
+        for (const badHeaders of badHeadersList) {
+          const fd = new FormData();
+          for (const [k, v] of Object.entries(r.fields)) fd.set(k, v);
+          await expect(
+            r.fn({
+              request: new Request(r.url, { method: "POST", headers: badHeaders, body: fd }),
+              params: {},
+              context: {},
+            } as never),
+            `${r.name} should reject CSRF headers`,
+          ).rejects.toSatisfy((res: unknown) => res instanceof Response && res.status === 403);
+        }
+      }
+    });
+  });
+
+  it("preserves HTTP 400 BulkImport per-item errors[] in server action & renders them cleanly in BulkImportSheet (M26, L-WEB-6)", async () => {
+    const user = userEvent.setup();
+
+    await withAdminCookie(async (cookie) => {
+      vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+        Response.json(
+          {
+            error: "Bulk import validation failed for 2 item(s).",
+            errors: [
+              { index: 0, slug: "acme/one", error: "clone_url blocked by SSRF policy" },
+              { index: 1, slug: "acme/two", error: "token_env not in ALLOWED_SECRET_ENVS" },
+            ],
+          },
+          { status: 400 },
+        ),
+      );
+      const fd = new FormData();
+      fd.set("intent", "bulk_import");
+      fd.set(
+        "manifest",
+        JSON.stringify([
+          { slug: "acme/one", forge: "github", clone_url: "https://github.com/acme/one.git" },
+          { slug: "acme/two", forge: "github", token_env: "CUSTOM_TOK" },
+        ]),
+      );
+      const res = (await reposAction({
+        request: new Request("http://console.local/", {
+          method: "POST",
+          headers: { Cookie: cookie, Origin: "http://console.local" },
+          body: fd,
+        }),
+        params: {},
+        context: {},
+      } as never)) as Response;
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({
+        error: "Bulk import validation failed for 2 item(s).",
+        errors: [
+          { index: 0, slug: "acme/one", error: "clone_url blocked by SSRF policy" },
+          { index: 1, slug: "acme/two", error: "token_env not in ALLOWED_SECRET_ENVS" },
+        ],
+      });
+    });
+
+    const BulkErrStub = createRoutesStub([
+      {
+        path: "/",
+        Component: ConsoleLayout,
+        HydrateFallback: () => null,
+        loader: () => ({ actor: "ops@acme", overview: SAMPLE_OVERVIEW, backendError: null }),
+        children: [
+          {
+            index: true,
+            Component: ReposOverviewPage,
+            HydrateFallback: () => null,
+            loader: () => ({
+              repos: SAMPLE_REPOS,
+              total: 2,
+              page: 1,
+              pageSize: 50,
+              filters: { q: "", forge: "", enabled: "" },
+              settings: SAMPLE_SETTINGS,
+              serverNowMs: Date.parse("2026-12-30T12:00:00Z"),
+            }),
+            action: async () =>
+              Response.json(
+                {
+                  error: "Bulk import validation failed for 2 item(s).",
+                  errors: [
+                    { index: 0, slug: "acme/payments", error: "clone_url blocked by SSRF policy" },
+                    { index: 1, slug: "acme/billing", error: "token_env not allowlisted" },
+                  ],
+                },
+                { status: 400 },
+              ),
+          },
+        ],
+      },
+    ]);
+
+    render(<BulkErrStub initialEntries={["/"]} />);
+    await user.click(await screen.findByRole("button", { name: /Bulk Import/i }));
+    const dialog = await screen.findByRole("dialog");
+
+    // L-WEB-6: oversized file rejected & input reset cleanly
+    const fileInput = dialog.querySelector("#bulk-import-file-input") as HTMLInputElement;
+    const hugeFile = new File([new Uint8Array(2 * 1024 * 1024 + 10)], "huge.json", {
+      type: "application/json",
+    });
+    await user.upload(fileInput, hugeFile);
+    expect(await within(dialog).findByText(/exceeds the 2\.0 MiB bulk import limit/i)).toBeInTheDocument();
+    expect(fileInput.value).toBe("");
+
+    await user.click(within(dialog).getByRole("button", { name: "Load YAML Example" }));
+    await user.click(within(dialog).getByRole("button", { name: /Import 2 Repos/i }));
+
+    expect(await within(dialog).findByText(/Bulk import validation failed for 2 item\(s\)\./i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/Item #1 \(acme\/payments\):/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/clone_url blocked by SSRF policy/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/Item #2 \(acme\/billing\):/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/token_env not allowlisted/)).toBeInTheDocument();
+  });
+
+  it("keeps ConsoleLayout shell (sidebar, offline banner, Refresh, Logout) mounted on child loader 503 with <h1> heading (M28, L-WEB-5, L-WEB-8)", async () => {
+    const DegradedStub = createRoutesStub([
+      {
+        path: "/",
+        Component: ConsoleLayout,
+        HydrateFallback: () => null,
+        loader: () => ({
+          actor: "ops@acme",
+          expiresAt: "2026-12-31T00:00:00Z",
+          overview: null,
+          backendError: "API Index server unreachable: ECONNREFUSED",
+        }),
+        children: [
+          {
+            index: true,
+            Component: ReposOverviewPage,
+            ErrorBoundary: ReposErrorBoundary,
+            HydrateFallback: () => null,
+            loader: () => {
+              throw new Response("API Index server unreachable: ECONNREFUSED", { status: 503 });
+            },
+          },
+          {
+            path: "jobs",
+            Component: JobsQueuePage,
+            ErrorBoundary: JobsErrorBoundary,
+            HydrateFallback: () => null,
+            loader: () => {
+              throw new Response("Jobs upstream 503", { status: 503 });
+            },
+          },
+          {
+            path: "tokens",
+            Component: ApiTokensPage,
+            ErrorBoundary: TokensErrorBoundary,
+            HydrateFallback: () => null,
+            loader: () => {
+              throw new Response("Tokens upstream 503", { status: 503 });
+            },
+          },
+          {
+            path: "settings",
+            Component: ServerSettingsPage,
+            ErrorBoundary: SettingsErrorBoundary,
+            HydrateFallback: () => null,
+            loader: () => {
+              throw new Response("Settings upstream 503", { status: 503 });
+            },
+          },
+        ],
+      },
+    ]);
+
+    render(<DegradedStub initialEntries={["/"]} />);
+    // Child ErrorBoundary renders inside Outlet with proper <h1> heading (L-WEB-8)
+    const errHeading = await screen.findByRole("heading", { level: 1, name: /HTTP 503/i });
+    expect(errHeading).toBeInTheDocument();
+    // ConsoleLayout shell stays mounted: sidebar nav, offline status pill, offline banner, Refresh, Logout
+    expect(screen.getByRole("navigation", { name: "Primary console navigation" })).toBeInTheDocument();
+    expect(document.getElementById("api-index-status")).toHaveTextContent("API Offline");
+    expect(document.getElementById("layout-backend-error")).toHaveTextContent("ECONNREFUSED");
+    expect(document.getElementById("refresh-telemetry-btn")).toBeInTheDocument();
+    expect(document.querySelectorAll("#logout-btn")).toHaveLength(1);
+    // WCAG 2.5.3 Label in Name + aria-pressed on density/theme toggles
+    expect(document.getElementById("density-toggle-btn")).toHaveAttribute("aria-pressed", "false");
+    expect(document.getElementById("density-toggle-btn")).toHaveAttribute("aria-label", "Compact density");
+    expect(document.getElementById("theme-toggle-btn")).toHaveAttribute("aria-pressed", "false");
+    expect(document.getElementById("theme-toggle-btn")).toHaveAttribute("aria-label", "Dark mode");
+    // L-WEB-3: root.tsx has no external Google Fonts links
+    expect("links" in rootModule).toBe(false);
+  });
+
+  it("handles out-of-range pagination (M30), invalid /jobs repo_id feedback & immutable edit forge (M32), paginated /tokens + repo selector (M27), and WCAG 2.2 tabs/a11y/SheetBody (M33, L-WEB-1, L-WEB-7)", async () => {
+    const user = userEvent.setup();
+
+    // 1. /jobs?repo_id=abc surfaces validation error without silently calling api-index
+    await withAdminCookie(async (cookie) => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      const badJobs = await jobsLoader({
+        request: new Request("http://console.local/jobs?repo_id=abc", {
+          headers: { Cookie: cookie },
+        }),
+        params: {},
+        context: {},
+      } as never);
+      expect(badJobs.jobs).toEqual([]);
+      expect(badJobs.repoIdError).toContain("positive integer");
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // M27: /tokens?status=active&page=2 forwards include_revoked=false, limit=50, offset=50
+      const tokenUrls: string[] = [];
+      fetchSpy.mockImplementation(async (input) => {
+        tokenUrls.push(String(input));
+        return Response.json({ items: [], total: 120, limit: 50, offset: 50 });
+      });
+      const tokLoaded = await tokensLoader({
+        request: new Request("http://console.local/tokens?status=active&page=2&repo_q=pay&repo_page=2", {
+          headers: { Cookie: cookie },
+        }),
+        params: {},
+        context: {},
+      } as never);
+      expect(tokLoaded.total).toBe(120);
+      expect(tokLoaded.statusFilter).toBe("active");
+      expect(tokenUrls.some((u) => u.includes("/v1/admin/tokens?include_revoked=false&limit=50&offset=50"))).toBe(true);
+      expect(tokenUrls.some((u) => u.includes("/v1/admin/repos?q=pay&limit=50&offset=50"))).toBe(true);
+    });
+
+    // 2. UI verification across /, /jobs, /tokens, /settings
+    const duplicateSlugRepos: AdminRepoItem[] = [
+      { ...SAMPLE_REPOS[0]!, id: 1, forge: "github", slug: "acme/shared" },
+      { ...SAMPLE_REPOS[0]!, id: 2, forge: "gitlab", slug: "acme/shared" },
+    ];
+    const dupSlugToken: ApiTokenRecord = {
+      ...SAMPLE_TOKENS[0]!,
+      id: 99,
+      repo_ids: [1, 2],
+    };
+
+    const UxStub = createRoutesStub([
+      {
+        path: "/",
+        Component: ConsoleLayout,
+        HydrateFallback: () => null,
+        loader: () => ({ actor: "ops@acme", overview: SAMPLE_OVERVIEW, backendError: null }),
+        children: [
+          {
+            index: true,
+            Component: ReposOverviewPage,
+            HydrateFallback: () => null,
+            loader: ({ request }) => {
+              const p = Number(new URL(request.url).searchParams.get("page") || "1");
+              return {
+                repos: p > 1 ? [] : SAMPLE_REPOS,
+                total: 2,
+                page: p,
+                pageSize: 50,
+                filters: { q: "", forge: "", enabled: "" },
+                settings: SAMPLE_SETTINGS,
+                serverNowMs: Date.parse("2026-12-30T12:00:00Z"),
+              };
+            },
+          },
+          {
+            path: "jobs",
+            Component: JobsQueuePage,
+            HydrateFallback: () => null,
+            loader: () => ({
+              jobs: [],
+              total: 2,
+              page: 3,
+              pageSize: 50,
+              filters: { status: "failed", repoId: "abc" },
+              repoIdError: "Repository ID must be a positive integer.",
+              serverNowMs: Date.parse("2026-12-30T12:00:00Z"),
+            }),
+          },
+          {
+            path: "tokens",
+            Component: ApiTokensPage,
+            HydrateFallback: () => null,
+            loader: () => ({
+              tokens: [dupSlugToken],
+              total: 120,
+              page: 1,
+              pageSize: 50,
+              statusFilter: "all" as const,
+              repos: duplicateSlugRepos,
+              reposTotal: 600,
+              repoPage: 1,
+              repoPageSize: 50,
+              repoQuery: "",
+              serverNowMs: Date.parse("2026-12-30T12:00:00Z"),
+            }),
+          },
+          {
+            path: "settings",
+            Component: ServerSettingsPage,
+            HydrateFallback: () => null,
+            loader: () => ({
+              settings: SAMPLE_SETTINGS,
+              audit: [],
+              auditTotal: 1,
+              discoverySources: [SAMPLE_DISCOVERY_SOURCE],
+              discoveryTotal: 1,
+              credentials: [],
+              credentialsTotal: 0,
+              credentialsError: null,
+              page: 4,
+              pageSize: 50,
+              filters: { actor: "", action: "", targetType: "" },
+              serverNowMs: Date.parse("2026-12-30T12:00:00Z"),
+            }),
+          },
+        ],
+      },
+    ]);
+
+    // M30 on `/` page=5 -> out-of-range message + Back to page 1 button, then edit forge is disabled (M32)
+    render(<UxStub initialEntries={["/?page=5"]} />);
+    expect(await screen.findByText(/Page 5 is out of range/i)).toBeInTheDocument();
+    const backBtn = screen.getAllByRole("button", { name: "Back to page 1" })[0]!;
+    await user.click(backBtn);
+    expect(await screen.findByText("acme/payments")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Edit repository acme/payments" }));
+    const editRepoDialog = await screen.findByRole("dialog");
+    expect(within(editRepoDialog).getByLabelText("Git Forge")).toBeDisabled();
+    expect(within(editRepoDialog).getByText("Forge cannot be changed after creation.")).toBeInTheDocument();
+    await user.click(within(editRepoDialog).getByRole("button", { name: "Cancel" }));
+
+    // M32 + M33 on `/jobs` -> invalid repo_id alert + aria-invalid + status pill aria-pressed
+    await user.click(screen.getByRole("link", { name: /Index Jobs/i }));
+    expect(await screen.findByText("Repository ID must be a positive integer.")).toBeInTheDocument();
+    expect(document.getElementById("jobs-repo-filter")).toHaveAttribute("aria-invalid", "true");
+    expect(screen.getByRole("button", { name: "failed" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "All" })).toHaveAttribute("aria-pressed", "false");
+
+    // M27 + M33 + L-WEB-7 on `/tokens` -> total (120), pagination, labeled repo search, server pagination for 600 repos
+    await user.click(screen.getByRole("link", { name: /API Tokens/i }));
+    expect(await screen.findByText("Managed API Tokens (120)")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "All Tokens" })).toHaveAttribute("aria-pressed", "true");
+    await user.click(screen.getByRole("button", { name: /Create API Token/i }));
+    const tokDialog = await screen.findByRole("dialog");
+    await user.selectOptions(within(tokDialog).getByLabelText("Repository Scope"), "selected_repos");
+    expect(within(tokDialog).getByLabelText("Filter repositories by slug")).toBeInTheDocument();
+    expect(within(tokDialog).getByText(/Page 1 of 12 \(600 repos\)/i)).toBeInTheDocument();
+    await user.click(within(tokDialog).getByRole("button", { name: "Cancel" }));
+
+    // M30 + M33 + L-WEB-1 on `/settings` -> out-of-range audit page, ARIA tabpanel + ArrowRight nav across all 3 tabs, SheetBody padding
+    await user.click(screen.getByRole("link", { name: /Settings & Audit/i }));
+    expect(await screen.findByText(/Page 4 is out of range/i)).toBeInTheDocument();
+    const generalTab = document.getElementById("settings-tab-general")!;
+    expect(generalTab).toHaveAttribute("aria-controls", "settings-panel-general");
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", "settings-tab-general");
+
+    generalTab.focus();
+    await user.keyboard("{ArrowRight}");
+    const credTab = document.getElementById("settings-tab-credentials")!;
+    expect(credTab).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", "settings-tab-credentials");
+
+    // L-WEB-1: Credential drawer has SheetBody
+    await user.click(document.getElementById("add-credential-btn")!);
+    const credDialog = await screen.findByRole("dialog");
+    expect(credDialog.querySelector('[data-slot="sheet-body"]')).not.toBeNull();
+    await user.click(within(credDialog).getByRole("button", { name: "Cancel" }));
+
+    // ArrowRight again -> Discovery Sources tab + SheetBody on Discovery drawer
+    credTab.focus();
+    await user.keyboard("{ArrowRight}");
+    const discTab = document.getElementById("settings-tab-discovery")!;
+    expect(discTab).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", "settings-tab-discovery");
+
+    await user.click(document.getElementById("add-discovery-source-btn")!);
+    const discDialog = await screen.findByRole("dialog");
+    expect(discDialog.querySelector('[data-slot="sheet-body"]')).not.toBeNull();
+  }, 15_000);
 });

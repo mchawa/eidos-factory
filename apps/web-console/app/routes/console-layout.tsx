@@ -20,6 +20,7 @@ import {
   useNavigation,
   useRevalidator,
   useRouteError,
+  useRouteLoaderData,
   type ShouldRevalidateFunctionArgs,
 } from "react-router";
 
@@ -92,10 +93,12 @@ export async function loader({ request }: Route.LoaderArgs) {
 function SidebarNavContent({
   actor,
   overview,
+  logoutButtonId = "logout-btn",
   onNavigate,
 }: {
   actor: string;
   overview: AdminOverviewPayload | null;
+  logoutButtonId?: string;
   onNavigate?: () => void;
 }) {
   const repoCount = overview?.repos_total ?? 0;
@@ -197,14 +200,14 @@ function SidebarNavContent({
           </span>
           <Form method="post" action="/logout">
             <Button
-              id="logout-btn"
+              id={logoutButtonId}
               type="submit"
               variant="ghost"
               size="icon-sm"
               aria-label="Sign out"
               title="Sign out"
             >
-              <LogOut />
+              <LogOut aria-hidden="true" />
             </Button>
           </Form>
         </div>
@@ -272,8 +275,11 @@ export default function ConsoleLayout({ loaderData }: Route.ComponentProps) {
       </a>
 
       {/* Desktop persistent sidebar */}
-      <aside className="sticky top-0 hidden h-dvh border-r border-border bg-sidebar min-[821px]:block">
-        <SidebarNavContent actor={actor} overview={overview} />
+      <aside
+        aria-label="Console sidebar"
+        className="sticky top-0 hidden h-dvh border-r border-border bg-sidebar min-[821px]:block"
+      >
+        <SidebarNavContent actor={actor} overview={overview} logoutButtonId="logout-btn" />
       </aside>
 
       {/* Mobile navigation Sheet */}
@@ -286,6 +292,7 @@ export default function ConsoleLayout({ loaderData }: Route.ComponentProps) {
           <SidebarNavContent
             actor={actor}
             overview={overview}
+            logoutButtonId="mobile-logout-btn"
             onNavigate={() => setMobileMenuOpen(false)}
           />
         </SheetContent>
@@ -302,7 +309,7 @@ export default function ConsoleLayout({ loaderData }: Route.ComponentProps) {
               onClick={() => setMobileMenuOpen(true)}
               aria-label="Open navigation menu"
             >
-              <Menu />
+              <Menu aria-hidden="true" />
             </Button>
             <span
               id="api-index-status"
@@ -340,6 +347,7 @@ export default function ConsoleLayout({ loaderData }: Route.ComponentProps) {
             >
               <RefreshCw
                 data-icon="inline-start"
+                aria-hidden="true"
                 className={isRefreshing ? "animate-spin" : undefined}
               />
               <span className="hidden sm:inline">Refresh</span>
@@ -351,13 +359,11 @@ export default function ConsoleLayout({ loaderData }: Route.ComponentProps) {
               size="sm"
               onClick={toggleDensity}
               aria-pressed={density === "compact"}
-              aria-label={`Switch to ${density === "compact" ? "comfortable" : "compact"} density`}
-              title={`Density: ${density}`}
+              aria-label="Compact density"
+              title={`Compact density: ${density === "compact" ? "on" : "off"}`}
             >
-              <Rows3 data-icon="inline-start" />
-              <span className="hidden sm:inline">
-                {density === "compact" ? "Compact" : "Comfortable"}
-              </span>
+              <Rows3 data-icon="inline-start" aria-hidden="true" />
+              <span className="hidden sm:inline">Compact</span>
             </Button>
             <Button
               id="theme-toggle-btn"
@@ -365,14 +371,16 @@ export default function ConsoleLayout({ loaderData }: Route.ComponentProps) {
               variant="ghost"
               size="sm"
               onClick={toggleTheme}
-              aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
+              aria-pressed={theme === "dark"}
+              aria-label="Dark mode"
+              title={`Dark mode: ${theme === "dark" ? "on" : "off"}`}
             >
               {theme === "dark" ? (
-                <Sun data-icon="inline-start" />
+                <Sun data-icon="inline-start" aria-hidden="true" />
               ) : (
-                <Moon data-icon="inline-start" />
+                <Moon data-icon="inline-start" aria-hidden="true" />
               )}
-              <span className="hidden sm:inline">{theme === "dark" ? "Light" : "Dark"}</span>
+              <span className="hidden sm:inline">Dark</span>
             </Button>
           </div>
         </header>
@@ -411,6 +419,15 @@ export default function ConsoleLayout({ loaderData }: Route.ComponentProps) {
 
 export function ErrorBoundary() {
   const error = useRouteError();
+  const revalidator = useRevalidator();
+  const layoutData = useRouteLoaderData("routes/console-layout") as
+    | {
+        actor?: string;
+        overview?: AdminOverviewPayload | null;
+        backendError?: string | null;
+      }
+    | undefined;
+
   let heading = "Console View Error";
   let details = "An unexpected error occurred while loading this console screen.";
 
@@ -422,12 +439,86 @@ export function ErrorBoundary() {
       details = error.statusText;
     }
   } else if (error instanceof Error) {
-    details = error.message;
+    const maybeStatus = (error as { status?: unknown }).status;
+    if (typeof maybeStatus === "number" && maybeStatus >= 400) {
+      heading = maybeStatus === 503 ? "API Index Unavailable (HTTP 503)" : `HTTP ${maybeStatus}`;
+    }
+    if (error.message.trim()) {
+      details = error.message;
+    }
   }
 
+  const actor = layoutData?.actor ?? "console-operator";
+  const overview = layoutData?.overview ?? null;
+  const backendError = layoutData?.backendError ?? details;
+  const isRefreshing = revalidator.state === "loading";
+
   return (
-    <main className="grid min-h-screen place-items-center bg-background p-6">
-      <ConsoleErrorPanel heading={heading} details={details} />
-    </main>
+    <div className="grid min-h-screen grid-cols-1 min-[821px]:grid-cols-[var(--sidebar-width)_minmax(0,1fr)]">
+      <aside
+        aria-label="Console sidebar"
+        className="sticky top-0 hidden h-dvh border-r border-border bg-sidebar min-[821px]:block"
+      >
+        <SidebarNavContent actor={actor} overview={overview} logoutButtonId="logout-btn" />
+      </aside>
+      <div className="flex min-w-0 flex-col">
+        <header className="sticky top-0 z-20 flex h-[var(--topbar-height)] items-center justify-between gap-3 border-b border-border bg-card px-3.5 min-[821px]:px-6">
+          <span
+            id="api-index-status"
+            className="mono inline-flex items-center gap-1.5 rounded-sm border border-border bg-secondary px-2 py-0.5 text-[11px] text-ink-secondary"
+          >
+            <span aria-hidden="true" className="size-[7px] shrink-0 rounded-full bg-destructive" />
+            API Offline
+          </span>
+          <div className="flex items-center gap-1.5">
+            <Button
+              id="refresh-telemetry-btn"
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={isRefreshing}
+              onClick={() => revalidator.revalidate()}
+              aria-label="Refresh telemetry"
+            >
+              <RefreshCw
+                data-icon="inline-start"
+                aria-hidden="true"
+                className={isRefreshing ? "animate-spin" : undefined}
+              />
+              <span className="hidden sm:inline">Refresh</span>
+            </Button>
+            <Form method="post" action="/logout" className="min-[821px]:hidden">
+              <Button
+                id="mobile-logout-btn"
+                type="submit"
+                variant="ghost"
+                size="sm"
+                aria-label="Sign out"
+              >
+                <LogOut data-icon="inline-start" aria-hidden="true" />
+                Sign Out
+              </Button>
+            </Form>
+          </div>
+        </header>
+        <main
+          id="main-content"
+          tabIndex={-1}
+          className="mx-auto flex w-full max-w-[1480px] flex-col gap-[18px] px-[var(--content-pad-x)] pb-10 pt-[var(--content-pad-y)] outline-none"
+        >
+          <Alert variant="danger" role="alert" id="layout-backend-error">
+            <AlertDescription>
+              <strong>API Index Server Unreachable:</strong> {backendError}
+            </AlertDescription>
+          </Alert>
+          <ConsoleErrorPanel
+            heading={heading}
+            details={details}
+            onRetry={() => revalidator.revalidate()}
+            retrying={isRefreshing}
+          />
+        </main>
+      </div>
+    </div>
   );
 }

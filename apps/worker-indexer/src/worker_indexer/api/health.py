@@ -55,7 +55,7 @@ class IndexerMetrics:
         )
         self.jobs_completed = self.registry.counter(
             "indexer_jobs_completed_total",
-            "Total index jobs finished by outcome (succeeded, failed, retried, lease_lost).",
+            "Total index jobs finished by outcome (succeeded, failed, retried, lease_lost, cancelled).",
             labels=("outcome",),
         )
         self.jobs_reclaimed = self.registry.counter(

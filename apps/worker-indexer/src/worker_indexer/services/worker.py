@@ -19,7 +19,7 @@ from factory_core.db.engine import create_async_db_engine
 from factory_core.db.types import IndexJobRecord, SnapshotCreate, SnapshotRecord
 from factory_core.observability import configure_json_logging
 from factory_core.security import redact_secrets
-from factory_core.storage import SnapshotStore, StorageError, create_snapshot_store_from_env, validate_prefix
+from factory_core.storage import SnapshotStore, create_snapshot_store_from_env
 from worker_indexer.api.health import IndexerMetrics, build_indexer_health_app
 from worker_indexer.config.settings import (
     DEFAULT_BASE_RETRY_BACKOFF_SECONDS,
@@ -32,16 +32,18 @@ from worker_indexer.config.settings import (
     DEFAULT_ORPHAN_GC_INTERVAL_SECONDS,
     DEFAULT_POLL_TICK_SECONDS,
     DEFAULT_RECLAIM_INTERVAL_SECONDS,
+    DEFAULT_SHUTDOWN_GRACE_SECONDS,
     IndexerWorkerConfig,
     default_worker_id,
     load_worker_config_from_env,
 )
 from worker_indexer.repositories import PostgresWorkerIndexerRepository, QueueHealthMetrics, WorkerIndexerRepository
 from worker_indexer.services.builder import (
-    PORTAL_TRANSFER_CONCURRENCY,
+    ORPHAN_GC_LEADER_LOCK_KEY,
     IncrementalSnapshotBuilder,
     LeaseLostError,
     OrphanGarbageCollector,
+    delete_pruned_snapshot_keys,
 )
 from worker_indexer.services.discovery import DiscoveryRunner
 from worker_indexer.services.mirror_cache import MirrorCache
@@ -49,7 +51,8 @@ from worker_indexer.services.poller import RepoPoller
 
 _logger = logging.getLogger(__name__)
 
-JobOutcomeStatus = Literal["succeeded", "retried", "failed", "lease_lost"]
+DEFAULT_LEASE_RELEASE_TIMEOUT_SECONDS = 5.0
+JobOutcomeStatus = Literal["succeeded", "retried", "failed", "lease_lost", "cancelled"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +93,9 @@ class IndexerWorker:
         discovery_tick_seconds: float = DEFAULT_DISCOVERY_TICK_SECONDS,
         base_retry_backoff_seconds: int = DEFAULT_BASE_RETRY_BACKOFF_SECONDS,
         max_retry_backoff_seconds: int = DEFAULT_MAX_RETRY_BACKOFF_SECONDS,
+        shutdown_grace_seconds: float = DEFAULT_SHUTDOWN_GRACE_SECONDS,
+        lease_release_timeout_seconds: float = DEFAULT_LEASE_RELEASE_TIMEOUT_SECONDS,
+        immediate_storage_delete: bool = False,
     ) -> None:
         if max_concurrency < 1:
             raise ValueError("max_concurrency must be >= 1.")
@@ -120,48 +126,39 @@ class IndexerWorker:
         self.discovery_tick_seconds = max(0.05, float(discovery_tick_seconds))
         self.base_retry_backoff_seconds = max(0, int(base_retry_backoff_seconds))
         self.max_retry_backoff_seconds = max(1, int(max_retry_backoff_seconds))
+        self.shutdown_grace_seconds = max(0.0, float(shutdown_grace_seconds))
+        self.lease_release_timeout_seconds = max(0.5, float(lease_release_timeout_seconds))
+        self.immediate_storage_delete = bool(immediate_storage_delete)
 
         self._stop_event: asyncio.Event | None = None
         self._tasks: list[asyncio.Task[None]] = []
+        self._slot_tasks: list[asyncio.Task[None]] = []
+        self._aux_tasks: list[asyncio.Task[None]] = []
 
     def _compute_retry_delay_seconds(self, attempts: int) -> int:
         exponent = max(0, attempts - 1)
         return min(self.max_retry_backoff_seconds, self.base_retry_backoff_seconds * (2**exponent))
 
     async def _delete_pruned_keys(self, keys: list[str]) -> None:
-        sem = asyncio.Semaphore(PORTAL_TRANSFER_CONCURRENCY)
+        await delete_pruned_snapshot_keys(self.snapshot_store, keys)
 
-        async def _delete_one(obj_key: str, *, label: str) -> None:
-            async with sem:
-                try:
-                    await self.snapshot_store.delete_object(obj_key)
-                except (StorageError, OSError) as exc:
-                    _logger.warning("Failed to delete pruned %s object '%s': %s", label, obj_key, exc)
-
-        direct_keys: list[str] = []
-        portal_keys: list[str] = []
-        for key in keys:
-            if key.endswith("/"):
-                try:
-                    clean_prefix = validate_prefix(key)
-                    if not clean_prefix.startswith("portals/"):
-                        _logger.warning("Refusing to prune unexpected prefix '%s'", clean_prefix)
-                        continue
-                    objects = await self.snapshot_store.list_objects(clean_prefix)
-                except (StorageError, OSError) as exc:
-                    _logger.warning("Failed to list pruned portal prefix '%s': %s", key, exc)
-                    continue
-                for obj in objects:
-                    if obj.key.startswith(clean_prefix):
-                        portal_keys.append(obj.key)
-                continue
-            direct_keys.append(key)
-
-        tasks = [_delete_one(k, label="snapshot") for k in direct_keys] + [
-            _delete_one(k, label="portal") for k in portal_keys
-        ]
-        if tasks:
-            await asyncio.gather(*tasks)
+    async def _release_cancelled_job_lease(self, job: IndexJobRecord) -> None:
+        release_fn = getattr(self.state_store, "release_job_lease", None)
+        if callable(release_fn):
+            await self.state_store.release_job_lease(
+                job.id,
+                self.worker_id,
+                job.attempts,
+                reason="Worker shutting down; lease released",
+            )
+            return
+        await self.state_store.fail_job(
+            job.id,
+            self.worker_id,
+            job.attempts,
+            "Worker shutting down; lease released",
+            retry_delay_seconds=0,
+        )
 
     async def process_job(self, job: IndexJobRecord) -> JobOutcome:
         """Execute a single claimed job with background lease heartbeats, fencing, and retention pruning."""
@@ -170,6 +167,7 @@ class IndexerWorker:
 
         lease_lost = asyncio.Event()
         build_task: asyncio.Task[object] | None = None
+        committed = False
 
         async def _heartbeat_loop() -> None:
             while not lease_lost.is_set():
@@ -200,12 +198,30 @@ class IndexerWorker:
                     return
 
         heartbeat_task = asyncio.create_task(_heartbeat_loop())
+
+        async def _stop_heartbeat() -> None:
+            if not heartbeat_task.done():
+                heartbeat_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await heartbeat_task
+
         try:
             repo = await self.state_store.get_repo(job.repo_id)
-            if repo is None:
-                raise RuntimeError(f"Repository {job.repo_id} no longer exists.")
-            if not repo.enabled or not repo.index_enabled:
-                raise RuntimeError(f"Repository {repo.id} ({repo.slug}) is disabled for indexing.")
+            if repo is None or not repo.enabled or not repo.index_enabled:
+                reason = (
+                    f"Repository {job.repo_id} no longer exists."
+                    if repo is None
+                    else f"Repository {repo.id} ({repo.slug}) is disabled for indexing."
+                )
+                await _stop_heartbeat()
+                cancel_fn = getattr(self.state_store, "cancel_running_job", None)
+                if callable(cancel_fn):
+                    await self.state_store.cancel_running_job(job.id, self.worker_id, job.attempts, reason)
+                else:
+                    await self.state_store.fail_job(job.id, self.worker_id, job.attempts, reason, retry_delay_seconds=0)
+                _logger.info("Job %s cancelled immediately because %s", job.id, reason)
+                self.metrics.jobs_completed.inc(outcome="cancelled")
+                return JobOutcome(job_id=job.id, repo_id=job.repo_id, status="cancelled", error=reason)
 
             settings = await self.state_store.get_server_settings()
 
@@ -223,13 +239,19 @@ class IndexerWorker:
                 return ok
 
             async def _commit_fenced(snapshot: SnapshotCreate, is_branch_head: bool) -> SnapshotRecord | None:
-                return await self.state_store.commit_snapshot_and_complete_job(
+                res = await self.state_store.commit_snapshot_and_complete_job(
                     job.id,
                     self.worker_id,
                     job.attempts,
                     snapshot,
                     update_latest=is_branch_head,
                 )
+                if res is not None:
+                    nonlocal committed
+                    committed = True
+                    if not heartbeat_task.done():
+                        heartbeat_task.cancel()
+                return res
 
             if lease_lost.is_set():
                 raise LeaseLostError("Job lease lost before build started.")
@@ -241,6 +263,7 @@ class IndexerWorker:
                 settings=settings,
                 pre_upload_fence=_pre_upload_fence,
                 commit_fn=_commit_fenced,
+                job_id=job.id,
             )
             pub_task = asyncio.create_task(build_coro)
             build_task = pub_task
@@ -256,22 +279,37 @@ class IndexerWorker:
                     raise LeaseLostError("Job lease lost or cancelled during execution.") from None
                 raise
 
+            # DB commit succeeded: stop lease heartbeat immediately before any post-commit cleanup so a
+            # committed job is never misclassified as failed/retried or lease-lost.
+            committed = True
+            await _stop_heartbeat()
+
             self.metrics.build_duration.observe(published.duration_seconds)
             self.metrics.incremental_seed.inc(outcome=published.seed_outcome)
             if published.evicted_mirror_repo_ids:
                 self.metrics.mirror_evictions.inc(float(len(published.evicted_mirror_repo_ids)))
 
+            pruned_keys: list[str] = []
             max_snapshots = repo.max_snapshots or (settings.default_max_snapshots if settings is not None else 5)
-            async with self.state_store.repo_lock(repo.id) as lock_acquired:
-                pruned_keys = await self.state_store.prune_old_snapshots(
-                    repo.id,
-                    max_snapshots=max_snapshots,
-                    branch=published.snapshot.branch,
+            try:
+                async with self.state_store.repo_lock(repo.id) as lock_acquired:
+                    pruned_keys = await self.state_store.prune_old_snapshots(
+                        repo.id,
+                        max_snapshots=max_snapshots,
+                        branch=published.snapshot.branch,
+                    )
+                    if self.immediate_storage_delete and pruned_keys and lock_acquired:
+                        await self._delete_pruned_keys(pruned_keys)
+                    elif self.immediate_storage_delete and pruned_keys:
+                        pruned_keys = []
+            except Exception as prune_exc:
+                _logger.warning(
+                    "Post-commit snapshot pruning failed for committed job %s (repo_id=%s); keeping job succeeded: %s",
+                    job.id,
+                    job.repo_id,
+                    prune_exc,
                 )
-                if pruned_keys and lock_acquired:
-                    await self._delete_pruned_keys(pruned_keys)
-                elif pruned_keys:
-                    pruned_keys = []
+                pruned_keys = []
 
             self.metrics.jobs_completed.inc(outcome="succeeded")
             return JobOutcome(
@@ -285,6 +323,18 @@ class IndexerWorker:
             _logger.warning("Job %s aborted cleanly due to lost lease: %s", job.id, exc)
             self.metrics.jobs_completed.inc(outcome="lease_lost")
             return JobOutcome(job_id=job.id, repo_id=job.repo_id, status="lease_lost", error=str(exc))
+        except asyncio.CancelledError:
+            await _stop_heartbeat()
+            if not committed and not lease_lost.is_set():
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(self._release_cancelled_job_lease(job)),
+                        timeout=self.lease_release_timeout_seconds,
+                    )
+                    _logger.info("Released lease for cancelled active job %s (repo_id=%s).", job.id, job.repo_id)
+                except (TimeoutError, Exception) as rel_exc:
+                    _logger.warning("Failed to release lease for cancelled job %s: %s", job.id, rel_exc)
+            raise
         except Exception as exc:
             raw_error = str(exc) or exc.__class__.__name__
             error_text = redact_secrets(
@@ -311,9 +361,7 @@ class IndexerWorker:
             self.metrics.jobs_completed.inc(outcome=final_status)
             return JobOutcome(job_id=job.id, repo_id=job.repo_id, status=final_status, error=error_text)
         finally:
-            heartbeat_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await heartbeat_task
+            await _stop_heartbeat()
             self.metrics.jobs_active.dec()
 
     async def claim_and_process_one(self) -> JobOutcome | None:
@@ -412,32 +460,54 @@ class IndexerWorker:
         self._stop_event = stop_event
 
         for slot in range(self.max_concurrency):
-            self._tasks.append(asyncio.create_task(self._worker_slot_loop(slot, stop_event)))
-        self._tasks.append(asyncio.create_task(self._reclaim_loop(stop_event)))
+            task = asyncio.create_task(self._worker_slot_loop(slot, stop_event))
+            self._slot_tasks.append(task)
+            self._tasks.append(task)
+
+        aux: list[asyncio.Task[None]] = [asyncio.create_task(self._reclaim_loop(stop_event))]
         if self.poller_enabled and self.poller is not None:
-            self._tasks.append(
-                asyncio.create_task(self.poller.run_forever(stop_event, tick_seconds=self.poll_tick_seconds))
-            )
+            aux.append(asyncio.create_task(self.poller.run_forever(stop_event, tick_seconds=self.poll_tick_seconds)))
         if self.discovery_enabled and self.discovery_runner is not None:
-            self._tasks.append(
+            aux.append(
                 asyncio.create_task(
                     self.discovery_runner.run_forever(stop_event, tick_seconds=self.discovery_tick_seconds)
                 )
             )
         if self.orphan_gc is not None and self.orphan_gc_interval_seconds > 0:
-            self._tasks.append(asyncio.create_task(self._orphan_gc_loop(stop_event)))
+            aux.append(asyncio.create_task(self._orphan_gc_loop(stop_event)))
+        self._aux_tasks.extend(aux)
+        self._tasks.extend(aux)
 
-    async def stop(self) -> None:
-        """Gracefully signal background loops to stop and await their shutdown."""
+    async def stop(self, *, grace_seconds: float | None = None) -> None:
+        """Stop claiming new jobs, allow bounded grace drain for active jobs, release cancelled leases, and drain cleanups."""
         if self._stop_event is not None:
             self._stop_event.set()
-        tasks = list(self._tasks)
+        slot_tasks = list(self._slot_tasks)
+        aux_tasks = list(self._aux_tasks)
+        self._slot_tasks.clear()
+        self._aux_tasks.clear()
         self._tasks.clear()
-        for task in tasks:
+
+        # Cancel background auxiliary loops immediately once stop_event is set.
+        for task in aux_tasks:
             if not task.done():
                 task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        if aux_tasks:
+            await asyncio.gather(*aux_tasks, return_exceptions=True)
+
+        # Allow a bounded grace drain window for in-flight worker slots to finish naturally before cancelling.
+        effective_grace = self.shutdown_grace_seconds if grace_seconds is None else max(0.0, float(grace_seconds))
+        pending_slots = [t for t in slot_tasks if not t.done()]
+        if pending_slots and effective_grace > 0.0:
+            _done, still_pending = await asyncio.wait(pending_slots, timeout=effective_grace)
+            pending_slots = list(still_pending)
+
+        for task in pending_slots:
+            if not task.done():
+                task.cancel()
+        if slot_tasks:
+            await asyncio.gather(*slot_tasks, return_exceptions=True)
+
         await self.builder.drain_background_cleanups()
         if self.discovery_runner is not None:
             await self.discovery_runner.aclose()
@@ -502,6 +572,7 @@ def build_worker_runtime(
         snapshot_store=snapshot_store,
         lease_seconds=config.lease_seconds,
         orphan_min_age_seconds=config.orphan_min_age_seconds,
+        leader_lock_key=ORPHAN_GC_LEADER_LOCK_KEY,
     )
     worker = IndexerWorker(
         state_store=state_store,
@@ -523,6 +594,7 @@ def build_worker_runtime(
         discovery_tick_seconds=config.discovery_tick_seconds,
         base_retry_backoff_seconds=config.base_retry_backoff_seconds,
         max_retry_backoff_seconds=config.max_retry_backoff_seconds,
+        shutdown_grace_seconds=config.shutdown_grace_seconds,
     )
 
     @contextlib.asynccontextmanager

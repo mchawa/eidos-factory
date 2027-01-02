@@ -20,6 +20,10 @@ from factory_core.storage.base import (
 )
 
 
+def _is_already_synced(path: Path, expected_size: int) -> bool:
+    return path.is_file() and path.stat().st_size == expected_size
+
+
 class FilesystemSnapshotStore:
     """Path-traversal-safe local filesystem implementation of SnapshotStore."""
 
@@ -207,18 +211,25 @@ class FilesystemSnapshotStore:
 
     async def sync_prefix_to_dir(self, prefix: str, target_dir: Path) -> int:
         clean_prefix = validate_prefix(prefix)
-        strip_prefix = clean_prefix if clean_prefix.endswith("/") or not clean_prefix else f"{clean_prefix}/"
+        list_prefix = clean_prefix if (not clean_prefix or clean_prefix.endswith("/")) else f"{clean_prefix}/"
         target_root = target_dir.resolve()
-        target_root.mkdir(parents=True, exist_ok=True)
-        objects = await self.list_objects(clean_prefix)
+        await asyncio.to_thread(target_root.mkdir, parents=True, exist_ok=True)
+        objects = await self.list_objects(list_prefix)
         copied = 0
         for obj in objects:
-            rel = obj.key[len(strip_prefix) :] if strip_prefix and obj.key.startswith(strip_prefix) else obj.key
+            if obj.key.endswith("/"):
+                continue
+            if list_prefix:
+                if not obj.key.startswith(list_prefix):
+                    continue
+                rel = obj.key[len(list_prefix) :]
+            else:
+                rel = obj.key
             rel = validate_object_key(rel)
             dest = (target_root / rel).resolve()
             if not dest.is_relative_to(target_root):
                 raise StorageError(f"Refusing to sync object outside target directory: {obj.key!r}")
-            if dest.is_file() and dest.stat().st_size == obj.size_bytes:
+            if await asyncio.to_thread(_is_already_synced, dest, obj.size_bytes):
                 continue
             await self.get_object_to_file(obj.key, dest)
             copied += 1

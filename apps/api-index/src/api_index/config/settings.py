@@ -70,6 +70,7 @@ class ApiIndexSettings(BaseModel):
     allowed_secret_file_dirs: tuple[str, ...] | None = None
     allow_private_clone_hosts: bool = False
     allow_loopback_clone_hosts: bool = False
+    trust_proxy_headers: bool = False
     readyz_probe_timeout_seconds: float = Field(default=DEFAULT_READYZ_PROBE_TIMEOUT_SECONDS, ge=0.1)
     readyz_embed_timeout_seconds: float = Field(default=DEFAULT_READYZ_EMBED_TIMEOUT_SECONDS, ge=0.05)
     max_body_bytes: int = Field(default=DEFAULT_MAX_BODY_BYTES, ge=1)
@@ -143,6 +144,7 @@ def load_api_index_settings_from_env(env: Mapping[str, str] | None = None) -> Ap
         allowed_secret_file_dirs=parse_allowed_secret_file_dirs(source.get("ALLOWED_SECRET_FILE_DIRS")),
         allow_private_clone_hosts=parse_bool_env(source.get("API_INDEX_ALLOW_PRIVATE_CLONE_HOSTS"), default=False),
         allow_loopback_clone_hosts=parse_bool_env(source.get("API_INDEX_ALLOW_LOOPBACK_CLONE_HOSTS"), default=False),
+        trust_proxy_headers=parse_bool_env(source.get("API_INDEX_TRUST_PROXY_HEADERS"), default=False),
         readyz_probe_timeout_seconds=parse_positive_float_env(
             source.get("API_INDEX_READYZ_PROBE_TIMEOUT_SECONDS"),
             default=DEFAULT_READYZ_PROBE_TIMEOUT_SECONDS,

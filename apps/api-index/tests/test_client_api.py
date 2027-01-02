@@ -221,14 +221,15 @@ def test_snapshot_scoped_auth_etag_headers_and_presign_redirect(tmp_path: Path) 
         assert snap_resp.headers["x-eidos-has-embeddings"] == "true"
         etag = snap_resp.headers["etag"]
 
-        # 200 streaming download (pinned SHA, gzip) with immutable Cache-Control
+        # 200 streaming download (pinned SHA, gzip) with private immutable Cache-Control + Vary: Authorization
         gzip_resp = client.get(
             f"/v1/repos/{repo_a_id}/index-snapshot?sha={sha_old}&encoding=gzip",
             headers={"Authorization": f"Bearer {scoped_plain}"},
         )
         assert gzip_resp.status_code == 200
         assert gzip_resp.content == gzip_bytes
-        assert gzip_resp.headers["cache-control"] == "public, max-age=31536000, immutable"
+        assert gzip_resp.headers["cache-control"] == "private, max-age=31536000, immutable"
+        assert gzip_resp.headers["vary"] == "Authorization"
         assert gzip_resp.headers["x-eidos-commit-sha"] == sha_old
         assert gzip_resp.headers["x-eidos-snapshot-encoding"] == "gzip"
         assert gzip_resp.headers["x-eidos-has-embeddings"] == "false"
@@ -407,6 +408,8 @@ class _CountingClientStore(InMemoryApiIndexRepository):
         max_per_repo=None,
         default_limit=5,
         exclude_snapshot_ids=None,
+        branch=None,
+        schema_version=None,
     ):  # type: ignore[override]
         self.batch_list_calls += 1
         return await super().list_snapshots_for_repos(
@@ -414,6 +417,8 @@ class _CountingClientStore(InMemoryApiIndexRepository):
             max_per_repo=max_per_repo,
             default_limit=default_limit,
             exclude_snapshot_ids=exclude_snapshot_ids,
+            branch=branch,
+            schema_version=schema_version,
         )
 
 
@@ -586,7 +591,7 @@ def test_client_list_repos_pagination_total_and_zero_n_plus_one(tmp_path: Path) 
         assert all(item["latest_snapshot"] is not None for item in body["items"])
         assert all(len(item["available_snapshots"]) == 1 for item in body["items"])
         assert store.batch_list_calls == 1
-        assert store.batch_latest_calls == 0
+        assert store.batch_latest_calls == 1
 
         scoped_page = client.get("/v1/repos?limit=2&offset=2", headers={"Authorization": f"Bearer {scoped_plain}"})
         assert scoped_page.status_code == 200
@@ -596,7 +601,7 @@ def test_client_list_repos_pagination_total_and_zero_n_plus_one(tmp_path: Path) 
         assert scoped_body["items"][0]["slug"] == "acme/repo-2"
         assert len(scoped_body["items"][0]["available_snapshots"]) == 1
         assert store.batch_list_calls == 2
-        assert store.batch_latest_calls == 0
+        assert store.batch_latest_calls == 2
 
         # Empty page short-circuits without querying settings or snapshot tables.
         empty_page = client.get("/v1/repos?limit=2&offset=100", headers={"Authorization": f"Bearer {all_plain}"})
@@ -604,7 +609,7 @@ def test_client_list_repos_pagination_total_and_zero_n_plus_one(tmp_path: Path) 
         assert empty_page.json() == {"items": [], "total": 5, "limit": 2, "offset": 100}
 
     assert store.single_latest_calls == 0
-    assert store.batch_latest_calls == 0
+    assert store.batch_latest_calls == 2
     assert store.single_list_calls == 0
     assert store.batch_list_calls == 2
     assert store.settings_calls == 2
@@ -859,7 +864,7 @@ def test_client_list_repos_all_overrides_skips_settings_query(tmp_path: Path) ->
         assert all(len(item["available_snapshots"]) == 1 for item in items)
 
     assert store.settings_calls == 0
-    assert store.batch_latest_calls == 0
+    assert store.batch_latest_calls == 1
     assert store.batch_list_calls == 1
 
 
@@ -1189,7 +1194,8 @@ def test_multi_schema_same_commit_sha_disambiguation_and_deduplication(tmp_path:
         assert resp_v4.content == v4_new_bytes
         assert resp_v4.headers["x-eidos-schema-version"] == "4"
         assert resp_v4.headers["x-eidos-embedding-schema-version"] == "harrier-v1"
-        assert resp_v4.headers["cache-control"] == "public, max-age=31536000, immutable"
+        assert resp_v4.headers["cache-control"] == "private, max-age=31536000, immutable"
+        assert resp_v4.headers["vary"] == "Authorization"
 
         resp_v5 = client.get(
             f"/v1/repos/{repo_id}/index-snapshot?sha={shared_sha}&schema_version=5",
@@ -1215,20 +1221,14 @@ def test_multi_schema_same_commit_sha_disambiguation_and_deduplication(tmp_path:
         assert resp_latest_v4.headers["x-eidos-schema-version"] == "4"
         assert resp_latest_v4.headers["cache-control"] == "no-cache"
 
-        # Unknown schema_version returns 404 with deduplicated available_snapshots.
+        # Unknown schema_version returns 404 with available_snapshots filtered strictly to schema_version=99 (empty).
         resp_miss_sv = client.get(
             f"/v1/repos/{repo_id}/index-snapshot?sha={shared_sha}&schema_version=99",
             headers=headers,
         )
         assert resp_miss_sv.status_code == 404
         assert resp_miss_sv.headers["cache-control"] == "no-store"
-        miss_avail = resp_miss_sv.json()["available_snapshots"]
-        assert [(s["commit_sha"], s["schema_version"]) for s in miss_avail] == [
-            (shared_sha, "5"),
-            (shared_sha, "4"),
-        ]
-        for item in miss_avail:
-            RetainedSnapshotSummary.model_validate(item)
+        assert resp_miss_sv.json()["available_snapshots"] == []
 
         # If v5 artifact disappears from storage, 404 excludes v5 row while keeping (shared_sha, "4") fetchable!
         asyncio.run(fs_store.delete_object(v5_zkey))
@@ -1246,7 +1246,7 @@ def test_multi_schema_same_commit_sha_disambiguation_and_deduplication(tmp_path:
         assert resp_v4_after.status_code == 200
         assert resp_v4_after.content == v4_new_bytes
 
-        # If winning v4 artifact also disappears, shadowed older v4 row is NOT re-advertised (prevents retry loop).
+        # If winning v4 artifact also disappears, shadowed older v4 row AND incompatible v5 row are NOT advertised.
         asyncio.run(fs_store.delete_object(v4_new_zkey))
         resp_v4_missing = client.get(
             f"/v1/repos/{repo_id}/index-snapshot?sha={shared_sha}&schema_version=4",
@@ -1254,6 +1254,149 @@ def test_multi_schema_same_commit_sha_disambiguation_and_deduplication(tmp_path:
         )
         assert resp_v4_missing.status_code == 404
         assert resp_v4_missing.headers["cache-control"] == "no-store"
-        assert [(s["commit_sha"], s["schema_version"]) for s in resp_v4_missing.json()["available_snapshots"]] == [
-            (shared_sha, "5")
+        assert resp_v4_missing.json()["available_snapshots"] == []
+
+
+def test_branch_snapshots_not_truncated_by_max_per_repo_and_404_filters_branch_and_schema(tmp_path: Path) -> None:
+    """M2: GET /v1/repos returns all active branches' is_latest snapshots beyond max_snapshots, and 404 filters branch/schema_version."""
+    store = InMemoryApiIndexRepository()
+    fs_store = FilesystemSnapshotStore(tmp_path / "snaps")
+    base_ts = datetime(2027, 1, 2, 10, 0, tzinfo=UTC)
+
+    async def _seed() -> tuple[int, str, str]:
+        repo = await store.create_repo(
+            forge="github",
+            slug="acme/many-branches",
+            default_branch="main",
+            tracked_branches=["main", "release/*"],
+            max_snapshots=1,
+        )
+        branches = ["main", "release/1.x", "release/2.x", "release/3.x"]
+        for idx, br in enumerate(branches):
+            sha = f"{idx + 1:040x}"
+            payload = f"snap-{br}".encode()
+            digest = hashlib.sha256(payload).hexdigest()
+            zkey = snapshot_object_key(
+                repo_id=repo.id,
+                commit_sha=sha,
+                schema_version="4",
+                embedding_schema_version="",
+                uncompressed_sha256=digest,
+                encoding="zstd",
+            )
+            gkey = snapshot_object_key(
+                repo_id=repo.id,
+                commit_sha=sha,
+                schema_version="4",
+                embedding_schema_version="",
+                uncompressed_sha256=digest,
+                encoding="gzip",
+            )
+            await fs_store.put_object_bytes(zkey, payload)
+            await fs_store.put_object_bytes(gkey, payload)
+            await store.commit_snapshot(
+                SnapshotCreate(
+                    repo_id=repo.id,
+                    commit_sha=sha,
+                    branch=br,
+                    schema_version="4",
+                    embedding_schema_version="",
+                    uncompressed_sha256=digest,
+                    uncompressed_bytes=len(payload),
+                    zstd_object_key=zkey,
+                    zstd_sha256=digest,
+                    zstd_bytes=len(payload),
+                    gzip_object_key=gkey,
+                    gzip_sha256=digest,
+                    gzip_bytes=len(payload),
+                    built_at=base_ts + timedelta(minutes=idx),
+                ),
+                update_latest=True,
+            )
+
+        # Also add a newer schema_version="5" snapshot on release/2.x to verify schema_version filtering under max_snapshots=1
+        sha_v5 = "5" * 40
+        p5 = b"snap-rel2-v5"
+        d5 = hashlib.sha256(p5).hexdigest()
+        z5 = snapshot_object_key(
+            repo_id=repo.id,
+            commit_sha=sha_v5,
+            schema_version="5",
+            embedding_schema_version="",
+            uncompressed_sha256=d5,
+            encoding="zstd",
+        )
+        g5 = snapshot_object_key(
+            repo_id=repo.id,
+            commit_sha=sha_v5,
+            schema_version="5",
+            embedding_schema_version="",
+            uncompressed_sha256=d5,
+            encoding="gzip",
+        )
+        await fs_store.put_object_bytes(z5, p5)
+        await fs_store.put_object_bytes(g5, p5)
+        await store.commit_snapshot(
+            SnapshotCreate(
+                repo_id=repo.id,
+                commit_sha=sha_v5,
+                branch="release/2.x",
+                schema_version="5",
+                embedding_schema_version="",
+                uncompressed_sha256=d5,
+                uncompressed_bytes=len(p5),
+                zstd_object_key=z5,
+                zstd_sha256=d5,
+                zstd_bytes=len(p5),
+                gzip_object_key=g5,
+                gzip_sha256=d5,
+                gzip_bytes=len(p5),
+                built_at=base_ts + timedelta(minutes=30),
+            ),
+            update_latest=True,
+        )
+        return repo.id, f"{3:040x}", sha_v5
+
+    repo_id, sha_rel2_v4, sha_rel2_v5 = asyncio.run(_seed())
+    app = build_api_index_app(store=store, snapshot_store=fs_store, bootstrap_admin_token="admin-tok")
+    headers = {"Authorization": "Bearer admin-tok"}
+    with TestClient(app) as client:
+        # Even though max_snapshots=1, GET /v1/repos returns ALL 4 active branches in branch_snapshots!
+        repos_body = client.get("/v1/repos", headers=headers).json()
+        item = repos_body["items"][0]
+        assert item["latest_snapshot"]["branch"] == "main"
+        assert [s["branch"] for s in item["branch_snapshots"]] == [
+            "main",
+            "release/1.x",
+            "release/2.x",
+            "release/3.x",
         ]
+        assert len(item["available_snapshots"]) == 1
+
+        # 404 with ?branch=release/2.x&schema_version=4 returns ONLY release/2.x schema_version=4 (not crowded out by v5 or other branches!)
+        miss_rel2_v4 = client.get(
+            f"/v1/repos/{repo_id}/index-snapshot?sha={'9' * 40}&branch=release/2.x&schema_version=4",
+            headers=headers,
+        )
+        assert miss_rel2_v4.status_code == 404
+        assert [(s["commit_sha"], s["schema_version"]) for s in miss_rel2_v4.json()["available_snapshots"]] == [
+            (sha_rel2_v4, "4")
+        ]
+
+        # 404 with ?branch=release/2.x (no schema_version) returns only release/2.x snapshots (newest v5), never main/release/1.x!
+        miss_rel2 = client.get(
+            f"/v1/repos/{repo_id}/index-snapshot?sha={'9' * 40}&branch=release/2.x",
+            headers=headers,
+        )
+        assert miss_rel2.status_code == 404
+        assert [(s["commit_sha"], s["schema_version"]) for s in miss_rel2.json()["available_snapshots"]] == [
+            (sha_rel2_v5, "5")
+        ]
+
+        # 404 with ?branch=nonexistent returns empty available_snapshots
+        miss_unknown_br = client.get(
+            f"/v1/repos/{repo_id}/index-snapshot?sha=latest&branch=feature/missing",
+            headers=headers,
+        )
+        assert miss_unknown_br.status_code == 404
+        assert miss_unknown_br.json()["available_snapshots"] == []

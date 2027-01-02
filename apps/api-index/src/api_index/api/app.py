@@ -35,6 +35,7 @@ from api_index.repositories import ApiIndexRepository, PostgresApiIndexRepositor
 from api_index.services.auth import AuthenticatedPrincipal, AuthError, TokenAuthenticator, TokenRateLimiter
 from api_index.services.embed_proxy import EmbedProxyClient
 from api_index.services.portal import PortalTicketSigner, install_portal_access_log_filter
+from api_index.services.webhooks import WebhookDeliveryCache
 from factory_core.db.engine import create_async_db_engine
 from factory_core.db.types import (
     ApiTokenRecord,
@@ -58,6 +59,7 @@ from factory_core.version import __version__
 
 SERVICE_NAME = "eidos-factory-api-index"
 
+_ALLOWED_METRIC_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 _POSITIVE_INT_RE = re.compile(r"\A[1-9][0-9]{0,17}\Z")
 _NON_NEGATIVE_INT_RE = re.compile(r"\A(?:0|[1-9][0-9]{0,17})\Z")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -606,6 +608,7 @@ class ApiIndexRuntime:
     host_env: Mapping[str, str] | None = None
     allow_private_clone_hosts: bool = False
     allow_loopback_clone_hosts: bool = False
+    trust_proxy_headers: bool = False
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
     max_webhook_bytes: int = DEFAULT_MAX_WEBHOOK_BYTES
     max_bulk_body_bytes: int = DEFAULT_MAX_BULK_BODY_BYTES
@@ -614,6 +617,7 @@ class ApiIndexRuntime:
     readyz_embed_timeout_seconds: float = DEFAULT_READYZ_EMBED_TIMEOUT_SECONDS
     portal_signer: PortalTicketSigner | None = None
     portal_ticket_ttl_seconds: int = DEFAULT_PORTAL_TICKET_TTL_SECONDS
+    webhook_dedup_cache: WebhookDeliveryCache | None = None
     _engine: AsyncEngine | None = None
     _owns_snapshot_store: bool = False
     _owns_embed_proxy: bool = False
@@ -622,6 +626,11 @@ class ApiIndexRuntime:
         if self.portal_signer is None:
             self.portal_signer = PortalTicketSigner(default_ttl_seconds=self.portal_ticket_ttl_seconds)
         return self.portal_signer
+
+    def get_webhook_dedup_cache(self) -> WebhookDeliveryCache:
+        if self.webhook_dedup_cache is None:
+            self.webhook_dedup_cache = WebhookDeliveryCache()
+        return self.webhook_dedup_cache
 
     async def aclose(self) -> None:
         """Release owned HTTP pools and database engines on ASGI shutdown."""
@@ -653,10 +662,14 @@ async def authenticate_request(
 async def enforce_token_rate_limit(
     principal: AuthenticatedPrincipal,
     runtime: ApiIndexRuntime,
+    *,
+    settings: ServerSettingsRecord | None = None,
 ) -> Response | None:
     """Enforce per-token RPM rate limits, returning 429 + Retry-After when exceeded."""
-    settings = await get_effective_settings(runtime.store)
-    limit_rpm = principal.rate_limit_rpm if principal.rate_limit_rpm is not None else settings.default_rate_limit_rpm
+    resolved_settings = settings if settings is not None else await get_effective_settings(runtime.store)
+    limit_rpm = (
+        principal.rate_limit_rpm if principal.rate_limit_rpm is not None else resolved_settings.default_rate_limit_rpm
+    )
     decision = runtime.rate_limiter.check(principal.rate_limit_key, limit_rpm=max(1, limit_rpm))
     if decision.allowed:
         return None
@@ -714,6 +727,7 @@ def build_api_index_runtime_from_env(env: Mapping[str, str] | None = None) -> Ap
         host_env=source,
         allow_private_clone_hosts=settings.allow_private_clone_hosts,
         allow_loopback_clone_hosts=settings.allow_loopback_clone_hosts,
+        trust_proxy_headers=settings.trust_proxy_headers,
         max_body_bytes=settings.max_body_bytes,
         max_webhook_bytes=settings.max_webhook_bytes,
         max_bulk_body_bytes=settings.max_bulk_body_bytes,
@@ -722,6 +736,7 @@ def build_api_index_runtime_from_env(env: Mapping[str, str] | None = None) -> Ap
         readyz_embed_timeout_seconds=settings.readyz_embed_timeout_seconds,
         portal_signer=portal_signer,
         portal_ticket_ttl_seconds=settings.portal_ticket_ttl_seconds,
+        webhook_dedup_cache=WebhookDeliveryCache(),
         _engine=engine,
         _owns_snapshot_store=True,
         _owns_embed_proxy=True,
@@ -745,12 +760,14 @@ def build_api_index_app(
     portal_ticket_ttl_seconds: int = DEFAULT_PORTAL_TICKET_TTL_SECONDS,
     allow_private_clone_hosts: bool = False,
     allow_loopback_clone_hosts: bool = False,
+    trust_proxy_headers: bool = False,
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
     max_webhook_bytes: int = DEFAULT_MAX_WEBHOOK_BYTES,
     max_bulk_body_bytes: int = DEFAULT_MAX_BULK_BODY_BYTES,
     max_bulk_repos: int = DEFAULT_MAX_BULK_REPOS,
     readyz_probe_timeout_seconds: float = DEFAULT_READYZ_PROBE_TIMEOUT_SECONDS,
     readyz_embed_timeout_seconds: float = DEFAULT_READYZ_EMBED_TIMEOUT_SECONDS,
+    webhook_dedup_cache: WebhookDeliveryCache | None = None,
 ) -> FastAPI:
     """Create the stateless FastAPI ASGI app exposing CTR-API-INDEX (:8081)."""
     if runtime is None:
@@ -782,6 +799,7 @@ def build_api_index_app(
             host_env=host_env,
             allow_private_clone_hosts=allow_private_clone_hosts,
             allow_loopback_clone_hosts=allow_loopback_clone_hosts,
+            trust_proxy_headers=trust_proxy_headers,
             max_body_bytes=max_body_bytes,
             max_webhook_bytes=max_webhook_bytes,
             max_bulk_body_bytes=max_bulk_body_bytes,
@@ -790,6 +808,7 @@ def build_api_index_app(
             readyz_embed_timeout_seconds=readyz_embed_timeout_seconds,
             portal_signer=resolved_signer,
             portal_ticket_ttl_seconds=portal_ticket_ttl_seconds,
+            webhook_dedup_cache=webhook_dedup_cache or WebhookDeliveryCache(),
             _owns_embed_proxy=embed_proxy is None,
         )
 
@@ -834,8 +853,10 @@ def build_api_index_app(
             route = request.scope.get("route")
             route_path = getattr(route, "path", None)
             label_route = route_path if isinstance(route_path, str) else "unmatched"
-            runtime.metrics.http_requests.inc(method=request.method, route=label_route, status=str(status_code))
-            runtime.metrics.http_duration.observe(elapsed, method=request.method, route=label_route)
+            raw_method = request.method.upper()
+            label_method = raw_method if raw_method in _ALLOWED_METRIC_METHODS else "OTHER"
+            runtime.metrics.http_requests.inc(method=label_method, route=label_route, status=str(status_code))
+            runtime.metrics.http_duration.observe(elapsed, method=label_method, route=label_route)
 
     @app.get("/healthz")
     async def healthz() -> OrjsonResponse:

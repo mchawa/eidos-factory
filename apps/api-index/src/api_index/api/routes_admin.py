@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+import contextlib
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import AbstractAsyncContextManager
 from typing import Any, cast
 
 from fastapi import APIRouter, Request, Response
@@ -12,6 +14,7 @@ from pydantic import ValidationError
 from api_index.api.app import (
     ApiIndexRuntime,
     authenticate_request,
+    default_server_settings,
     error_response,
     format_iso,
     get_effective_settings,
@@ -59,6 +62,7 @@ from factory_core.db.types import (
     IndexJobRecord,
     JobStateConflictError,
     JobStatus,
+    QueueStats,
     RepoRecord,
     RepoUpsertInput,
     TokenRole,
@@ -69,6 +73,7 @@ from factory_core.db.types import (
 from factory_core.security import (
     default_clone_url_for_repo,
     match_branch_pattern,
+    redact_secrets,
     validate_api_base_origin_match,
     validate_auth_profile_exclusivity,
     validate_clone_url,
@@ -79,7 +84,35 @@ from factory_core.security import (
 )
 from factory_core.storage import S3SnapshotStore
 
-_LIST_FETCH_LIMIT = 10_000
+
+@contextlib.asynccontextmanager
+async def _noop_transaction() -> AsyncGenerator[None]:
+    yield
+
+
+def _store_transaction(store: Any) -> AbstractAsyncContextManager[None]:
+    tx_fn = getattr(store, "transaction", None)
+    if callable(tx_fn):
+        return cast(AbstractAsyncContextManager[None], tx_fn())
+    return _noop_transaction()
+
+
+def _parse_optional_query_text(
+    request: Request,
+    name: str,
+    *,
+    lowercase: bool = False,
+) -> tuple[str | None, Response | None]:
+    """Read an optional query string filter, rejecting NUL bytes cleanly with HTTP 400."""
+    raw = request.query_params.get(name)
+    if raw is None:
+        return None, None
+    if "\x00" in raw:
+        return None, error_response(f"Invalid '{name}' query parameter: NUL bytes are not allowed.", status_code=400)
+    cleaned = raw.strip()
+    if not cleaned:
+        return None, None
+    return (cleaned.lower() if lowercase else cleaned), None
 
 
 def _initial_rebuild_branches(repo: RepoRecord) -> list[str]:
@@ -265,21 +298,15 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         if isinstance(principal_or_err, Response):
             return principal_or_err
 
-        stats, settings, repos_indexed = await asyncio.gather(
-            runtime.store.get_queue_stats(),
-            get_effective_settings(runtime.store),
-            runtime.store.count_indexed_repos(),
-        )
-
         async def _check_db() -> tuple[bool, str | None]:
             try:
                 ok = await asyncio.wait_for(
                     runtime.store.check_health(),
                     timeout=max(0.05, runtime.readyz_probe_timeout_seconds),
                 )
-                return bool(ok), None
+                return bool(ok), (None if ok else "Database schema or connection unavailable.")
             except Exception as exc:
-                return False, str(exc)[:300]
+                return False, redact_secrets(str(exc))[:300]
 
         async def _check_storage() -> tuple[bool, str | None]:
             timeout = max(0.05, runtime.readyz_probe_timeout_seconds)
@@ -291,13 +318,53 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 ok = await asyncio.wait_for(coro, timeout=timeout)
                 return bool(ok), None
             except Exception as exc:
-                return False, str(exc)[:300]
+                return False, redact_secrets(str(exc))[:300]
 
-        (db_healthy, db_error), (storage_healthy, storage_error), embed_health = await asyncio.gather(
+        # Probe DB health BEFORE running overview DB queries so DB-unhealthy status is reachable without 500.
+        (db_healthy, db_error), (storage_healthy, storage_error) = await asyncio.gather(
             _check_db(),
             _check_storage(),
-            runtime.embed_proxy.check_health(embeddings_enabled_setting=settings.enable_embeddings),
         )
+
+        if db_healthy:
+            try:
+                stats, settings, repos_indexed = await asyncio.gather(
+                    runtime.store.get_queue_stats(),
+                    get_effective_settings(runtime.store),
+                    runtime.store.count_indexed_repos(),
+                )
+            except Exception as exc:
+                db_healthy = False
+                db_error = redact_secrets(str(exc))[:300]
+                stats = QueueStats(
+                    repos_total=0,
+                    repos_enabled=0,
+                    snapshots_total=0,
+                    active_tokens=0,
+                    jobs_queued=0,
+                    jobs_running=0,
+                    jobs_succeeded=0,
+                    jobs_failed=0,
+                    jobs_cancelled=0,
+                )
+                settings = default_server_settings()
+                repos_indexed = 0
+        else:
+            stats = QueueStats(
+                repos_total=0,
+                repos_enabled=0,
+                snapshots_total=0,
+                active_tokens=0,
+                jobs_queued=0,
+                jobs_running=0,
+                jobs_succeeded=0,
+                jobs_failed=0,
+                jobs_cancelled=0,
+            )
+            settings = default_server_settings()
+            repos_indexed = 0
+
+        embed_health = await runtime.embed_proxy.check_health(embeddings_enabled_setting=settings.enable_embeddings)
 
         if isinstance(runtime.snapshot_store, S3SnapshotStore):
             storage_summary: dict[str, Any] = {
@@ -347,16 +414,18 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             return paging
         limit, offset = paging
 
-        q = (request.query_params.get("q") or "").strip() or None
+        q, q_err = _parse_optional_query_text(request, "q")
+        if q_err is not None:
+            return q_err
         forge_raw = (request.query_params.get("forge") or "").strip().lower()
-        forge_filter: str | None = None
+        forge_filter: ForgeKind | None = None
         if forge_raw:
             if forge_raw not in VALID_FORGES:
                 return error_response(
                     f"Invalid 'forge' filter; expected one of {sorted(VALID_FORGES)}.",
                     status_code=400,
                 )
-            forge_filter = forge_raw
+            forge_filter = cast(ForgeKind, forge_raw)
 
         enabled_raw = (request.query_params.get("enabled") or "").strip().lower()
         enabled_filter: bool | None = None
@@ -368,14 +437,16 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             else:
                 return error_response("Invalid 'enabled' filter; expected 'true' or 'false'.", status_code=400)
 
-        matched = await runtime.store.list_repos(search=q, limit=_LIST_FETCH_LIMIT, offset=0)
-        if forge_filter is not None:
-            matched = [r for r in matched if r.forge == forge_filter]
-        if enabled_filter is not None:
-            matched = [r for r in matched if r.enabled is enabled_filter]
-
-        total = len(matched)
-        page_repos = matched[offset : offset + limit]
+        total, page_repos = await asyncio.gather(
+            runtime.store.count_repos(search=q, forge=forge_filter, enabled=enabled_filter),
+            runtime.store.list_repos(
+                search=q,
+                forge=forge_filter,
+                enabled=enabled_filter,
+                limit=limit,
+                offset=offset,
+            ),
+        )
         if page_repos:
             page_ids = [repo.id for repo in page_repos]
             profile_ids = sorted({r.credential_profile_id for r in page_repos if r.credential_profile_id is not None})
@@ -428,67 +499,69 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         except ValueError as exc:
             return error_response(str(exc), status_code=400)
 
-        try:
-            repo = await runtime.store.create_repo(
-                forge=item.forge,
-                slug=item.slug,
-                default_branch=item.default_branch,
-                tracked_branches=item.tracked_branches,
-                clone_url=item.clone_url,
-                token_env=item.token_env,
-                webhook_secret_env=item.webhook_secret_env,
-                enabled=item.enabled,
-                index_enabled=item.index_enabled,
-                portal_enabled=item.portal_enabled,
-                history_depth=item.history_depth,
-                max_snapshots=item.max_snapshots,
-                poll_interval_seconds=item.poll_interval_seconds,
-                github_app_id=item.github_app_id,
-                github_app_installation_id=item.github_app_installation_id,
-                github_app_private_key_env=item.github_app_private_key_env,
-                github_app_private_key_file=item.github_app_private_key_file,
-                credential_profile_id=item.credential_profile_id,
-            )
-        except ValueError as exc:
-            status = 409 if "already exists" in str(exc).lower() else 400
-            return error_response(str(exc), status_code=status)
-
         active_job: IndexJobRecord | None = None
         enqueued_jobs: list[IndexJobRecord] = []
         enqueued_branches: list[str] = []
-        if trigger_rebuild and repo.enabled and repo.index_enabled:
-            for exact_branch in _initial_rebuild_branches(repo):
-                job = await runtime.store.enqueue_job(
-                    repo.id,
-                    branch=exact_branch,
-                    trigger_source="admin",
+        try:
+            async with _store_transaction(runtime.store):
+                repo = await runtime.store.create_repo(
+                    forge=item.forge,
+                    slug=item.slug,
+                    default_branch=item.default_branch,
+                    tracked_branches=item.tracked_branches,
+                    clone_url=item.clone_url,
+                    token_env=item.token_env,
+                    webhook_secret_env=item.webhook_secret_env,
+                    enabled=item.enabled,
+                    index_enabled=item.index_enabled,
+                    portal_enabled=item.portal_enabled,
+                    history_depth=item.history_depth,
+                    max_snapshots=item.max_snapshots,
+                    poll_interval_seconds=item.poll_interval_seconds,
+                    github_app_id=item.github_app_id,
+                    github_app_installation_id=item.github_app_installation_id,
+                    github_app_private_key_env=item.github_app_private_key_env,
+                    github_app_private_key_file=item.github_app_private_key_file,
+                    credential_profile_id=item.credential_profile_id,
                 )
-                enqueued_jobs.append(job)
-                enqueued_branches.append(exact_branch)
-                if active_job is None or exact_branch == repo.default_branch:
-                    active_job = job
+                if trigger_rebuild and repo.enabled and repo.index_enabled:
+                    for exact_branch in _initial_rebuild_branches(repo):
+                        job = await runtime.store.enqueue_job(
+                            repo.id,
+                            branch=exact_branch,
+                            trigger_source="admin",
+                        )
+                        enqueued_jobs.append(job)
+                        enqueued_branches.append(exact_branch)
+                        if active_job is None or exact_branch == repo.default_branch:
+                            active_job = job
+                await runtime.store.append_audit_event(
+                    actor=actor,
+                    action="repo.create",
+                    target_type="repo",
+                    target_id=str(repo.id),
+                    details={
+                        "forge": repo.forge,
+                        "slug": repo.slug,
+                        "default_branch": repo.default_branch,
+                        "tracked_branches": list(repo.tracked_branches),
+                        "auth_mode": _repo_auth_mode(repo),
+                        "credential_profile_id": repo.credential_profile_id,
+                        "trigger_rebuild": trigger_rebuild,
+                        "enqueued_branches": enqueued_branches,
+                        "job_id": active_job.id if active_job is not None else None,
+                    },
+                )
+        except KeyError:
+            return error_response("Repository was removed concurrently.", status_code=404)
+        except ValueError as exc:
+            status = 409 if "already exists" in str(exc).lower() else 400
+            return error_response(str(exc), status_code=status)
 
         cred_profile = (
             await runtime.store.get_forge_credential(repo.credential_profile_id)
             if repo.credential_profile_id is not None
             else None
-        )
-        await runtime.store.append_audit_event(
-            actor=actor,
-            action="repo.create",
-            target_type="repo",
-            target_id=str(repo.id),
-            details={
-                "forge": repo.forge,
-                "slug": repo.slug,
-                "default_branch": repo.default_branch,
-                "tracked_branches": list(repo.tracked_branches),
-                "auth_mode": _repo_auth_mode(repo),
-                "credential_profile_id": repo.credential_profile_id,
-                "trigger_rebuild": trigger_rebuild,
-                "enqueued_branches": enqueued_branches,
-                "job_id": active_job.id if active_job is not None else None,
-            },
         )
         return orjson_response(
             serialize_admin_repo(
@@ -567,13 +640,46 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 extra={"errors": validation_errors},
             )
 
+        jobs_enqueued = 0
+        enqueued_by_repo: dict[int, tuple[IndexJobRecord | None, list[IndexJobRecord]]] = {}
         try:
-            upserted = await runtime.store.bulk_upsert_repos(validated_items)
+            async with _store_transaction(runtime.store):
+                upserted = await runtime.store.bulk_upsert_repos(validated_items)
+                created = sum(1 for _, is_new in upserted if is_new)
+                updated = len(upserted) - created
+                for repo, _is_new in sorted(upserted, key=lambda pair: pair[0].id):
+                    should_trigger = bulk_req.trigger_rebuild or per_key_trigger.get((repo.forge, repo.slug), False)
+                    active_job: IndexJobRecord | None = None
+                    enqueued_jobs: list[IndexJobRecord] = []
+                    if should_trigger and repo.enabled and repo.index_enabled:
+                        for exact_branch in _initial_rebuild_branches(repo):
+                            job = await runtime.store.enqueue_job(
+                                repo.id,
+                                branch=exact_branch,
+                                trigger_source="bulk",
+                            )
+                            enqueued_jobs.append(job)
+                            jobs_enqueued += 1
+                            if active_job is None or exact_branch == repo.default_branch:
+                                active_job = job
+                    enqueued_by_repo[repo.id] = (active_job, enqueued_jobs)
+                await runtime.store.append_audit_event(
+                    actor=actor,
+                    action="repo.bulk_upsert",
+                    target_type="repo",
+                    target_id="bulk",
+                    details={
+                        "total": len(upserted),
+                        "created": created,
+                        "updated": updated,
+                        "jobs_enqueued": jobs_enqueued,
+                    },
+                )
+        except KeyError:
+            return error_response("One or more repositories were removed concurrently.", status_code=404)
         except ValueError as exc:
             status = 409 if "already exists" in str(exc).lower() else 400
             return error_response(str(exc), status_code=status)
-        created = sum(1 for _, is_new in upserted if is_new)
-        updated = len(upserted) - created
 
         upserted_profile_ids = sorted(
             {repo.credential_profile_id for repo, _ in upserted if repo.credential_profile_id is not None}
@@ -581,24 +687,9 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         profiles_by_id = (
             await runtime.store.get_forge_credentials_by_ids(upserted_profile_ids) if upserted_profile_ids else {}
         )
-
-        jobs_enqueued = 0
         serialized_items: list[dict[str, Any]] = []
         for repo, _is_new in upserted:
-            should_trigger = bulk_req.trigger_rebuild or per_key_trigger.get((repo.forge, repo.slug), False)
-            active_job: IndexJobRecord | None = None
-            enqueued_jobs: list[IndexJobRecord] = []
-            if should_trigger and repo.enabled and repo.index_enabled:
-                for exact_branch in _initial_rebuild_branches(repo):
-                    job = await runtime.store.enqueue_job(
-                        repo.id,
-                        branch=exact_branch,
-                        trigger_source="bulk",
-                    )
-                    enqueued_jobs.append(job)
-                    jobs_enqueued += 1
-                    if active_job is None or exact_branch == repo.default_branch:
-                        active_job = job
+            repo_active_job, repo_enqueued_jobs = enqueued_by_repo.get(repo.id, (None, []))
             serialized_items.append(
                 serialize_admin_repo(
                     repo,
@@ -607,23 +698,11 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                         if repo.credential_profile_id is not None
                         else None
                     ),
-                    active_job=active_job,
-                    active_jobs=enqueued_jobs if enqueued_jobs else None,
+                    active_job=repo_active_job,
+                    active_jobs=repo_enqueued_jobs if repo_enqueued_jobs else None,
                 )
             )
 
-        await runtime.store.append_audit_event(
-            actor=actor,
-            action="repo.bulk_upsert",
-            target_type="repo",
-            target_id="bulk",
-            details={
-                "total": len(upserted),
-                "created": created,
-                "updated": updated,
-                "jobs_enqueued": jobs_enqueued,
-            },
-        )
         return orjson_response(
             {
                 "created": created,
@@ -848,57 +927,58 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             return error_response(str(exc), status_code=400)
 
         try:
-            updated = await runtime.store.update_repo(
-                parsed_repo_id,
-                default_branch=update_req.default_branch,
-                tracked_branches=tracked_branches_arg,
-                clear_tracked_branches=clear_tracked_branches,
-                clone_url=clone_url,
-                clear_clone_url=clear_clone_url,
-                token_env=token_env,
-                clear_token_env=clear_token_env,
-                webhook_secret_env=webhook_secret_env,
-                clear_webhook_secret_env=clear_webhook_secret_env,
-                enabled=update_req.enabled,
-                index_enabled=update_req.index_enabled,
-                portal_enabled=update_req.portal_enabled,
-                clear_portal_enabled="portal_enabled" in fields_set and update_req.portal_enabled is None,
-                history_depth=update_req.history_depth,
-                clear_history_depth="history_depth" in fields_set and update_req.history_depth is None,
-                max_snapshots=update_req.max_snapshots,
-                clear_max_snapshots="max_snapshots" in fields_set and update_req.max_snapshots is None,
-                poll_interval_seconds=update_req.poll_interval_seconds,
-                clear_poll_interval_seconds=(
-                    "poll_interval_seconds" in fields_set and update_req.poll_interval_seconds is None
-                ),
-                github_app_id=github_app_id,
-                clear_github_app_id=clear_github_app_id,
-                github_app_installation_id=github_app_installation_id,
-                clear_github_app_installation_id=clear_github_app_installation_id,
-                github_app_private_key_env=github_app_private_key_env,
-                clear_github_app_private_key_env=clear_github_app_private_key_env,
-                github_app_private_key_file=github_app_private_key_file,
-                clear_github_app_private_key_file=clear_github_app_private_key_file,
-                credential_profile_id=credential_profile_id,
-                clear_credential_profile_id=clear_credential_profile_id,
-            )
+            async with _store_transaction(runtime.store):
+                updated = await runtime.store.update_repo(
+                    parsed_repo_id,
+                    default_branch=update_req.default_branch,
+                    tracked_branches=tracked_branches_arg,
+                    clear_tracked_branches=clear_tracked_branches,
+                    clone_url=clone_url,
+                    clear_clone_url=clear_clone_url,
+                    token_env=token_env,
+                    clear_token_env=clear_token_env,
+                    webhook_secret_env=webhook_secret_env,
+                    clear_webhook_secret_env=clear_webhook_secret_env,
+                    enabled=update_req.enabled,
+                    index_enabled=update_req.index_enabled,
+                    portal_enabled=update_req.portal_enabled,
+                    clear_portal_enabled="portal_enabled" in fields_set and update_req.portal_enabled is None,
+                    history_depth=update_req.history_depth,
+                    clear_history_depth="history_depth" in fields_set and update_req.history_depth is None,
+                    max_snapshots=update_req.max_snapshots,
+                    clear_max_snapshots="max_snapshots" in fields_set and update_req.max_snapshots is None,
+                    poll_interval_seconds=update_req.poll_interval_seconds,
+                    clear_poll_interval_seconds=(
+                        "poll_interval_seconds" in fields_set and update_req.poll_interval_seconds is None
+                    ),
+                    github_app_id=github_app_id,
+                    clear_github_app_id=clear_github_app_id,
+                    github_app_installation_id=github_app_installation_id,
+                    clear_github_app_installation_id=clear_github_app_installation_id,
+                    github_app_private_key_env=github_app_private_key_env,
+                    clear_github_app_private_key_env=clear_github_app_private_key_env,
+                    github_app_private_key_file=github_app_private_key_file,
+                    clear_github_app_private_key_file=clear_github_app_private_key_file,
+                    credential_profile_id=credential_profile_id,
+                    clear_credential_profile_id=clear_credential_profile_id,
+                )
+                await runtime.store.append_audit_event(
+                    actor=actor,
+                    action="repo.update",
+                    target_type="repo",
+                    target_id=str(parsed_repo_id),
+                    details={
+                        "slug": updated.slug,
+                        "fields": sorted(fields_set),
+                        "auth_mode": _repo_auth_mode(updated),
+                        "credential_profile_id": updated.credential_profile_id,
+                    },
+                )
         except KeyError:
             return error_response(f"Repository {parsed_repo_id} not found.", status_code=404)
         except ValueError as exc:
             status = 409 if "already exists" in str(exc).lower() else 400
             return error_response(str(exc), status_code=status)
-        await runtime.store.append_audit_event(
-            actor=actor,
-            action="repo.update",
-            target_type="repo",
-            target_id=str(parsed_repo_id),
-            details={
-                "slug": updated.slug,
-                "fields": sorted(payload.keys()),
-                "auth_mode": _repo_auth_mode(updated),
-                "credential_profile_id": updated.credential_profile_id,
-            },
-        )
         return orjson_response(await _enrich_repo(runtime, updated))
 
     @router.delete("/v1/admin/repos/{repo_id}")
@@ -918,17 +998,18 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         if existing is None:
             return error_response(f"Repository {parsed_repo_id} not found.", status_code=404)
 
-        deleted = await runtime.store.delete_repo(parsed_repo_id)
-        if not deleted:
-            return error_response(f"Repository {parsed_repo_id} not found.", status_code=404)
+        async with _store_transaction(runtime.store):
+            deleted = await runtime.store.delete_repo(parsed_repo_id)
+            if not deleted:
+                return error_response(f"Repository {parsed_repo_id} not found.", status_code=404)
 
-        await runtime.store.append_audit_event(
-            actor=actor,
-            action="repo.delete",
-            target_type="repo",
-            target_id=str(parsed_repo_id),
-            details={"forge": existing.forge, "slug": existing.slug},
-        )
+            await runtime.store.append_audit_event(
+                actor=actor,
+                action="repo.delete",
+                target_type="repo",
+                target_id=str(parsed_repo_id),
+                details={"forge": existing.forge, "slug": existing.slug},
+            )
         return orjson_response({"deleted": True, "repo_id": parsed_repo_id})
 
     @router.post("/v1/admin/repos/{repo_id}/rebuild")
@@ -958,26 +1039,30 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             return error_response(format_validation_error(exc), status_code=400)
 
         priority = 50 if rebuild_req.priority is None else rebuild_req.priority
-        job = await runtime.store.enqueue_job(
-            parsed_repo_id,
-            requested_sha=rebuild_req.sha,
-            branch=rebuild_req.branch,
-            trigger_source="admin",
-            priority=priority,
-        )
-        await runtime.store.append_audit_event(
-            actor=actor,
-            action="repo.rebuild",
-            target_type="repo",
-            target_id=str(parsed_repo_id),
-            details={
-                "slug": repo.slug,
-                "job_id": job.id,
-                "requested_sha": rebuild_req.sha,
-                "branch": job.branch,
-                "priority": priority,
-            },
-        )
+        try:
+            async with _store_transaction(runtime.store):
+                job = await runtime.store.enqueue_job(
+                    parsed_repo_id,
+                    requested_sha=rebuild_req.sha,
+                    branch=rebuild_req.branch,
+                    trigger_source="admin",
+                    priority=priority,
+                )
+                await runtime.store.append_audit_event(
+                    actor=actor,
+                    action="repo.rebuild",
+                    target_type="repo",
+                    target_id=str(parsed_repo_id),
+                    details={
+                        "slug": repo.slug,
+                        "job_id": job.id,
+                        "requested_sha": rebuild_req.sha,
+                        "branch": job.branch,
+                        "priority": priority,
+                    },
+                )
+        except KeyError:
+            return error_response(f"Repository {parsed_repo_id} not found.", status_code=404)
         return orjson_response({"job": serialize_job(job, repo_slug=repo.slug)}, status_code=202)
 
     @router.get("/v1/admin/jobs")
@@ -1009,19 +1094,20 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 return parsed_rid
             repo_id_filter = parsed_rid
 
-        all_jobs = await runtime.store.list_jobs(
-            repo_id=repo_id_filter,
-            status=status_filter,
-            limit=_LIST_FETCH_LIMIT,
-            offset=0,
+        total, page_jobs = await asyncio.gather(
+            runtime.store.count_jobs(repo_id=repo_id_filter, status=status_filter),
+            runtime.store.list_jobs(
+                repo_id=repo_id_filter,
+                status=status_filter,
+                limit=limit,
+                offset=offset,
+            ),
         )
-        total = len(all_jobs)
-        page_jobs = all_jobs[offset : offset + limit]
 
         slug_by_id: dict[int, str] = {}
         if page_jobs:
-            repos = await runtime.store.list_repos(limit=_LIST_FETCH_LIMIT, offset=0)
-            slug_by_id = {r.id: r.slug for r in repos}
+            page_repo_ids = sorted({job.repo_id for job in page_jobs})
+            slug_by_id = await runtime.store.get_repo_slugs_by_ids(page_repo_ids)
 
         items = [serialize_job(job, repo_slug=slug_by_id.get(job.repo_id)) for job in page_jobs]
         return orjson_response({"items": items, "total": total, "limit": limit, "offset": offset})
@@ -1058,20 +1144,21 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         parsed_job_id = job_id_or_err
 
         try:
-            retried = await runtime.store.retry_job(parsed_job_id)
+            async with _store_transaction(runtime.store):
+                retried = await runtime.store.retry_job(parsed_job_id)
+                await runtime.store.append_audit_event(
+                    actor=actor,
+                    action="job.retry",
+                    target_type="index_job",
+                    target_id=str(parsed_job_id),
+                    details={"new_job_id": retried.id, "repo_id": retried.repo_id},
+                )
         except KeyError:
             return error_response(f"Index job {parsed_job_id} not found.", status_code=404)
         except JobStateConflictError as exc:
             return error_response(str(exc), status_code=409)
 
         repo = await runtime.store.get_repo(retried.repo_id)
-        await runtime.store.append_audit_event(
-            actor=actor,
-            action="job.retry",
-            target_type="index_job",
-            target_id=str(parsed_job_id),
-            details={"new_job_id": retried.id, "repo_id": retried.repo_id},
-        )
         return orjson_response(
             {"job": serialize_job(retried, repo_slug=repo.slug if repo is not None else None)},
             status_code=202,
@@ -1106,20 +1193,21 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         )
 
         try:
-            cancelled = await runtime.store.cancel_job(parsed_job_id, reason=reason)
+            async with _store_transaction(runtime.store):
+                cancelled = await runtime.store.cancel_job(parsed_job_id, reason=reason)
+                await runtime.store.append_audit_event(
+                    actor=actor,
+                    action="job.cancel",
+                    target_type="index_job",
+                    target_id=str(parsed_job_id),
+                    details={"repo_id": cancelled.repo_id, "reason": reason},
+                )
         except KeyError:
             return error_response(f"Index job {parsed_job_id} not found.", status_code=404)
         except JobStateConflictError as exc:
             return error_response(str(exc), status_code=409)
 
         repo = await runtime.store.get_repo(cancelled.repo_id)
-        await runtime.store.append_audit_event(
-            actor=actor,
-            action="job.cancel",
-            target_type="index_job",
-            target_id=str(parsed_job_id),
-            details={"repo_id": cancelled.repo_id, "reason": reason},
-        )
         return orjson_response({"job": serialize_job(cancelled, repo_slug=repo.slug if repo is not None else None)})
 
     @router.get("/v1/admin/tokens")
@@ -1138,13 +1226,14 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             return error_response("Invalid 'include_revoked'; expected 'true' or 'false'.", status_code=400)
         include_revoked = include_revoked_raw == "true"
 
-        all_tokens = await runtime.store.list_api_tokens(
-            include_revoked=include_revoked,
-            limit=_LIST_FETCH_LIMIT,
-            offset=0,
+        total, page_tokens = await asyncio.gather(
+            runtime.store.count_api_tokens(include_revoked=include_revoked),
+            runtime.store.list_api_tokens(
+                include_revoked=include_revoked,
+                limit=limit,
+                offset=offset,
+            ),
         )
-        total = len(all_tokens)
-        page_tokens = all_tokens[offset : offset + limit]
         return orjson_response(
             {
                 "items": [serialize_token(tok) for tok in page_tokens],
@@ -1178,35 +1267,35 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         scope_mode = cast(TokenScopeMode, token_req.scope_mode)
         plaintext_token, token_prefix, token_hash = generate_api_token(role)
         try:
-            record = await runtime.store.create_api_token(
-                name=token_req.name,
-                token_prefix=token_prefix,
-                token_hash=token_hash,
-                role=role,
-                scope_mode=scope_mode,
-                repo_ids=token_req.repo_ids or [],
-                rate_limit_rpm=token_req.rate_limit_rpm,
-                expires_at=expires_at,
-                created_by=actor,
-            )
+            async with _store_transaction(runtime.store):
+                record = await runtime.store.create_api_token(
+                    name=token_req.name,
+                    token_prefix=token_prefix,
+                    token_hash=token_hash,
+                    role=role,
+                    scope_mode=scope_mode,
+                    repo_ids=token_req.repo_ids or [],
+                    rate_limit_rpm=token_req.rate_limit_rpm,
+                    expires_at=expires_at,
+                    created_by=actor,
+                )
+                await runtime.store.append_audit_event(
+                    actor=actor,
+                    action="token.create",
+                    target_type="api_token",
+                    target_id=str(record.id),
+                    details={
+                        "name": record.name,
+                        "token_prefix": record.token_prefix,
+                        "role": record.role,
+                        "scope_mode": record.scope_mode,
+                        "repo_ids": list(record.repo_ids),
+                        "rate_limit_rpm": record.rate_limit_rpm,
+                        "expires_at": format_iso(record.expires_at),
+                    },
+                )
         except (KeyError, ValueError) as exc:
             return error_response(str(exc), status_code=400)
-
-        await runtime.store.append_audit_event(
-            actor=actor,
-            action="token.create",
-            target_type="api_token",
-            target_id=str(record.id),
-            details={
-                "name": record.name,
-                "token_prefix": record.token_prefix,
-                "role": record.role,
-                "scope_mode": record.scope_mode,
-                "repo_ids": list(record.repo_ids),
-                "rate_limit_rpm": record.rate_limit_rpm,
-                "expires_at": format_iso(record.expires_at),
-            },
-        )
         return orjson_response(
             {
                 "token": serialize_token(record),
@@ -1229,17 +1318,18 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             return token_id_or_err
         parsed_token_id = token_id_or_err
 
-        revoked = await runtime.store.revoke_api_token(parsed_token_id)
-        if revoked is None:
-            return error_response(f"API token {parsed_token_id} not found.", status_code=404)
+        async with _store_transaction(runtime.store):
+            revoked = await runtime.store.revoke_api_token(parsed_token_id)
+            if revoked is None:
+                return error_response(f"API token {parsed_token_id} not found.", status_code=404)
 
-        await runtime.store.append_audit_event(
-            actor=actor,
-            action="token.revoke",
-            target_type="api_token",
-            target_id=str(parsed_token_id),
-            details={"name": revoked.name, "token_prefix": revoked.token_prefix},
-        )
+            await runtime.store.append_audit_event(
+                actor=actor,
+                action="token.revoke",
+                target_type="api_token",
+                target_id=str(parsed_token_id),
+                details={"name": revoked.name, "token_prefix": revoked.token_prefix},
+            )
         return orjson_response({"revoked": True, "token_id": parsed_token_id, "token": serialize_token(revoked)})
 
     @router.get("/v1/admin/settings")
@@ -1279,25 +1369,26 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             return error_response(str(exc), status_code=400)
 
         clear_public_api_url = "public_api_url" in settings_req.model_fields_set and settings_req.public_api_url is None
-        updated = await runtime.store.update_server_settings(
-            enable_embeddings=settings_req.enable_embeddings,
-            default_history_depth=settings_req.default_history_depth,
-            default_max_snapshots=settings_req.default_max_snapshots,
-            default_poll_interval_seconds=settings_req.default_poll_interval_seconds,
-            public_api_url=settings_req.public_api_url,
-            clear_public_api_url=clear_public_api_url,
-            default_rate_limit_rpm=settings_req.default_rate_limit_rpm,
-            presigned_redirect_enabled=settings_req.presigned_redirect_enabled,
-            presigned_ttl_seconds=settings_req.presigned_ttl_seconds,
-            portal_enabled=settings_req.portal_enabled,
-        )
-        await runtime.store.append_audit_event(
-            actor=actor,
-            action="settings.update",
-            target_type="server_settings",
-            target_id="1",
-            details={"fields": sorted(payload.keys())},
-        )
+        async with _store_transaction(runtime.store):
+            updated = await runtime.store.update_server_settings(
+                enable_embeddings=settings_req.enable_embeddings,
+                default_history_depth=settings_req.default_history_depth,
+                default_max_snapshots=settings_req.default_max_snapshots,
+                default_poll_interval_seconds=settings_req.default_poll_interval_seconds,
+                public_api_url=settings_req.public_api_url,
+                clear_public_api_url=clear_public_api_url,
+                default_rate_limit_rpm=settings_req.default_rate_limit_rpm,
+                presigned_redirect_enabled=settings_req.presigned_redirect_enabled,
+                presigned_ttl_seconds=settings_req.presigned_ttl_seconds,
+                portal_enabled=settings_req.portal_enabled,
+            )
+            await runtime.store.append_audit_event(
+                actor=actor,
+                action="settings.update",
+                target_type="server_settings",
+                target_id="1",
+                details={"fields": sorted(settings_req.model_fields_set)},
+            )
         return orjson_response(serialize_settings(updated))
 
     @router.get("/v1/admin/audit")
@@ -1311,21 +1402,30 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             return paging
         limit, offset = paging
 
-        actor_filter = (request.query_params.get("actor") or "").strip().lower() or None
-        action_filter = (request.query_params.get("action") or "").strip() or None
-        target_type_filter = (request.query_params.get("target_type") or "").strip() or None
+        actor_filter, actor_err = _parse_optional_query_text(request, "actor", lowercase=True)
+        if actor_err is not None:
+            return actor_err
+        action_filter, action_err = _parse_optional_query_text(request, "action")
+        if action_err is not None:
+            return action_err
+        target_type_filter, target_err = _parse_optional_query_text(request, "target_type")
+        if target_err is not None:
+            return target_err
 
-        events = await runtime.store.list_audit_events(
-            target_type=target_type_filter,
-            action=action_filter,
-            limit=_LIST_FETCH_LIMIT,
-            offset=0,
+        total, page_events = await asyncio.gather(
+            runtime.store.count_audit_events(
+                actor=actor_filter,
+                target_type=target_type_filter,
+                action=action_filter,
+            ),
+            runtime.store.list_audit_events(
+                actor=actor_filter,
+                target_type=target_type_filter,
+                action=action_filter,
+                limit=limit,
+                offset=offset,
+            ),
         )
-        if actor_filter is not None:
-            events = [ev for ev in events if actor_filter in ev.actor.lower()]
-
-        total = len(events)
-        page_events = events[offset : offset + limit]
         return orjson_response(
             {
                 "items": [serialize_audit_event(ev) for ev in page_events],
@@ -1366,14 +1466,15 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 )
             auth_kind_filter = cast(CredentialAuthKind, auth_kind_raw)
 
-        all_creds = await runtime.store.list_forge_credentials(
-            forge=forge_filter,
-            auth_kind=auth_kind_filter,
-            limit=_LIST_FETCH_LIMIT,
-            offset=0,
+        total, page_creds = await asyncio.gather(
+            runtime.store.count_forge_credentials(forge=forge_filter, auth_kind=auth_kind_filter),
+            runtime.store.list_forge_credentials(
+                forge=forge_filter,
+                auth_kind=auth_kind_filter,
+                limit=limit,
+                offset=offset,
+            ),
         )
-        total = len(all_creds)
-        page_creds = all_creds[offset : offset + limit]
         usage_counts = (
             await runtime.store.get_forge_credential_usage_counts([c.id for c in page_creds]) if page_creds else {}
         )
@@ -1421,32 +1522,32 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             return error_response(str(exc), status_code=400)
 
         try:
-            cred = await runtime.store.create_forge_credential(
-                name=create_req.name,
-                forge=cast(DiscoveryForgeKind, create_req.forge),
-                auth_kind=cast(CredentialAuthKind, create_req.auth_kind),
-                api_base_url=norm_api_base,
-                token_env=norm_token_env,
-                github_app_id=app_cfg.app_id if app_cfg is not None else None,
-                github_app_installation_id=app_cfg.installation_id if app_cfg is not None else None,
-                github_app_private_key_env=app_cfg.private_key_env if app_cfg is not None else None,
-                github_app_private_key_file=app_cfg.private_key_file if app_cfg is not None else None,
-            )
+            async with _store_transaction(runtime.store):
+                cred = await runtime.store.create_forge_credential(
+                    name=create_req.name,
+                    forge=cast(DiscoveryForgeKind, create_req.forge),
+                    auth_kind=cast(CredentialAuthKind, create_req.auth_kind),
+                    api_base_url=norm_api_base,
+                    token_env=norm_token_env,
+                    github_app_id=app_cfg.app_id if app_cfg is not None else None,
+                    github_app_installation_id=app_cfg.installation_id if app_cfg is not None else None,
+                    github_app_private_key_env=app_cfg.private_key_env if app_cfg is not None else None,
+                    github_app_private_key_file=app_cfg.private_key_file if app_cfg is not None else None,
+                )
+                await runtime.store.append_audit_event(
+                    actor=actor,
+                    action="credential.create",
+                    target_type="forge_credential",
+                    target_id=str(cred.id),
+                    details={
+                        "name": cred.name,
+                        "forge": cred.forge,
+                        "auth_kind": cred.auth_kind,
+                    },
+                )
         except ValueError as exc:
             status = 409 if "already exists" in str(exc).lower() else 400
             return error_response(str(exc), status_code=status)
-
-        await runtime.store.append_audit_event(
-            actor=actor,
-            action="credential.create",
-            target_type="forge_credential",
-            target_id=str(cred.id),
-            details={
-                "name": cred.name,
-                "forge": cred.forge,
-                "auth_kind": cred.auth_kind,
-            },
-        )
         return orjson_response(
             serialize_forge_credential(cred, repos_count=0, discovery_sources_count=0),
             status_code=201,
@@ -1545,27 +1646,42 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 github_app_private_key_file = update_req.github_app_private_key_file
 
         try:
-            updated = await runtime.store.update_forge_credential(
-                parsed_cred_id,
-                name=update_req.name,
-                auth_kind=cast(CredentialAuthKind, update_req.auth_kind) if update_req.auth_kind is not None else None,
-                api_base_url=api_base_url,
-                clear_api_base_url=clear_api_base_url,
-                token_env=token_env,
-                clear_token_env=clear_token_env,
-                github_app_id=github_app_id,
-                clear_github_app_id=clear_github_app_id,
-                github_app_installation_id=github_app_installation_id,
-                clear_github_app_installation_id=clear_github_app_installation_id,
-                github_app_private_key_env=github_app_private_key_env,
-                clear_github_app_private_key_env=clear_github_app_private_key_env,
-                github_app_private_key_file=github_app_private_key_file,
-                clear_github_app_private_key_file=clear_github_app_private_key_file,
-                allowed_envs=runtime.allowed_secret_envs,
-                allowed_secret_file_dirs=runtime.allowed_secret_file_dirs,
-                allow_private_host=runtime.allow_private_clone_hosts,
-                allow_loopback=runtime.allow_loopback_clone_hosts,
-            )
+            async with _store_transaction(runtime.store):
+                updated = await runtime.store.update_forge_credential(
+                    parsed_cred_id,
+                    name=update_req.name,
+                    auth_kind=(
+                        cast(CredentialAuthKind, update_req.auth_kind) if update_req.auth_kind is not None else None
+                    ),
+                    api_base_url=api_base_url,
+                    clear_api_base_url=clear_api_base_url,
+                    token_env=token_env,
+                    clear_token_env=clear_token_env,
+                    github_app_id=github_app_id,
+                    clear_github_app_id=clear_github_app_id,
+                    github_app_installation_id=github_app_installation_id,
+                    clear_github_app_installation_id=clear_github_app_installation_id,
+                    github_app_private_key_env=github_app_private_key_env,
+                    clear_github_app_private_key_env=clear_github_app_private_key_env,
+                    github_app_private_key_file=github_app_private_key_file,
+                    clear_github_app_private_key_file=clear_github_app_private_key_file,
+                    allowed_envs=runtime.allowed_secret_envs,
+                    allowed_secret_file_dirs=runtime.allowed_secret_file_dirs,
+                    allow_private_host=runtime.allow_private_clone_hosts,
+                    allow_loopback=runtime.allow_loopback_clone_hosts,
+                )
+                await runtime.store.append_audit_event(
+                    actor=actor,
+                    action="credential.update",
+                    target_type="forge_credential",
+                    target_id=str(updated.id),
+                    details={
+                        "name": updated.name,
+                        "forge": updated.forge,
+                        "auth_kind": updated.auth_kind,
+                        "fields": sorted(fields_set),
+                    },
+                )
         except KeyError:
             return error_response(f"Credential profile {parsed_cred_id} not found.", status_code=404)
         except ValueError as exc:
@@ -1574,18 +1690,6 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
 
         usage_counts = await runtime.store.get_forge_credential_usage_counts([updated.id])
         repos_count, sources_count = usage_counts.get(updated.id, (0, 0))
-        await runtime.store.append_audit_event(
-            actor=actor,
-            action="credential.update",
-            target_type="forge_credential",
-            target_id=str(updated.id),
-            details={
-                "name": updated.name,
-                "forge": updated.forge,
-                "auth_kind": updated.auth_kind,
-                "fields": sorted(fields_set),
-            },
-        )
         return orjson_response(
             serialize_forge_credential(
                 updated,
@@ -1612,19 +1716,20 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             return error_response(f"Credential profile {parsed_cred_id} not found.", status_code=404)
 
         try:
-            deleted = await runtime.store.delete_forge_credential(parsed_cred_id)
+            async with _store_transaction(runtime.store):
+                deleted = await runtime.store.delete_forge_credential(parsed_cred_id)
+                if not deleted:
+                    return error_response(f"Credential profile {parsed_cred_id} not found.", status_code=404)
+
+                await runtime.store.append_audit_event(
+                    actor=actor,
+                    action="credential.delete",
+                    target_type="forge_credential",
+                    target_id=str(parsed_cred_id),
+                    details={"name": existing.name, "forge": existing.forge, "auth_kind": existing.auth_kind},
+                )
         except CredentialInUseError as exc:
             return error_response(str(exc), status_code=409)
-        if not deleted:
-            return error_response(f"Credential profile {parsed_cred_id} not found.", status_code=404)
-
-        await runtime.store.append_audit_event(
-            actor=actor,
-            action="credential.delete",
-            target_type="forge_credential",
-            target_id=str(parsed_cred_id),
-            details={"name": existing.name, "forge": existing.forge, "auth_kind": existing.auth_kind},
-        )
         return orjson_response({"deleted": True, "credential_id": parsed_cred_id})
 
     @router.get("/v1/admin/discovery-sources")
@@ -1658,14 +1763,15 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             else:
                 return error_response("Invalid 'enabled' filter; expected 'true' or 'false'.", status_code=400)
 
-        all_sources = await runtime.store.list_discovery_sources(
-            forge=forge_filter,
-            enabled_only=enabled_filter,
-            limit=_LIST_FETCH_LIMIT,
-            offset=0,
+        total, page_sources = await asyncio.gather(
+            runtime.store.count_discovery_sources(forge=forge_filter, enabled_only=enabled_filter),
+            runtime.store.list_discovery_sources(
+                forge=forge_filter,
+                enabled_only=enabled_filter,
+                limit=limit,
+                offset=offset,
+            ),
         )
-        total = len(all_sources)
-        page_sources = all_sources[offset : offset + limit]
         profile_ids = sorted({s.credential_profile_id for s in page_sources if s.credential_profile_id is not None})
         profiles_by_id = await runtime.store.get_forge_credentials_by_ids(profile_ids) if profile_ids else {}
         return orjson_response(
@@ -1738,23 +1844,40 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             return error_response(str(exc), status_code=400)
 
         try:
-            source = await runtime.store.create_discovery_source(
-                forge=cast(DiscoveryForgeKind, create_req.forge),
-                org_or_group=create_req.org_or_group,
-                api_base_url=api_base_url,
-                token_env=token_env,
-                webhook_secret_env=webhook_secret_env,
-                credential_profile_id=create_req.credential_profile_id,
-                webhook_token_env=webhook_token_env,
-                require_eidos_dir=create_req.require_eidos_dir,
-                topic_filter=create_req.topic_filter or [],
-                include_regex=create_req.include_regex,
-                exclude_regex=create_req.exclude_regex,
-                default_index_enabled=create_req.default_index_enabled,
-                auto_provision_webhook=create_req.auto_provision_webhook,
-                sync_interval_seconds=create_req.sync_interval_seconds,
-                enabled=create_req.enabled,
-            )
+            async with _store_transaction(runtime.store):
+                source = await runtime.store.create_discovery_source(
+                    forge=cast(DiscoveryForgeKind, create_req.forge),
+                    org_or_group=create_req.org_or_group,
+                    api_base_url=api_base_url,
+                    token_env=token_env,
+                    webhook_secret_env=webhook_secret_env,
+                    credential_profile_id=create_req.credential_profile_id,
+                    webhook_token_env=webhook_token_env,
+                    require_eidos_dir=create_req.require_eidos_dir,
+                    topic_filter=create_req.topic_filter or [],
+                    include_regex=create_req.include_regex,
+                    exclude_regex=create_req.exclude_regex,
+                    default_index_enabled=create_req.default_index_enabled,
+                    auto_provision_webhook=create_req.auto_provision_webhook,
+                    sync_interval_seconds=create_req.sync_interval_seconds,
+                    enabled=create_req.enabled,
+                )
+                await runtime.store.append_audit_event(
+                    actor=actor,
+                    action="discovery_source.create",
+                    target_type="discovery_source",
+                    target_id=str(source.id),
+                    details={
+                        "forge": source.forge,
+                        "org_or_group": source.org_or_group,
+                        "auth_mode": _discovery_source_auth_mode(source),
+                        "credential_profile_id": source.credential_profile_id,
+                        "require_eidos_dir": source.require_eidos_dir,
+                        "auto_provision_webhook": source.auto_provision_webhook,
+                        "sync_interval_seconds": source.sync_interval_seconds,
+                        "enabled": source.enabled,
+                    },
+                )
         except ValueError as exc:
             status = 409 if "already exists" in str(exc).lower() else 400
             return error_response(str(exc), status_code=status)
@@ -1763,22 +1886,6 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             await runtime.store.get_forge_credential(source.credential_profile_id)
             if source.credential_profile_id is not None
             else None
-        )
-        await runtime.store.append_audit_event(
-            actor=actor,
-            action="discovery_source.create",
-            target_type="discovery_source",
-            target_id=str(source.id),
-            details={
-                "forge": source.forge,
-                "org_or_group": source.org_or_group,
-                "auth_mode": _discovery_source_auth_mode(source),
-                "credential_profile_id": source.credential_profile_id,
-                "require_eidos_dir": source.require_eidos_dir,
-                "auto_provision_webhook": source.auto_provision_webhook,
-                "sync_interval_seconds": source.sync_interval_seconds,
-                "enabled": source.enabled,
-            },
         )
         return orjson_response(
             serialize_discovery_source(source, credential_profile=cred_profile),
@@ -1926,29 +2033,42 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         clear_exclude_regex = "exclude_regex" in fields_set and update_req.exclude_regex is None
 
         try:
-            updated = await runtime.store.update_discovery_source(
-                parsed_source_id,
-                api_base_url=api_base_url,
-                clear_api_base_url=clear_api_base_url,
-                token_env=token_env,
-                clear_token_env=clear_token_env,
-                webhook_secret_env=webhook_secret_env,
-                clear_webhook_secret_env=clear_webhook_secret_env,
-                credential_profile_id=credential_profile_id,
-                clear_credential_profile_id=clear_credential_profile_id,
-                webhook_token_env=webhook_token_env,
-                clear_webhook_token_env=clear_webhook_token_env,
-                require_eidos_dir=update_req.require_eidos_dir,
-                topic_filter=(update_req.topic_filter or []) if "topic_filter" in fields_set else None,
-                include_regex=update_req.include_regex,
-                clear_include_regex=clear_include_regex,
-                exclude_regex=update_req.exclude_regex,
-                clear_exclude_regex=clear_exclude_regex,
-                default_index_enabled=update_req.default_index_enabled,
-                auto_provision_webhook=update_req.auto_provision_webhook,
-                sync_interval_seconds=update_req.sync_interval_seconds,
-                enabled=update_req.enabled,
-            )
+            async with _store_transaction(runtime.store):
+                updated = await runtime.store.update_discovery_source(
+                    parsed_source_id,
+                    api_base_url=api_base_url,
+                    clear_api_base_url=clear_api_base_url,
+                    token_env=token_env,
+                    clear_token_env=clear_token_env,
+                    webhook_secret_env=webhook_secret_env,
+                    clear_webhook_secret_env=clear_webhook_secret_env,
+                    credential_profile_id=credential_profile_id,
+                    clear_credential_profile_id=clear_credential_profile_id,
+                    webhook_token_env=webhook_token_env,
+                    clear_webhook_token_env=clear_webhook_token_env,
+                    require_eidos_dir=update_req.require_eidos_dir,
+                    topic_filter=(update_req.topic_filter or []) if "topic_filter" in fields_set else None,
+                    include_regex=update_req.include_regex,
+                    clear_include_regex=clear_include_regex,
+                    exclude_regex=update_req.exclude_regex,
+                    clear_exclude_regex=clear_exclude_regex,
+                    default_index_enabled=update_req.default_index_enabled,
+                    auto_provision_webhook=update_req.auto_provision_webhook,
+                    sync_interval_seconds=update_req.sync_interval_seconds,
+                    enabled=update_req.enabled,
+                )
+                await runtime.store.append_audit_event(
+                    actor=actor,
+                    action="discovery_source.update",
+                    target_type="discovery_source",
+                    target_id=str(parsed_source_id),
+                    details={
+                        "org_or_group": updated.org_or_group,
+                        "fields": sorted(fields_set),
+                        "auth_mode": _discovery_source_auth_mode(updated),
+                        "credential_profile_id": updated.credential_profile_id,
+                    },
+                )
         except KeyError:
             return error_response(f"Discovery source {parsed_source_id} not found.", status_code=404)
         except ValueError as exc:
@@ -1958,18 +2078,6 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             await runtime.store.get_forge_credential(updated.credential_profile_id)
             if updated.credential_profile_id is not None
             else None
-        )
-        await runtime.store.append_audit_event(
-            actor=actor,
-            action="discovery_source.update",
-            target_type="discovery_source",
-            target_id=str(parsed_source_id),
-            details={
-                "org_or_group": updated.org_or_group,
-                "fields": sorted(fields_set),
-                "auth_mode": _discovery_source_auth_mode(updated),
-                "credential_profile_id": updated.credential_profile_id,
-            },
         )
         return orjson_response(serialize_discovery_source(updated, credential_profile=cred_profile))
 
@@ -1990,17 +2098,18 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         if existing is None:
             return error_response(f"Discovery source {parsed_source_id} not found.", status_code=404)
 
-        deleted = await runtime.store.delete_discovery_source(parsed_source_id)
-        if not deleted:
-            return error_response(f"Discovery source {parsed_source_id} not found.", status_code=404)
+        async with _store_transaction(runtime.store):
+            deleted = await runtime.store.delete_discovery_source(parsed_source_id)
+            if not deleted:
+                return error_response(f"Discovery source {parsed_source_id} not found.", status_code=404)
 
-        await runtime.store.append_audit_event(
-            actor=actor,
-            action="discovery_source.delete",
-            target_type="discovery_source",
-            target_id=str(parsed_source_id),
-            details={"forge": existing.forge, "org_or_group": existing.org_or_group},
-        )
+            await runtime.store.append_audit_event(
+                actor=actor,
+                action="discovery_source.delete",
+                target_type="discovery_source",
+                target_id=str(parsed_source_id),
+                details={"forge": existing.forge, "org_or_group": existing.org_or_group},
+            )
         return orjson_response({"deleted": True, "discovery_source_id": parsed_source_id})
 
     @router.post("/v1/admin/discovery-sources/{source_id}/sync")
@@ -2017,7 +2126,15 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         parsed_source_id = source_id_or_err
 
         try:
-            updated = await runtime.store.request_discovery_source_sync(parsed_source_id)
+            async with _store_transaction(runtime.store):
+                updated = await runtime.store.request_discovery_source_sync(parsed_source_id)
+                await runtime.store.append_audit_event(
+                    actor=actor,
+                    action="discovery_source.sync_requested",
+                    target_type="discovery_source",
+                    target_id=str(parsed_source_id),
+                    details={"forge": updated.forge, "org_or_group": updated.org_or_group},
+                )
         except KeyError:
             return error_response(f"Discovery source {parsed_source_id} not found.", status_code=404)
 
@@ -2025,13 +2142,6 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             await runtime.store.get_forge_credential(updated.credential_profile_id)
             if updated.credential_profile_id is not None
             else None
-        )
-        await runtime.store.append_audit_event(
-            actor=actor,
-            action="discovery_source.sync_requested",
-            target_type="discovery_source",
-            target_id=str(parsed_source_id),
-            details={"forge": updated.forge, "org_or_group": updated.org_or_group},
         )
         return orjson_response(
             {

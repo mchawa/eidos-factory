@@ -16,6 +16,7 @@ export interface WebConsoleEnvConfig {
   apiIndexUrl: string;
   sessionSecret: string;
   cookieSecure: boolean;
+  trustProxyHeaders: boolean;
   publicOrigin: string | null;
   port: number;
 }
@@ -80,6 +81,16 @@ export function isCookieSecure(env: NodeJS.ProcessEnv = process.env): boolean {
 }
 
 /**
+ * Determine whether `X-Forwarded-Host` and `X-Forwarded-Proto` proxy headers may be trusted
+ * for Portal CSP origin derivation when `CONSOLE_PUBLIC_ORIGIN` is unset.
+ * Defaults strictly to `false` (fail-closed) unless explicitly enabled via `CONSOLE_TRUST_PROXY_HEADERS=true|1`.
+ */
+export function isTrustProxyHeadersEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = (env.CONSOLE_TRUST_PROXY_HEADERS ?? "").trim().toLowerCase();
+  return raw === "true" || raw === "1";
+}
+
+/**
  * Resolve and validate optional `CONSOLE_PUBLIC_ORIGIN` (bare `http://` or `https://` origin)
  * used to emit browser-matching CSP origins behind TLS-terminating reverse proxies.
  */
@@ -125,10 +136,10 @@ const SAFE_PORTAL_ORIGIN_RE = /^https?:\/\/[A-Za-z0-9.[\]:-]{1,255}$/;
 const SAFE_PORTAL_HOST_RE = /^[A-Za-z0-9.[\]:-]{1,255}$/;
 
 /**
- * Derive a strictly validated browser-facing origin for Portal CSP directives.
- * Prefers `CONSOLE_PUBLIC_ORIGIN` when set; otherwise upgrades `http:` to `https:` behind
- * TLS-terminating proxies (`CONSOLE_COOKIE_SECURE=true` or `X-Forwarded-Proto: https`)
- * using a strictly validated `X-Forwarded-Host`, `Host`, or request URL host.
+ * Derive a strictly validated browser-facing origin for Portal CSP directives and CSRF checks.
+ * Always prefers `CONSOLE_PUBLIC_ORIGIN` when set; only trusts `X-Forwarded-Host` / `X-Forwarded-Proto`
+ * when `CONSOLE_TRUST_PROXY_HEADERS=true` (default `false`); otherwise upgrades `http:` to `https:`
+ * when `CONSOLE_COOKIE_SECURE=true` using a strictly validated `Host` or request URL host.
  */
 export function resolvePortalProxyOrigin(
   request: Request,
@@ -154,19 +165,22 @@ export function resolvePortalProxyOrigin(
     return null;
   }
 
-  const fwdProto = (request.headers.get("x-forwarded-proto") ?? "")
-    .split(",")[0]
-    ?.trim()
-    .toLowerCase();
+  const trustProxy = isTrustProxyHeadersEnabled(env);
+  const fwdProto = trustProxy
+    ? (request.headers.get("x-forwarded-proto") ?? "")
+        .split(",")[0]
+        ?.trim()
+        .toLowerCase()
+    : "";
   const scheme =
     fwdProto === "https" || isCookieSecure(env) ? "https:" : parsed.protocol;
 
-  const rawFwdHost = request.headers.get("x-forwarded-host");
+  const rawFwdHost = trustProxy ? request.headers.get("x-forwarded-host") : null;
   const fwdHost = rawFwdHost ? (rawFwdHost.split(",")[0]?.trim() ?? "") : "";
   const hostHeader = (request.headers.get("host") ?? "").trim();
 
   let chosenHost: string;
-  if (rawFwdHost !== null && rawFwdHost.trim() !== "") {
+  if (trustProxy && rawFwdHost !== null && rawFwdHost.trim() !== "") {
     chosenHost = fwdHost;
   } else if (hostHeader) {
     chosenHost = hostHeader;
@@ -218,13 +232,14 @@ export function loadWebConsoleEnvConfig(
     apiIndexUrl: resolveApiIndexUrl(undefined, env),
     sessionSecret: assertSessionSecretConfigured(env),
     cookieSecure: isCookieSecure(env),
+    trustProxyHeaders: isTrustProxyHeadersEnabled(env),
     publicOrigin: resolveConsolePublicOrigin(env),
     port: resolvePort(env),
   };
 }
 
 /**
- * Fail closed at production runtime startup when booted via `react-router-serve` without valid configuration.
+ * Fail closed at production runtime startup when booted via `server.mjs` or `react-router-serve` without valid configuration.
  */
 export function assertProductionStartupConfig(
   env: NodeJS.ProcessEnv = process.env,
@@ -232,6 +247,7 @@ export function assertProductionStartupConfig(
 ): void {
   const isServeProcess = argv.some(
     (arg) =>
+      arg.includes("server.mjs") ||
       arg.includes("react-router-serve") ||
       arg.includes("@react-router/serve") ||
       arg.includes("build/server/index.js"),

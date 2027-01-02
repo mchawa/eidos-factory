@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Collection, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -132,6 +133,56 @@ class InMemoryApiIndexRepository:
     async def check_health(self) -> bool:
         return self._healthy
 
+    @asynccontextmanager
+    async def transaction(self) -> AsyncGenerator[None]:
+        """Snapshot and restore in-memory state on exception to mirror atomic PostgreSQL transactions."""
+        snap = (
+            self._settings,
+            self._repo_seq,
+            dict(self._repos),
+            dict(self._repos_by_key),
+            self._snapshot_seq,
+            dict(self._snapshots),
+            self._job_seq,
+            dict(self._jobs),
+            self._token_seq,
+            dict(self._tokens),
+            dict(self._tokens_by_hash),
+            self._audit_seq,
+            list(self._audits),
+            self._cred_seq,
+            dict(self._credentials),
+            dict(self._credentials_by_name),
+            self._discovery_seq,
+            dict(self._discovery_sources),
+            dict(self._discovery_by_key),
+        )
+        try:
+            yield
+        except BaseException:
+            (
+                self._settings,
+                self._repo_seq,
+                self._repos,
+                self._repos_by_key,
+                self._snapshot_seq,
+                self._snapshots,
+                self._job_seq,
+                self._jobs,
+                self._token_seq,
+                self._tokens,
+                self._tokens_by_hash,
+                self._audit_seq,
+                self._audits,
+                self._cred_seq,
+                self._credentials,
+                self._credentials_by_name,
+                self._discovery_seq,
+                self._discovery_sources,
+                self._discovery_by_key,
+            ) = snap
+            raise
+
     # --- Server Settings ---
 
     async def get_server_settings(self) -> ServerSettingsRecord | None:
@@ -227,6 +278,7 @@ class InMemoryApiIndexRepository:
         github_app_private_key_env: str | None = None,
         github_app_private_key_file: str | None = None,
         credential_profile_id: int | None = None,
+        discovery_source_id: int | None = None,
     ) -> RepoRecord:
         from factory_core.security import validate_tracked_branches
 
@@ -284,6 +336,7 @@ class InMemoryApiIndexRepository:
             github_app_private_key_env=github_app_private_key_env,
             github_app_private_key_file=github_app_private_key_file,
             credential_profile_id=credential_profile_id,
+            discovery_source_id=discovery_source_id,
         )
         self._repos[record.id] = record
         self._repos_by_key[key] = record.id
@@ -407,17 +460,23 @@ class InMemoryApiIndexRepository:
         self,
         *,
         enabled_only: bool = False,
+        enabled: bool | None = None,
+        forge: ForgeKind | None = None,
         repo_ids: Sequence[int] | None = None,
         search: str | None = None,
     ) -> list[RepoRecord]:
         if repo_ids is not None and len(repo_ids) == 0:
             return []
+        valid_forge = validate_forge(forge) if forge is not None else None
+        effective_enabled = enabled if enabled is not None else (True if enabled_only else None)
         allowed_ids = set(repo_ids) if repo_ids is not None else None
         needle = search.strip().lower() if search and search.strip() else None
         rows = sorted(self._repos.values(), key=lambda r: r.id)
         filtered: list[RepoRecord] = []
         for repo in rows:
-            if enabled_only and not repo.enabled:
+            if effective_enabled is not None and repo.enabled is not effective_enabled:
+                continue
+            if valid_forge is not None and repo.forge != valid_forge:
                 continue
             if allowed_ids is not None and repo.id not in allowed_ids:
                 continue
@@ -430,22 +489,43 @@ class InMemoryApiIndexRepository:
         self,
         *,
         enabled_only: bool = False,
+        enabled: bool | None = None,
+        forge: ForgeKind | None = None,
         repo_ids: Sequence[int] | None = None,
         search: str | None = None,
         limit: int = 500,
         offset: int = 0,
     ) -> list[RepoRecord]:
-        filtered = self._filter_repos(enabled_only=enabled_only, repo_ids=repo_ids, search=search)
+        filtered = self._filter_repos(
+            enabled_only=enabled_only,
+            enabled=enabled,
+            forge=forge,
+            repo_ids=repo_ids,
+            search=search,
+        )
         return filtered[offset : offset + limit]
 
     async def count_repos(
         self,
         *,
         enabled_only: bool = False,
+        enabled: bool | None = None,
+        forge: ForgeKind | None = None,
         repo_ids: Sequence[int] | None = None,
         search: str | None = None,
     ) -> int:
-        return len(self._filter_repos(enabled_only=enabled_only, repo_ids=repo_ids, search=search))
+        return len(
+            self._filter_repos(
+                enabled_only=enabled_only,
+                enabled=enabled,
+                forge=forge,
+                repo_ids=repo_ids,
+                search=search,
+            )
+        )
+
+    async def get_repo_slugs_by_ids(self, repo_ids: Sequence[int]) -> dict[int, str]:
+        return {int(rid): self._repos[int(rid)].slug for rid in repo_ids if int(rid) in self._repos}
 
     async def update_repo(
         self,
@@ -774,15 +854,23 @@ class InMemoryApiIndexRepository:
         max_per_repo: Mapping[int, int] | None = None,
         default_limit: int = 5,
         exclude_snapshot_ids: Collection[int] | None = None,
+        branch: str | None = None,
+        schema_version: str | None = None,
     ) -> dict[int, list[SnapshotRecord]]:
         unique_ids = sorted(set(int(rid) for rid in repo_ids))
         if not unique_ids:
             return {}
         excluded = {int(sid) for sid in exclude_snapshot_ids} if exclude_snapshot_ids else set()
+        clean_branch = branch.strip() if isinstance(branch, str) and branch.strip() else None
         clamped_default = max(1, min(100, int(default_limit)))
         grouped: dict[int, list[SnapshotRecord]] = {rid: [] for rid in unique_ids}
         for snap in self._snapshots.values():
-            if snap.repo_id in grouped and snap.id not in excluded:
+            if (
+                snap.repo_id in grouped
+                and snap.id not in excluded
+                and (clean_branch is None or snap.branch == clean_branch)
+                and (schema_version is None or snap.schema_version == schema_version)
+            ):
                 grouped[snap.repo_id].append(snap)
         for rid in unique_ids:
             limit = (
@@ -904,6 +992,20 @@ class InMemoryApiIndexRepository:
             j for j in rows if (repo_id is None or j.repo_id == repo_id) and (status is None or j.status == status)
         ]
         return filtered[offset : offset + limit]
+
+    async def count_jobs(
+        self,
+        *,
+        repo_id: int | None = None,
+        status: JobStatus | None = None,
+    ) -> int:
+        if status is not None:
+            validate_job_status(status)
+        return sum(
+            1
+            for j in self._jobs.values()
+            if (repo_id is None or j.repo_id == repo_id) and (status is None or j.status == status)
+        )
 
     async def get_active_jobs_for_repos(self, repo_ids: Sequence[int]) -> dict[int, list[IndexJobRecord]]:
         unique_ids = sorted(set(int(rid) for rid in repo_ids))
@@ -1045,6 +1147,15 @@ class InMemoryApiIndexRepository:
             rows = [t for t in rows if t.revoked_at is None]
         return rows[offset : offset + limit]
 
+    async def count_api_tokens(
+        self,
+        *,
+        include_revoked: bool = True,
+    ) -> int:
+        if include_revoked:
+            return len(self._tokens)
+        return sum(1 for t in self._tokens.values() if t.revoked_at is None)
+
     async def revoke_api_token(
         self,
         token_id: int,
@@ -1100,18 +1211,38 @@ class InMemoryApiIndexRepository:
     async def list_audit_events(
         self,
         *,
+        actor: str | None = None,
         target_type: str | None = None,
         action: str | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[AuditEventRecord]:
+        actor_needle = actor.strip().lower() if actor and actor.strip() else None
         rows = sorted(self._audits, key=lambda e: (e.created_at, e.id), reverse=True)
         filtered = [
             ev
             for ev in rows
-            if (target_type is None or ev.target_type == target_type) and (action is None or ev.action == action)
+            if (actor_needle is None or actor_needle in ev.actor.lower())
+            and (target_type is None or ev.target_type == target_type)
+            and (action is None or ev.action == action)
         ]
         return filtered[offset : offset + limit]
+
+    async def count_audit_events(
+        self,
+        *,
+        actor: str | None = None,
+        target_type: str | None = None,
+        action: str | None = None,
+    ) -> int:
+        actor_needle = actor.strip().lower() if actor and actor.strip() else None
+        return sum(
+            1
+            for ev in self._audits
+            if (actor_needle is None or actor_needle in ev.actor.lower())
+            and (target_type is None or ev.target_type == target_type)
+            and (action is None or ev.action == action)
+        )
 
     # --- Forge Credential Profiles ---
 
@@ -1172,6 +1303,20 @@ class InMemoryApiIndexRepository:
             valid_kind = validate_credential_auth_kind(auth_kind)
             rows = [c for c in rows if c.auth_kind == valid_kind]
         return rows[offset : offset + limit]
+
+    async def count_forge_credentials(
+        self,
+        *,
+        forge: DiscoveryForgeKind | None = None,
+        auth_kind: CredentialAuthKind | None = None,
+    ) -> int:
+        valid_forge = validate_credential_forge(forge) if forge is not None else None
+        valid_kind = validate_credential_auth_kind(auth_kind) if auth_kind is not None else None
+        return sum(
+            1
+            for c in self._credentials.values()
+            if (valid_forge is None or c.forge == valid_forge) and (valid_kind is None or c.auth_kind == valid_kind)
+        )
 
     async def get_forge_credential_usage_counts(self, credential_ids: Sequence[int]) -> dict[int, tuple[int, int]]:
         unique_ids = sorted({int(cid) for cid in credential_ids})
@@ -1381,6 +1526,19 @@ class InMemoryApiIndexRepository:
         if enabled_only is not None:
             rows = [s for s in rows if s.enabled is enabled_only]
         return rows[offset : offset + limit]
+
+    async def count_discovery_sources(
+        self,
+        *,
+        forge: DiscoveryForgeKind | None = None,
+        enabled_only: bool | None = None,
+    ) -> int:
+        valid_forge = validate_discovery_forge(forge) if forge is not None else None
+        return sum(
+            1
+            for s in self._discovery_sources.values()
+            if (valid_forge is None or s.forge == valid_forge) and (enabled_only is None or s.enabled is enabled_only)
+        )
 
     async def update_discovery_source(
         self,

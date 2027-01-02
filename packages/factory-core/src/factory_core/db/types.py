@@ -44,6 +44,7 @@ _MAX_UNBOUNDED_UNANCHORED = 1
 _MAX_UNBOUNDED_ANCHORED = 2
 _MAX_DOT_WILDCARDS = 1
 _MAX_BOUNDED_BRANCH_PRODUCT = 32
+_MAX_QUADRATIC_BRANCH_PRODUCT = 4
 _MAX_QUANTIFIER_BOUND = 64
 
 
@@ -286,6 +287,8 @@ def _consume_quantifier(pattern: str, idx: int) -> tuple[bool, bool, int, int | 
         return True, True, 0, None, end
     if ch == "?":
         end = idx + 1
+        if end < len(pattern) and pattern[end] == "+":
+            raise ValueError("Possessive quantifiers are not permitted in discovery regexes.")
         if end < len(pattern) and pattern[end] == "?":
             end += 1
         return True, False, 0, 1, end
@@ -310,6 +313,8 @@ def _consume_quantifier(pattern: str, idx: int) -> tuple[bool, bool, int, int | 
                     raise ValueError(f"Quantifier upper bound exceeds {_MAX_QUANTIFIER_BOUND} in discovery regex.")
                 repeats = max_val > 1
             end = match.end()
+            if end < len(pattern) and pattern[end] == "+":
+                raise ValueError("Possessive quantifiers are not permitted in discovery regexes.")
             if end < len(pattern) and pattern[end] == "?":
                 end += 1
             return True, repeats, min_val, max_val, end
@@ -366,6 +371,8 @@ def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | N
                     raise ValueError(f"'{label}' contains nested quantifiers which risk ReDoS backtracking.")
                 if closed_frame.has_alternation:
                     raise ValueError(f"'{label}' contains a quantified alternation which risks ReDoS backtracking.")
+                if repeats and atom_nullable:
+                    raise ValueError(f"'{label}' repeats a nullable group which risks ReDoS backtracking.")
             if max_val is None:
                 if saved_prev_unbounded:
                     raise ValueError(
@@ -390,14 +397,13 @@ def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | N
                             f"'{label}' exceeds maximum allowed quantifier branching budget "
                             f"({_MAX_BOUNDED_BRANCH_PRODUCT})."
                         )
-                if min_val == 0:
+                if min_val == 0 or atom_nullable:
                     prev_was_unbounded = saved_prev_unbounded or atom_ends_unbounded
                     cur.cur_ends_unbounded = prev_was_unbounded
                 else:
                     prev_was_unbounded = atom_ends_unbounded
                     cur.cur_ends_unbounded = atom_ends_unbounded
-                    if not atom_nullable:
-                        cur.cur_branch_has_non_nullable = True
+                    cur.cur_branch_has_non_nullable = True
             cur.has_quantifier = True
             idx = end_idx
             return
@@ -573,6 +579,12 @@ def validate_safe_regex(pattern: str | None, *, label: str = "regex") -> str | N
         raise ValueError(
             f"'{label}' exceeds maximum allowed unbounded quantifiers ({max_unbounded} "
             f"for {'start-anchored' if anchored else 'unanchored'} regex)."
+        )
+    has_quadratic_factor = unbounded_count >= 2 or (not anchored and unbounded_count >= 1)
+    if has_quadratic_factor and branch_product > _MAX_QUADRATIC_BRANCH_PRODUCT:
+        raise ValueError(
+            f"'{label}' combines unbounded quantifiers with excessive branching "
+            f"(budget {_MAX_QUADRATIC_BRANCH_PRODUCT}) which risks polynomial ReDoS backtracking."
         )
 
     try:

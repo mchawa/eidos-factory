@@ -9,6 +9,7 @@ import math
 import os
 import secrets
 import sys
+import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ from svc_embed.config.settings import (
     DEFAULT_STARTUP_TIMEOUT_SECONDS,
     load_svc_embed_settings,
 )
+from svc_embed.services.harrier import resolve_onnx_intra_op_threads
 
 _logger = logging.getLogger(__name__)
 
@@ -69,8 +71,10 @@ def _minimal_embed_env(
     model_dir: Path | None = None,
     variant: str | None = None,
     host_env: Mapping[str, str] | None = None,
+    num_workers: int = DEFAULT_EMBED_WORKERS,
+    onnx_intra_op_threads: int | None = None,
 ) -> dict[str, str]:
-    """Build a minimal allowlisted subprocess environment stripping tokens, S3 credentials, and DB secrets."""
+    """Build a minimal allowlisted subprocess environment stripping secrets and capping ONNX/BLAS/Rayon threads."""
     source = os.environ if host_env is None else host_env
     env = {key: source[key] for key in _ALLOWLISTED_ENV_KEYS if key in source}
     offline_flag = source.get("HF_HUB_OFFLINE", "").strip()
@@ -80,6 +84,17 @@ def _minimal_embed_env(
         env["EIDOS_SEMANTIC_MODEL_DIR"] = str(model_dir)
     if variant:
         env["EIDOS_SEMANTIC_VARIANT"] = variant
+    threads = resolve_onnx_intra_op_threads(
+        explicit_threads=onnx_intra_op_threads,
+        num_workers=num_workers,
+        env=source,
+    )
+    threads_str = str(threads)
+    env["EMBED_ONNX_INTRA_OP_THREADS"] = threads_str
+    env["OMP_NUM_THREADS"] = threads_str
+    env["OPENBLAS_NUM_THREADS"] = threads_str
+    env["MKL_NUM_THREADS"] = threads_str
+    env["TOKENIZERS_PARALLELISM"] = "false"
     return env
 
 
@@ -93,6 +108,9 @@ class _WorkerSlot:
     embedding_dim: int | None = None
     ready: bool = False
     has_started_once: bool = False
+    has_attempted_start: bool = False
+    consecutive_start_failures: int = 0
+    next_recovery_at: float = 0.0
     restarts: int = 0
     last_error: str | None = None
     stderr_chunks: deque[bytes] = field(default_factory=deque)
@@ -124,6 +142,7 @@ class EmbeddingWorkerPool:
         *,
         enabled: bool = True,
         num_workers: int = DEFAULT_EMBED_WORKERS,
+        onnx_intra_op_threads: int | None = None,
         max_queue_depth: int = DEFAULT_MAX_QUEUE_DEPTH,
         model_dir: str | Path | None = None,
         variant: str | None = None,
@@ -138,13 +157,15 @@ class EmbeddingWorkerPool:
         on_queue_rejected: Callable[[], None] | None = None,
         on_ready_workers_change: Callable[[int], None] | None = None,
     ) -> None:
-        if num_workers < 1:
+        if isinstance(num_workers, bool) or num_workers < 1:
             raise ValueError("num_workers must be >= 1.")
-        if max_queue_depth < 0:
+        if onnx_intra_op_threads is not None and (isinstance(onnx_intra_op_threads, bool) or onnx_intra_op_threads < 1):
+            raise ValueError("onnx_intra_op_threads must be >= 1.")
+        if isinstance(max_queue_depth, bool) or max_queue_depth < 0:
             raise ValueError("max_queue_depth must be >= 0.")
-        if max_batch_size < 1:
+        if isinstance(max_batch_size, bool) or max_batch_size < 1:
             raise ValueError("max_batch_size must be >= 1.")
-        if max_text_chars < 1:
+        if isinstance(max_text_chars, bool) or max_text_chars < 1:
             raise ValueError("max_text_chars must be >= 1.")
         if not math.isfinite(startup_timeout_seconds) or startup_timeout_seconds <= 0:
             raise ValueError("startup_timeout_seconds must be a finite positive number.")
@@ -153,6 +174,7 @@ class EmbeddingWorkerPool:
 
         self.enabled = bool(enabled)
         self.num_workers = int(num_workers)
+        self.onnx_intra_op_threads = int(onnx_intra_op_threads) if onnx_intra_op_threads is not None else None
         self.max_queue_depth = int(max_queue_depth)
         self.model_dir = Path(model_dir).resolve() if model_dir is not None else None
         self.variant = variant.strip() if isinstance(variant, str) and variant.strip() else None
@@ -172,7 +194,10 @@ class EmbeddingWorkerPool:
         self._loop_state: _LoopState | None = None
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._reap_tasks: set[asyncio.Task[None]] = set()
+        self._recovery_timer_task: asyncio.Task[None] | None = None
+        self._recovery_timer_deadline: float = 0.0
         self._respawn_retry_delay_seconds: float = 0.25
+        self._respawn_max_retry_delay_seconds: float = 30.0
         self._closed = False
         self._model_id: str | None = None
         self._embedding_dim: int | None = None
@@ -374,16 +399,35 @@ class EmbeddingWorkerPool:
             self._schedule_reap(proc, stderr_task)
             raise
 
-    async def _start_slot_proc(self, slot: _WorkerSlot, *, is_respawn: bool = False) -> asyncio.subprocess.Process:
+    async def _start_slot_proc(
+        self,
+        slot: _WorkerSlot,
+        *,
+        is_respawn: bool = False,
+        timeout_seconds: float | None = None,
+    ) -> asyncio.subprocess.Process:
         if slot.is_alive_and_ready and slot.proc is not None:
             return slot.proc
 
+        slot.has_attempted_start = True
         await self._terminate_slot_proc(slot, force_kill=True)
         if is_respawn or slot.has_started_once:
             self._record_restart(slot)
 
+        effective_startup_timeout = self.startup_timeout_seconds
+        request_bounded = False
+        if timeout_seconds is not None:
+            request_bounded = timeout_seconds < self.startup_timeout_seconds
+            effective_startup_timeout = min(self.startup_timeout_seconds, timeout_seconds)
+
         argv = self._build_worker_argv()
-        env = _minimal_embed_env(model_dir=self.model_dir, variant=self.variant, host_env=self._host_env)
+        env = _minimal_embed_env(
+            model_dir=self.model_dir,
+            variant=self.variant,
+            host_env=self._host_env,
+            num_workers=self.num_workers,
+            onnx_intra_op_threads=self.onnx_intra_op_threads,
+        )
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
@@ -394,6 +438,7 @@ class EmbeddingWorkerPool:
                 limit=_SUBPROCESS_STREAM_LIMIT_BYTES,
             )
         except OSError as exc:
+            slot.consecutive_start_failures += 1
             msg = f"Failed to launch embed worker slot {slot.slot_id}: {exc}"
             slot.last_error = msg
             self._last_error = msg
@@ -408,9 +453,22 @@ class EmbeddingWorkerPool:
         assert proc.stdout is not None
         try:
             try:
-                ready_line = await asyncio.wait_for(proc.stdout.readline(), timeout=self.startup_timeout_seconds)
+                ready_line = await asyncio.wait_for(proc.stdout.readline(), timeout=effective_startup_timeout)
             except TimeoutError as exc:
                 await self._terminate_slot_proc(slot, force_kill=True)
+                slot.consecutive_start_failures += 1
+                if request_bounded:
+                    msg = (
+                        f"Embedding request timed out waiting for worker slot {slot.slot_id} startup "
+                        f"after {self.request_timeout_seconds}s."
+                    )
+                    slot.last_error = msg
+                    self._last_error = msg
+                    raise EmbeddingPoolError(
+                        msg,
+                        status_code=504,
+                        public_message="Embedding request timed out.",
+                    ) from exc
                 msg = (
                     f"Embedding worker slot {slot.slot_id} timed out during startup "
                     f"after {self.startup_timeout_seconds}s."
@@ -424,6 +482,7 @@ class EmbeddingWorkerPool:
                 ) from exc
             except ValueError as exc:
                 await self._terminate_slot_proc(slot, force_kill=True)
+                slot.consecutive_start_failures += 1
                 msg = "Embedding worker handshake exceeded stream limit."
                 slot.last_error = msg
                 self._last_error = msg
@@ -439,6 +498,7 @@ class EmbeddingWorkerPool:
                         await asyncio.wait_for(asyncio.shield(slot.stderr_task), timeout=0.5)
                 stderr_tail = slot.get_stderr_tail().strip()[:200]
                 await self._terminate_slot_proc(slot, force_kill=True)
+                slot.consecutive_start_failures += 1
                 msg = f"Embedding worker slot {slot.slot_id} exited before ready: {stderr_tail}"
                 slot.last_error = msg
                 self._last_error = msg
@@ -452,6 +512,7 @@ class EmbeddingWorkerPool:
                 ready_payload = orjson.loads(ready_line)
             except orjson.JSONDecodeError as exc:
                 await self._terminate_slot_proc(slot, force_kill=True)
+                slot.consecutive_start_failures += 1
                 msg = "Embedding worker emitted invalid JSON handshake."
                 slot.last_error = msg
                 self._last_error = msg
@@ -468,6 +529,7 @@ class EmbeddingWorkerPool:
                     else "Embedding worker not ready."
                 )
                 await self._terminate_slot_proc(slot, force_kill=True)
+                slot.consecutive_start_failures += 1
                 slot.last_error = err_msg[:300]
                 self._last_error = slot.last_error
                 raise EmbeddingPoolError(
@@ -495,6 +557,9 @@ class EmbeddingWorkerPool:
         slot.embedding_dim = int(raw_dim) if isinstance(raw_dim, int) and not isinstance(raw_dim, bool) else 1024
         slot.ready = True
         slot.has_started_once = True
+        slot.has_attempted_start = True
+        slot.consecutive_start_failures = 0
+        slot.next_recovery_at = 0.0
         slot.last_error = None
         self._model_id = slot.model_id
         self._embedding_dim = slot.embedding_dim
@@ -502,19 +567,43 @@ class EmbeddingWorkerPool:
         self._notify_ready_workers()
         return proc
 
+    def _pop_preferred_idle_slot(self, state: _LoopState) -> _WorkerSlot | None:
+        """Pop an idle slot preferring alive+ready workers, then fresh slots, avoiding dead slots when healthy ones exist."""
+        if not state.idle_slots:
+            return None
+        for idx, candidate in enumerate(state.idle_slots):
+            if candidate.is_alive_and_ready:
+                del state.idle_slots[idx]
+                return candidate
+        for idx, candidate in enumerate(state.idle_slots):
+            if not candidate.has_attempted_start:
+                del state.idle_slots[idx]
+                return candidate
+        if self.workers_ready > 0:
+            return None
+        return state.idle_slots.popleft()
+
     def _release_slot(self, state: _LoopState, slot: _WorkerSlot) -> None:
-        while state.waiters:
-            waiter = state.waiters.popleft()
-            if not waiter.done():
-                waiter.set_result(slot)
-                self._notify_queue_depth(len(state.waiters))
-                return
+        if slot.is_alive_and_ready or self.workers_ready == 0:
+            while state.waiters:
+                waiter = state.waiters.popleft()
+                if not waiter.done():
+                    waiter.set_result(slot)
+                    self._notify_queue_depth(len(state.waiters))
+                    return
         state.idle_slots.append(slot)
         self._notify_queue_depth(len(state.waiters))
 
-    async def _acquire_slot(self, state: _LoopState) -> _WorkerSlot:
-        if not state.waiters and state.idle_slots:
-            return state.idle_slots.popleft()
+    async def _acquire_slot(
+        self,
+        state: _LoopState,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> _WorkerSlot:
+        if not state.waiters:
+            preferred = self._pop_preferred_idle_slot(state)
+            if preferred is not None:
+                return preferred
         if len(state.waiters) >= self.max_queue_depth:
             if self._on_queue_rejected is not None:
                 self._on_queue_rejected()
@@ -524,11 +613,12 @@ class EmbeddingWorkerPool:
                 retry_after=1,
             )
 
+        wait_timeout = self.request_timeout_seconds if timeout_seconds is None else timeout_seconds
         waiter: asyncio.Future[_WorkerSlot] = state.loop.create_future()
         state.waiters.append(waiter)
         self._notify_queue_depth(len(state.waiters))
         try:
-            return await asyncio.wait_for(asyncio.shield(waiter), timeout=self.request_timeout_seconds)
+            return await asyncio.wait_for(asyncio.shield(waiter), timeout=wait_timeout)
         except TimeoutError as exc:
             if waiter.done() and not waiter.cancelled() and waiter.exception() is None:
                 self._release_slot(state, waiter.result())
@@ -552,25 +642,54 @@ class EmbeddingWorkerPool:
                 self._notify_queue_depth(len(state.waiters))
             raise
 
+    def _compute_recovery_backoff(self, failures: int) -> float:
+        exponent = max(0, min(failures - 1, 10))
+        cap = max(self._respawn_max_retry_delay_seconds, self._respawn_retry_delay_seconds)
+        return min(cap, self._respawn_retry_delay_seconds * (2**exponent))
+
+    def _schedule_deferred_recovery(self, state: _LoopState, delay_seconds: float) -> None:
+        if not self.enabled or self._closed:
+            return
+        wait_for = max(0.0, delay_seconds)
+        target_deadline = time.monotonic() + wait_for
+        if self._recovery_timer_task is not None and not self._recovery_timer_task.done():
+            if target_deadline >= self._recovery_timer_deadline:
+                return
+            self._recovery_timer_task.cancel()
+
+        async def _deferred() -> None:
+            try:
+                if wait_for > 0:
+                    await asyncio.sleep(wait_for)
+                if self.enabled and not self._closed and self._loop_state is state:
+                    self.trigger_recovery()
+            except asyncio.CancelledError:
+                raise
+
+        task = asyncio.create_task(_deferred())
+        self._recovery_timer_task = task
+        self._recovery_timer_deadline = target_deadline
+        self._bg_tasks.add(task)
+
+        def _clear_timer(done_task: asyncio.Task[None]) -> None:
+            self._bg_tasks.discard(done_task)
+            if self._recovery_timer_task is done_task:
+                self._recovery_timer_task = None
+                self._recovery_timer_deadline = 0.0
+
+        task.add_done_callback(_clear_timer)
+
     def _schedule_respawn(self, state: _LoopState, slot: _WorkerSlot) -> None:
         async def _respawn() -> None:
+            retry_delay: float | None = None
             try:
                 if self.enabled and not self._closed:
                     try:
                         await self._start_slot_proc(slot, is_respawn=True)
                     except EmbeddingPoolError as exc:
                         _logger.warning("Background respawn failed for embed worker slot %d: %s", slot.slot_id, exc)
-                        if self.enabled and not self._closed and self._respawn_retry_delay_seconds > 0:
-                            await asyncio.sleep(self._respawn_retry_delay_seconds)
-                            if self.enabled and not self._closed:
-                                try:
-                                    await self._start_slot_proc(slot, is_respawn=True)
-                                except EmbeddingPoolError as retry_exc:
-                                    _logger.warning(
-                                        "Background respawn retry failed for embed worker slot %d: %s",
-                                        slot.slot_id,
-                                        retry_exc,
-                                    )
+                        retry_delay = self._compute_recovery_backoff(slot.consecutive_start_failures)
+                        slot.next_recovery_at = time.monotonic() + retry_delay
             except asyncio.CancelledError:
                 await self._terminate_slot_proc(slot, force_kill=True)
                 raise
@@ -579,30 +698,42 @@ class EmbeddingWorkerPool:
                     await self._terminate_slot_proc(slot, force_kill=True)
                 else:
                     self._release_slot(state, slot)
+                    if retry_delay is not None and self.enabled and not self._closed:
+                        self._schedule_deferred_recovery(state, retry_delay)
 
         task = asyncio.create_task(_respawn())
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
 
     def trigger_recovery(self) -> int:
-        """Schedule background respawns for any previously-ready idle slots whose subprocess exited unexpectedly."""
+        """Schedule background respawns for dead idle slots (including dead-on-boot) past their backoff."""
         if not self.enabled or self._closed or self._loop_state is None:
             return 0
         state = self._loop_state
+        now = time.monotonic()
         scheduled = 0
+        earliest_next_retry: float | None = None
         remaining: deque[_WorkerSlot] = deque()
         while state.idle_slots:
             slot = state.idle_slots.popleft()
-            if slot.has_started_once and not slot.is_alive_and_ready:
-                self._schedule_respawn(state, slot)
-                scheduled += 1
+            if slot.has_attempted_start and not slot.is_alive_and_ready:
+                if now >= slot.next_recovery_at:
+                    self._schedule_respawn(state, slot)
+                    scheduled += 1
+                else:
+                    wait_remaining = slot.next_recovery_at - now
+                    if earliest_next_retry is None or wait_remaining < earliest_next_retry:
+                        earliest_next_retry = wait_remaining
+                    remaining.append(slot)
             else:
                 remaining.append(slot)
         state.idle_slots.extend(remaining)
+        if earliest_next_retry is not None:
+            self._schedule_deferred_recovery(state, earliest_next_retry)
         return scheduled
 
     async def start(self) -> int:
-        """Warm all K worker subprocesses concurrently; never raises on unavailable weights/runtime."""
+        """Warm all K worker subprocesses concurrently; dead-on-boot slots schedule automatic backoff recovery."""
         self._closed = False
         state = self._ensure_loop_state()
         if not self.enabled:
@@ -613,12 +744,16 @@ class EmbeddingWorkerPool:
         while state.idle_slots:
             claimed.append(state.idle_slots.popleft())
 
+        failed_slots: list[_WorkerSlot] = []
+
         async def _warm(slot: _WorkerSlot) -> None:
             try:
                 if not self._closed:
                     await self._start_slot_proc(slot)
             except EmbeddingPoolError as exc:
                 _logger.warning("Warm startup skipped/failed for embed worker slot %d: %s", slot.slot_id, exc)
+                slot.next_recovery_at = time.monotonic() + self._respawn_retry_delay_seconds
+                failed_slots.append(slot)
             finally:
                 if self._closed:
                     await self._terminate_slot_proc(slot, force_kill=True)
@@ -627,6 +762,8 @@ class EmbeddingWorkerPool:
 
         if claimed:
             await asyncio.gather(*(_warm(slot) for slot in claimed))
+        if failed_slots and not self._closed:
+            self._schedule_deferred_recovery(state, self._respawn_retry_delay_seconds)
         self._notify_ready_workers()
         return self.workers_ready
 
@@ -670,7 +807,20 @@ class EmbeddingWorkerPool:
             )
 
         state = self._ensure_loop_state()
-        slot = await self._acquire_slot(state)
+        deadline = time.monotonic() + self.request_timeout_seconds
+
+        def _remaining_budget(stage: str) -> float:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._last_error = f"Embedding request timed out during {stage} after {self.request_timeout_seconds}s."
+                raise EmbeddingPoolError(
+                    self._last_error,
+                    status_code=504,
+                    public_message="Embedding request timed out.",
+                )
+            return remaining
+
+        slot = await self._acquire_slot(state, timeout_seconds=self.request_timeout_seconds)
         try:
             last_exc: EmbeddingPoolError | None = None
             for attempt in range(2):
@@ -680,16 +830,21 @@ class EmbeddingWorkerPool:
                         status_code=503,
                         public_message="Embedding worker pool is unavailable.",
                     )
-                proc = await self._start_slot_proc(slot)
+                start_budget = _remaining_budget("worker startup")
+                proc = await self._start_slot_proc(slot, timeout_seconds=start_budget)
                 assert proc.stdin is not None and proc.stdout is not None
                 req_id = secrets.token_hex(8)
                 req_line = (
                     orjson.dumps({"id": req_id, "op": "embed", "texts": cleaned, "is_query": bool(is_query)}) + b"\n"
                 )
                 try:
+                    drain_budget = _remaining_budget("request write")
                     proc.stdin.write(req_line)
-                    await asyncio.wait_for(proc.stdin.drain(), timeout=self.request_timeout_seconds)
-                    resp_line = await asyncio.wait_for(proc.stdout.readline(), timeout=self.request_timeout_seconds)
+                    await asyncio.wait_for(proc.stdin.drain(), timeout=drain_budget)
+                    read_budget = deadline - time.monotonic()
+                    if read_budget <= 0:
+                        raise TimeoutError
+                    resp_line = await asyncio.wait_for(proc.stdout.readline(), timeout=read_budget)
                 except asyncio.CancelledError:
                     # A cancelled in-flight RPC leaves a pending response on stdout; kill immediately to prevent desync.
                     killed_proc = slot.proc
@@ -807,14 +962,26 @@ class EmbeddingWorkerPool:
             assert last_exc is not None
             raise last_exc
         finally:
-            if self.enabled and not self._closed and not slot.is_alive_and_ready and slot.has_started_once:
-                self._schedule_respawn(state, slot)
+            if self.enabled and not self._closed and not slot.is_alive_and_ready and slot.has_attempted_start:
+                if slot.consecutive_start_failures == 0:
+                    self._schedule_respawn(state, slot)
+                else:
+                    retry_delay = self._compute_recovery_backoff(slot.consecutive_start_failures)
+                    slot.next_recovery_at = time.monotonic() + retry_delay
+                    self._release_slot(state, slot)
+                    self._schedule_deferred_recovery(state, retry_delay)
             else:
                 self._release_slot(state, slot)
+
+    async def stop(self) -> None:
+        """Alias for aclose()."""
+        await self.aclose()
 
     async def aclose(self) -> None:
         """Gracefully terminate all persistent worker subprocesses and reject pending waiters."""
         self._closed = True
+        if self._recovery_timer_task is not None and not self._recovery_timer_task.done():
+            self._recovery_timer_task.cancel()
         if self._loop_state is not None:
             while self._loop_state.waiters:
                 waiter = self._loop_state.waiters.popleft()
@@ -860,6 +1027,7 @@ def create_pool_from_env(
     return EmbeddingWorkerPool(
         enabled=settings.enabled,
         num_workers=settings.num_workers,
+        onnx_intra_op_threads=settings.onnx_intra_op_threads,
         max_queue_depth=settings.max_queue_depth,
         model_dir=settings.model_dir,
         variant=settings.variant,

@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 
 from factory_core.db.types import POLLER_LEADER_LOCK_KEY, ForgeCredentialRecord, RepoRecord
 from factory_core.security import match_tracked_branches, validate_branch_name
-from factory_core.storage import SnapshotStore, StorageError
+from factory_core.storage import SnapshotStore
 from worker_indexer.api.health import IndexerMetrics
 from worker_indexer.config.settings import (
     DEFAULT_MAX_MATCHED_BRANCHES_PER_REPO,
@@ -21,6 +21,7 @@ from worker_indexer.config.settings import (
     MAX_MATCHED_BRANCHES_PER_REPO_LIMIT,
 )
 from worker_indexer.repositories import WorkerIndexerRepository
+from worker_indexer.services.builder import delete_pruned_snapshot_keys
 from worker_indexer.services.mirror_cache import MirrorCache, MirrorCacheError
 
 _logger = logging.getLogger(__name__)
@@ -62,6 +63,7 @@ class RepoPoller:
         max_failure_backoff_seconds: int = DEFAULT_MAX_FAILURE_BACKOFF_SECONDS,
         jitter_fraction: float = DEFAULT_POLL_JITTER_FRACTION,
         leader_lock_key: int = POLLER_LEADER_LOCK_KEY,
+        immediate_storage_delete: bool = False,
         clock: Callable[[], datetime] | None = None,
         rng: random.Random | None = None,
     ) -> None:
@@ -90,6 +92,7 @@ class RepoPoller:
         self.max_failure_backoff_seconds = int(max_failure_backoff_seconds)
         self.jitter_fraction = float(jitter_fraction)
         self.leader_lock_key = int(leader_lock_key)
+        self.immediate_storage_delete = bool(immediate_storage_delete)
         self._clock = clock or (lambda: datetime.now(UTC))
         self._rng: random.Random = rng or random.SystemRandom()
 
@@ -113,12 +116,8 @@ class RepoPoller:
             return
         async with self.state_store.repo_lock(repo_id) as lock_acquired:
             pruned_keys = await self.state_store.prune_branch_snapshots(repo_id, branches=stale_branches)
-            if pruned_keys and lock_acquired and self.snapshot_store is not None:
-                for key in pruned_keys:
-                    try:
-                        await self.snapshot_store.delete_object(key)
-                    except (StorageError, OSError) as exc:
-                        _logger.warning("Failed to delete pruned branch snapshot object '%s': %s", key, exc)
+            if self.immediate_storage_delete and pruned_keys and lock_acquired and self.snapshot_store is not None:
+                await delete_pruned_snapshot_keys(self.snapshot_store, pruned_keys)
 
     async def _poll_single_repo(
         self,

@@ -294,11 +294,106 @@ def test_embed_proxy_unconfigured_and_health_checks(tmp_path: Path) -> None:
     asyncio.run(mock_http.aclose())
 
     def _conn_err(_req: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("refused")
+        raise httpx.ConnectError("refused at http://svc-embed.internal:8082")
 
     mock_conn = httpx.AsyncClient(transport=httpx.MockTransport(_conn_err))
-    conn_proxy = EmbedProxyClient(base_url="http://svc-embed:8082", internal_token="tok", http_client=mock_conn)
+    conn_proxy = EmbedProxyClient(
+        base_url="http://svc-embed.internal:8082", internal_token="tok", http_client=mock_conn
+    )
     h_down = asyncio.run(conn_proxy.check_health())
     assert h_down.healthy is False
-    assert h_down.error is not None and "unreachable" in h_down.error
+    assert h_down.error == "svc-embed unreachable"
+    assert "svc-embed.internal" not in (h_down.error or "")
+    assert "8082" not in (h_down.error or "")
     asyncio.run(mock_conn.aclose())
+
+
+def test_embed_proxy_sanitizes_503_errors_trust_env_false_and_single_settings_fetch(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """L-API-2 + L-API-3: client 503 hides internal host/port/exception, owned httpx uses trust_env=False, single settings query."""
+    import logging
+
+    class _SettingsCountingStore(InMemoryApiIndexRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self.settings_calls = 0
+
+        async def get_server_settings(self):
+            self.settings_calls += 1
+            return await super().get_server_settings()
+
+    store = _SettingsCountingStore()
+    fs_store = FilesystemSnapshotStore(tmp_path / "snaps")
+
+    mode: dict[str, Any] = {"kind": "ok"}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if mode["kind"] == "connect":
+            raise httpx.ConnectError("All connection attempts failed to http://10.42.0.99:8082/v1/embed")
+        if mode["kind"] == "503":
+            return httpx.Response(503, json={"error": "worker pool full on pod-embed-01:8082"})
+        if mode["kind"] == "500":
+            return httpx.Response(500, json={"error": "CUDA OOM on internal-node-7.corp:8082"})
+        if mode["kind"] == "401":
+            return httpx.Response(401, json={"error": "invalid internal token"})
+        return httpx.Response(
+            200,
+            json={
+                "model_id": "harrier-test",
+                "embedding_dim": 4,
+                "embeddings_b64": ["AAAAAAAAAAAAAAAAAAAAAA=="],
+            },
+        )
+
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    embed_proxy = EmbedProxyClient(
+        base_url="http://10.42.0.99:8082",
+        internal_token="super-secret-internal-token",
+        http_client=mock_http,
+    )
+    app = build_api_index_app(
+        store=store,
+        snapshot_store=fs_store,
+        embed_proxy=embed_proxy,
+        bootstrap_admin_token="admin-tok",
+    )
+    headers = {"Authorization": "Bearer admin-tok"}
+
+    with caplog.at_level(logging.WARNING, logger="api_index.services.embed_proxy"), TestClient(app) as client:
+        # L-API-3: POST /v1/embed fetches server_settings ONCE (shared between rate limit and enable_embeddings check)
+        store.settings_calls = 0
+        ok = client.post("/v1/embed", json={"texts": ["hello"]}, headers=headers)
+        assert ok.status_code == 200
+        assert store.settings_calls == 1
+
+        # L-API-2: client-facing 503 responses never leak internal IP/host/port/upstream detail
+        for err_kind in ("connect", "503", "500", "401"):
+            mode["kind"] = err_kind
+            resp = client.post("/v1/embed", json={"texts": ["hello"]}, headers=headers)
+            assert resp.status_code == 503
+            err_text = resp.json()["error"]
+            assert err_text == "Embedding service is temporarily unavailable."
+            assert "10.42.0.99" not in err_text
+            assert "8082" not in err_text
+            assert "pod-embed-01" not in err_text
+            assert "internal-node-7" not in err_text
+            assert "super-secret-internal-token" not in err_text
+
+    assert any("Embedding service unreachable" in rec.message for rec in caplog.records)
+    assert any("Embedding service returned HTTP 503" in rec.message for rec in caplog.records)
+    assert any("Embedding service returned unexpected HTTP 500" in rec.message for rec in caplog.records)
+    assert any("rejected internal authentication" in rec.message for rec in caplog.records)
+    asyncio.run(mock_http.aclose())
+
+    # L-API-2: Owned httpx.AsyncClient disables proxy env inheritance (trust_env=False)
+    async def _check_owned_client() -> None:
+        owned = EmbedProxyClient(base_url="http://svc-embed:8082", internal_token="tok")
+        try:
+            client_obj = owned._get_client()
+            assert client_obj._trust_env is False
+        finally:
+            await owned.aclose()
+
+    asyncio.run(_check_owned_client())

@@ -18,5 +18,5 @@ states:
 Token lifecycle console (`/tokens`) backed by `GET /v1/admin/tokens`, `POST /v1/admin/tokens`, and `DELETE /v1/admin/tokens/{token_id}`.
 
 ## Core Capabilities
-- **Role & Repo-Scoped Provisioning**: Creates `read` tokens scoped to `all_repos` or `selected_repos` (searchable multi-repo selector for 100+ repos) or `admin` tokens (locked to `all_repos`), with optional `rate_limit_rpm` and expiration timestamp.
-- **Reveal-Once Delivery & Revocation**: Displays a one-time reveal banner containing the generated `plaintext_token` with a copy button so developers can configure `EIDOS_INDEX_REMOTE_TOKEN`; hashes are never returned by the API. Supports confirmed instant revocation.
+- **Role & Repo-Scoped Provisioning**: Creates `read` tokens scoped to `all_repos` or `selected_repos` (server-backed searchable, paginated multi-repo selector preserving selections across pages for 100+ repos) or `admin` tokens (locked to `all_repos`), with optional `rate_limit_rpm` and expiration timestamp, and supports pagination plus status filtering (`All Tokens` / `Active Only`) across tokens.
+- **Reveal-Once Delivery & Revocation**: Displays a one-time reveal banner containing the generated `plaintext_token` (with explicit `Cache-Control: no-store`) and a copy button so developers can configure `EIDOS_INDEX_REMOTE_TOKEN`; hashes are never returned by the API. Supports per-row confirmed instant revocation with in-flight submission disabling.

@@ -24,9 +24,16 @@ import orjson
 
 from factory_core.observability import configure_json_logging
 from factory_core.storage import SnapshotStore, StorageError, create_snapshot_store_from_env
-from svc_embed.config.settings import DEFAULT_LOG_LEVEL, DEFAULT_SEMANTIC_VARIANT, SERVICE_NAME
+from svc_embed.config.settings import (
+    DEFAULT_LOG_LEVEL,
+    DEFAULT_SEED_STORAGE_WAIT_SECONDS,
+    DEFAULT_SEMANTIC_VARIANT,
+    SERVICE_NAME,
+    _parse_non_negative_float_env,
+)
 from svc_embed.services.harrier import (
     HARRIER_MODEL_ID,
+    VARIANT_FILES,
     HarrierArtifactError,
     download_harrier_artifacts,
 )
@@ -48,14 +55,9 @@ _logger = logging.getLogger(__name__)
 
 DEFAULT_HARRIER_MODEL_ID = HARRIER_MODEL_ID
 DEFAULT_SEED_TIMEOUT_SECONDS = 1800.0
-DEFAULT_STORAGE_WAIT_SECONDS = 120.0
+DEFAULT_STORAGE_WAIT_SECONDS = DEFAULT_SEED_STORAGE_WAIT_SECONDS
 _STORAGE_RETRY_INITIAL_DELAY_SECONDS = 2.0
 _STORAGE_RETRY_MAX_DELAY_SECONDS = 5.0
-_VARIANT_ONNX_FILENAMES: dict[str, str] = {
-    "quantized": "model_quantized.onnx",
-    "fp16": "model_fp16.onnx",
-    "fp32": "model.onnx",
-}
 
 
 class ModelSeedError(RuntimeError):
@@ -88,13 +90,14 @@ def _validate_variant_onnx_artifacts(
     variant: str,
     model_dir: Path,
 ) -> None:
-    """Reject cross-variant or mixed-variant ONNX/weights files for the requested ``variant``."""
-    expected_onnx = _VARIANT_ONNX_FILENAMES[variant]
+    """Reject cross-variant ONNX/weights files and verify all required files for ``variant`` are present."""
+    expected_rel_files = VARIANT_FILES[variant]
+    expected_onnx = expected_rel_files[0]
     forbidden_other_names: set[str] = set()
-    for other_variant, onnx_name in _VARIANT_ONNX_FILENAMES.items():
+    for other_variant, rel_files in VARIANT_FILES.items():
         if other_variant != variant:
-            forbidden_other_names.add(onnx_name)
-            forbidden_other_names.add(f"{onnx_name}_data")
+            for rel_path in rel_files:
+                forbidden_other_names.add(rel_path.rsplit("/", 1)[-1])
 
     basenames = {rel.rsplit("/", 1)[-1] for rel, _ in collected}
     mismatched = sorted(basenames & forbidden_other_names)
@@ -102,6 +105,13 @@ def _validate_variant_onnx_artifacts(
         raise ModelSeedError(
             f"Model directory '{model_dir}' contains ONNX artifact(s) {mismatched} that conflict with "
             f"requested variant '{variant}' (expected '{expected_onnx}')."
+        )
+
+    rel_paths = {rel for rel, _ in collected}
+    missing = [rel for rel in expected_rel_files if rel not in rel_paths]
+    if missing:
+        raise ModelSeedError(
+            f"Model directory '{model_dir}' is missing required '{variant}' ONNX artifact(s): {missing}."
         )
 
 
@@ -359,15 +369,28 @@ async def seed_model_to_store(
     force: bool = False,
     skip_ensure_bucket: bool = False,
     timeout_seconds: float = DEFAULT_SEED_TIMEOUT_SECONDS,
-    storage_wait_seconds: float = DEFAULT_STORAGE_WAIT_SECONDS,
+    storage_wait_seconds: float | None = None,
     store: SnapshotStore | None = None,
     env: Mapping[str, str] | None = None,
 ) -> ModelSeedResult:
     """Idempotently seed pinned Harrier ONNX artifacts into ``store`` with payload-first, manifest-last ordering."""
-    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+    if isinstance(timeout_seconds, bool) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be a finite positive number.")
-    if not math.isfinite(storage_wait_seconds) or storage_wait_seconds < 0:
-        raise ValueError("storage_wait_seconds must be a finite non-negative number.")
+    source = os.environ if env is None else env
+    if storage_wait_seconds is None:
+        resolved_storage_wait_seconds = _parse_non_negative_float_env(
+            source.get("EMBED_SEED_STORAGE_WAIT_SECONDS"),
+            default=DEFAULT_STORAGE_WAIT_SECONDS,
+            name="EMBED_SEED_STORAGE_WAIT_SECONDS",
+        )
+    else:
+        if (
+            isinstance(storage_wait_seconds, bool)
+            or not math.isfinite(storage_wait_seconds)
+            or storage_wait_seconds < 0
+        ):
+            raise ValueError("storage_wait_seconds must be a finite non-negative number.")
+        resolved_storage_wait_seconds = float(storage_wait_seconds)
     norm_variant = variant.strip().lower()
     if norm_variant not in SUPPORTED_VARIANTS:
         raise ValueError(f"Unsupported variant '{variant}'; expected one of {', '.join(SUPPORTED_VARIANTS)}.")
@@ -378,7 +401,6 @@ async def seed_model_to_store(
 
     explicit_model_id = model_id.strip() if isinstance(model_id, str) and model_id.strip() else None
     explicit_revision = revision.strip() if isinstance(revision, str) and revision.strip() else None
-    source = os.environ if env is None else env
     manifest_key = f"{norm_prefix}/{MODEL_MANIFEST_FILENAME}"
 
     owned_store: SnapshotStore | None = None
@@ -392,7 +414,7 @@ async def seed_model_to_store(
 
     try:
         if not skip_ensure_bucket:
-            await _ensure_bucket_with_retry(active_store, storage_wait_seconds=storage_wait_seconds)
+            await _ensure_bucket_with_retry(active_store, storage_wait_seconds=resolved_storage_wait_seconds)
 
         if not force:
             existing = await _check_existing_seed(
@@ -592,18 +614,17 @@ def main(argv: Sequence[str] | None = None) -> None:
         if args.staging_dir is not None
         else (Path(val) if (val := os.environ.get("EMBED_SEED_STAGING_DIR", "").strip()) else None)
     )
-    if args.storage_wait_seconds is not None:
-        storage_wait_seconds = args.storage_wait_seconds
-    else:
-        raw_wait = os.environ.get("EMBED_SEED_STORAGE_WAIT_SECONDS", "").strip()
-        if raw_wait:
-            try:
-                storage_wait_seconds = float(raw_wait)
-            except ValueError as exc:
-                _logger.error("EMBED_SEED_STORAGE_WAIT_SECONDS must be a finite non-negative number, got %r.", raw_wait)
-                raise SystemExit(1) from exc
-        else:
-            storage_wait_seconds = DEFAULT_STORAGE_WAIT_SECONDS
+    storage_wait_seconds: float | None = args.storage_wait_seconds
+    if storage_wait_seconds is None:
+        try:
+            storage_wait_seconds = _parse_non_negative_float_env(
+                os.environ.get("EMBED_SEED_STORAGE_WAIT_SECONDS"),
+                default=DEFAULT_STORAGE_WAIT_SECONDS,
+                name="EMBED_SEED_STORAGE_WAIT_SECONDS",
+            )
+        except ValueError as exc:
+            _logger.error("%s", exc)
+            raise SystemExit(1) from exc
 
     if not s3_prefix:
         _logger.error("EMBED_MODEL_S3_PREFIX or --s3-prefix is required.")

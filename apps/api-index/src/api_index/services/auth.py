@@ -44,6 +44,7 @@ class AuthenticatedPrincipal:
     repo_ids: frozenset[int]
     rate_limit_rpm: int | None
     is_bootstrap: bool = False
+    expires_at: datetime | None = None
 
     @property
     def rate_limit_key(self) -> str:
@@ -212,6 +213,7 @@ class TokenAuthenticator:
             repo_ids=frozenset(record.repo_ids),
             rate_limit_rpm=record.rate_limit_rpm,
             is_bootstrap=False,
+            expires_at=record.expires_at,
         )
 
 

@@ -31,6 +31,7 @@ class DiscoveredRepoUpsertResult:
 
     repo: RepoRecord
     outcome: DiscoveredRepoOutcome
+    default_branch_changed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +153,27 @@ class WorkerIndexerRepository(Protocol):
         retry_delay_seconds: int = 30,
     ) -> bool:
         """Record a fenced worker failure, requeuing with backoff, cancelling if superseded on same branch, or failing permanently."""
+        ...
+
+    async def cancel_running_job(
+        self,
+        job_id: int,
+        worker_id: str,
+        attempts: int,
+        reason: str,
+    ) -> bool:
+        """Immediately transition a fenced running job to terminal cancelled (e.g. deleted/disabled repository)."""
+        ...
+
+    async def release_job_lease(
+        self,
+        job_id: int,
+        worker_id: str,
+        attempts: int,
+        *,
+        reason: str = "Worker shutting down; lease released",
+    ) -> bool:
+        """Release a fenced running job lease on graceful shutdown, immediately requeuing without burning an attempt (or cancelling if superseded)."""
         ...
 
     async def reclaim_expired_jobs(

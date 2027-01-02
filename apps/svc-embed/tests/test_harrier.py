@@ -32,9 +32,11 @@ from svc_embed.services.harrier import (
     _encode_varint,
     _ensure_pruned_onnx_graph,
     _strip_unused_gqa_outputs,
+    detect_available_cpus,
     detect_installed_variant,
     download_harrier_artifacts,
     format_harrier_query,
+    resolve_onnx_intra_op_threads,
 )
 from svc_embed.services.harrier import main as harrier_main
 
@@ -144,6 +146,7 @@ def test_detect_variant_and_engine_encoding(tmp_path: Path, monkeypatch: pytest.
 
     class _FakeSessionOptions:
         intra_op_num_threads = 0
+        inter_op_num_threads = 0
         enable_cpu_mem_arena = True
         enable_mem_pattern = True
         graph_optimization_level = None
@@ -153,6 +156,8 @@ def test_detect_variant_and_engine_encoding(tmp_path: Path, monkeypatch: pytest.
             recorded["onnx_path"] = path
             recorded["providers"] = providers
             recorded["opt_level"] = sess_options.graph_optimization_level
+            recorded["intra_op_num_threads"] = sess_options.intra_op_num_threads
+            recorded["inter_op_num_threads"] = sess_options.inter_op_num_threads
 
         def run(self, outputs: list[str], feeds: dict[str, Any]) -> tuple[np.ndarray]:
             recorded["outputs"] = outputs
@@ -200,11 +205,13 @@ def test_detect_variant_and_engine_encoding(tmp_path: Path, monkeypatch: pytest.
         raise ImportError(name)
 
     monkeypatch.setattr(harrier_mod, "importlib", SimpleNamespace(import_module=_fake_import))
-    engine = HarrierEmbeddingEngine(model_dir, variant="quantized")
+    engine = HarrierEmbeddingEngine(model_dir, variant="quantized", intra_op_threads=3)
     assert engine.encode_texts([], is_query=True) == []
     blobs = engine.encode_texts(["search term"], is_query=True)
     assert len(blobs) == 1
     assert recorded["texts"] == [f"{HARRIER_STS_INSTRUCTION}search term"]
+    assert recorded["intra_op_num_threads"] == 3
+    assert recorded["inter_op_num_threads"] == 1
     assert recorded["v1_padding"] == {
         "direction": "right",
         "pad_id": HARRIER_PAD_TOKEN_ID,
@@ -536,6 +543,12 @@ def test_download_harrier_artifacts_guards_and_verification(tmp_path: Path) -> N
 
     with pytest.raises(ValueError, match="finite"):
         download_harrier_artifacts(tmp_path / "dl-nan", timeout_seconds=math.nan)
+    for bad_timeout in (0, 0.0, -5.0, math.inf, -math.inf, True):
+        with pytest.raises(ValueError, match="finite positive"):
+            download_harrier_artifacts(
+                tmp_path / "dl-bad-timeout",
+                timeout_seconds=cast(Any, bad_timeout),
+            )
 
 
 def test_harrier_stdio_worker_protocol(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -613,3 +626,145 @@ def test_harrier_stdio_worker_protocol(monkeypatch: pytest.MonkeyPatch) -> None:
     assert help_proc.returncode == 0, help_proc.stderr
     assert "--model-dir" in help_proc.stdout
     assert "--variant" in help_proc.stdout
+    assert "--intra-op-threads" in help_proc.stdout
+
+
+def test_cgroup_cpu_quota_thread_budget_and_empty_token_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify H5 cgroup v2/v1 CPU quota + thread resolution, L-EMB-1 empty-token guard, and L-EMB-4 little-endian/timeout."""
+    # 1. Cgroup v2 cpu.max bounded by os.cpu_count().
+    cg_v2 = tmp_path / "cpu.max"
+    cg_v1_q = tmp_path / "cpu.cfs_quota_us"
+    cg_v1_p = tmp_path / "cpu.cfs_period_us"
+
+    cg_v2.write_text("400000 100000\n", encoding="utf-8")
+    monkeypatch.setattr(harrier_mod.os, "cpu_count", lambda: 16)
+    assert detect_available_cpus(cgroup_v2_path=cg_v2, cgroup_v1_quota_path=cg_v1_q, cgroup_v1_period_path=cg_v1_p) == 4
+    assert (
+        resolve_onnx_intra_op_threads(
+            num_workers=2,
+            env={},
+            cgroup_v2_path=cg_v2,
+            cgroup_v1_quota_path=cg_v1_q,
+            cgroup_v1_period_path=cg_v1_p,
+        )
+        == 2
+    )
+    assert (
+        resolve_onnx_intra_op_threads(
+            num_workers=8,
+            env={},
+            cgroup_v2_path=cg_v2,
+            cgroup_v1_quota_path=cg_v1_q,
+            cgroup_v1_period_path=cg_v1_p,
+        )
+        == 1
+    )
+
+    # Cgroup v2 quota larger than host cpu_count is clamped by os.cpu_count().
+    cg_v2.write_text("3200000 100000\n", encoding="utf-8")
+    monkeypatch.setattr(harrier_mod.os, "cpu_count", lambda: 6)
+    assert detect_available_cpus(cgroup_v2_path=cg_v2, cgroup_v1_quota_path=cg_v1_q, cgroup_v1_period_path=cg_v1_p) == 6
+
+    # Cgroup v2 fractional < 1 CPU clamps to 1.
+    cg_v2.write_text("50000 100000\n", encoding="utf-8")
+    assert detect_available_cpus(cgroup_v2_path=cg_v2, cgroup_v1_quota_path=cg_v1_q, cgroup_v1_period_path=cg_v1_p) == 1
+
+    # Cgroup v2 "max" falls back to cgroup v1 quota/period.
+    cg_v2.write_text("max 100000\n", encoding="utf-8")
+    cg_v1_q.write_text("200000\n", encoding="utf-8")
+    cg_v1_p.write_text("100000\n", encoding="utf-8")
+    monkeypatch.setattr(harrier_mod.os, "cpu_count", lambda: 16)
+    assert detect_available_cpus(cgroup_v2_path=cg_v2, cgroup_v1_quota_path=cg_v1_q, cgroup_v1_period_path=cg_v1_p) == 2
+
+    # Cgroup v1 unlimited (-1) falls back to os.cpu_count().
+    cg_v1_q.write_text("-1\n", encoding="utf-8")
+    assert (
+        detect_available_cpus(
+            cgroup_v2_path=tmp_path / "missing-v2",
+            cgroup_v1_quota_path=cg_v1_q,
+            cgroup_v1_period_path=cg_v1_p,
+        )
+        == 16
+    )
+
+    # Explicit EMBED_ONNX_INTRA_OP_THREADS and explicit arg override cgroup calculation.
+    assert resolve_onnx_intra_op_threads(explicit_threads=5, num_workers=2, env={}) == 5
+    assert resolve_onnx_intra_op_threads(env={"EMBED_ONNX_INTRA_OP_THREADS": "7"}, num_workers=2) == 7
+    assert (
+        resolve_onnx_intra_op_threads(
+            env={"EMBED_WORKERS": "4"},
+            cgroup_v2_path=cg_v2,
+            cgroup_v1_quota_path=cg_v1_q,
+            cgroup_v1_period_path=cg_v1_p,
+        )
+        == 4
+    )
+    with pytest.raises(ValueError, match="EMBED_ONNX_INTRA_OP_THREADS"):
+        resolve_onnx_intra_op_threads(env={"EMBED_ONNX_INTRA_OP_THREADS": "0"})
+    with pytest.raises(ValueError, match="EMBED_ONNX_INTRA_OP_THREADS"):
+        resolve_onnx_intra_op_threads(env={"EMBED_ONNX_INTRA_OP_THREADS": "bad"})
+    with pytest.raises(ValueError, match="intra_op_threads"):
+        HarrierEmbeddingEngine(tmp_path, intra_op_threads=0)
+    with pytest.raises(ValueError, match="intra_op_threads"):
+        HarrierEmbeddingEngine(tmp_path, intra_op_threads=True)  # type: ignore[arg-type]
+
+    # 2. L-EMB-1: Defensive empty-token guard prevents [B, 0] tensor crash and all-zero attention mask!
+    captured_feeds: list[dict[str, np.ndarray]] = []
+
+    class _CapturingSession:
+        def run(self, _outputs: list[str], feeds: dict[str, np.ndarray]) -> tuple[np.ndarray]:
+            captured_feeds.append(feeds)
+            batch = feeds["input_ids"].shape[0]
+            arr = np.tile(np.array([[3.0, 4.0] + [0.0] * (HARRIER_EMBEDDING_DIM - 2)], dtype=np.float32), (batch, 1))
+            return (arr,)
+
+    class _EmptyTokenizer:
+        def encode_batch(self, texts: list[str]) -> list[SimpleNamespace]:
+            if all(t == "" for t in texts):
+                return [SimpleNamespace(ids=[], attention_mask=[]) for _ in texts]
+            return [
+                SimpleNamespace(ids=[HARRIER_PAD_TOKEN_ID, HARRIER_PAD_TOKEN_ID], attention_mask=[0, 0])
+                if t == ""
+                else SimpleNamespace(ids=[10, 20], attention_mask=[1, 1])
+                for t in texts
+            ]
+
+    eng = HarrierEmbeddingEngine(tmp_path)
+    eng._tokenizer = _EmptyTokenizer()
+    eng._session = _CapturingSession()
+
+    # All-empty batch -> [1, 1] pad token with attention_mask=[[1]].
+    empty_blobs = eng.encode_texts([""], is_query=False)
+    assert len(empty_blobs) == 1
+    assert captured_feeds[-1]["input_ids"].tolist() == [[HARRIER_PAD_TOKEN_ID]]
+    assert captured_feeds[-1]["attention_mask"].tolist() == [[1]]
+    assert struct.unpack(f"<{HARRIER_EMBEDDING_DIM}f", empty_blobs[0])[:2] == pytest.approx((0.6, 0.8))
+
+    # Mixed batch with empty string padded to all-zero mask -> mask[0, 0] forced to 1 so ReduceSum >= 1.
+    mixed_blobs = eng.encode_texts(["", "hello"], is_query=False)
+    assert len(mixed_blobs) == 2
+    assert captured_feeds[-1]["attention_mask"].tolist() == [[1, 0], [1, 1]]
+
+    # 3. L-EMB-4: Verify download_harrier_artifacts does not clamp sub-second timeout_seconds up to 1.0.
+    captured_timeout: dict[str, Any] = {}
+
+    class _CaptureClient:
+        def __init__(self, *, follow_redirects: bool, timeout: httpx.Timeout) -> None:
+            captured_timeout["follow_redirects"] = follow_redirects
+            captured_timeout["read"] = timeout.read
+
+        def stream(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise httpx.ConnectError("simulated")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(harrier_mod.httpx, "Client", _CaptureClient)
+    with pytest.raises(HarrierArtifactError, match="simulated"):
+        download_harrier_artifacts(
+            tmp_path / "dl-subsec",
+            base_url="https://mirror.example/harrier",
+            timeout_seconds=0.5,
+        )
+    assert captured_timeout["follow_redirects"] is False
+    assert captured_timeout["read"] == pytest.approx(0.5)

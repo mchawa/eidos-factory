@@ -18,10 +18,20 @@ from factory_core.storage.base import (
     snapshot_object_key,
     validate_object_key,
     validate_portal_asset_path,
+    validate_portal_prefix,
     validate_prefix,
 )
 from factory_core.storage.filesystem import FilesystemSnapshotStore
-from factory_core.storage.s3 import S3Config, S3SnapshotStore
+from factory_core.storage.s3 import (
+    DEFAULT_S3_MAX_LIST_OBJECTS,
+    DEFAULT_S3_MAX_LIST_PAGES,
+    DEFAULT_S3_MAX_RETRIES,
+    DEFAULT_S3_MULTIPART_PART_SIZE_BYTES,
+    DEFAULT_S3_MULTIPART_THRESHOLD_BYTES,
+    DEFAULT_S3_TIMEOUT_SECONDS,
+    S3Config,
+    S3SnapshotStore,
+)
 from factory_core.storage.sigv4 import (
     EMPTY_PAYLOAD_SHA256,
     UNSIGNED_PAYLOAD,
@@ -29,12 +39,6 @@ from factory_core.storage.sigv4 import (
     presign_s3_get_url,
     sign_s3_request,
 )
-
-
-def _parse_bool(raw: str | None, *, default: bool) -> bool:
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 def create_snapshot_store_from_env(env: Mapping[str, str] | None = None) -> SnapshotStore:
@@ -49,43 +53,18 @@ def create_snapshot_store_from_env(env: Mapping[str, str] | None = None) -> Snap
         return FilesystemSnapshotStore(Path(local_dir))
 
     if backend == "s3":
-        endpoint_url = source.get("S3_ENDPOINT_URL", "").strip()
-        bucket = source.get("S3_BUCKET", "").strip()
-        access_key_id = source.get("S3_ACCESS_KEY_ID", "").strip()
-        secret_access_key = source.get("S3_SECRET_ACCESS_KEY", "").strip()
-        region = source.get("S3_REGION", "").strip() or "us-east-1"
-        force_path_style = _parse_bool(source.get("S3_FORCE_PATH_STYLE"), default=True)
-        public_endpoint_url = source.get("S3_PUBLIC_ENDPOINT_URL", "").strip() or None
-        session_token = source.get("S3_SESSION_TOKEN", "").strip() or None
-        missing = [
-            name
-            for name, val in (
-                ("S3_ENDPOINT_URL", endpoint_url),
-                ("S3_BUCKET", bucket),
-                ("S3_ACCESS_KEY_ID", access_key_id),
-                ("S3_SECRET_ACCESS_KEY", secret_access_key),
-            )
-            if not val
-        ]
-        if missing:
-            raise StorageError(f"Missing required S3 storage environment variables: {', '.join(missing)}")
-        return S3SnapshotStore(
-            S3Config(
-                endpoint_url=endpoint_url,
-                bucket=bucket,
-                access_key_id=access_key_id,
-                secret_access_key=secret_access_key,
-                region=region,
-                force_path_style=force_path_style,
-                public_endpoint_url=public_endpoint_url,
-                session_token=session_token,
-            )
-        )
+        return S3SnapshotStore(S3Config.from_env(source))
 
     raise StorageError(f"Unsupported STORAGE_BACKEND '{backend}'; expected 's3' or 'filesystem'.")
 
 
 __all__ = [
+    "DEFAULT_S3_MAX_LIST_OBJECTS",
+    "DEFAULT_S3_MAX_LIST_PAGES",
+    "DEFAULT_S3_MAX_RETRIES",
+    "DEFAULT_S3_MULTIPART_PART_SIZE_BYTES",
+    "DEFAULT_S3_MULTIPART_THRESHOLD_BYTES",
+    "DEFAULT_S3_TIMEOUT_SECONDS",
     "EMPTY_PAYLOAD_SHA256",
     "PORTAL_CONTENT_TYPES",
     "UNSIGNED_PAYLOAD",
@@ -106,5 +85,6 @@ __all__ = [
     "snapshot_object_key",
     "validate_object_key",
     "validate_portal_asset_path",
+    "validate_portal_prefix",
     "validate_prefix",
 ]

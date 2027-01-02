@@ -6,7 +6,10 @@ export function TableContainer({ className, ...props }: React.ComponentProps<"di
   return (
     <div
       data-slot="table-container"
-      className={cn("w-full overflow-x-auto overscroll-x-contain", className)}
+      className={cn(
+        "w-full overflow-x-auto overscroll-x-contain focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+        className,
+      )}
       {...props}
     />
   );

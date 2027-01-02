@@ -1218,3 +1218,276 @@ def test_admin_github_app_repo_validation_switching_and_client_isolation(tmp_pat
             store.create_repo = orig_create  # type: ignore[method-assign]
             store.update_repo = orig_update  # type: ignore[method-assign]
             store.bulk_upsert_repos = orig_bulk  # type: ignore[method-assign]
+
+
+def test_admin_wave1_sql_pagination_overview_order_atomicity_nul_and_url_port(tmp_path: Path) -> None:
+    """Cover H3 (6 SQL-paginated lists + slug batching), M3 (DB health before stats), M5 (tx rollback, concurrent 404,
+    validated audit fields), L-API-1 (NUL byte rejection), and L-API-3 (public_api_url port bounds).
+    """
+
+    class _TrackingStore(InMemoryApiIndexRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self.list_repos_calls: list[tuple[int, int]] = []
+            self.count_repos_calls = 0
+            self.get_repo_slugs_calls: list[list[int]] = []
+            self.count_jobs_calls = 0
+            self.count_tokens_calls = 0
+            self.count_audit_calls = 0
+            self.count_creds_calls = 0
+            self.count_sources_calls = 0
+            self.stats_calls = 0
+
+        async def list_repos(self, **kwargs: Any):  # type: ignore[override]
+            self.list_repos_calls.append((kwargs.get("limit", 100), kwargs.get("offset", 0)))
+            return await super().list_repos(**kwargs)
+
+        async def count_repos(self, **kwargs: Any) -> int:  # type: ignore[override]
+            self.count_repos_calls += 1
+            return await super().count_repos(**kwargs)
+
+        async def get_repo_slugs_by_ids(self, repo_ids):  # type: ignore[override]
+            self.get_repo_slugs_calls.append(list(repo_ids))
+            return await super().get_repo_slugs_by_ids(repo_ids)
+
+        async def count_jobs(self, **kwargs: Any) -> int:  # type: ignore[override]
+            self.count_jobs_calls += 1
+            return await super().count_jobs(**kwargs)
+
+        async def count_api_tokens(self, **kwargs: Any) -> int:  # type: ignore[override]
+            self.count_tokens_calls += 1
+            return await super().count_api_tokens(**kwargs)
+
+        async def count_audit_events(self, **kwargs: Any) -> int:  # type: ignore[override]
+            self.count_audit_calls += 1
+            return await super().count_audit_events(**kwargs)
+
+        async def count_forge_credentials(self, **kwargs: Any) -> int:  # type: ignore[override]
+            self.count_creds_calls += 1
+            return await super().count_forge_credentials(**kwargs)
+
+        async def count_discovery_sources(self, **kwargs: Any) -> int:  # type: ignore[override]
+            self.count_sources_calls += 1
+            return await super().count_discovery_sources(**kwargs)
+
+        async def get_queue_stats(self):  # type: ignore[override]
+            self.stats_calls += 1
+            return await super().get_queue_stats()
+
+    store = _TrackingStore()
+    fs_store = FilesystemSnapshotStore(tmp_path / "snaps")
+    fs_store.root_dir.mkdir(parents=True, exist_ok=True)
+    app = build_api_index_app(
+        store=store,
+        snapshot_store=fs_store,
+        bootstrap_admin_token="admin-tok",
+        allowed_secret_envs=frozenset({"GITHUB_TOKEN", "GITLAB_TOKEN"}),
+    )
+    headers = {"Authorization": "Bearer admin-tok", "X-Eidos-Actor": "ops-wave1"}
+
+    with TestClient(app) as client:
+        # Seed data across all 6 admin tables
+        created_ids: list[int] = []
+        for idx in range(5):
+            r = client.post(
+                "/v1/admin/repos",
+                json={
+                    "forge": "github" if idx % 2 == 0 else "gitlab",
+                    "slug": f"acme/page-{idx}",
+                    "trigger_rebuild": True,
+                },
+                headers=headers,
+            )
+            assert r.status_code == 201
+            created_ids.append(r.json()["id"])
+
+        for idx in range(3):
+            assert (
+                client.post(
+                    "/v1/admin/tokens",
+                    json={"name": f"tok-{idx}", "role": "read", "scope_mode": "all_repos"},
+                    headers=headers,
+                ).status_code
+                == 201
+            )
+            assert (
+                client.post(
+                    "/v1/admin/credentials",
+                    json={
+                        "name": f"cred-{idx}",
+                        "forge": "github",
+                        "auth_kind": "pat",
+                        "token_env": "GITHUB_TOKEN",
+                    },
+                    headers=headers,
+                ).status_code
+                == 201
+            )
+            assert (
+                client.post(
+                    "/v1/admin/discovery-sources",
+                    json={"forge": "github", "org_or_group": f"org-{idx}"},
+                    headers=headers,
+                ).status_code
+                == 201
+            )
+
+        # H3: All 6 admin list endpoints push exact limit/offset + COUNT(*) and jobs uses get_repo_slugs_by_ids (NOT list_repos!)
+        store.list_repos_calls.clear()
+        store.get_repo_slugs_calls.clear()
+
+        r_page = client.get("/v1/admin/repos?forge=github&limit=2&offset=1", headers=headers)
+        assert r_page.status_code == 200
+        assert r_page.json()["total"] == 3
+        assert len(r_page.json()["items"]) == 2
+        assert store.list_repos_calls == [(2, 1)]
+        assert store.count_repos_calls >= 1
+
+        store.list_repos_calls.clear()
+        j_page = client.get("/v1/admin/jobs?limit=2&offset=1", headers=headers)
+        assert j_page.status_code == 200
+        assert j_page.json()["total"] == 5
+        assert len(j_page.json()["items"]) == 2
+        assert all(item["repo_slug"] is not None for item in j_page.json()["items"])
+        assert store.list_repos_calls == []
+        assert len(store.get_repo_slugs_calls) == 1
+        assert len(store.get_repo_slugs_calls[0]) <= 2
+        assert store.count_jobs_calls >= 1
+
+        t_page = client.get("/v1/admin/tokens?limit=2&offset=1", headers=headers)
+        assert t_page.status_code == 200 and t_page.json()["total"] == 3 and len(t_page.json()["items"]) == 2
+        assert store.count_tokens_calls >= 1
+
+        a_page = client.get("/v1/admin/audit?actor=ops-wave1&limit=3&offset=1", headers=headers)
+        assert a_page.status_code == 200 and a_page.json()["total"] >= 10 and len(a_page.json()["items"]) == 3
+        assert store.count_audit_calls >= 1
+
+        c_page = client.get("/v1/admin/credentials?limit=2&offset=1", headers=headers)
+        assert c_page.status_code == 200 and c_page.json()["total"] == 3 and len(c_page.json()["items"]) == 2
+        assert store.count_creds_calls >= 1
+
+        d_page = client.get("/v1/admin/discovery-sources?limit=2&offset=1", headers=headers)
+        assert d_page.status_code == 200 and d_page.json()["total"] == 3 and len(d_page.json()["items"]) == 2
+        assert store.count_sources_calls >= 1
+
+        # M3: /v1/admin/overview probes DB health BEFORE calling stats queries
+        store.stats_calls = 0
+        store.set_healthy(False)
+        ov_down = client.get("/v1/admin/overview", headers=headers)
+        assert ov_down.status_code == 200
+        assert ov_down.json()["database"]["healthy"] is False
+        assert store.stats_calls == 0
+        store.set_healthy(True)
+
+        # M5: audit_events.details.fields records ONLY validated schema field names (never untrusted payload keys)
+        patch_untrusted = client.patch(
+            f"/v1/admin/repos/{created_ids[0]}",
+            json={"enabled": False, "untrusted_key": "evil", "__proto__": "bad"},
+            headers=headers,
+        )
+        assert patch_untrusted.status_code == 200
+        settings_untrusted = client.put(
+            "/v1/admin/settings",
+            json={"default_history_depth": 600, "evil_field": "drop-me"},
+            headers=headers,
+        )
+        assert settings_untrusted.status_code == 200
+        recent_audits = client.get("/v1/admin/audit?limit=5", headers=headers).json()["items"]
+        repo_upd_ev = next(ev for ev in recent_audits if ev["action"] == "repo.update")
+        assert repo_upd_ev["details"]["fields"] == ["enabled"]
+        settings_upd_ev = next(ev for ev in recent_audits if ev["action"] == "settings.update")
+        assert settings_upd_ev["details"]["fields"] == ["default_history_depth"]
+
+        # M5: atomic rollback when enqueue_job fails during create_repo / bulk_upsert_repos + concurrent delete KeyError -> 404
+        orig_enqueue = store.enqueue_job
+
+        async def _fail_enqueue(*_a: Any, **_kw: Any) -> Any:
+            raise KeyError("concurrently deleted")
+
+        store.enqueue_job = _fail_enqueue  # type: ignore[method-assign]
+        try:
+            audit_count_before = asyncio.run(store.count_audit_events())
+            r_fail = client.post(
+                "/v1/admin/repos",
+                json={"forge": "github", "slug": "acme/rollback-single", "trigger_rebuild": True},
+                headers=headers,
+            )
+            assert r_fail.status_code == 404
+            assert asyncio.run(store.get_repo_by_forge_slug("github", "acme/rollback-single")) is None
+            assert asyncio.run(store.count_audit_events()) == audit_count_before
+
+            b_fail = client.post(
+                "/v1/admin/repos/bulk",
+                json={"repos": [{"forge": "github", "slug": "acme/rollback-bulk"}], "trigger_rebuild": True},
+                headers=headers,
+            )
+            assert b_fail.status_code == 404
+            assert asyncio.run(store.get_repo_by_forge_slug("github", "acme/rollback-bulk")) is None
+            assert asyncio.run(store.count_audit_events()) == audit_count_before
+
+            rb_fail = client.post(
+                f"/v1/admin/repos/{created_ids[0]}/rebuild",
+                json={"branch": "main"},
+                headers=headers,
+            )
+            assert rb_fail.status_code == 404
+            assert asyncio.run(store.count_audit_events()) == audit_count_before
+        finally:
+            store.enqueue_job = orig_enqueue  # type: ignore[method-assign]
+
+        # L-API-1: NUL bytes (\x00) rejected with 400 across admin query & body text fields
+        assert client.get("/v1/admin/repos?q=acme%00evil", headers=headers).status_code == 400
+        assert client.get("/v1/admin/audit?actor=ops%00evil", headers=headers).status_code == 400
+        assert client.get("/v1/admin/audit?action=repo%00create", headers=headers).status_code == 400
+        assert client.get("/v1/admin/audit?target_type=repo%00x", headers=headers).status_code == 400
+        assert (
+            client.post(
+                "/v1/admin/tokens",
+                json={"name": "bad\x00token", "role": "read", "scope_mode": "all_repos"},
+                headers=headers,
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/v1/admin/tokens",
+                json={"name": "bad\ntoken", "role": "read", "scope_mode": "all_repos"},
+                headers=headers,
+            ).status_code
+            == 400
+        )
+        job_id = j_page.json()["items"][0]["id"]
+        assert (
+            client.post(
+                f"/v1/admin/jobs/{job_id}/cancel",
+                json={"reason": "cancel\x00now"},
+                headers=headers,
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/v1/admin/repos",
+                json={"forge": "github", "slug": "acme/nul-br", "default_branch": "main\x00bad"},
+                headers=headers,
+            ).status_code
+            == 400
+        )
+
+        # L-API-3: public_api_url rejects out-of-range or malformed ports cleanly with 400
+        for bad_url in (
+            "https://api.example.com:0",
+            "https://api.example.com:65536",
+            "https://api.example.com:notaport",
+        ):
+            assert (
+                client.put("/v1/admin/settings", json={"public_api_url": bad_url}, headers=headers).status_code == 400
+            )
+        assert (
+            client.put(
+                "/v1/admin/settings",
+                json={"public_api_url": "https://api.example.com:8443"},
+                headers=headers,
+            ).status_code
+            == 200
+        )

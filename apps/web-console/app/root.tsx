@@ -11,19 +11,6 @@ import type { Route } from "./+types/root";
 import "./app.css";
 import { ConsoleErrorPanel } from "~/components/ConsoleErrorPanel";
 
-export const links: Route.LinksFunction = () => [
-  { rel: "preconnect", href: "https://fonts.googleapis.com" },
-  {
-    rel: "preconnect",
-    href: "https://fonts.gstatic.com",
-    crossOrigin: "anonymous",
-  },
-  {
-    rel: "stylesheet",
-    href: "https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap",
-  },
-];
-
 const PREFS_INIT_SCRIPT = `(function(){try{var s=localStorage.getItem("eidos-console-theme");var m=window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";var t=s==="dark"||s==="light"?s:m;document.documentElement.dataset.theme=t;var mc=document.querySelector('meta[name="theme-color"]');if(mc){mc.setAttribute("content",t==="dark"?"#111418":"#f5f4f0");}var d=localStorage.getItem("eidos-console-density");if(d==="compact"||d==="comfortable"){document.documentElement.dataset.density=d;}}catch(e){}})();`;
 
 export function Layout({ children }: { children: React.ReactNode }) {

@@ -8,6 +8,7 @@ import threading
 from collections.abc import Sequence
 
 CONTENT_TYPE_PROMETHEUS = "text/plain; version=0.0.4; charset=utf-8"
+DEFAULT_MAX_SERIES = 4096
 
 DEFAULT_HISTOGRAM_BUCKETS: tuple[float, ...] = (
     0.005,
@@ -80,19 +81,48 @@ def _format_labels(
     return "{" + body + "}"
 
 
+class _SeriesBudget:
+    """Shared cardinality budget tracked under MetricsRegistry's reentrant lock."""
+
+    __slots__ = ("dropped", "max_series", "used")
+
+    def __init__(self, max_series: int) -> None:
+        self.max_series = max_series
+        self.used = 0
+        self.dropped = 0
+
+    def try_claim(self) -> bool:
+        if self.used >= self.max_series:
+            self.dropped += 1
+            return False
+        self.used += 1
+        return True
+
+
 class Counter:
     """Monotonically increasing Prometheus counter."""
 
     metric_type = "counter"
 
-    def __init__(self, name: str, help_text: str, labels: tuple[str, ...], lock: threading.Lock) -> None:
+    def __init__(
+        self,
+        name: str,
+        help_text: str,
+        labels: tuple[str, ...],
+        lock: threading.RLock | threading.Lock,
+        *,
+        budget: _SeriesBudget | None = None,
+    ) -> None:
         self.name = name
         self.help_text = help_text
         self.labels = labels
         self._lock = lock
+        self._budget = budget
         self._values: dict[tuple[str, ...], float] = {}
         if not labels:
             self._values[()] = 0.0
+            if self._budget is not None:
+                self._budget.used += 1
 
     def _key(self, label_values: dict[str, object]) -> tuple[str, ...]:
         if set(label_values.keys()) != set(self.labels):
@@ -104,16 +134,23 @@ class Counter:
             raise ValueError("Counter increment must be a finite non-negative number.")
         key = self._key(label_values)
         with self._lock:
-            self._values[key] = self._values.get(key, 0.0) + amount
+            if key not in self._values:
+                if self._budget is not None and not self._budget.try_claim():
+                    return
+                self._values[key] = amount
+            else:
+                self._values[key] += amount
 
     def render_lines(self) -> list[str]:
+        with self._lock:
+            items = sorted(self._values.items())
         lines = [
             f"# HELP {self.name} {_escape_help(self.help_text)}",
             f"# TYPE {self.name} counter",
         ]
-        for key in sorted(self._values.keys()):
+        for key, value in items:
             lbl_str = _format_labels(self.labels, key)
-            lines.append(f"{self.name}{lbl_str} {_format_float(self._values[key])}")
+            lines.append(f"{self.name}{lbl_str} {_format_float(value)}")
         return lines
 
 
@@ -122,14 +159,25 @@ class Gauge:
 
     metric_type = "gauge"
 
-    def __init__(self, name: str, help_text: str, labels: tuple[str, ...], lock: threading.Lock) -> None:
+    def __init__(
+        self,
+        name: str,
+        help_text: str,
+        labels: tuple[str, ...],
+        lock: threading.RLock | threading.Lock,
+        *,
+        budget: _SeriesBudget | None = None,
+    ) -> None:
         self.name = name
         self.help_text = help_text
         self.labels = labels
         self._lock = lock
+        self._budget = budget
         self._values: dict[tuple[str, ...], float] = {}
         if not labels:
             self._values[()] = 0.0
+            if self._budget is not None:
+                self._budget.used += 1
 
     def _key(self, label_values: dict[str, object]) -> tuple[str, ...]:
         if set(label_values.keys()) != set(self.labels):
@@ -139,24 +187,33 @@ class Gauge:
     def set(self, value: float, **label_values: object) -> None:
         key = self._key(label_values)
         with self._lock:
+            if key not in self._values and self._budget is not None and not self._budget.try_claim():
+                return
             self._values[key] = float(value)
 
     def inc(self, amount: float = 1.0, **label_values: object) -> None:
         key = self._key(label_values)
         with self._lock:
-            self._values[key] = self._values.get(key, 0.0) + amount
+            if key not in self._values:
+                if self._budget is not None and not self._budget.try_claim():
+                    return
+                self._values[key] = float(amount)
+            else:
+                self._values[key] += amount
 
     def dec(self, amount: float = 1.0, **label_values: object) -> None:
         self.inc(-amount, **label_values)
 
     def render_lines(self) -> list[str]:
+        with self._lock:
+            items = sorted(self._values.items())
         lines = [
             f"# HELP {self.name} {_escape_help(self.help_text)}",
             f"# TYPE {self.name} gauge",
         ]
-        for key in sorted(self._values.keys()):
+        for key, value in items:
             lbl_str = _format_labels(self.labels, key)
-            lines.append(f"{self.name}{lbl_str} {_format_float(self._values[key])}")
+            lines.append(f"{self.name}{lbl_str} {_format_float(value)}")
         return lines
 
 
@@ -171,7 +228,9 @@ class Histogram:
         help_text: str,
         labels: tuple[str, ...],
         buckets: Sequence[float],
-        lock: threading.Lock,
+        lock: threading.RLock | threading.Lock,
+        *,
+        budget: _SeriesBudget | None = None,
     ) -> None:
         self.name = name
         self.help_text = help_text
@@ -181,6 +240,7 @@ class Histogram:
             raise ValueError("Histogram requires at least one finite bucket boundary.")
         self.buckets: tuple[float, ...] = tuple(finite_sorted)
         self._lock = lock
+        self._budget = budget
         self._bucket_counts: dict[tuple[str, ...], list[int]] = {}
         self._sums: dict[tuple[str, ...], float] = {}
         self._counts: dict[tuple[str, ...], int] = {}
@@ -191,12 +251,14 @@ class Histogram:
         return tuple(str(label_values[k]) for k in self.labels)
 
     def observe(self, value: float, **label_values: object) -> None:
-        if math.isnan(value):
-            raise ValueError("Histogram observation must not be NaN.")
+        if not math.isfinite(value):
+            raise ValueError("Histogram observation must be a finite number (not NaN or Inf).")
         key = self._key(label_values)
         with self._lock:
             counts = self._bucket_counts.get(key)
             if counts is None:
+                if self._budget is not None and not self._budget.try_claim():
+                    return
                 counts = [0] * (len(self.buckets) + 1)
                 self._bucket_counts[key] = counts
                 self._sums[key] = 0.0
@@ -209,29 +271,50 @@ class Histogram:
             self._counts[key] += 1
 
     def render_lines(self) -> list[str]:
+        with self._lock:
+            snapshot = [
+                (key, list(self._bucket_counts[key]), self._sums[key], self._counts[key])
+                for key in sorted(self._bucket_counts.keys())
+            ]
         lines = [
             f"# HELP {self.name} {_escape_help(self.help_text)}",
             f"# TYPE {self.name} histogram",
         ]
-        for key in sorted(self._bucket_counts.keys()):
-            counts = self._bucket_counts[key]
+        for key, counts, total_sum, total_count in snapshot:
             for idx, bound in enumerate(self.buckets):
                 lbl_str = _format_labels(self.labels, key, extra=("le", _format_float(bound)))
                 lines.append(f"{self.name}_bucket{lbl_str} {counts[idx]}")
             inf_lbl = _format_labels(self.labels, key, extra=("le", "+Inf"))
             lines.append(f"{self.name}_bucket{inf_lbl} {counts[-1]}")
             base_lbl = _format_labels(self.labels, key)
-            lines.append(f"{self.name}_sum{base_lbl} {_format_float(self._sums[key])}")
-            lines.append(f"{self.name}_count{base_lbl} {self._counts[key]}")
+            lines.append(f"{self.name}_sum{base_lbl} {_format_float(total_sum)}")
+            lines.append(f"{self.name}_count{base_lbl} {total_count}")
         return lines
 
 
 class MetricsRegistry:
-    """Thread-safe container of Prometheus counters, gauges, and histograms."""
+    """Thread-safe container of Prometheus counters, gauges, and histograms with bounded series cardinality."""
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
+    def __init__(self, *, max_series: int = DEFAULT_MAX_SERIES) -> None:
+        if isinstance(max_series, bool) or not isinstance(max_series, int) or max_series < 1:
+            raise ValueError("max_series must be a positive integer.")
+        self._lock = threading.RLock()
+        self._budget = _SeriesBudget(max_series)
         self._metrics: dict[str, Counter | Gauge | Histogram] = {}
+
+    @property
+    def max_series(self) -> int:
+        return self._budget.max_series
+
+    @property
+    def series_count(self) -> int:
+        with self._lock:
+            return self._budget.used
+
+    @property
+    def dropped_series_count(self) -> int:
+        with self._lock:
+            return self._budget.dropped
 
     def counter(self, name: str, help_text: str, *, labels: Sequence[str] = ()) -> Counter:
         valid_name = _validate_metric_name(name)
@@ -242,7 +325,7 @@ class MetricsRegistry:
                 if not isinstance(existing, Counter) or existing.labels != valid_labels:
                     raise ValueError(f"Metric '{valid_name}' already registered with incompatible type or labels.")
                 return existing
-            metric = Counter(valid_name, help_text, valid_labels, self._lock)
+            metric = Counter(valid_name, help_text, valid_labels, self._lock, budget=self._budget)
             self._metrics[valid_name] = metric
             return metric
 
@@ -255,7 +338,7 @@ class MetricsRegistry:
                 if not isinstance(existing, Gauge) or existing.labels != valid_labels:
                     raise ValueError(f"Metric '{valid_name}' already registered with incompatible type or labels.")
                 return existing
-            metric = Gauge(valid_name, help_text, valid_labels, self._lock)
+            metric = Gauge(valid_name, help_text, valid_labels, self._lock, budget=self._budget)
             self._metrics[valid_name] = metric
             return metric
 
@@ -275,7 +358,7 @@ class MetricsRegistry:
                 if not isinstance(existing, Histogram) or existing.labels != valid_labels:
                     raise ValueError(f"Metric '{valid_name}' already registered with incompatible type or labels.")
                 return existing
-            metric = Histogram(valid_name, help_text, valid_labels, buckets, self._lock)
+            metric = Histogram(valid_name, help_text, valid_labels, buckets, self._lock, budget=self._budget)
             self._metrics[valid_name] = metric
             return metric
 
@@ -291,6 +374,7 @@ class MetricsRegistry:
 __all__ = [
     "CONTENT_TYPE_PROMETHEUS",
     "DEFAULT_HISTOGRAM_BUCKETS",
+    "DEFAULT_MAX_SERIES",
     "Counter",
     "Gauge",
     "Histogram",
