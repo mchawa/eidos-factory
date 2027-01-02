@@ -1,7 +1,17 @@
-"""Runtime services layer for svc-embed (worker pool and optional S3/RustFS model cache sync)."""
+"""Runtime services layer for svc-embed (direct Harrier ONNX worker pool and S3/RustFS model cache sync)."""
 
 from __future__ import annotations
 
+from svc_embed.services.harrier import (
+    HARRIER_ARTIFACT_MANIFEST,
+    HARRIER_EMBEDDING_DIM,
+    HARRIER_HF_REVISION,
+    HARRIER_MODEL_ID,
+    HarrierArtifactError,
+    HarrierEmbeddingEngine,
+    download_harrier_artifacts,
+    format_harrier_query,
+)
 from svc_embed.services.model_seed import (
     ModelSeedError,
     ModelSeedResult,
@@ -36,11 +46,17 @@ __all__ = [
     "DEFAULT_MAX_QUEUE_DEPTH",
     "DEFAULT_REQUEST_TIMEOUT_SECONDS",
     "DEFAULT_STARTUP_TIMEOUT_SECONDS",
+    "HARRIER_ARTIFACT_MANIFEST",
+    "HARRIER_EMBEDDING_DIM",
+    "HARRIER_HF_REVISION",
+    "HARRIER_MODEL_ID",
     "MODEL_MANIFEST_FILENAME",
     "MODEL_MANIFEST_SCHEMA_VERSION",
     "EmbeddingPoolError",
     "EmbeddingPoolOverloadedError",
     "EmbeddingWorkerPool",
+    "HarrierArtifactError",
+    "HarrierEmbeddingEngine",
     "ModelIntegrityError",
     "ModelManifest",
     "ModelManifestFile",
@@ -48,6 +64,8 @@ __all__ = [
     "ModelSeedResult",
     "ModelSyncResult",
     "create_pool_from_env",
+    "download_harrier_artifacts",
+    "format_harrier_query",
     "seed_model_to_store",
     "sync_model_cache_from_store",
 ]

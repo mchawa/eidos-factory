@@ -108,6 +108,19 @@ def _format_validation_error(exc: ValidationError | RequestValidationError) -> s
     return f"{loc}: {msg}" if loc else msg
 
 
+def _compute_model_sync_status(*, enabled: bool, sync_result: ModelSyncResult | None) -> float:
+    """Map model sync state to numeric gauge value (1=healthy/disabled, 0=awaiting_seed/retry, -1=integrity_error)."""
+    if not enabled:
+        return 1.0
+    if sync_result is None:
+        return 0.0
+    if sync_result.integrity_error:
+        return -1.0
+    if sync_result.awaiting_seed or not sync_result.succeeded:
+        return 0.0
+    return 1.0
+
+
 def build_svc_embed_app(
     *,
     pool: EmbeddingWorkerPool | None = None,
@@ -163,7 +176,7 @@ def build_svc_embed_app(
     )
     workers_ready_gauge = registry.gauge(
         "svc_embed_workers_ready",
-        "Current number of alive and ready Harrier ONNX embed-worker subprocesses.",
+        "Current number of alive and ready Harrier ONNX worker subprocesses.",
     )
     workers_total_gauge = registry.gauge(
         "svc_embed_workers_total",
@@ -171,7 +184,11 @@ def build_svc_embed_app(
     )
     worker_restarts_total = registry.counter(
         "svc_embed_worker_restarts_total",
-        "Total number of embed-worker subprocess respawns after crash or timeout.",
+        "Total number of Harrier ONNX worker subprocess respawns after crash or timeout.",
+    )
+    model_sync_status_gauge = registry.gauge(
+        "svc_embed_model_sync_status",
+        "Model cache sync status (1=synced or disabled, 0=awaiting_seed or transient retry, -1=integrity_error).",
     )
 
     if pool is None:
@@ -194,6 +211,7 @@ def build_svc_embed_app(
     workers_total_gauge.set(resolved_pool.num_workers)
     workers_ready_gauge.set(resolved_pool.workers_ready)
     queue_depth_gauge.set(resolved_pool.queue_depth)
+    model_sync_status_gauge.set(_compute_model_sync_status(enabled=resolved_pool.enabled, sync_result=None))
     resolved_expected_variant = resolved_pool.variant or env_source.get("EIDOS_SEMANTIC_VARIANT", "").strip() or None
 
     def _resolve_expected_token() -> str:
@@ -206,6 +224,7 @@ def build_svc_embed_app(
         sync_retry_task: asyncio.Task[None] | None = None
         if not resolved_pool.enabled:
             fastapi_app.state.model_sync_result = ModelSyncResult(attempted=False, succeeded=True)
+            model_sync_status_gauge.set(1.0)
             if warm_on_startup:
                 await resolved_pool.start()
         else:
@@ -217,6 +236,7 @@ def build_svc_embed_app(
                 expected_variant=resolved_expected_variant,
             )
             fastapi_app.state.model_sync_result = sync_result
+            model_sync_status_gauge.set(_compute_model_sync_status(enabled=True, sync_result=sync_result))
             sync_blocked = sync_result.integrity_error or sync_result.awaiting_seed
             if warm_on_startup and not sync_blocked:
                 await resolved_pool.start()
@@ -240,6 +260,7 @@ def build_svc_embed_app(
                             expected_variant=resolved_expected_variant,
                         )
                         fastapi_app.state.model_sync_result = retry_result
+                        model_sync_status_gauge.set(_compute_model_sync_status(enabled=True, sync_result=retry_result))
                         if retry_result.integrity_error:
                             _logger.error(
                                 "Model integrity verification failed during background sync retry; "
@@ -337,6 +358,9 @@ def build_svc_embed_app(
         workers_ready_gauge.set(resolved_pool.workers_ready)
         workers_total_gauge.set(resolved_pool.num_workers)
         queue_depth_gauge.set(resolved_pool.queue_depth)
+        model_sync_status_gauge.set(
+            _compute_model_sync_status(enabled=resolved_pool.enabled, sync_result=app.state.model_sync_result)
+        )
         return PlainTextResponse(registry.render_prometheus(), media_type=CONTENT_TYPE_PROMETHEUS)
 
     @app.post("/v1/embed", response_model=EmbedResponse)

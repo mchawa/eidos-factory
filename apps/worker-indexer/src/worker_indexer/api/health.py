@@ -66,6 +66,18 @@ class IndexerMetrics:
             "indexer_jobs_active",
             "Number of index jobs currently executing on this worker.",
         )
+        self.jobs_queued = self.registry.gauge(
+            "indexer_jobs_queued",
+            "Current number of queued index jobs across the cluster.",
+        )
+        self.oldest_queued_job_age_seconds = self.registry.gauge(
+            "indexer_oldest_queued_job_age_seconds",
+            "Age in seconds of the oldest runnable queued index job (0 when empty).",
+        )
+        self.repos_stale_total = self.registry.gauge(
+            "indexer_repos_stale_total",
+            "Current number of enabled indexable repositories with poll failures, overdue polls, or missing snapshots.",
+        )
         self.build_duration = self.registry.histogram(
             "indexer_build_duration_seconds",
             "Wall-clock duration of Eidos snapshot builds in seconds.",
@@ -118,6 +130,11 @@ class IndexerMetrics:
             "Total repository mutations performed by auto-discovery (registered, updated, enabled, disabled).",
             labels=("action",),
         )
+        # Pre-initialize alerted labeled outcome series to 0 so Prometheus increase(...[15m]) captures the first event.
+        self.poller_checks.inc(0.0, outcome="failed")
+        for forge in ("github", "gitlab"):
+            self.discovery_sources_synced.inc(0.0, forge=forge, outcome="rate_limited")
+            self.discovery_sources_synced.inc(0.0, forge=forge, outcome="webhook_error")
 
 
 def build_indexer_health_app(

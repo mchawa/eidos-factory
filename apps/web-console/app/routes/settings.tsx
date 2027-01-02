@@ -2000,7 +2000,7 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
               className="mono truncate text-xs text-muted-foreground"
               title={overview?.embed_service?.error ?? undefined}
             >
-              {overview?.embed_service?.error ?? "Isolated /opt/eidos ONNX pool"}
+              {overview?.embed_service?.error ?? "Isolated Harrier ONNX pool"}
             </span>
           </CardContent>
         </Card>

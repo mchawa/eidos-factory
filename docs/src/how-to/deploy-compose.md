@@ -82,7 +82,7 @@ docker compose --env-file deploy/compose/.env.apps \
   --profile model-seed run --rm model-seed
 ```
 
-Extra flags (such as `--force`) can be appended directly after `model-seed`. To import from a pre-staged offline host directory instead of downloading via `/opt/eidos`, bind-mount it read-only at `/import:ro` (avoiding collision with the `embed_seed_staging:/staging` volume) and pass `--local-dir /import`:
+Extra flags (such as `--force`) can be appended directly after `model-seed`. To import from a pre-staged offline host directory instead of downloading directly over HTTPS, bind-mount it read-only at `/import:ro` (avoiding collision with the `embed_seed_staging:/staging` volume) and pass `--local-dir /import`:
 
 ```bash
 docker compose --env-file deploy/compose/.env.apps \

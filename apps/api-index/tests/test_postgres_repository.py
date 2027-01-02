@@ -1070,6 +1070,31 @@ def test_live_postgres_api_index_repository_roundtrip() -> None:
                 explicit_rel = await repo.get_snapshot_by_sha(r0.id, "c" * 40, branch="release/2.x")
                 assert explicit_rel is not None and explicit_rel.branch == "release/2.x"
 
+                # Verify list_snapshots branch, has_portal (NULL/blank vs non-empty), ordering, and limit clamping on PG 18
+                async with engine.begin() as conn:
+                    await conn.execute(
+                        text(
+                            "INSERT INTO snapshots "
+                            "(repo_id, commit_sha, branch, schema_version, embedding_schema_version, "
+                            " uncompressed_sha256, uncompressed_bytes, zstd_object_key, zstd_sha256, zstd_bytes, "
+                            " gzip_object_key, gzip_sha256, gzip_bytes, has_embeddings, "
+                            " portal_prefix, portal_built_at, portal_warning, is_latest, built_at, build_duration_ms) "
+                            "VALUES "
+                            "(:rid, :sha_blank, 'main', '4', '', :h, 10, 'k/blank.zst', :h, 5, 'k/blank.gz', :h, 6, FALSE, "
+                            " ' \t\n\r\f\v ', NULL, 'empty portal prefix', FALSE, NOW() - INTERVAL '20 minutes', 10)"
+                        ),
+                        {"rid": r0.id, "sha_blank": "d" * 40, "h": "1" * 64},
+                    )
+                all_pg_snaps = await repo.list_snapshots(r0.id, limit=500)
+                assert [s.branch for s in all_pg_snaps] == ["release/2.x", "main", "main"]
+                assert len(await repo.list_snapshots(r0.id, limit=0)) == 1
+                assert [s.branch for s in await repo.list_snapshots(r0.id, branch="release/2.x")] == ["release/2.x"]
+                pg_with_portal = await repo.list_snapshots(r0.id, has_portal=True)
+                assert len(pg_with_portal) == 1 and pg_with_portal[0].commit_sha == "c" * 40
+                pg_without_portal = await repo.list_snapshots(r0.id, has_portal=False)
+                assert len(pg_without_portal) == 2
+                assert {s.commit_sha for s in pg_without_portal} == {"c" * 40, "d" * 40}
+
                 j_main = await repo.enqueue_job(r0.id, branch="main", trigger_source="admin")
                 j_rel = await repo.enqueue_job(r0.id, branch="release/2.x", trigger_source="admin")
                 assert j_main.id != j_rel.id

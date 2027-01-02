@@ -1,0 +1,191 @@
+{{- if .Values.monitoring.vmRule.enabled }}
+{{- $vrNamespace := default .Release.Namespace .Values.monitoring.vmRule.namespace -}}
+{{- $t := .Values.monitoring.vmRule.thresholds -}}
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMRule
+metadata:
+  name: {{ include "eidos-factory.fullname" . }}-alerts
+  namespace: {{ $vrNamespace | quote }}
+  labels:
+    {{- include "eidos-factory.mergedLabels" (dict "context" . "extra" .Values.monitoring.vmRule.additionalLabels) | nindent 4 }}
+  {{- with (include "eidos-factory.commonAnnotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  groups:
+    - name: eidos-factory.indexer
+      type: prometheus
+      rules:
+        - alert: EidosIndexerQueueLagHigh
+          expr: max(indexer_oldest_queued_job_age_seconds) > {{ $t.queueLagSeconds }}
+          for: 10m
+          labels:
+            severity: warning
+            service: worker-indexer
+          annotations:
+            summary: "Eidos Factory index queue lag exceeds {{ $t.queueLagSeconds }}s"
+            description: "The oldest runnable queued job has been waiting for {{ "{{" }} $value | humanizeDuration {{ "}}" }}."
+        - alert: EidosIndexerQueueDepthHigh
+          expr: max(indexer_jobs_queued) > {{ $t.queueDepth }}
+          for: 10m
+          labels:
+            severity: warning
+            service: worker-indexer
+          annotations:
+            summary: "Eidos Factory queued index job count exceeds {{ $t.queueDepth }}"
+            description: "There are currently {{ "{{" }} $value {{ "}}" }} queued jobs awaiting worker execution."
+        - alert: EidosIndexerStaleSnapshots
+          expr: max(indexer_repos_stale_total) > 0
+          for: 15m
+          labels:
+            severity: warning
+            service: worker-indexer
+          annotations:
+            summary: "One or more Eidos repositories have stale snapshots or poll failures"
+            description: "{{ "{{" }} $value {{ "}}" }} enabled repositories have poll failures, overdue polls, or missing snapshots."
+        - alert: EidosIndexerPollFailures
+          expr: sum(increase(indexer_poller_checks_total{outcome="failed"}[15m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+            service: worker-indexer
+          annotations:
+            summary: "Eidos Factory Git poller is experiencing failed checks"
+            description: "{{ "{{" }} $value {{ "}}" }} git ls-remote poll checks failed over the last 15 minutes."
+    - name: eidos-factory.discovery
+      type: prometheus
+      rules:
+        - alert: EidosDiscoveryRateLimited
+          expr: sum(increase(indexer_discovery_sources_synced_total{outcome="rate_limited"}[15m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+            service: worker-indexer
+          annotations:
+            summary: "Eidos Factory auto-discovery hit upstream forge rate limits"
+            description: "{{ "{{" }} $value {{ "}}" }} discovery sync attempts returned rate_limited in the last 15 minutes."
+        - alert: EidosDiscoveryWebhookErrors
+          expr: sum(increase(indexer_discovery_sources_synced_total{outcome="webhook_error"}[15m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+            service: worker-indexer
+          annotations:
+            summary: "Eidos Factory auto-discovery encountered webhook provisioning errors"
+            description: "{{ "{{" }} $value {{ "}}" }} discovery sync attempts ended with webhook_error in the last 15 minutes."
+    - name: eidos-factory.svc-embed
+      type: prometheus
+      rules:
+        - alert: EidosSvcEmbedQueueSaturation
+          expr: max(svc_embed_queue_depth) >= {{ $t.embedQueueDepth }} or sum(increase(svc_embed_queue_rejected_total[5m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+            service: svc-embed
+          annotations:
+            summary: "svc-embed pending request queue is saturated or rejecting requests"
+            description: "Embedding queue depth reached threshold {{ $t.embedQueueDepth }} or requests were rejected with 503."
+        - alert: EidosSvcEmbedModelSyncDegraded
+          expr: min(svc_embed_model_sync_status) == 0
+          for: 10m
+          labels:
+            severity: warning
+            service: svc-embed
+          annotations:
+            summary: "svc-embed is awaiting model seeding or retrying object storage sync"
+            description: "At least one svc-embed replica has reported svc_embed_model_sync_status == 0 for 10m."
+        - alert: EidosSvcEmbedModelIntegrityError
+          expr: min(svc_embed_model_sync_status) < 0
+          for: 0m
+          labels:
+            severity: critical
+            service: svc-embed
+          annotations:
+            summary: "svc-embed detected model manifest or SHA-256 integrity failure"
+            description: "svc-embed is latched fail-closed (svc_embed_model_sync_status == -1). Verify model-manifest.json and re-run model-seed."
+        {{- if eq (toString .Values.config.EMBED_ENABLED) "true" }}
+        - alert: EidosSvcEmbedNoReadyWorkers
+          expr: svc_embed_workers_ready == 0 and svc_embed_model_sync_status == 1
+          for: 5m
+          labels:
+            severity: critical
+            service: svc-embed
+          annotations:
+            summary: "svc-embed replica has zero ready embedding workers"
+            description: "A synced svc-embed pod has reported svc_embed_workers_ready == 0 for 5 minutes."
+        {{- end }}
+    - name: eidos-factory.api-index
+      type: prometheus
+      rules:
+        - alert: EidosApiIndexHigh5xxRate
+          expr: |
+            (
+              sum(rate(eidos_api_http_requests_total{status=~"5..",route!~"/healthz|/readyz|/metrics"}[5m]))
+              / clamp_min(sum(rate(eidos_api_http_requests_total{route!~"/healthz|/readyz|/metrics"}[5m])), 0.001)
+            ) > {{ $t.api5xxRate }}
+            and sum(increase(eidos_api_http_requests_total{route!~"/healthz|/readyz|/metrics"}[5m])) >= {{ $t.apiMinRequests5m }}
+          for: 5m
+          labels:
+            severity: critical
+            service: api-index
+          annotations:
+            summary: "api-index HTTP 5xx error rate exceeds {{ $t.api5xxRate }}"
+            description: "api-index HTTP 5xx error rate is {{ "{{" }} $value | humanizePercentage {{ "}}" }} (threshold {{ $t.api5xxRate }} fraction) over the last 5 minutes."
+{{ end -}}
+{{- if .Values.monitoring.vmLogsRule.enabled }}
+{{- $vlNamespace := default .Release.Namespace .Values.monitoring.vmLogsRule.namespace -}}
+{{- $lt := .Values.monitoring.vmLogsRule.thresholds -}}
+{{- if .Values.monitoring.vmRule.enabled }}
+---
+{{ end -}}
+# Separate VMRule for VictoriaLogs-backed VMAlert instances (a VMAlert binds a single datasource).
+# Attach additionalLabels matching your VictoriaLogs VMAlert ruleSelector and exclude them on your metrics VMAlert.
+# _time: filters are intentionally omitted per VictoriaLogs vmalert docs so vmalert appends _time:<interval> and preserves replay support.
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMRule
+metadata:
+  name: {{ include "eidos-factory.fullname" . }}-logs-alerts
+  namespace: {{ $vlNamespace | quote }}
+  labels:
+    {{- include "eidos-factory.mergedLabels" (dict "context" . "extra" .Values.monitoring.vmLogsRule.additionalLabels) | nindent 4 }}
+  {{- with (include "eidos-factory.commonAnnotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  groups:
+    - name: eidos-factory.logs
+      type: vlogs
+      interval: {{ .Values.monitoring.vmLogsRule.interval | quote }}
+      rules:
+        - alert: EidosServiceErrorLogSpike
+          expr: 'service:in("api-index","eidos-factory-svc-embed","eidos-factory-worker-indexer") level:in("ERROR","CRITICAL") | stats by (service) count() as error_logs | filter error_logs:>{{ $lt.errorLogCount }}'
+          for: 5m
+          labels:
+            severity: warning
+            source: victorialogs
+          annotations:
+            summary: "Elevated ERROR/CRITICAL log volume in Eidos Factory"
+            description: "Service {{ "{{" }} $labels.service {{ "}}" }} emitted {{ "{{" }} $value {{ "}}" }} ERROR/CRITICAL logs during the last {{ .Values.monitoring.vmLogsRule.interval }}."
+        - alert: EidosModelIntegrityLogDetected
+          expr: 'service:"eidos-factory-svc-embed" level:"ERROR" (_msg:"Model integrity verification failed" OR message:"Model integrity verification failed") | stats by (service) count() as integrity_errors | filter integrity_errors:>0'
+          for: 0m
+          labels:
+            severity: critical
+            component: svc-embed
+            source: victorialogs
+          annotations:
+            summary: "svc-embed logged model integrity verification failure"
+            description: "Detected {{ "{{" }} $value {{ "}}" }} integrity failure log entries in {{ "{{" }} $labels.service {{ "}}" }}. Verify model-manifest.json and re-run model-seed."
+        - alert: EidosPortalEphemeralSigningKey
+          expr: 'service:"api-index" level:"WARNING" (_msg:"ephemeral per-process portal signing key" OR message:"ephemeral per-process portal signing key") | stats by (service) count() as hits | filter hits:>0'
+          for: 0m
+          labels:
+            severity: warning
+            component: api-index
+            source: victorialogs
+          annotations:
+            summary: "api-index fell back to an ephemeral portal signing key"
+            description: "Both the portal signing secret and bootstrap admin token were unset in {{ "{{" }} $labels.service {{ "}}" }}, invalidating portal tickets across pods or restarts."
+{{- end }}

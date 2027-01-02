@@ -38,13 +38,14 @@ Built with **FastAPI**, **Pydantic v2**, and **`orjson`**. Canonical OpenAPI 3.1
 
 | Method & Path | Description |
 | :--- | :--- |
-| `GET /v1/repos` | List enabled repositories authorized for the calling token with `tracked_branches`, default-branch `latest_snapshot`, per-branch `branch_snapshots`, portal metadata (`portal_enabled`, `effective_portal_enabled`, `has_portal`, `portal_url`, `portal_warning`), and bounded newest-first `available_snapshots` (deduplicated per `(commit_sha, schema_version)`) |
+| `GET /v1/repos` | List enabled repositories authorized for the calling token with `tracked_branches`, default-branch `latest_snapshot`, per-branch `branch_snapshots` (each including `has_portal`), portal metadata (`portal_prefix`, `portal_built_at`, `portal_warning`), and bounded newest-first `available_snapshots` (deduplicated per `(commit_sha, schema_version)`) |
 | `GET /v1/repos/{repo_id}/index-snapshot` | Pull immutable SQLite snapshot (`?sha=latest\|<hex>&branch=<name>&encoding=zstd\|gzip&schema_version=<ver>`); omitted `branch` defaults strictly to `repo.default_branch` for `sha=latest` and prefers `repo.default_branch` on ties for pinned `sha`; supports `If-None-Match` (`304`), `200` stream (immutable `Cache-Control` on pinned SHA), `302` presigned redirect + `ETag`, `X-Eidos-Branch`, and all `X-Eidos-*` headers, and `404` `available_snapshots` (`Cache-Control: no-store`) on snapshot miss |
-| `POST /v1/repos/{repo_id}/portal/ticket` | Mint short-lived HMAC-SHA256 signed portal ticket (`ttl_seconds`, optional explicit `sha`) for authorized repository with portal enabled (`404` when missing/disabled/unbuilt, `403` when unauthorized) |
-| `GET /v1/repos/{repo_id}/portal` (`HEAD`) | Check repository existence and `effective_portal_enabled` (`404` if missing/disabled), then redirect (`302`) to `/v1/repos/{repo_id}/portal/` |
-| `GET /v1/repos/{repo_id}/portal/{asset_path}` (`HEAD`) | Stream static portal asset from the latest built portal bundle with strict CSP/security and caching headers; `HEAD` short-circuits via storage `head_object` metadata (`ETag` + `Content-Length`) without streaming body |
+| `GET /v1/repos/{repo_id}/snapshots` | List retained snapshot history ordered newest-first (`?branch=<name>&has_portal=true\|false&limit=<1..100>`, default `25`, `Cache-Control: no-store`); enforces repo scope before lookup (`403`, `404` missing/disabled) and omits internal `portal_prefix` and object-storage keys |
+| `POST /v1/repos/{repo_id}/portal/ticket` | Mint short-lived HMAC-SHA256 signed portal ticket (optional `branch` and `sha` accepting `"latest"` or hex commit SHA) for authorized repository with portal enabled, returning `branch`, `commit_sha`, and `portal_built_at` (`404` when missing/disabled/unbuilt, `403` when unauthorized) |
+| `GET /v1/repos/{repo_id}/portal` (`HEAD`) | Validate optional `?branch=`/`?sha=`, check repository existence and `effective_portal_enabled` (`404` if missing/disabled), then redirect (`302`) to `/v1/repos/{repo_id}/portal/` preserving validated query parameters |
+| `GET /v1/repos/{repo_id}/portal/{asset_path}` (`HEAD`) | Validate optional `?branch=`/`?sha=` and stream static portal asset from the resolved branch/commit portal bundle with strict CSP/security and caching headers; `HEAD` short-circuits via storage `head_object` metadata (`ETag` + `Content-Length`) without streaming body |
 | `GET /v1/portal/{ticket}` (`HEAD`) | Validate signed bearer ticket (no `Authorization` header required) and redirect (`302`) to `/v1/portal/{ticket}/` (`401` invalid/expired, `404` disabled) |
-| `GET /v1/portal/{ticket}/{asset_path}` (`HEAD`) | Validate signed ticket and stream static portal asset with strict CSP/security and caching headers; `HEAD` uses storage `head_object` metadata only; ticket path segment is redacted in `uvicorn.access` logs |
+| `GET /v1/portal/{ticket}/{asset_path}` (`HEAD`) | Validate signed ticket and stream static portal asset pinned strictly to the ticket's `(repo_id, portal_prefix)` (ignoring query overrides) with strict CSP/security and caching headers; `HEAD` uses storage `head_object` metadata only; ticket path segment is redacted in `uvicorn.access` logs |
 | `POST /v1/embed` | Proxy query/doc embedding batches (`256 KiB` cap, per-token rate limit) to `svc-embed` using `EMBED_INTERNAL_TOKEN` |
 
 ### Push Webhooks (`1 MiB` Cap)
@@ -105,7 +106,7 @@ Built with **FastAPI**, **Pydantic v2**, and **`orjson`** (100% DB-free). Canoni
 | `POST /v1/embed` | `Bearer ${EMBED_INTERNAL_TOKEN}` | Embed `1..16` texts (`<= 16384` chars each, `256 KiB` cap) via warm Harrier ONNX pool; returns `503` + `Retry-After` if disabled/overloaded, `504` on request timeout |
 | `GET /healthz` | None | Process liveness (`200`) |
 | `GET /readyz` | None | `200` if `EMBED_ENABLED=false` or `workers_ready >= 1`; `503` otherwise |
-| `GET /metrics` | None | Prometheus metrics (requests, latency, queue depth, worker restarts, ready workers) |
+| `GET /metrics` | None | Prometheus metrics (requests, latency, queue depth, worker restarts, ready workers, `svc_embed_model_sync_status` `1=synced/disabled`, `0=awaiting_seed/retry`, `-1=integrity_error`) |
 
 ---
 
@@ -115,4 +116,4 @@ Built with **FastAPI**, **Pydantic v2**, and **`orjson`** (configured via Pydant
 
 - `GET /healthz` — process liveness (`200`)
 - `GET /readyz` — `200` when PostgreSQL 18 and `SnapshotStore` are healthy; `503` otherwise
-- `GET /metrics` — Prometheus metrics (jobs claimed/succeeded/failed/retried, build duration histogram, incremental seed hits, poller runs, capped-branch drops `indexer_poller_branches_capped_total`, org/group discovery cycles/sources/repo mutations, orphan GC deletions)
+- `GET /metrics` — Prometheus metrics (jobs claimed/succeeded/failed/retried, cluster queue depth `indexer_jobs_queued`, oldest runnable job age `indexer_oldest_queued_job_age_seconds`, stale repo count `indexer_repos_stale_total`, build duration histogram, incremental seed hits, poller runs, capped-branch drops `indexer_poller_branches_capped_total`, org/group discovery cycles/sources/repo mutations, orphan GC deletions)

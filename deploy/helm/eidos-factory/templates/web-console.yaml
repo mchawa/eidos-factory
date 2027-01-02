@@ -1,0 +1,156 @@
+# Stateless React Router v8 SSR Web Console (port 3000).
+# Calls api-index (/v1/admin/*) directly using server-side AEAD-encrypted session cookies.
+# NEVER mount DATABASE_URL, ADMIN_API_TOKEN, storage credentials, Forge tokens, or PORTAL_SIGNING_SECRET here.
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-console
+  labels:
+    {{- include "eidos-factory.metadataLabels" . | nindent 4 }}
+    {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "web-console" "component" "web-console") | nindent 4 }}
+  {{- with (include "eidos-factory.commonAnnotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  selector:
+    {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "web-console" "component" "web-console") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.webConsole.port }}
+      targetPort: {{ .Values.webConsole.port }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-console
+  labels:
+    {{- include "eidos-factory.metadataLabels" . | nindent 4 }}
+    {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "web-console" "component" "web-console") | nindent 4 }}
+  {{- with (include "eidos-factory.commonAnnotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  replicas: {{ .Values.webConsole.replicaCount }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "web-console" "component" "web-console") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "eidos-factory.metadataLabels" . | nindent 8 }}
+        {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "web-console" "component" "web-console") | nindent 8 }}
+      annotations:
+        {{- $podAnn := mergeOverwrite (dict) (.Values.commonAnnotations | default dict) (.Values.webConsole.podAnnotations | default dict) }}
+        checksum/config: {{ include "eidos-factory.configChecksum" . | quote }}
+        {{- with (omit $podAnn "checksum/config") }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.webConsole.securityContext | nindent 8 }}
+      {{- with .Values.webConsole.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.webConsole.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.webConsole.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: web-console
+          image: {{ include "eidos-factory.image" (dict "global" .Values.global "image" .Values.webConsole.image) | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.webConsole.port }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - "ALL"
+          resources:
+            {{- toYaml .Values.webConsole.resources | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.webConsole.port }}
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.webConsole.port }}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: PORT
+              value: {{ .Values.webConsole.port | toString | quote }}
+            - name: API_INDEX_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: API_INDEX_URL
+            - name: CONSOLE_SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecrets.console }}
+                  key: CONSOLE_SESSION_SECRET
+            - name: CONSOLE_COOKIE_SECURE
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: CONSOLE_COOKIE_SECURE
+            - name: CONSOLE_PUBLIC_ORIGIN
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: CONSOLE_PUBLIC_ORIGIN
+                  optional: true
+            - name: TMPDIR
+              value: /tmp
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.webConsole.tmpSizeLimit }}
+{{- if .Values.webConsole.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: web-console
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+  {{- with (include "eidos-factory.commonAnnotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  minAvailable: {{ .Values.webConsole.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "web-console" "component" "web-console") | nindent 6 }}
+{{- end }}

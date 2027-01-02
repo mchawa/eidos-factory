@@ -2,9 +2,9 @@
 
 Every boundary in `eidos-factory` follows fail-closed least-privilege defaults verified by automated `INV-*` tests.
 
-## 1. Zero LLM or ML/ONNX SDKs in Workspace (`POL-ZERO-LLM-SDKS`)
+## 1. Zero LLM SDKs & Isolated ONNX Runtime (`POL-ZERO-LLM-SDKS`)
 
-`tests/test_policy_zero_llm_sdks.py` enforces across every Python `pyproject.toml`, `apps/web-console/package.json`, `uv.lock`, and `src/` AST that zero LLM SDKs and zero ML/ONNX packages (`huggingface-hub`, `onnxruntime`, `transformers`, `tokenizers`, `torch`, etc.) enter the application workspace. Harrier ONNX runs strictly inside the isolated `/opt/eidos` tool venv in `apps/svc-embed/Dockerfile`.
+`tests/test_policy_zero_llm_sdks.py` enforces across every Python `pyproject.toml`, `apps/web-console/package.json`, `uv.lock`, and `src/` AST that zero LLM SDKs exist anywhere in the workspace, and that ML/ONNX/HF packages (`onnxruntime`, `tokenizers`, and transitive `huggingface-hub`, plus `numpy`) stay strictly isolated inside `apps/svc-embed` (never reachable from `factory-core`, `api-index`, `worker-indexer`, or `web-console`). Harrier ONNX inference runs inside secret-stripped `python -m svc_embed.services.harrier` worker subprocesses with zero `eidos-ai` CLI wrapper.
 
 ## 2. Repo-Scoped SHA-256 API Tokens
 
@@ -50,7 +50,8 @@ Every boundary in `eidos-factory` follows fail-closed least-privilege defaults v
 - **Access-log redaction for bearer portal tickets**:
   - Because `/v1/portal/{ticket}/...` and `/portal/{ticket}/...` carry short-lived bearer capability tickets in the URL path, `api-index` automatically installs `PortalTicketLogFilter` on `uvicorn.access` to replace `/v1/portal/<ticket>` with `/v1/portal/[REDACTED]` while preserving trailing asset paths.
   - **Ingress & `web-console` reverse-proxy guidance**: Configure external Ingress controllers (NGINX, Envoy, Traefik, Cloud Load Balancers) and any `web-console` HTTP access loggers to mask or redact path segments matching `/portal/[^/]+` and `/v1/portal/[^/]+` before shipping logs to central log aggregation systems.
-- **Stateless ticket revocation semantics**:
-  - Portal tickets are stateless HMAC-SHA256 capabilities scoped to `(repo_id, portal_prefix, expires_at)` (TTL bounded by `PORTAL_TICKET_TTL_SECONDS`, default `3600s`) with zero per-ticket database table.
+- **Stateless ticket revocation & pinning semantics**:
+  - Portal tickets are stateless HMAC-SHA256 capabilities scoped to `(repo_id, portal_prefix, expires_at)` (TTL bounded by `PORTAL_TICKET_TTL_SECONDS`, default `3600s`) with zero per-ticket database table. A ticket minted for a specific branch and commit (for example `release/2.x@abc123`) can read only that signed `portal_prefix`; query-parameter overrides (`?branch=`/`?sha=`) on `/v1/portal/{ticket}/*` are ignored, and tampered payloads fail HMAC verification (`401`).
+  - The read-only snapshot history endpoint (`GET /v1/repos/{repo_id}/snapshots`) enforces repository scoping before repo lookup (`403`) and omits internal object-storage keys (`zstd_object_key`, `gzip_object_key`) and `portal_prefix`, returning only `has_portal`, `portal_built_at`, and `portal_warning`.
   - **Immediate revocation triggers**: Disabling a repository (`repos.enabled = false`), disabling portal hosting on the repository (`repos.portal_enabled = false`), or disabling global portal hosting (`server_settings.portal_enabled = false` for inheriting repos) revokes active tickets immediately on the next request (`404`). Rotating `PORTAL_SIGNING_SECRET` (or `ADMIN_API_TOKEN` when using the fallback subkey) invalidates all outstanding tickets across every repository immediately (`401`).
   - **API token revocation scope**: Revoking an individual `api_tokens` row prevents minting any new portal tickets immediately, while already-minted tickets remain valid until their short expiry unless portal hosting is disabled for the repo/server or `PORTAL_SIGNING_SECRET` is rotated. Keep `PORTAL_TICKET_TTL_SECONDS` short for sensitive repositories.

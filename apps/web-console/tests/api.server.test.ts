@@ -159,4 +159,48 @@ describe("ApiIndexClient direct /v1/admin/* server client", () => {
     expect(calls[3]?.body).toEqual({ name: "gh-app-renamed" });
     expect(calls[4]?.method).toBe("DELETE");
   });
+
+  it("validates and forwards createPortalTicket({ branch, sha }) and listRepoSnapshots", async () => {
+    const calls: Array<{ url: string; method: string; body: unknown }> = [];
+    const client = createApiIndexClient({
+      baseUrl: "http://api-index:8081",
+      apiToken: "eidos_ak_test_token",
+      fetchImpl: vi.fn(async (input, init) => {
+        calls.push({
+          url: String(input),
+          method: String(init?.method ?? "GET"),
+          body: init?.body ? JSON.parse(String(init.body)) : null,
+        });
+        return Response.json({ items: [], repo_id: 4, default_branch: "main", limit: 15 });
+      }),
+    });
+
+    await client.createPortalTicket(4, { branch: "release/2.x", sha: "ABCDEF12" });
+    await client.listRepoSnapshots(4, { branch: "release/2.x", has_portal: true, limit: 15 });
+    expect(calls[0]).toEqual({
+      url: "http://api-index:8081/v1/repos/4/portal/ticket",
+      method: "POST",
+      body: { branch: "release/2.x", sha: "abcdef12" },
+    });
+    expect(calls[1]?.url).toBe(
+      "http://api-index:8081/v1/repos/4/snapshots?branch=release%2F2.x&has_portal=true&limit=15",
+    );
+
+    await client.createPortalTicket(4, { branch: "release/2.x", sha: "LATEST" });
+    expect(calls[2]).toEqual({
+      url: "http://api-index:8081/v1/repos/4/portal/ticket",
+      method: "POST",
+      body: { branch: "release/2.x", sha: "latest" },
+    });
+
+    expect(() => client.createPortalTicket(0, { branch: "main" })).toThrow(ApiIndexError);
+    expect(() => client.createPortalTicket(4, { branch: "brücke" })).toThrow(ApiIndexError);
+    expect(() => client.createPortalTicket(4, { branch: "main\n" })).toThrow(ApiIndexError);
+    expect(() => client.createPortalTicket(4, { sha: "bad-sha" })).toThrow(ApiIndexError);
+    expect(() => client.createPortalTicket(4, { sha: "latest\t" })).toThrow(ApiIndexError);
+    expect(() => client.listRepoSnapshots(0)).toThrow(ApiIndexError);
+    expect(() => client.listRepoSnapshots(4, { branch: "../bad" })).toThrow(ApiIndexError);
+    expect(() => client.listRepoSnapshots(4, { branch: "main\t" })).toThrow(ApiIndexError);
+    expect(() => client.listRepoSnapshots(4, { limit: 101 })).toThrow(ApiIndexError);
+  });
 });

@@ -655,9 +655,16 @@ def test_admin_overview_and_repos_avoid_n_plus_one_queries(tmp_path: Path) -> No
             self.single_latest_calls += 1
             return await super().get_latest_snapshot(repo_id, branch=branch, schema_version=schema_version)
 
-        async def list_snapshots(self, repo_id: int, *, limit: int = 50):  # type: ignore[override]
+        async def list_snapshots(
+            self,
+            repo_id: int,
+            *,
+            branch: str | None = None,
+            has_portal: bool | None = None,
+            limit: int = 50,
+        ):  # type: ignore[override]
             self.list_snapshots_calls += 1
-            return await super().list_snapshots(repo_id, limit=limit)
+            return await super().list_snapshots(repo_id, branch=branch, has_portal=has_portal, limit=limit)
 
         async def count_indexed_repos(self) -> int:
             self.count_indexed_calls += 1

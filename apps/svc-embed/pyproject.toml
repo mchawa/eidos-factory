@@ -11,6 +11,9 @@ license = { text = "MIT" }
 dependencies = [
     "eidos-factory-core",
     "fastapi>=0.115.0",
+    "numpy>=1.26.0",
+    "onnxruntime>=1.20.0",
+    "tokenizers>=0.20.0,<2.0",
     "uvicorn>=0.32.0",
 ]
 

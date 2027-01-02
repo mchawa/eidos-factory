@@ -1,12 +1,12 @@
 # `svc-embed` Explanation
 
-## Isolated `/opt/eidos` runtime (`POL-ZERO-LLM-SDKS`)
+## Direct Harrier ONNX runtime (`POL-ZERO-LLM-SDKS`)
 
-`svc-embed` keeps the repository's Python workspace manifests (`pyproject.toml`, `uv.lock`) completely free of ML, ONNX, and LLM SDK packages. Only `apps/svc-embed/Dockerfile` installs `eidos-ai[semantic]==1.4.0` inside an isolated `uv tool` prefix at `/opt/eidos` after switching to `USER 1000:1000`. That isolation lets Kubernetes pods mount writable `emptyDir` volumes at `/home/factory` and `/models` without shadowing the tool binary and lets `api-index` and `worker-indexer` scale without carrying ONNX runtime weights.
+`svc-embed` installs `onnxruntime`, `tokenizers`, and `numpy` directly in `apps/svc-embed/pyproject.toml` with zero `eidos-ai` CLI wrapper and zero LLM SDKs anywhere in the workspace. `factory-core`, `api-index`, `worker-indexer`, and `web-console` never install or import ML, ONNX, or Hugging Face packages.
 
 ## Concurrent `K`-worker pool with bounded backpressure
 
-Each worker in `EmbeddingWorkerPool` is an independent persistent `eidos index embed-worker --model-dir <PATH>` subprocess invoked with `shell=False` and an allowlisted minimal environment (`PATH`, `HOME`, `TMPDIR`, `LANG`, `TERM`, plus `EIDOS_SEMANTIC_MODEL_DIR`, `EIDOS_SEMANTIC_VARIANT`, and `EIDOS_NO_UPDATE_CHECK`), stripping `EMBED_INTERNAL_TOKEN` and S3 credentials.
+Each worker in `EmbeddingWorkerPool` is an independent persistent `python -m svc_embed.services.harrier --model-dir <PATH>` subprocess invoked with `shell=False` and an allowlisted minimal environment (`PATH`, `HOME`, `TMPDIR`, `LANG`, `TERM`, plus `EIDOS_SEMANTIC_MODEL_DIR`, `EIDOS_SEMANTIC_VARIANT`, and optional `HF_HUB_OFFLINE`), stripping `EMBED_INTERNAL_TOKEN` and S3 credentials.
 
 - **True concurrency**: idle workers are dispatched from a per-pool slot pool rather than serialized behind a single global pipe lock, so all `K` workers process batches in parallel.
 - **Bounded memory & pipe safety**: each subprocess is spawned with a `4 MiB` `asyncio.StreamReader` limit (preventing `64 KiB` truncation failures on 16-item float32 batches) and a continuous background stderr drain bounded to a `4 KiB` ring buffer so verbose runtime logs cannot deadlock stdio pipes.

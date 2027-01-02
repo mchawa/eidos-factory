@@ -5,6 +5,7 @@ import {
   Database,
   ExternalLink,
   FileUp,
+  History,
   Loader2,
   Pencil,
   Plus,
@@ -17,7 +18,7 @@ import {
   Upload,
   Webhook,
 } from "lucide-react";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Form,
   Link,
@@ -80,7 +81,9 @@ import type {
   IndexJobRecord,
   RepoAuthMode,
   RepoForge,
+  RepoSnapshotsResponse,
   ServerSettingsRecord,
+  SnapshotRecord,
 } from "~/lib/types";
 import {
   parseIntStrict,
@@ -1198,6 +1201,302 @@ function BulkImportSheet({
   );
 }
 
+function snapshotHasPortal(snap: SnapshotRecord | null | undefined): boolean {
+  return Boolean(snap?.has_portal ?? (snap?.portal_prefix && snap.portal_prefix.trim()));
+}
+
+function buildPortalOpenHref(
+  repoId: number,
+  branch?: string | null,
+  sha?: string | null,
+): string {
+  const qs = new URLSearchParams();
+  if (branch) qs.set("branch", branch);
+  if (sha) qs.set("sha", sha);
+  const suffix = qs.toString();
+  return suffix ? `/repos/${repoId}/portal?${suffix}` : `/repos/${repoId}/portal`;
+}
+
+function RepoPortalHistorySheet({
+  repo,
+  portalEnabled,
+  serverNowMs,
+  onClose,
+}: {
+  repo: AdminRepoItem;
+  portalEnabled: boolean;
+  serverNowMs: number;
+  onClose: () => void;
+}) {
+  const fetcher = useFetcher<RepoSnapshotsResponse & { error?: string }>();
+  const [branchFilter, setBranchFilter] = useState("");
+  const [portalsOnly, setPortalsOnly] = useState(false);
+  const [discoveredBranches, setDiscoveredBranches] = useState<string[]>([]);
+  const lastRequestedRef = useRef("");
+
+  const requestUrl = useMemo(() => {
+    const qs = new URLSearchParams({ limit: "50" });
+    if (branchFilter) qs.set("branch", branchFilter);
+    if (portalsOnly) qs.set("has_portal", "true");
+    return `/repos/${repo.id}/snapshots?${qs.toString()}`;
+  }, [repo.id, branchFilter, portalsOnly]);
+
+  useEffect(() => {
+    if (lastRequestedRef.current === requestUrl) return;
+    lastRequestedRef.current = requestUrl;
+    fetcher.load(requestUrl);
+  }, [requestUrl, fetcher]);
+
+  useEffect(() => {
+    const items = fetcher.data?.items;
+    if (!Array.isArray(items) || items.length === 0) return;
+    setDiscoveredBranches((prev) => {
+      const nextSet = new Set(prev);
+      let changed = false;
+      for (const item of items) {
+        if (item.branch && !nextSet.has(item.branch)) {
+          nextSet.add(item.branch);
+          changed = true;
+        }
+      }
+      return changed ? Array.from(nextSet) : prev;
+    });
+  }, [fetcher.data]);
+
+  const branchOptions = useMemo(() => {
+    const names = new Set<string>();
+    if (repo.default_branch) names.add(repo.default_branch);
+    for (const pat of repo.tracked_branches ?? []) {
+      if (pat && !pat.includes("*") && !pat.includes("?")) {
+        names.add(pat);
+      }
+    }
+    for (const snap of repo.branch_snapshots ?? []) {
+      if (snap.branch) names.add(snap.branch);
+    }
+    for (const br of discoveredBranches) {
+      if (br) names.add(br);
+    }
+    return Array.from(names).sort((a, b) => {
+      if (a === repo.default_branch) return -1;
+      if (b === repo.default_branch) return 1;
+      return a.localeCompare(b);
+    });
+  }, [repo.default_branch, repo.tracked_branches, repo.branch_snapshots, discoveredBranches]);
+
+  const items = fetcher.data?.items ?? [];
+  const loading = fetcher.state === "loading";
+  const errorMsg = loading ? null : (fetcher.data?.error ?? null);
+
+  return (
+    <Sheet open onOpenChange={(open) => !open && onClose()}>
+      <SheetContent side="right" closeLabel="Close portal history drawer">
+        <SheetHeader>
+          <SheetTitle>
+            <History className="size-4" aria-hidden="true" />
+            Portal History · <span className="mono">{repo.slug}</span>
+          </SheetTitle>
+          <SheetDescription>
+            Browse retained snapshots across branches and launch commit-pinned Eidos Portals.
+          </SheetDescription>
+        </SheetHeader>
+        <SheetBody aria-busy={loading}>
+          <div className="flex flex-wrap items-center gap-3">
+            <Field className="min-w-[180px] flex-1">
+              <FieldLabel htmlFor={`history-branch-${repo.id}`} className="sr-only">
+                Filter snapshots by branch
+              </FieldLabel>
+              <NativeSelect
+                id={`history-branch-${repo.id}`}
+                aria-label="Filter snapshots by branch"
+                className="h-8 text-xs"
+                value={branchFilter}
+                onChange={(e) => setBranchFilter(e.target.value)}
+              >
+                <option value="">All branches</option>
+                {branchOptions.map((br) => (
+                  <option key={br} value={br}>
+                    {br}
+                  </option>
+                ))}
+              </NativeSelect>
+            </Field>
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-foreground">
+              <input
+                id={`history-portals-only-${repo.id}`}
+                type="checkbox"
+                checked={portalsOnly}
+                onChange={(e) => setPortalsOnly(e.target.checked)}
+                className="accent-primary"
+              />
+              Portals only
+            </label>
+          </div>
+
+          {!repo.enabled && (
+            <Alert variant="warning" role="status">
+              <AlertTriangle />
+              <AlertDescription>
+                Repository is disabled. Re-enable it before launching portal bundles.
+              </AlertDescription>
+            </Alert>
+          )}
+          {repo.enabled && !portalEnabled && (
+            <Alert variant="warning" role="status">
+              <AlertTriangle />
+              <AlertDescription>
+                Portal hosting is disabled for this repository. Enable it in Settings or repository
+                options to launch portals.
+              </AlertDescription>
+            </Alert>
+          )}
+          {errorMsg && (
+            <Alert variant="danger" role="alert">
+              <AlertTriangle />
+              <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                <span>{errorMsg}</span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    lastRequestedRef.current = requestUrl;
+                    fetcher.load(requestUrl);
+                  }}
+                >
+                  Retry
+                </Button>
+              </AlertDescription>
+            </Alert>
+          )}
+
+          {loading && items.length > 0 && (
+            <div
+              className="flex items-center gap-2 text-xs text-muted-foreground"
+              role="status"
+            >
+              <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+              Loading snapshots…
+            </div>
+          )}
+
+          {loading && items.length === 0 ? (
+            <div
+              className="flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground"
+              role="status"
+            >
+              <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+              Loading snapshots…
+            </div>
+          ) : items.length === 0 && !errorMsg ? (
+            <Empty>
+              <EmptyDescription>
+                No retained snapshots match the selected filters.
+              </EmptyDescription>
+            </Empty>
+          ) : (
+            <div
+              className={
+                loading
+                  ? "pointer-events-none flex flex-col gap-2 opacity-60"
+                  : "flex flex-col gap-2"
+              }
+              aria-disabled={loading || undefined}
+            >
+              {items.map((item) => {
+                const canOpen = repo.enabled && portalEnabled && item.has_portal;
+                const portalState = item.has_portal
+                  ? "live"
+                  : item.portal_warning
+                    ? "warning"
+                    : "none";
+                return (
+                  <div
+                    key={item.id}
+                    className="flex flex-col gap-1.5 rounded-sm border border-border bg-secondary/40 p-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <code
+                          className="mono rounded-sm bg-secondary px-1.5 py-0.5 text-xs font-semibold text-foreground"
+                          title={item.commit_sha}
+                        >
+                          {shortHash(item.commit_sha, 8)}
+                        </code>
+                        <Badge variant="neutral" className="mono text-[10.5px]">
+                          {item.branch}
+                        </Badge>
+                        {item.is_latest && <Badge variant="success">latest</Badge>}
+                        {item.has_embeddings && (
+                          <Badge variant="info">
+                            <Cpu />
+                            embeddings
+                          </Badge>
+                        )}
+                        <Badge
+                          variant={
+                            portalState === "live"
+                              ? "info"
+                              : portalState === "warning"
+                                ? "warning"
+                                : "neutral"
+                          }
+                        >
+                          portal: {portalState}
+                        </Badge>
+                      </div>
+                      {canOpen ? (
+                        <Button asChild variant="outline" size="sm">
+                          <a
+                            href={buildPortalOpenHref(repo.id, item.branch, item.commit_sha)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            aria-label={`Open Portal for ${item.branch} @ ${shortHash(item.commit_sha, 8)}`}
+                            tabIndex={loading ? -1 : undefined}
+                            aria-disabled={loading || undefined}
+                          >
+                            <ExternalLink data-icon="inline-start" />
+                            Open Portal
+                          </a>
+                        </Button>
+                      ) : item.has_portal ? (
+                        <span className="text-[11px] text-muted-foreground">
+                          {!repo.enabled ? "repo paused" : "portal off"}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="mono text-[11px] text-muted-foreground">
+                      Built {formatRelativeAge(item.built_at, serverNowMs)} · schema{" "}
+                      {item.schema_version}
+                      {item.portal_built_at
+                        ? ` · portal ${formatRelativeAge(item.portal_built_at, serverNowMs)}`
+                        : ""}
+                    </div>
+                    {item.portal_warning && (
+                      <div
+                        className="inline-flex items-center gap-1 text-[11.5px] text-warning"
+                        role="status"
+                      >
+                        <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />
+                        {item.portal_warning}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+              {!loading && items.length === 50 && (
+                <p className="m-0 pt-1 text-[11.5px] text-muted-foreground" role="status">
+                  Showing newest 50 snapshots — filter by branch to narrow
+                </p>
+              )}
+            </div>
+          )}
+        </SheetBody>
+      </SheetContent>
+    </Sheet>
+  );
+}
+
 export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) {
   const { repos, total, credentials = [], page, pageSize, filters, settings, serverNowMs } = loaderData;
   const { overview } = useOutletContext<ConsoleOutletContext>();
@@ -1211,6 +1510,11 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
   } | null>(null);
   const [repoDialog, setRepoDialog] = useState<"new" | AdminRepoItem | null>(null);
   const [bulkOpen, setBulkOpen] = useState(false);
+  const [historyRepoId, setHistoryRepoId] = useState<number | null>(null);
+  const historyRepo = useMemo(
+    () => (historyRepoId === null ? null : (repos.find((r) => r.id === historyRepoId) ?? null)),
+    [repos, historyRepoId],
+  );
   const [selectedSnippetRepoId, setSelectedSnippetRepoId] = useState<string>(
     String(repos[0]?.id ?? ""),
   );
@@ -1590,7 +1894,14 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                     300;
                   const effPortalEnabled =
                     repo.portal_enabled ?? effectiveSettings?.portal_enabled ?? false;
-                  const portalLive = Boolean(repo.enabled && effPortalEnabled && snap?.portal_prefix);
+                  const defaultPortalLive = Boolean(
+                    repo.enabled && effPortalEnabled && snapshotHasPortal(snap),
+                  );
+                  const portalLive = Boolean(
+                    repo.enabled &&
+                      effPortalEnabled &&
+                      (snapshotHasPortal(snap) || branchSnaps.some((s) => snapshotHasPortal(s))),
+                  );
 
                   return (
                     <TableRow key={repo.id}>
@@ -1708,6 +2019,9 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                           ) : (
                             branchSnaps.map((brSnap, idx) => {
                               const isDefaultRow = brSnap.branch === repo.default_branch;
+                              const branchPortalLive = Boolean(
+                                repo.enabled && effPortalEnabled && snapshotHasPortal(brSnap),
+                              );
                               const branchActiveJob = activeJobByBranch.get(brSnap.branch) ?? null;
                               const isRebuildingThisBranch =
                                 rebuildingBranch === brSnap.branch ||
@@ -1748,6 +2062,24 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                                             : branchActiveJob.status
                                         }
                                       />
+                                    )}
+                                    {!isDefaultRow && branchPortalLive && (
+                                      <Button asChild variant="ghost" size="icon-sm">
+                                        <a
+                                          id={`open-portal-${repo.id}-${brSnap.id}-link`}
+                                          href={buildPortalOpenHref(
+                                            repo.id,
+                                            brSnap.branch,
+                                            brSnap.commit_sha,
+                                          )}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          aria-label={`Open portal for ${repo.slug} branch ${brSnap.branch}`}
+                                          title={`Open portal (${brSnap.branch} @ ${shortHash(brSnap.commit_sha, 8)})`}
+                                        >
+                                          <ExternalLink className="size-3" />
+                                        </a>
+                                      </Button>
                                     )}
                                     {!isDefaultRow && (
                                       <Button
@@ -1832,7 +2164,7 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-wrap items-center gap-1.5">
-                          {portalLive && (
+                          {defaultPortalLive && (
                             <Button asChild variant="outline" size="sm">
                               <a
                                 id={`open-portal-${repo.id}-link`}
@@ -1845,6 +2177,18 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                               </a>
                             </Button>
                           )}
+                          <Button
+                            id={`portal-history-${repo.id}-btn`}
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            aria-label={`Portal history for ${repo.slug}`}
+                            title={`Browse snapshots and portals for ${repo.slug}`}
+                            onClick={() => setHistoryRepoId(repo.id)}
+                          >
+                            <History data-icon="inline-start" />
+                            History
+                          </Button>
                           <Button
                             id={`rebuild-repo-${repo.id}-btn`}
                             type="button"
@@ -2069,6 +2413,18 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
         <BulkImportSheet
           onSuccess={(text, kind = "success") => setBanner({ kind, text })}
           onClose={() => setBulkOpen(false)}
+        />
+      )}
+
+      {historyRepo !== null && (
+        <RepoPortalHistorySheet
+          key={historyRepo.id}
+          repo={historyRepo}
+          portalEnabled={Boolean(
+            historyRepo.portal_enabled ?? effectiveSettings?.portal_enabled ?? false,
+          )}
+          serverNowMs={serverNowMs}
+          onClose={() => setHistoryRepoId(null)}
         />
       )}
     </>

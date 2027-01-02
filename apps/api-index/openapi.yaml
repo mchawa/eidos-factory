@@ -110,6 +110,7 @@ components:
         - gzip_sha256
         - gzip_bytes
         - has_embeddings
+        - has_portal
         - is_latest
         - built_at
         - build_duration_ms
@@ -130,12 +131,49 @@ components:
         gzip_bytes: { type: integer }
         has_embeddings: { type: boolean }
         embedding_warning: { type: [string, "null"] }
+        has_portal: { type: boolean }
         portal_prefix: { type: [string, "null"] }
         portal_built_at: { type: [string, "null"], format: date-time }
         portal_warning: { type: [string, "null"] }
         is_latest: { type: boolean }
         built_at: { type: string, format: date-time }
         build_duration_ms: { type: integer }
+    SnapshotHistoryItem:
+      type: object
+      description: >
+        Lightweight retained snapshot history entry omitting internal object-storage keys and portal_prefix.
+      required:
+        - id
+        - branch
+        - commit_sha
+        - is_latest
+        - schema_version
+        - embedding_schema_version
+        - has_embeddings
+        - built_at
+        - has_portal
+      properties:
+        id: { type: integer }
+        branch: { type: string }
+        commit_sha: { type: string }
+        is_latest: { type: boolean }
+        schema_version: { type: string }
+        embedding_schema_version: { type: string }
+        has_embeddings: { type: boolean }
+        built_at: { type: string, format: date-time }
+        has_portal: { type: boolean }
+        portal_built_at: { type: [string, "null"], format: date-time }
+        portal_warning: { type: [string, "null"] }
+    SnapshotHistoryResponse:
+      type: object
+      required: [repo_id, default_branch, items, limit]
+      properties:
+        repo_id: { type: integer }
+        default_branch: { type: string }
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/SnapshotHistoryItem" }
+        limit: { type: integer, minimum: 1, maximum: 100 }
     ClientRepoSummary:
       type: object
       required: [id, repo_id, forge, slug, default_branch, tracked_branches, enabled, index_enabled, latest_snapshot, branch_snapshots]
@@ -381,12 +419,14 @@ components:
         trigger_rebuild: { type: boolean, default: false }
     PortalTicketResponse:
       type: object
-      required: [ticket, repo_id, commit_sha, portal_prefix, expires_at, portal_path]
+      required: [ticket, repo_id, branch, commit_sha, portal_prefix, portal_built_at, expires_at, portal_path]
       properties:
         ticket: { type: string }
         repo_id: { type: integer }
+        branch: { type: string }
         commit_sha: { type: string }
         portal_prefix: { type: string }
+        portal_built_at: { type: [string, "null"], format: date-time }
         expires_at: { type: string, format: date-time }
         portal_path: { type: string }
     RepoUpdateRequest:
@@ -653,6 +693,50 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/SnapshotNotFoundResponse" }
+  /v1/repos/{repo_id}/snapshots:
+    get:
+      summary: List retained snapshot history for an authorized repository without exposing internal object keys or portal_prefix
+      security:
+        - readOrAdminBearer: []
+      parameters:
+        - name: repo_id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+        - name: branch
+          in: query
+          required: false
+          schema: { type: string }
+        - name: has_portal
+          in: query
+          required: false
+          schema: { type: boolean }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+      responses:
+        "200":
+          description: Retained snapshot summaries ordered newest-first (Cache-Control no-store)
+          headers:
+            Cache-Control: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SnapshotHistoryResponse" }
+        "400":
+          description: Invalid repo_id, branch, has_portal, or limit (Cache-Control no-store)
+          headers:
+            Cache-Control: { schema: { type: string } }
+        "401":
+          description: Unauthorized
+        "403":
+          description: Token not scoped to requested repository (Cache-Control no-store)
+          headers:
+            Cache-Control: { schema: { type: string } }
+        "404":
+          description: Repository missing or disabled (Cache-Control no-store)
+          headers:
+            Cache-Control: { schema: { type: string } }
   /v1/repos/{repo_id}/portal/ticket:
     post:
       summary: Mint a short-lived HMAC-signed portal viewing capability ticket for an authorized repository
@@ -671,6 +755,7 @@ paths:
               type: object
               properties:
                 sha: { type: [string, "null"] }
+                branch: { type: [string, "null"] }
       responses:
         "200":
           description: Signed capability ticket and ticketed portal path (Cache-Control no-store)
@@ -678,16 +763,22 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/PortalTicketResponse" }
         "400":
-          description: Invalid repo_id or sha
+          description: Invalid repo_id, branch, or sha (Cache-Control no-store)
+          headers:
+            Cache-Control: { schema: { type: string } }
         "401":
           description: Unauthorized
         "403":
-          description: Token not scoped to requested repository
+          description: Token not scoped to requested repository (Cache-Control no-store)
+          headers:
+            Cache-Control: { schema: { type: string } }
         "404":
-          description: Repository disabled, portal hosting disabled, or portal bundle missing
+          description: Repository disabled, portal hosting disabled, or portal bundle missing (Cache-Control no-store)
+          headers:
+            Cache-Control: { schema: { type: string } }
   /v1/repos/{repo_id}/portal:
     get:
-      summary: Redirect authorized caller to trailing-slash repository portal entrypoint
+      summary: Redirect authorized caller to trailing-slash repository portal entrypoint preserving branch/sha query params
       security:
         - readOrAdminBearer: []
       parameters:
@@ -695,18 +786,38 @@ paths:
           in: path
           required: true
           schema: { type: integer, minimum: 1 }
+        - name: branch
+          in: query
+          required: false
+          schema: { type: string }
+        - name: sha
+          in: query
+          required: false
+          schema: { type: string }
       responses:
         "302":
-          description: Redirect to /v1/repos/{repo_id}/portal/
+          description: Redirect to /v1/repos/{repo_id}/portal/ (preserving validated branch/sha query params; Cache-Control private, no-store; Referrer-Policy no-referrer)
+          headers:
+            Location: { schema: { type: string } }
+            Cache-Control: { schema: { type: string } }
+            Referrer-Policy: { schema: { type: string } }
+        "400":
+          description: Invalid repo_id, branch, or sha (Cache-Control no-store)
+          headers:
+            Cache-Control: { schema: { type: string } }
         "401":
           description: Unauthorized
         "403":
-          description: Token not scoped to requested repository
+          description: Token not scoped to requested repository (Cache-Control no-store)
+          headers:
+            Cache-Control: { schema: { type: string } }
         "404":
-          description: Repository or portal hosting disabled
+          description: Repository or portal hosting disabled (Cache-Control no-store)
+          headers:
+            Cache-Control: { schema: { type: string } }
   /v1/repos/{repo_id}/portal/{asset_path}:
     get:
-      summary: Stream static Eidos Portal bundle assets for an authorized repository with CSP sandbox isolation
+      summary: Stream static Eidos Portal bundle assets for an authorized repository with CSP sandbox isolation (HEAD also supported via head_object without streaming body bytes)
       security:
         - readOrAdminBearer: []
       parameters:
@@ -718,17 +829,31 @@ paths:
           in: path
           required: true
           schema: { type: string }
+        - name: branch
+          in: query
+          required: false
+          schema: { type: string }
+        - name: sha
+          in: query
+          required: false
+          schema: { type: string }
       responses:
         "200":
-          description: Portal static asset with defensive CSP sandbox, nosniff, and cache headers
+          description: Portal static asset with defensive CSP sandbox, nosniff, and cache headers (HEAD returns metadata headers only)
         "400":
-          description: Invalid or traversal portal asset path
+          description: Invalid repo_id, branch, sha, or traversal portal asset path (Cache-Control no-store)
+          headers:
+            Cache-Control: { schema: { type: string } }
         "401":
           description: Unauthorized
         "403":
-          description: Token not scoped to requested repository
+          description: Token not scoped to requested repository (Cache-Control no-store)
+          headers:
+            Cache-Control: { schema: { type: string } }
         "404":
-          description: Repository/portal disabled or asset missing/disallowed
+          description: Repository/portal disabled or asset missing/disallowed (Cache-Control no-store)
+          headers:
+            Cache-Control: { schema: { type: string } }
         "503":
           description: Object storage unavailable
   /v1/portal/{ticket}:
@@ -741,14 +866,22 @@ paths:
           schema: { type: string }
       responses:
         "302":
-          description: Redirect to /v1/portal/{ticket}/
+          description: Redirect to /v1/portal/{ticket}/ (Cache-Control private, no-store; Referrer-Policy no-referrer)
+          headers:
+            Location: { schema: { type: string } }
+            Cache-Control: { schema: { type: string } }
+            Referrer-Policy: { schema: { type: string } }
         "401":
-          description: Invalid or expired portal ticket
+          description: Invalid or expired portal ticket (Cache-Control no-store)
+          headers:
+            Cache-Control: { schema: { type: string } }
         "404":
-          description: Repository or portal hosting disabled
+          description: Repository or portal hosting disabled (Cache-Control no-store)
+          headers:
+            Cache-Control: { schema: { type: string } }
   /v1/portal/{ticket}/{asset_path}:
     get:
-      summary: Stream static Eidos Portal assets using a signed capability ticket (zero cookies or API tokens)
+      summary: Stream static Eidos Portal assets using a signed capability ticket (zero cookies or API tokens; HEAD also supported via head_object without streaming body bytes)
       parameters:
         - name: ticket
           in: path
@@ -760,13 +893,19 @@ paths:
           schema: { type: string }
       responses:
         "200":
-          description: Portal static asset with CSP sandbox allow-scripts isolation
+          description: Portal static asset with CSP sandbox allow-scripts isolation (HEAD returns metadata headers only)
         "400":
-          description: Invalid or traversal portal asset path
+          description: Invalid or traversal portal asset path (Cache-Control no-store)
+          headers:
+            Cache-Control: { schema: { type: string } }
         "401":
-          description: Invalid or expired portal ticket
+          description: Invalid or expired portal ticket (Cache-Control no-store)
+          headers:
+            Cache-Control: { schema: { type: string } }
         "404":
-          description: Repository/portal disabled or asset missing/disallowed
+          description: Repository/portal disabled or asset missing/disallowed (Cache-Control no-store)
+          headers:
+            Cache-Control: { schema: { type: string } }
         "503":
           description: Object storage unavailable
   /v1/embed:
