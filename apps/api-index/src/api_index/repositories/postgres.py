@@ -7,7 +7,7 @@ from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from typing import Any, cast
 
-from sqlalchemy import case, delete, desc, func, or_, select, text, update
+from sqlalchemy import case, delete, desc, func, literal, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError, ProgrammingError, SQLAlchemyError
@@ -762,16 +762,17 @@ class PostgresApiIndexRepository:
         stmt = select(snapshots_table).where(snapshots_table.c.repo_id == repo_id)
         if clean_branch is not None:
             stmt = stmt.where(snapshots_table.c.branch == clean_branch)
+        trimmed_portal_prefix = func.btrim(snapshots_table.c.portal_prefix, literal(" \t\n\r\f\v"))
         if has_portal is True:
             stmt = stmt.where(
                 snapshots_table.c.portal_prefix.is_not(None),
-                func.btrim(snapshots_table.c.portal_prefix) != "",
+                trimmed_portal_prefix != "",
             )
         elif has_portal is False:
             stmt = stmt.where(
                 or_(
                     snapshots_table.c.portal_prefix.is_(None),
-                    func.btrim(snapshots_table.c.portal_prefix) == "",
+                    trimmed_portal_prefix == "",
                 )
             )
         stmt = stmt.order_by(desc(snapshots_table.c.built_at), desc(snapshots_table.c.id)).limit(clamped_limit)

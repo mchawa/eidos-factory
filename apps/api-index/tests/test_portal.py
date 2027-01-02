@@ -657,12 +657,27 @@ def test_portal_head_short_circuit_explicit_sha_and_tls_proxy_csp(tmp_path: Path
 @pytest.mark.invariant
 def test_portal_branch_history_and_ticket_pinning_isolation(tmp_path: Path) -> None:
     """INV-API-PORTAL-BRANCH-HISTORY-PINNING: branch/SHA portals, ticket pinning isolation, and private-path-free snapshot history."""
+    import base64
     from datetime import timedelta
 
-    store = InMemoryApiIndexRepository()
-    fs_store = FilesystemSnapshotStore(tmp_path / "snaps")
+    class _SpyStore(FilesystemSnapshotStore):
+        def __init__(self, root_dir: Path) -> None:
+            super().__init__(root_dir)
+            self.head_calls: list[str] = []
+            self.stream_calls: list[str] = []
 
-    async def _seed() -> tuple[int, int, str, str, str, str, str, str]:
+        async def head_object(self, key: str) -> StoredObjectMeta | None:
+            self.head_calls.append(key)
+            return await super().head_object(key)
+
+        def get_object_stream(self, key: str, *, chunk_size: int = 65536) -> AsyncIterator[bytes]:
+            self.stream_calls.append(key)
+            return super().get_object_stream(key, chunk_size=chunk_size)
+
+    store = InMemoryApiIndexRepository()
+    fs_store = _SpyStore(tmp_path / "snaps")
+
+    async def _seed() -> tuple[int, int, int, str, str, str, str, str, str, str, str]:
         await store.update_server_settings(portal_enabled=True)
         repo = await store.create_repo(
             forge="github",
@@ -677,11 +692,19 @@ def test_portal_branch_history_and_ticket_pinning_isolation(tmp_path: Path) -> N
             default_branch="main",
             enabled=False,
         )
+        portal_off_repo = await store.create_repo(
+            forge="github",
+            slug="acme/portal-off",
+            default_branch="main",
+            portal_enabled=False,
+        )
         sha_main_old = "1000000000000000000000000000000000000001"
         sha_main = "2000000000000000000000000000000000000002"
         sha_rel_a = "3000000000000000000000000000000000000003"
         sha_rel_no_portal = "4000000000000000000000000000000000000004"
         sha_shared = "5000000000000000000000000000000000000005"
+        sha_whitespace = "6000000000000000000000000000000000000006"
+        sha_mismatch = "7000000000000000000000000000000000000007"
 
         bundles = [
             (sha_main_old, "main-old"),
@@ -742,7 +765,9 @@ def test_portal_branch_history_and_ticket_pinning_isolation(tmp_path: Path) -> N
                 gzip_bytes=7,
                 has_embeddings=True,
                 portal_prefix=portal_prefix,
-                portal_built_at=(base_ts + timedelta(minutes=built_offset_min)) if portal_prefix else None,
+                portal_built_at=(base_ts + timedelta(minutes=built_offset_min))
+                if (portal_prefix and portal_prefix.strip())
+                else None,
                 portal_warning=portal_warning,
                 built_at=base_ts + timedelta(minutes=built_offset_min),
             )
@@ -802,6 +827,25 @@ def test_portal_branch_history_and_ticket_pinning_isolation(tmp_path: Path) -> N
             ),
             update_latest=True,
         )
+        await store.commit_snapshot(
+            _snap(
+                sha=sha_whitespace,
+                branch="release/2.x",
+                built_offset_min=7,
+                portal_prefix=" \t\n\r\f\v ",
+                portal_warning="whitespace prefix",
+            ),
+            update_latest=False,
+        )
+        await store.commit_snapshot(
+            _snap(
+                sha=sha_mismatch,
+                branch="release/2.x",
+                built_offset_min=8,
+                portal_prefix=portal_object_prefix(repo_id=repo.id, commit_sha=sha_main),
+            ),
+            update_latest=False,
+        )
 
         read_tok, read_pref, read_hash = generate_api_token("read")
         await store.create_api_token(
@@ -812,11 +856,33 @@ def test_portal_branch_history_and_ticket_pinning_isolation(tmp_path: Path) -> N
             scope_mode="selected_repos",
             repo_ids=[repo.id],
         )
-        return repo.id, disabled_repo.id, sha_main_old, sha_main, sha_rel_a, sha_rel_no_portal, sha_shared, read_tok
+        return (
+            repo.id,
+            disabled_repo.id,
+            portal_off_repo.id,
+            sha_main_old,
+            sha_main,
+            sha_rel_a,
+            sha_rel_no_portal,
+            sha_shared,
+            sha_whitespace,
+            sha_mismatch,
+            read_tok,
+        )
 
-    repo_id, disabled_id, sha_main_old, sha_main, sha_rel_a, sha_rel_no_portal, sha_shared, read_tok = asyncio.run(
-        _seed()
-    )
+    (
+        repo_id,
+        disabled_id,
+        portal_off_id,
+        sha_main_old,
+        sha_main,
+        sha_rel_a,
+        sha_rel_no_portal,
+        sha_shared,
+        sha_whitespace,
+        sha_mismatch,
+        read_tok,
+    ) = asyncio.run(_seed())
     app = build_api_index_app(
         store=store,
         snapshot_store=fs_store,
@@ -826,6 +892,7 @@ def test_portal_branch_history_and_ticket_pinning_isolation(tmp_path: Path) -> N
     )
     auth = {"Authorization": f"Bearer {read_tok}"}
     admin_auth = {"Authorization": "Bearer admin-secret-token"}
+    oversized_branch = "a" * 256
 
     with TestClient(app, base_url="http://testserver") as client:
         # 1. GET /v1/repos exposes has_portal on branch_snapshots and latest_snapshot
@@ -837,7 +904,7 @@ def test_portal_branch_history_and_ticket_pinning_isolation(tmp_path: Path) -> N
             "release/2.x": True,
         }
 
-        # 2. POST /v1/repos/{id}/portal/ticket with branch, sha="latest", default_branch tie-break, and errors
+        # 2. POST /v1/repos/{id}/portal/ticket with branch, sha="latest"/"LATEST", default_branch tie-break, and errors
         t_default = client.post(f"/v1/repos/{repo_id}/portal/ticket", json={}, headers=auth)
         assert t_default.status_code == 200
         assert t_default.json()["branch"] == "main"
@@ -846,7 +913,7 @@ def test_portal_branch_history_and_ticket_pinning_isolation(tmp_path: Path) -> N
 
         t_rel_latest = client.post(
             f"/v1/repos/{repo_id}/portal/ticket",
-            json={"branch": "release/2.x", "sha": "latest"},
+            json={"branch": "release/2.x", "sha": "LATEST"},
             headers=auth,
         )
         assert t_rel_latest.status_code == 200
@@ -871,28 +938,50 @@ def test_portal_branch_history_and_ticket_pinning_isolation(tmp_path: Path) -> N
         assert t_shared_rel.status_code == 200
         assert t_shared_rel.json()["branch"] == "release/2.x"
 
-        # Missing portal bundle on requested branch+SHA -> 404 no-store; cross-branch mismatch -> 404
-        no_portal_resp = client.post(
-            f"/v1/repos/{repo_id}/portal/ticket",
-            json={"branch": "release/2.x", "sha": sha_rel_no_portal},
-            headers=auth,
-        )
-        assert no_portal_resp.status_code == 404
-        assert no_portal_resp.headers["cache-control"] == "no-store"
+        # Missing/whitespace/mismatched portal bundle -> 404 no-store; cross-branch mismatch -> 404 no-store
+        for bad_target in (
+            {"branch": "release/2.x", "sha": sha_rel_no_portal},
+            {"branch": "release/2.x", "sha": sha_whitespace},
+            {"branch": "release/2.x", "sha": sha_mismatch},
+            {"branch": "main", "sha": sha_rel_a},
+        ):
+            miss_resp = client.post(f"/v1/repos/{repo_id}/portal/ticket", json=bad_target, headers=auth)
+            assert miss_resp.status_code == 404, bad_target
+            assert miss_resp.headers["cache-control"] == "no-store"
 
-        mismatch_resp = client.post(
-            f"/v1/repos/{repo_id}/portal/ticket",
-            json={"branch": "main", "sha": sha_rel_a},
-            headers=auth,
-        )
-        assert mismatch_resp.status_code == 404
+        # Disabled repo / portal_enabled=False -> 404 no-store across ticket & direct portal routes
+        for off_id in (disabled_id, portal_off_id):
+            for path_fn in (
+                lambda rid=off_id: client.post(f"/v1/repos/{rid}/portal/ticket", json={}, headers=admin_auth),
+                lambda rid=off_id: client.get(f"/v1/repos/{rid}/portal", headers=admin_auth, follow_redirects=False),
+                lambda rid=off_id: client.get(f"/v1/repos/{rid}/portal/", headers=admin_auth),
+            ):
+                off_resp = path_fn()
+                assert off_resp.status_code == 404
+                assert off_resp.headers["cache-control"] == "no-store"
 
         for bad_payload in (
-            {"branch": "café"},
+            {"branch": "brücke"},
             {"branch": "../evil"},
+            {"branch": oversized_branch},
+            {"branch": "main\n"},
+            {"branch": "\t"},
             {"sha": "not-hex"},
+            {"sha": "latest\t"},
         ):
-            assert client.post(f"/v1/repos/{repo_id}/portal/ticket", json=bad_payload, headers=auth).status_code == 400
+            bad_resp = client.post(f"/v1/repos/{repo_id}/portal/ticket", json=bad_payload, headers=auth)
+            assert bad_resp.status_code == 400, bad_payload
+            assert bad_resp.headers["cache-control"] == "no-store"
+
+        # 403 error responses on portal and snapshots also carry Cache-Control: no-store
+        for forbid_resp in (
+            client.get(f"/v1/repos/{disabled_id}/snapshots", headers=auth),
+            client.post(f"/v1/repos/{disabled_id}/portal/ticket", json={}, headers=auth),
+            client.get(f"/v1/repos/{disabled_id}/portal", headers=auth, follow_redirects=False),
+            client.get(f"/v1/repos/{disabled_id}/portal/", headers=auth),
+        ):
+            assert forbid_resp.status_code == 403
+            assert forbid_resp.headers["cache-control"] == "no-store"
 
         # 3. Ticket pinning isolation: release/2.x@sha_rel_a ignores query overrides and cannot access main@sha_main
         pinned_html = client.get(f"/v1/portal/{rel_ticket}/?branch=main&sha={sha_main}")
@@ -905,8 +994,6 @@ def test_portal_branch_history_and_ticket_pinning_isolation(tmp_path: Path) -> N
         assert "rel-2x-a" in pinned_js.text
 
         # Forged payload swapping commit_sha/portal_prefix to main fails HMAC verification with 401
-        import base64
-
         v, payload_b64, sig_b64 = rel_ticket.split(".")
         decoded = orjson.loads(base64.urlsafe_b64decode(payload_b64 + "=" * ((4 - len(payload_b64) % 4) % 4)))
         decoded["s"] = sha_main
@@ -915,7 +1002,7 @@ def test_portal_branch_history_and_ticket_pinning_isolation(tmp_path: Path) -> N
         assert client.get(f"/v1/portal/{v}.{forged_payload}.{sig_b64}/").status_code == 401
         assert client.get(f"/v1/portal/{rel_ticket}/%2e%2e/{sha_main}/index.html").status_code == 400
 
-        # 4. GET /v1/repos/{id}/portal & /{asset_path} with ?branch=&sha= (incl. trailing-slash redirect)
+        # 4. GET/HEAD /v1/repos/{id}/portal & /{asset_path} with ?branch=&sha= (incl. trailing-slash redirect)
         redir_branch = client.get(
             f"/v1/repos/{repo_id}/portal?branch=release/2.x&sha={sha_rel_a}",
             headers=auth,
@@ -923,17 +1010,45 @@ def test_portal_branch_history_and_ticket_pinning_isolation(tmp_path: Path) -> N
         )
         assert redir_branch.status_code == 302
         assert redir_branch.headers["location"] == f"/v1/repos/{repo_id}/portal/?branch=release%2F2.x&sha={sha_rel_a}"
-        assert (
-            client.get(f"/v1/repos/{repo_id}/portal?branch=café", headers=auth, follow_redirects=False).status_code
-            == 400
-        )
-        assert (
-            client.get(f"/v1/repos/{repo_id}/portal?sha=zzz", headers=auth, follow_redirects=False).status_code == 400
-        )
+        assert redir_branch.headers["cache-control"] == "private, no-store"
+        assert redir_branch.headers["referrer-policy"] == "no-referrer"
 
-        direct_rel = client.get(f"/v1/repos/{repo_id}/portal/?branch=release%2F2.x", headers=auth)
-        assert direct_rel.status_code == 200
-        assert "Portal rel-2x-a" in direct_rel.text
+        for bad_q in (
+            "branch=brücke",
+            f"branch={oversized_branch}",
+            "branch=main%0A",
+            "branch=%09",
+            "sha=zzz",
+            "sha=latest%09",
+        ):
+            r_root = client.get(f"/v1/repos/{repo_id}/portal?{bad_q}", headers=auth, follow_redirects=False)
+            assert r_root.status_code == 400, bad_q
+            assert r_root.headers["cache-control"] == "no-store"
+            r_asset = client.get(f"/v1/repos/{repo_id}/portal/index.html?{bad_q}", headers=auth)
+            assert r_asset.status_code == 400, bad_q
+            assert r_asset.headers["cache-control"] == "no-store"
+
+        # Case-insensitive ?sha=latest / ?sha=LATEST on direct portal route
+        for latest_val in ("latest", "LATEST"):
+            latest_resp = client.get(
+                f"/v1/repos/{repo_id}/portal/?branch=release%2F2.x&sha={latest_val}",
+                headers=auth,
+            )
+            assert latest_resp.status_code == 200
+            assert "Portal rel-2x-a" in latest_resp.text
+
+        # HEAD short-circuit on ?branch=&sha= uses head_object without streaming body bytes
+        fs_store.head_calls.clear()
+        fs_store.stream_calls.clear()
+        head_branch = client.head(
+            f"/v1/repos/{repo_id}/portal/assets/app-a09faa7e733a.js?branch=main&sha={sha_main_old}",
+            headers=auth,
+        )
+        assert head_branch.status_code == 200
+        assert head_branch.content == b""
+        assert int(head_branch.headers["content-length"]) == len(b"console.log('main-old');")
+        assert len(fs_store.head_calls) == 1
+        assert fs_store.stream_calls == []
 
         direct_old = client.get(
             f"/v1/repos/{repo_id}/portal/assets/app-a09faa7e733a.js?branch=main&sha={sha_main_old}",
@@ -942,15 +1057,15 @@ def test_portal_branch_history_and_ticket_pinning_isolation(tmp_path: Path) -> N
         assert direct_old.status_code == 200
         assert "main-old" in direct_old.text
 
-        assert (
-            client.get(
-                f"/v1/repos/{repo_id}/portal/?branch=release/2.x&sha={sha_rel_no_portal}",
-                headers=auth,
-            ).status_code
-            == 404
-        )
+        for missing_q in (
+            f"branch=release/2.x&sha={sha_rel_no_portal}",
+            f"branch=release/2.x&sha={sha_whitespace}",
+        ):
+            missing_direct = client.get(f"/v1/repos/{repo_id}/portal/?{missing_q}", headers=auth)
+            assert missing_direct.status_code == 404
+            assert missing_direct.headers["cache-control"] == "no-store"
 
-        # 5. GET /v1/repos/{id}/snapshots auth, filters, ordering, limit validation, and zero internal key leakage
+        # 5. GET /v1/repos/{id}/snapshots auth, filters, ordering, limit validation, whitespace parity, and zero internal key leakage
         assert client.get(f"/v1/repos/{repo_id}/snapshots").status_code == 401
         assert client.get(f"/v1/repos/{disabled_id}/snapshots", headers=auth).status_code == 403
         assert client.get("/v1/repos/99999/snapshots", headers=auth).status_code == 403
@@ -958,15 +1073,17 @@ def test_portal_branch_history_and_ticket_pinning_isolation(tmp_path: Path) -> N
         assert disabled_resp.status_code == 404
         assert disabled_resp.headers["cache-control"] == "no-store"
 
-        all_snaps_resp = client.get(f"/v1/repos/{repo_id}/snapshots", headers=auth)
+        all_snaps_resp = client.get(f"/v1/repos/{repo_id}/snapshots?offset=abc", headers=auth)
         assert all_snaps_resp.status_code == 200
         assert all_snaps_resp.headers["cache-control"] == "no-store"
         all_data = all_snaps_resp.json()
         assert all_data["repo_id"] == repo_id
         assert all_data["default_branch"] == "main"
         assert all_data["limit"] == 25
-        assert len(all_data["items"]) == 6
+        assert len(all_data["items"]) == 8
         assert [s["commit_sha"] for s in all_data["items"]] == [
+            sha_mismatch,
+            sha_whitespace,
             sha_rel_a,
             sha_shared,
             sha_rel_no_portal,
@@ -980,24 +1097,43 @@ def test_portal_branch_history_and_ticket_pinning_isolation(tmp_path: Path) -> N
             assert "gzip_object_key" not in entry
 
         rel_only = client.get(f"/v1/repos/{repo_id}/snapshots?branch=release/2.x", headers=auth).json()
-        assert [s["commit_sha"] for s in rel_only["items"]] == [sha_rel_a, sha_shared, sha_rel_no_portal]
+        assert [s["commit_sha"] for s in rel_only["items"]] == [
+            sha_mismatch,
+            sha_whitespace,
+            sha_rel_a,
+            sha_shared,
+            sha_rel_no_portal,
+        ]
 
         with_portal = client.get(f"/v1/repos/{repo_id}/snapshots?has_portal=true", headers=auth).json()
-        assert len(with_portal["items"]) == 5
+        assert len(with_portal["items"]) == 6
         assert all(s["has_portal"] is True for s in with_portal["items"])
 
         without_portal = client.get(f"/v1/repos/{repo_id}/snapshots?has_portal=false", headers=auth).json()
-        assert len(without_portal["items"]) == 1
-        assert without_portal["items"][0]["commit_sha"] == sha_rel_no_portal
-        assert without_portal["items"][0]["portal_warning"] == "portal build timed out"
+        assert [s["commit_sha"] for s in without_portal["items"]] == [sha_whitespace, sha_rel_no_portal]
+        assert without_portal["items"][0]["has_portal"] is False
+        assert without_portal["items"][1]["portal_warning"] == "portal build timed out"
 
         limited = client.get(f"/v1/repos/{repo_id}/snapshots?limit=2", headers=auth).json()
         assert len(limited["items"]) == 2
         assert limited["limit"] == 2
 
-        for bad_qs in ("limit=0", "limit=101", "has_portal=maybe", "branch=café"):
-            assert client.get(f"/v1/repos/{repo_id}/snapshots?{bad_qs}", headers=auth).status_code == 400
+        for bad_qs in (
+            "limit=0",
+            "limit=-1",
+            "limit=abc",
+            "limit=101",
+            "limit=2%0A",
+            "has_portal=maybe",
+            "has_portal=true%0A",
+            "branch=brücke",
+            f"branch={oversized_branch}",
+            "branch=main%09",
+        ):
+            bad_snap = client.get(f"/v1/repos/{repo_id}/snapshots?{bad_qs}", headers=auth)
+            assert bad_snap.status_code == 400, bad_qs
+            assert bad_snap.headers["cache-control"] == "no-store"
 
         # Repository layer clamps out-of-range limits cleanly
-        assert len(asyncio.run(store.list_snapshots(repo_id, limit=500))) == 6
+        assert len(asyncio.run(store.list_snapshots(repo_id, limit=500))) == 8
         assert len(asyncio.run(store.list_snapshots(repo_id, limit=0))) == 1

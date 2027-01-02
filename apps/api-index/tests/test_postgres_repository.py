@@ -1050,7 +1050,7 @@ def test_live_postgres_api_index_repository_roundtrip() -> None:
                             " portal_prefix, portal_built_at, portal_warning, is_latest, built_at, build_duration_ms) "
                             "VALUES "
                             "(:rid, :sha_blank, 'main', '4', '', :h, 10, 'k/blank.zst', :h, 5, 'k/blank.gz', :h, 6, FALSE, "
-                            " '   ', NULL, 'empty portal prefix', FALSE, NOW() - INTERVAL '20 minutes', 10)"
+                            " ' \t\n\r\f\v ', NULL, 'empty portal prefix', FALSE, NOW() - INTERVAL '20 minutes', 10)"
                         ),
                         {"rid": r0.id, "sha_blank": "d" * 40, "h": "1" * 64},
                     )

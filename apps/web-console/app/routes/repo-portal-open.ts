@@ -2,7 +2,13 @@ import { type LoaderFunctionArgs, redirect } from "react-router";
 
 import { ApiIndexError, createApiIndexClient, rethrowIfAuthError } from "~/lib/api.server";
 import { requireAdminSession } from "~/lib/session.server";
-import { parseIntStrict, validateBranchName, validateSnapshotSha } from "~/lib/validation";
+import {
+  hasControlChars,
+  parseIntStrict,
+  stripAsciiSpaces,
+  validateBranchName,
+  validateSnapshotSha,
+} from "~/lib/validation";
 
 const DEFENSIVE_HEADERS = {
   "Content-Type": "text/plain; charset=utf-8",
@@ -30,7 +36,17 @@ export async function action(): Promise<Response> {
  * (zero API tokens in URLs) and redirects 302 to the cookie-free `/portal/:ticket/` proxy.
  */
 export async function loader({ request, params }: LoaderFunctionArgs): Promise<Response> {
-  const session = requireAdminSession(request);
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method not allowed.", {
+      status: 405,
+      headers: {
+        ...DEFENSIVE_HEADERS,
+        Allow: "GET, HEAD",
+      },
+    });
+  }
+
+  const session = requireAdminSession(request, process.env, Date.now(), "/");
   const repoId = parseIntStrict(params.repoId, { min: 1 });
   if (repoId === null) {
     return new Response("Invalid repository ID.", {
@@ -51,20 +67,29 @@ export async function loader({ request, params }: LoaderFunctionArgs): Promise<R
 
   const rawBranch = parsedUrl.searchParams.get("branch");
   let branch: string | undefined;
-  if (rawBranch !== null && rawBranch.trim()) {
-    const branchRes = validateBranchName(rawBranch);
-    if (!branchRes.ok) {
-      return new Response(branchRes.error, {
+  if (rawBranch !== null) {
+    if (hasControlChars(rawBranch)) {
+      return new Response("Branch name contains disallowed Git ref characters.", {
         status: 400,
         headers: DEFENSIVE_HEADERS,
       });
     }
-    branch = branchRes.value;
+    const strippedBranch = stripAsciiSpaces(rawBranch);
+    if (strippedBranch) {
+      const branchRes = validateBranchName(strippedBranch);
+      if (!branchRes.ok) {
+        return new Response(branchRes.error, {
+          status: 400,
+          headers: DEFENSIVE_HEADERS,
+        });
+      }
+      branch = branchRes.value;
+    }
   }
 
   const rawSha = parsedUrl.searchParams.get("sha");
   let sha: string | undefined;
-  if (rawSha !== null && rawSha.trim()) {
+  if (rawSha !== null) {
     const shaRes = validateSnapshotSha(rawSha);
     if (!shaRes.ok) {
       return new Response(shaRes.error, {
@@ -94,7 +119,7 @@ export async function loader({ request, params }: LoaderFunctionArgs): Promise<R
       },
     });
   } catch (err) {
-    rethrowIfAuthError(err, request);
+    rethrowIfAuthError(err, request, process.env, "/");
     const status = err instanceof ApiIndexError ? err.status : 503;
     const message =
       err instanceof ApiIndexError ? err.message : "Unable to open repository portal.";

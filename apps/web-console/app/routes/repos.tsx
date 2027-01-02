@@ -18,7 +18,7 @@ import {
   Upload,
   Webhook,
 } from "lucide-react";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Form,
   Link,
@@ -978,7 +978,7 @@ function RepoPortalHistorySheet({
   const [branchFilter, setBranchFilter] = useState("");
   const [portalsOnly, setPortalsOnly] = useState(false);
   const [discoveredBranches, setDiscoveredBranches] = useState<string[]>([]);
-  const lastRequestedRef = useMemo(() => ({ url: "" }), []);
+  const lastRequestedRef = useRef("");
 
   const requestUrl = useMemo(() => {
     const qs = new URLSearchParams({ limit: "50" });
@@ -988,10 +988,10 @@ function RepoPortalHistorySheet({
   }, [repo.id, branchFilter, portalsOnly]);
 
   useEffect(() => {
-    if (lastRequestedRef.url === requestUrl) return;
-    lastRequestedRef.url = requestUrl;
+    if (lastRequestedRef.current === requestUrl) return;
+    lastRequestedRef.current = requestUrl;
     fetcher.load(requestUrl);
-  }, [requestUrl, fetcher, lastRequestedRef]);
+  }, [requestUrl, fetcher]);
 
   useEffect(() => {
     const items = fetcher.data?.items;
@@ -1032,7 +1032,7 @@ function RepoPortalHistorySheet({
 
   const items = fetcher.data?.items ?? [];
   const loading = fetcher.state === "loading";
-  const errorMsg = fetcher.data?.error ?? null;
+  const errorMsg = loading ? null : (fetcher.data?.error ?? null);
 
   return (
     <Sheet open onOpenChange={(open) => !open && onClose()}>
@@ -1046,7 +1046,7 @@ function RepoPortalHistorySheet({
             Browse retained snapshots across branches and launch commit-pinned Eidos Portals.
           </SheetDescription>
         </SheetHeader>
-        <SheetBody>
+        <SheetBody aria-busy={loading}>
           <div className="flex flex-wrap items-center gap-3">
             <Field className="min-w-[180px] flex-1">
               <FieldLabel htmlFor={`history-branch-${repo.id}`} className="sr-only">
@@ -1099,12 +1099,38 @@ function RepoPortalHistorySheet({
           {errorMsg && (
             <Alert variant="danger" role="alert">
               <AlertTriangle />
-              <AlertDescription>{errorMsg}</AlertDescription>
+              <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                <span>{errorMsg}</span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    lastRequestedRef.current = requestUrl;
+                    fetcher.load(requestUrl);
+                  }}
+                >
+                  Retry
+                </Button>
+              </AlertDescription>
             </Alert>
           )}
 
+          {loading && items.length > 0 && (
+            <div
+              className="flex items-center gap-2 text-xs text-muted-foreground"
+              role="status"
+            >
+              <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+              Loading snapshots…
+            </div>
+          )}
+
           {loading && items.length === 0 ? (
-            <div className="flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground">
+            <div
+              className="flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground"
+              role="status"
+            >
               <Loader2 className="size-4 animate-spin" aria-hidden="true" />
               Loading snapshots…
             </div>
@@ -1115,13 +1141,20 @@ function RepoPortalHistorySheet({
               </EmptyDescription>
             </Empty>
           ) : (
-            <div className="flex flex-col gap-2">
+            <div
+              className={
+                loading
+                  ? "pointer-events-none flex flex-col gap-2 opacity-60"
+                  : "flex flex-col gap-2"
+              }
+              aria-disabled={loading || undefined}
+            >
               {items.map((item) => {
                 const canOpen = repo.enabled && portalEnabled && item.has_portal;
-                const portalState = item.portal_warning
-                  ? "warning"
-                  : item.has_portal
-                    ? "live"
+                const portalState = item.has_portal
+                  ? "live"
+                  : item.portal_warning
+                    ? "warning"
                     : "none";
                 return (
                   <div
@@ -1165,6 +1198,8 @@ function RepoPortalHistorySheet({
                             target="_blank"
                             rel="noopener noreferrer"
                             aria-label={`Open Portal for ${item.branch} @ ${shortHash(item.commit_sha, 8)}`}
+                            tabIndex={loading ? -1 : undefined}
+                            aria-disabled={loading || undefined}
                           >
                             <ExternalLink data-icon="inline-start" />
                             Open Portal
@@ -1195,6 +1230,11 @@ function RepoPortalHistorySheet({
                   </div>
                 );
               })}
+              {!loading && items.length === 50 && (
+                <p className="m-0 pt-1 text-[11.5px] text-muted-foreground" role="status">
+                  Showing newest 50 snapshots — filter by branch to narrow
+                </p>
+              )}
             </div>
           )}
         </SheetBody>
@@ -1216,7 +1256,11 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
   } | null>(null);
   const [repoDialog, setRepoDialog] = useState<"new" | AdminRepoItem | null>(null);
   const [bulkOpen, setBulkOpen] = useState(false);
-  const [historyRepo, setHistoryRepo] = useState<AdminRepoItem | null>(null);
+  const [historyRepoId, setHistoryRepoId] = useState<number | null>(null);
+  const historyRepo = useMemo(
+    () => (historyRepoId === null ? null : (repos.find((r) => r.id === historyRepoId) ?? null)),
+    [repos, historyRepoId],
+  );
   const [selectedSnippetRepoId, setSelectedSnippetRepoId] = useState<string>(
     String(repos[0]?.id ?? ""),
   );
@@ -1879,7 +1923,7 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                             size="sm"
                             aria-label={`Portal history for ${repo.slug}`}
                             title={`Browse snapshots and portals for ${repo.slug}`}
-                            onClick={() => setHistoryRepo(repo)}
+                            onClick={() => setHistoryRepoId(repo.id)}
                           >
                             <History data-icon="inline-start" />
                             History
@@ -2118,7 +2162,7 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
             historyRepo.portal_enabled ?? effectiveSettings?.portal_enabled ?? false,
           )}
           serverNowMs={serverNowMs}
-          onClose={() => setHistoryRepo(null)}
+          onClose={() => setHistoryRepoId(null)}
         />
       )}
     </>

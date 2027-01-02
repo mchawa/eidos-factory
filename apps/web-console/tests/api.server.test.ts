@@ -124,10 +124,21 @@ describe("ApiIndexClient direct /v1/admin/* server client", () => {
       "http://api-index:8081/v1/repos/4/snapshots?branch=release%2F2.x&has_portal=true&limit=15",
     );
 
-    expect(() => client.createPortalTicket(4, { branch: "café" })).toThrow(ApiIndexError);
+    await client.createPortalTicket(4, { branch: "release/2.x", sha: "LATEST" });
+    expect(calls[2]).toEqual({
+      url: "http://api-index:8081/v1/repos/4/portal/ticket",
+      method: "POST",
+      body: { branch: "release/2.x", sha: "latest" },
+    });
+
+    expect(() => client.createPortalTicket(0, { branch: "main" })).toThrow(ApiIndexError);
+    expect(() => client.createPortalTicket(4, { branch: "brücke" })).toThrow(ApiIndexError);
+    expect(() => client.createPortalTicket(4, { branch: "main\n" })).toThrow(ApiIndexError);
     expect(() => client.createPortalTicket(4, { sha: "bad-sha" })).toThrow(ApiIndexError);
+    expect(() => client.createPortalTicket(4, { sha: "latest\t" })).toThrow(ApiIndexError);
     expect(() => client.listRepoSnapshots(0)).toThrow(ApiIndexError);
     expect(() => client.listRepoSnapshots(4, { branch: "../bad" })).toThrow(ApiIndexError);
+    expect(() => client.listRepoSnapshots(4, { branch: "main\t" })).toThrow(ApiIndexError);
     expect(() => client.listRepoSnapshots(4, { limit: 101 })).toThrow(ApiIndexError);
   });
 });

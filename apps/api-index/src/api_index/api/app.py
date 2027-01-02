@@ -143,11 +143,16 @@ async def read_bounded_json(
     return parsed
 
 
-def parse_positive_int(raw: str, *, label: str) -> int | Response:
+def parse_positive_int(
+    raw: str,
+    *,
+    label: str,
+    headers: Mapping[str, str] | None = None,
+) -> int | Response:
     """Parse a positive base-10 integer string (path or query param), returning 400 on error."""
     cleaned = raw.strip()
     if not _POSITIVE_INT_RE.fullmatch(cleaned):
-        return error_response(f"Invalid '{label}'; expected a positive integer.", status_code=400)
+        return error_response(f"Invalid '{label}'; expected a positive integer.", status_code=400, headers=headers)
     return int(cleaned)
 
 

@@ -256,11 +256,18 @@ export function clearSessionCookie(env: NodeJS.ProcessEnv = process.env): string
 export function redirectToLoginClearingSession(
   request: Request,
   env: NodeJS.ProcessEnv = process.env,
+  nextPathOverride?: string,
 ): Response {
   let loginTarget = "/login";
   try {
-    const url = new URL(request.url);
-    const next = safeNextPath(`${url.pathname}${url.search}`);
+    const rawNext =
+      nextPathOverride !== undefined
+        ? nextPathOverride
+        : (() => {
+            const url = new URL(request.url);
+            return `${url.pathname}${url.search}`;
+          })();
+    const next = safeNextPath(rawNext);
     if (next !== "/") {
       loginTarget = `/login?next=${encodeURIComponent(next)}`;
     }
@@ -283,6 +290,7 @@ export function requireAdminSession(
   request: Request,
   env: NodeJS.ProcessEnv = process.env,
   nowMs: number = Date.now(),
+  nextPathOverride?: string,
 ): AdminSession {
   if (!isSessionSecretConfigured(env)) {
     throw new Response(
@@ -294,7 +302,7 @@ export function requireAdminSession(
   if (session) {
     return session;
   }
-  throw redirectToLoginClearingSession(request, env);
+  throw redirectToLoginClearingSession(request, env, nextPathOverride);
 }
 
 /**
