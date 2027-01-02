@@ -20,7 +20,7 @@ uv run alembic -c apps/api-index/alembic/alembic.ini upgrade head --sql
 ```bash
 export STORAGE_BACKEND="s3"
 export S3_ENDPOINT_URL="http://127.0.0.1:9000"
-export S3_BUCKET="eidos-snapshots"
+export S3_BUCKET="eidos-factory"
 export S3_ACCESS_KEY_ID="rustfsadmin"
 export S3_SECRET_ACCESS_KEY="rustfsadmin"
 export S3_FORCE_PATH_STYLE="true"

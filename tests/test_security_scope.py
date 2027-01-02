@@ -184,7 +184,7 @@ def test_security_scope_trust_boundaries() -> None:
 
     s3_cfg = S3Config(
         endpoint_url="http://rustfs:9000",
-        bucket="eidos-snapshots",
+        bucket="eidos-factory",
         access_key_id="AKIAEXAMPLE",
         secret_access_key=s3_secret,
         session_token=s3_session,

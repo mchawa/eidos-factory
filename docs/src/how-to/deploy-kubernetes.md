@@ -185,7 +185,7 @@ helm upgrade --install eidos-factory deploy/helm/eidos-factory \
   --set rustfs.enabled=false \
   --set externalS3.enabled=true \
   --set externalS3.endpointUrl=https://s3.us-east-1.amazonaws.com \
-  --set externalS3.bucket=eidos-snapshots \
+  --set externalS3.bucket=eidos-factory \
   --set externalS3.region=us-east-1 \
   --set externalS3.forcePathStyle=false \
   --set argocd.enabled=true

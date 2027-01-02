@@ -325,6 +325,16 @@ def test_portal_helpers_signer_expiry_and_csp_injection_guard() -> None:
     verified = signer.verify(token, now_unix=1_050)
     assert verified.repo_id == 7
     assert verified.portal_prefix == "portals/repo-7/deadbeef"
+    # Self-describing slug--id portal prefixes also sign & verify cleanly, while mismatched repo IDs fail closed
+    slug_prefix = portal_object_prefix(
+        repo_id=7, commit_sha="deadbeef", build_id="0123456789abcdef", repo_slug="acme/billing"
+    )
+    assert slug_prefix == "portals/acme__billing--7/deadbeef-0123456789abcdef"
+    slug_tok, _ = signer.sign(repo_id=7, commit_sha="deadbeef", portal_prefix=slug_prefix, now_unix=1_000)
+    slug_verified = signer.verify(slug_tok, now_unix=1_050)
+    assert slug_verified.portal_prefix == slug_prefix
+    with pytest.raises(StorageError):
+        signer.sign(repo_id=8, commit_sha="deadbeef", portal_prefix=slug_prefix, now_unix=1_000)
     with pytest.raises(PortalTicketError):
         signer.verify(token, now_unix=1_200)
     other_signer = PortalTicketSigner(signing_secret="s2", default_ttl_seconds=120)

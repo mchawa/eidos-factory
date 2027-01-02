@@ -439,11 +439,12 @@ def _collect_portal_files(
     repo_id: int,
     commit_sha: str,
     build_id: str | None = None,
+    repo_slug: str | None = None,
 ) -> tuple[tuple[str, Path, str], ...]:
     """Validate a built static portal directory, rejecting symlinks, special files, traversal, and oversized bundles.
 
     Computes a deterministic content-addressed digest ``build_id`` (unless explicitly supplied) so portal rebuilds
-    emit immutable ``portals/repo-{id}/{commit_sha}-{build_id}/...`` keys without overwriting active portals in place.
+    emit immutable ``portals/{repo_segment}/{commit_sha}-{build_id}/...`` keys without overwriting active portals in place.
     Returns ``(object_key, local_path, content_type)`` tuples ordered with non-HTML assets first and ``index.html`` last.
     """
     if portal_dir.is_symlink():
@@ -512,6 +513,7 @@ def _collect_portal_files(
                 commit_sha=commit_sha,
                 relative_path=valid_rel,
                 build_id=effective_build_id,
+                repo_slug=repo_slug,
             ),
             resolved_path,
             content_type,
@@ -762,6 +764,7 @@ class IncrementalSnapshotBuilder:
                 portal_out_dir,
                 repo_id=repo.id,
                 commit_sha=commit_sha,
+                repo_slug=repo.slug,
             )
         except (StorageError, OSError, ValueError) as exc:
             detail = redact_secret(str(exc), self.embed_internal_token or "")[:260]
@@ -938,6 +941,7 @@ class IncrementalSnapshotBuilder:
             embedding_schema_version=embedding_schema_version,
             uncompressed_sha256=uncompressed_sha256,
             encoding="zstd",
+            repo_slug=repo.slug,
         )
         gzip_key = snapshot_object_key(
             repo_id=repo.id,
@@ -946,6 +950,7 @@ class IncrementalSnapshotBuilder:
             embedding_schema_version=embedding_schema_version,
             uncompressed_sha256=uncompressed_sha256,
             encoding="gzip",
+            repo_slug=repo.slug,
         )
 
         now_utc = datetime.now(UTC)
@@ -1135,7 +1140,7 @@ class IncrementalSnapshotBuilder:
 
 
 def _extract_portal_bundle_prefix(object_key: str) -> str | None:
-    """Extract the 3-segment ``portals/repo-{id}/{sha}/`` prefix from a portal object key in O(1)."""
+    """Extract the 3-segment ``portals/{repo_segment}/{sha}[-{build_id}]/`` prefix from a portal object key in O(1)."""
     parts = object_key.split("/", 3)
     if len(parts) < 4 or parts[0] != "portals" or not parts[1] or not parts[2]:
         return None

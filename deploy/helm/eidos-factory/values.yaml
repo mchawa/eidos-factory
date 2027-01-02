@@ -26,7 +26,7 @@ config:
   S3_ENDPOINT_URL: "http://rustfs.eidos-factory.svc.cluster.local:9000"
   # Optional: omit when unset so api-index does not presign against an empty endpoint.
   # S3_PUBLIC_ENDPOINT_URL: "https://s3.example.com"
-  S3_BUCKET: "eidos-snapshots"
+  S3_BUCKET: "eidos-factory"
   S3_REGION: "us-east-1"
   S3_FORCE_PATH_STYLE: "true"
   S3_TIMEOUT_SECONDS: "60"
@@ -184,7 +184,7 @@ externalS3:
   enabled: false
   endpointUrl: "https://s3.us-east-1.amazonaws.com"
   publicEndpointUrl: ""
-  bucket: "eidos-snapshots"
+  bucket: "eidos-factory"
   region: "us-east-1"
   forcePathStyle: "false"
   autoCreateBucket: "false"

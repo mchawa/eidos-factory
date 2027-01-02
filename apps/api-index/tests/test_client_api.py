@@ -314,7 +314,7 @@ def test_snapshot_scoped_auth_etag_headers_and_presign_redirect(tmp_path: Path) 
         S3Config(
             endpoint_url="http://rustfs.internal:9000",
             public_endpoint_url="https://snapshots.example.com",
-            bucket="eidos-snapshots",
+            bucket="eidos-factory",
             access_key_id="test-access-key",
             secret_access_key="test-secret-key",
             region="us-east-1",
@@ -341,7 +341,7 @@ def test_snapshot_scoped_auth_etag_headers_and_presign_redirect(tmp_path: Path) 
         assert redir.status_code == 302
         assert redir.headers["cache-control"] == "private, no-store"
         location = redir.headers["location"]
-        assert location.startswith("https://snapshots.example.com/eidos-snapshots/snapshots/repo-")
+        assert location.startswith("https://snapshots.example.com/eidos-factory/snapshots/repo-")
         assert "X-Amz-Signature=" in location
         assert "X-Amz-Expires=180" in location
         # All X-Eidos-* and ETag headers emitted on 302 too

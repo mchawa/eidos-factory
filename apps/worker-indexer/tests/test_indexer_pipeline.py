@@ -258,7 +258,7 @@ def test_incremental_seed_build_upload_atomic_commit_and_gc(tmp_path: Path) -> N
         assert snap1.embedding_schema_version == "harrier-v1"
         assert snap1.has_embeddings is True
         assert snap1.embedding_warning is None
-        assert snap1.zstd_object_key.startswith(f"snapshots/repo-{repo.id}/{commit_1}/2.1_harrier-v1/")
+        assert snap1.zstd_object_key.startswith(f"snapshots/acme__alpha--{repo.id}/{commit_1}/2.1_harrier-v1/")
         assert snap1.zstd_object_key.endswith("/index.db.zst")
         assert snap1.gzip_object_key.endswith("/index.db.gz")
         # Ephemeral worktree cleaned up in finally:
@@ -801,7 +801,7 @@ def test_portal_build_upload_fail_open_prune_and_gc(tmp_path: Path) -> None:
         assert out_1 is not None and out_1.status == "succeeded"
         snap_1 = await state_store.get_latest_snapshot(repo.id)
         assert snap_1 is not None and snap_1.portal_prefix is not None
-        assert snap_1.portal_prefix.startswith(f"portals/repo-{repo.id}/{sha_1}-")
+        assert snap_1.portal_prefix.startswith(f"portals/acme__portal-app--{repo.id}/{sha_1}-")
         assert validate_portal_prefix(snap_1.portal_prefix, repo_id=repo.id, commit_sha=sha_1) == snap_1.portal_prefix
         assert snap_1.portal_built_at is not None
         assert snap_1.portal_warning is None
@@ -819,13 +819,13 @@ def test_portal_build_upload_fail_open_prune_and_gc(tmp_path: Path) -> None:
         snap_1_v2 = await state_store.get_latest_snapshot(repo.id)
         assert snap_1_v2 is not None and snap_1_v2.portal_prefix is not None
         assert snap_1_v2.portal_prefix != first_sha1_prefix
-        assert snap_1_v2.portal_prefix.startswith(f"portals/repo-{repo.id}/{sha_1}-")
+        assert snap_1_v2.portal_prefix.startswith(f"portals/acme__portal-app--{repo.id}/{sha_1}-")
         assert await snapshot_store.head_object(f"{first_sha1_prefix}/index.html") is not None
         assert await snapshot_store.head_object(f"{snap_1_v2.portal_prefix}/index.html") is not None
         mode_file.write_text("ok", encoding="utf-8")
 
         # Plant a prefix-colliding sibling bundle (`{sha_1}extra/`) to verify trailing '/' boundary safety
-        collider_key = f"portals/repo-{repo.id}/{sha_1}extra/index.html"
+        collider_key = f"portals/acme__portal-app--{repo.id}/{sha_1}extra/index.html"
         await snapshot_store.put_object_bytes(collider_key, b"keep-me")
 
         # 3. Fail-open scenarios: CLI error (with secret scrubbing), symlink file/dir, missing index, and upload failure
@@ -873,14 +873,14 @@ def test_portal_build_upload_fail_open_prune_and_gc(tmp_path: Path) -> None:
         snap_2 = await state_store.get_latest_snapshot(repo.id)
         assert snap_2 is not None and snap_2.portal_prefix is not None
         sha2_prefix = snap_2.portal_prefix
-        assert sha2_prefix.startswith(f"portals/repo-{repo.id}/{sha_2}-")
+        assert sha2_prefix.startswith(f"portals/acme__portal-app--{repo.id}/{sha_2}-")
         # Immediately after commit, sha_1 portal stays readable during grace window; sha_2 active portal is live
         assert await snapshot_store.head_object(f"{sha1_restored_prefix}/index.html") is not None
         assert await snapshot_store.head_object(f"{sha2_prefix}/index.html") is not None
         assert await snapshot_store.head_object(collider_key) is not None
 
         # 5. OrphanGarbageCollector sweeps aged unreferenced portal objects (O(1) 3-segment lookup) + stray keys
-        recent_orphan = f"portals/repo-{repo.id}/99999999/index.html"
+        recent_orphan = f"portals/acme__portal-app--{repo.id}/99999999/index.html"
         stray_orphan = "portals/stray-top-level.txt"
         await snapshot_store.put_object_bytes(recent_orphan, b"recent")
         await snapshot_store.put_object_bytes(stray_orphan, b"stray")

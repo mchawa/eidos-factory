@@ -606,7 +606,7 @@ def test_admin_overview_with_s3_and_unhealthy_backends(tmp_path: Path) -> None:
     s3_store = _ErrorS3Store(
         S3Config(
             endpoint_url="http://rustfs:9000",
-            bucket="eidos-snapshots",
+            bucket="eidos-factory",
             access_key_id="k",
             secret_access_key="s",
         )
@@ -619,7 +619,7 @@ def test_admin_overview_with_s3_and_unhealthy_backends(tmp_path: Path) -> None:
         assert data["database"]["healthy"] is False
         assert "pg blip" in data["database"]["error"]
         assert data["storage"]["backend"] == "s3"
-        assert data["storage"]["bucket"] == "eidos-snapshots"
+        assert data["storage"]["bucket"] == "eidos-factory"
         assert data["storage"]["healthy"] is False
         assert "rustfs unreachable" in data["storage"]["error"]
         # /readyz also handles exceptions cleanly -> 503

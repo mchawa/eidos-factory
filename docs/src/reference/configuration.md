@@ -35,7 +35,7 @@
 | `STORAGE_BACKEND` | `s3` (if `S3_ENDPOINT_URL` set) else `filesystem` | `migrate`, `api-index`, `worker-indexer`, `svc-embed`, `model-seed` | `s3` or `filesystem` |
 | `S3_ENDPOINT_URL` | `http://rustfs:9000` | `s3` backend | Internal S3/RustFS API endpoint |
 | `S3_PUBLIC_ENDPOINT_URL` | `S3_ENDPOINT_URL` | `api-index` | Public endpoint used when signing `302` presigned GET URLs for external clients |
-| `S3_BUCKET` | `eidos-snapshots` | `s3` backend | Target bucket for immutable snapshots & optional model cache |
+| `S3_BUCKET` | `eidos-factory` | `s3` backend | Target bucket for immutable snapshots, static portals, & optional model cache |
 | `S3_REGION` | `us-east-1` | `s3` backend | AWS SigV4 credential scope region |
 | `S3_ACCESS_KEY_ID` | — | `s3` backend | S3 / RustFS access key |
 | `S3_SECRET_ACCESS_KEY` | — | `s3` backend | S3 / RustFS secret key |

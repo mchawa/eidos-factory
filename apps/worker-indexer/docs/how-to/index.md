@@ -8,7 +8,7 @@ Copy `apps/worker-indexer/config/.env.example` as a starting point, apply Postgr
 export DATABASE_URL="postgresql://eidos:password@127.0.0.1:5432/eidos_factory"
 export STORAGE_BACKEND="s3"
 export S3_ENDPOINT_URL="http://127.0.0.1:9000"
-export S3_BUCKET="eidos-snapshots"
+export S3_BUCKET="eidos-factory"
 export S3_ACCESS_KEY_ID="rustfsadmin"
 export S3_SECRET_ACCESS_KEY="change-me"
 export S3_FORCE_PATH_STYLE="true"

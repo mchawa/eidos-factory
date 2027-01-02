@@ -41,7 +41,7 @@ For RustFS or S3-compatible object storage (path-style addressing enabled by def
 export STORAGE_BACKEND="s3"
 export S3_ENDPOINT_URL="http://rustfs:9000"
 export S3_PUBLIC_ENDPOINT_URL="https://snapshots.example.com"
-export S3_BUCKET="eidos-snapshots"
+export S3_BUCKET="eidos-factory"
 export S3_REGION="us-east-1"
 export S3_ACCESS_KEY_ID="rustfsadmin"
 export S3_SECRET_ACCESS_KEY="change-me"

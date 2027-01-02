@@ -84,7 +84,7 @@ const SAMPLE_OVERVIEW: AdminOverviewPayload = {
   storage: {
     backend: "s3",
     healthy: true,
-    bucket: "eidos-snapshots",
+    bucket: "eidos-factory",
     endpoint: "http://rustfs:9000",
     error: null,
   },

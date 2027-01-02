@@ -322,6 +322,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert ":?" in api_svc["environment"]["EMBED_INTERNAL_TOKEN"]
     assert "http://svc-embed:8082" in api_svc["environment"]["EMBED_SERVICE_URL"]
     assert "35" in str(api_svc["environment"]["EMBED_PROXY_TIMEOUT_SECONDS"])
+    assert api_svc["environment"]["S3_BUCKET"] == "${S3_BUCKET:-eidos-factory}"
     assert "S3_FORCE_PATH_STYLE" in api_svc["environment"]
     assert {
         "DB_POOL_SIZE",
@@ -442,6 +443,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         "DATABASE_URL=",
         "S3_ACCESS_KEY_ID=",
         "S3_SECRET_ACCESS_KEY=",
+        "S3_BUCKET=eidos-factory",
         "S3_FORCE_PATH_STYLE=true",
         "ADMIN_API_TOKEN=",
         "PORTAL_SIGNING_SECRET=",
@@ -677,6 +679,7 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert cm_data["INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS"] == "120"
     assert "CONSOLE_PUBLIC_ORIGIN" in cm_data
     assert cm_data["ALLOWED_SECRET_FILE_DIRS"] == "/var/run/secrets/eidos-factory/github-app"
+    assert cm_data["S3_BUCKET"] == "eidos-factory"
     assert cm_data["EMBED_MODEL_S3_PREFIX"]
     assert api_env_map["ALLOWED_SECRET_FILE_DIRS"]["valueFrom"]["configMapKeyRef"] == {
         "name": "eidos-factory-config",

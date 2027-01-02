@@ -24,6 +24,7 @@ from factory_core.storage import (
     StorageError,
     create_snapshot_store_from_env,
     presign_s3_get_url,
+    repo_object_segment,
     sign_s3_request,
     snapshot_object_key,
     validate_object_key,
@@ -198,7 +199,16 @@ class _MockS3Server:
 @pytest.mark.invariant
 def test_s3_sigv4_signing_presign_and_store_roundtrip(tmp_path: Path) -> None:
     """Verify INV-STORAGE-S3-SIGV4-AND-PRESIGN across SigV4 signing, presigned URLs, S3SnapshotStore, and FilesystemSnapshotStore."""
-    # 1. Object key validation & immutable content-addressed snapshot key builder
+    # 1. Object key validation, self-describing repo_object_segment & immutable content-addressed snapshot key builder
+    assert repo_object_segment(repo_id=42) == "repo-42"
+    assert repo_object_segment(repo_id=42, repo_slug="Acme/Payments") == "acme__payments--42"
+    assert repo_object_segment(repo_id=7, repo_slug="org/sub-group/my-repo") == "org__sub-group__my-repo--7"
+    long_seg = repo_object_segment(repo_id=9, repo_slug=f"org/{'a' * 120}/{'b' * 120}")
+    assert long_seg.endswith("--9") and len(long_seg) <= 135
+    for bad_slug in ("", "single", "acme/foo.git", "../evil", "acme/bad..name", "acme/bad space", "acme\\repo"):
+        with pytest.raises(StorageError):
+            repo_object_segment(repo_id=1, repo_slug=bad_slug)
+
     sha = "a" * 40
     digest = "0123456789abcdef" * 4
     zst_key = snapshot_object_key(
@@ -210,6 +220,16 @@ def test_s3_sigv4_signing_presign_and_store_roundtrip(tmp_path: Path) -> None:
         encoding="zstd",
     )
     assert zst_key == f"snapshots/repo-42/{sha}/v3_harrier-v1/{digest[:16]}/index.db.zst"
+    slug_zst_key = snapshot_object_key(
+        repo_id=42,
+        repo_slug="acme/payments",
+        commit_sha=sha,
+        schema_version="v3",
+        embedding_schema_version="harrier-v1",
+        uncompressed_sha256=digest,
+        encoding="zstd",
+    )
+    assert slug_zst_key == f"snapshots/acme__payments--42/{sha}/v3_harrier-v1/{digest[:16]}/index.db.zst"
     gz_key = snapshot_object_key(
         repo_id=42,
         commit_sha=sha,
@@ -253,7 +273,7 @@ def test_s3_sigv4_signing_presign_and_store_roundtrip(tmp_path: Path) -> None:
     fixed_time = datetime(2026, 12, 30, 12, 0, 0, tzinfo=UTC)
     hdrs_https_default = sign_s3_request(
         "GET",
-        "https://s3.example.com:443/eidos-snapshots/test.zst",
+        "https://s3.example.com:443/eidos-factory/test.zst",
         credentials=creds,
         payload_sha256=EMPTY_PAYLOAD_SHA256,
         now=fixed_time,
@@ -267,7 +287,7 @@ def test_s3_sigv4_signing_presign_and_store_roundtrip(tmp_path: Path) -> None:
 
     hdrs_rustfs = sign_s3_request(
         "PUT",
-        "http://rustfs:9000/eidos-snapshots/test.zst",
+        "http://rustfs:9000/eidos-factory/test.zst",
         credentials=creds,
         payload_sha256=hashlib.sha256(b"hello").hexdigest(),
         now=fixed_time,
@@ -277,7 +297,7 @@ def test_s3_sigv4_signing_presign_and_store_roundtrip(tmp_path: Path) -> None:
 
     # Presigned GET URL canonicalizes default :443 port and embeds SigV4 query parameters
     presigned = presign_s3_get_url(
-        "https://cdn.example.com:443/eidos-snapshots/snapshots/repo-1/index.db.zst",
+        "https://cdn.example.com:443/eidos-factory/snapshots/repo-1/index.db.zst",
         credentials=creds,
         expires_seconds=300,
         extra_query_params={"response-content-disposition": 'attachment; filename="index.db.zst"'},
@@ -303,7 +323,7 @@ def test_s3_sigv4_signing_presign_and_store_roundtrip(tmp_path: Path) -> None:
                 S3Config(
                     endpoint_url="http://rustfs:9000",
                     public_endpoint_url="https://public-s3.example.com:443",
-                    bucket="eidos-snapshots",
+                    bucket="eidos-factory",
                     access_key_id="rustfsadmin",
                     secret_access_key="rustfssecret",
                     region="us-east-1",
@@ -351,7 +371,7 @@ def test_s3_sigv4_signing_presign_and_store_roundtrip(tmp_path: Path) -> None:
 
             # Presigned GET uses public_endpoint_url (with default :443 stripped)
             pub_url = store.presign_get_url(zst_key, expires_seconds=120, response_content_type="application/zstd")
-            assert pub_url.startswith("https://public-s3.example.com/eidos-snapshots/")
+            assert pub_url.startswith("https://public-s3.example.com/eidos-factory/")
             assert "X-Amz-Signature=" in pub_url
 
             # Paginated ListObjectsV2 (3 objects with page_size=2 exercises NextContinuationToken)
@@ -390,7 +410,7 @@ def test_s3_sigv4_signing_presign_and_store_roundtrip(tmp_path: Path) -> None:
 
             special_presigned = store.presign_get_url(special_key, expires_seconds=120)
             parsed_sp = urlsplit(special_presigned)
-            assert parsed_sp.path == "/eidos-snapshots/models/harrier/foo%2Bbar%20%281%29.onnx"
+            assert parsed_sp.path == "/eidos-factory/models/harrier/foo%2Bbar%20%281%29.onnx"
             assert (
                 "%252B" not in special_presigned
                 and "%2520" not in special_presigned
@@ -491,7 +511,7 @@ def test_s3_sigv4_signing_presign_and_store_roundtrip(tmp_path: Path) -> None:
         {
             "STORAGE_BACKEND": "s3",
             "S3_ENDPOINT_URL": "http://rustfs:9000",
-            "S3_BUCKET": "eidos-snapshots",
+            "S3_BUCKET": "eidos-factory",
             "S3_ACCESS_KEY_ID": "ak",
             "S3_SECRET_ACCESS_KEY": "sk",
             "S3_FORCE_PATH_STYLE": "true",
@@ -535,7 +555,7 @@ def test_s3_sigv4_signing_presign_and_store_roundtrip(tmp_path: Path) -> None:
             err_store = S3SnapshotStore(
                 S3Config(
                     endpoint_url="http://rustfs:9000",
-                    bucket="eidos-snapshots",
+                    bucket="eidos-factory",
                     access_key_id="ak",
                     secret_access_key="sk",
                 ),
@@ -576,8 +596,16 @@ def test_portal_prefix_key_and_asset_path_validation() -> None:
     sha_l = "a" * 40
     assert portal_object_prefix(repo_id=5, commit_sha=sha) == f"portals/repo-5/{sha_l}"
     assert (
+        portal_object_prefix(repo_id=5, commit_sha=sha, repo_slug="acme/payments")
+        == f"portals/acme__payments--5/{sha_l}"
+    )
+    assert (
         portal_object_prefix(repo_id=5, commit_sha=sha, build_id="DeadBeef01234567")
         == f"portals/repo-5/{sha_l}-deadbeef01234567"
+    )
+    assert (
+        portal_object_prefix(repo_id=5, commit_sha=sha, build_id="DeadBeef01234567", repo_slug="acme/payments")
+        == f"portals/acme__payments--5/{sha_l}-deadbeef01234567"
     )
     assert (
         portal_object_key(repo_id=5, commit_sha=sha, relative_path="index.html") == f"portals/repo-5/{sha_l}/index.html"
@@ -588,11 +616,12 @@ def test_portal_prefix_key_and_asset_path_validation() -> None:
             commit_sha=sha,
             relative_path="assets/portal-a09faa7e733a.js",
             build_id="build_01-abc",
+            repo_slug="org/sub/portal",
         )
-        == f"portals/repo-5/{sha_l}-build_01-abc/assets/portal-a09faa7e733a.js"
+        == f"portals/org__sub__portal--5/{sha_l}-build_01-abc/assets/portal-a09faa7e733a.js"
     )
 
-    # validate_portal_prefix accepts legacy and immutable prefixes (with optional single trailing '/')
+    # validate_portal_prefix accepts legacy and self-describing immutable prefixes (with optional single trailing '/')
     assert validate_portal_prefix(f"portals/repo-5/{sha_l}", repo_id=5, commit_sha=sha) == f"portals/repo-5/{sha_l}"
     assert validate_portal_prefix(f"portals/repo-5/{sha_l}/", repo_id=5, commit_sha=sha) == f"portals/repo-5/{sha_l}"
     assert (
@@ -603,11 +632,32 @@ def test_portal_prefix_key_and_asset_path_validation() -> None:
         validate_portal_prefix(f"portals/repo-5/{sha_l}-deadbeef01234567/", repo_id=5, commit_sha=sha)
         == f"portals/repo-5/{sha_l}-deadbeef01234567"
     )
+    assert (
+        validate_portal_prefix(f"portals/acme__payments--5/{sha_l}", repo_id=5, commit_sha=sha)
+        == f"portals/acme__payments--5/{sha_l}"
+    )
+    assert (
+        validate_portal_prefix(f"portals/acme__payments--5/{sha_l}-deadbeef01234567/", repo_id=5, commit_sha=sha)
+        == f"portals/acme__payments--5/{sha_l}-deadbeef01234567"
+    )
+    assert (
+        validate_portal_prefix(f"portals/{'a' * 128}--5/{sha_l}-deadbeef01234567", repo_id=5, commit_sha=sha)
+        == f"portals/{'a' * 128}--5/{sha_l}-deadbeef01234567"
+    )
 
-    # Reject mismatched repo, mismatched sha, uppercase build_id, empty build_id, traversal, double slash
+    # Reject mismatched repo, partial digit suffix, malformed slug part, mismatched sha, uppercase build_id, traversal
     for bad_prefix in (
         "",
         f"portals/repo-6/{sha_l}",
+        f"portals/acme__payments--6/{sha_l}",
+        f"portals/acme__payments--15/{sha_l}",
+        f"portals/--5/{sha_l}",
+        f"portals/.--5/{sha_l}",
+        f"portals/a..b--5/{sha_l}",
+        f"portals/-bad--5/{sha_l}",
+        f"portals/ACME__PAYMENTS--5/{sha_l}",
+        f"portals/{'a' * 129}--5/{sha_l}",
+        f"portals/acme/payments--5/{sha_l}",
         f"portals/repo-5/{'b' * 40}",
         f"portals/repo-5/{sha_l}-",
         f"portals/repo-5/{sha_l}-UPPERCASE",
@@ -677,7 +727,7 @@ def test_sync_prefix_to_dir_isolates_sibling_prefixes(tmp_path: Path) -> None:
             s3_store = S3SnapshotStore(
                 S3Config(
                     endpoint_url="http://rustfs:9000",
-                    bucket="eidos-snapshots",
+                    bucket="eidos-factory",
                     access_key_id="rustfsadmin",
                     secret_access_key="rustfssecret",
                 ),

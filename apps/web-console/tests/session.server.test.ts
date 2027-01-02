@@ -242,7 +242,7 @@ describe("Web Console AEAD session security (INV-WEB-CONSOLE-SESSION-NO-TOKEN-LE
             jobs_running: 0,
             jobs_failed: 0,
             tokens_active: 1,
-            storage: { backend: "s3", healthy: true, bucket: "eidos-snapshots" },
+            storage: { backend: "s3", healthy: true, bucket: "eidos-factory" },
             embed_service: { enabled: true, configured: true, healthy: true, ready: true },
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },

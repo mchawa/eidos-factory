@@ -80,8 +80,8 @@ Immutable content-addressed index snapshot metadata (`id BIGSERIAL PK`, `repo_id
 - Partial unique `uq_snapshots_repo_branch_latest (repo_id, branch) WHERE is_latest = TRUE` — guarantees at most one `is_latest` snapshot per `(repo_id, branch)`.
 - `idx_snapshots_repo_built_at (repo_id, built_at DESC)`
 - `idx_snapshots_repo_branch_built_at (repo_id, branch, built_at DESC)`
-- Snapshot object key layout: `snapshots/repo-{repo_id}/{commit_sha}/{schema_version}_{emb_ver_or_none}/{uncompressed_sha256[:16]}/index.db.{zst|gz}`
-- Static Eidos Portal bundle prefix layout: immutable content-addressed `portals/repo-{repo_id}/{commit_sha}-{build_id}` (accepting legacy `portals/repo-{repo_id}/{commit_sha}` prefixes on reads; deduplicated across all branches during `prune_old_snapshots` and `prune_branch_snapshots` via `keep_portals` and swept asynchronously in `O(1)` by `OrphanGarbageCollector`)
+- Snapshot object key layout: `snapshots/{slug_part}--{repo_id}/{commit_sha}/{schema_version}_{emb_ver_or_none}/{uncompressed_sha256[:16]}/index.db.{zst|gz}` (where `{slug_part}` joins validated slug segments with `__`, capped at 128 chars; legacy `snapshots/repo-{repo_id}/...` remains supported)
+- Static Eidos Portal bundle prefix layout: immutable content-addressed `portals/{slug_part}--{repo_id}/{commit_sha}-{build_id}` (accepting both self-describing and legacy `portals/repo-{repo_id}/{commit_sha}[-{build_id}]` prefixes on reads; deduplicated across all branches during `prune_old_snapshots` and `prune_branch_snapshots` via `keep_portals` and swept asynchronously in `O(1)` by `OrphanGarbageCollector`)
 
 ### 9. `index_jobs`
 
