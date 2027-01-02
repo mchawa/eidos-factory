@@ -87,6 +87,10 @@
     // copy mode avoids "Invalid cross-device link" errors.
     "UV_LINK_MODE": "copy"
   },
+  // Mirror the host workspace path inside the container so Antigravity matches the
+  // same project folder URI and conversation history on Linux/macOS/WSL hosts.
+  "workspaceMount": "source=${localWorkspaceFolder},target=${localWorkspaceFolder},type=bind",
+  "workspaceFolder": "${localWorkspaceFolder}",
   // Ensure the host ~/.gemini directory exists before Docker bind-mounts it.
   // Use localEnv:HOME only: both HOME and USERPROFILE can be set on Linux/Antigravity.
   "initializeCommand": "mkdir -p \"${localEnv:HOME}/.gemini\"",
