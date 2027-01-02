@@ -84,6 +84,21 @@ spec:
                 secretKeyRef:
                   name: eidos-factory-db-secrets
                   key: DATABASE_URL
+            - name: DB_POOL_SIZE
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: DB_POOL_SIZE
+            - name: DB_MAX_OVERFLOW
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: DB_MAX_OVERFLOW
+            - name: DB_POOL_RECYCLE
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: DB_POOL_RECYCLE
             - name: STORAGE_BACKEND
               valueFrom:
                 configMapKeyRef:
@@ -99,6 +114,7 @@ spec:
                 configMapKeyRef:
                   name: eidos-factory-config
                   key: S3_PUBLIC_ENDPOINT_URL
+                  optional: true
             - name: S3_BUCKET
               valueFrom:
                 configMapKeyRef:
@@ -114,6 +130,11 @@ spec:
                 configMapKeyRef:
                   name: eidos-factory-config
                   key: S3_FORCE_PATH_STYLE
+            - name: S3_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: S3_TIMEOUT_SECONDS
             - name: S3_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:
@@ -124,6 +145,12 @@ spec:
                 secretKeyRef:
                   name: eidos-factory-storage-secrets
                   key: S3_SECRET_ACCESS_KEY
+            - name: S3_SESSION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-storage-secrets
+                  key: S3_SESSION_TOKEN
+                  optional: true
             - name: ADMIN_API_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -177,6 +204,11 @@ spec:
                 configMapKeyRef:
                   name: eidos-factory-config
                   key: API_INDEX_ALLOW_LOOPBACK_CLONE_HOSTS
+            - name: API_INDEX_TRUST_PROXY_HEADERS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: API_INDEX_TRUST_PROXY_HEADERS
             - name: PORTAL_SIGNING_SECRET
               valueFrom:
                 secretKeyRef:

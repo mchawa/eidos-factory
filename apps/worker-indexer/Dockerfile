@@ -17,10 +17,6 @@ COPY packages/factory-core/pyproject.toml packages/factory-core/pyproject.toml
 COPY apps/api-index/pyproject.toml apps/api-index/pyproject.toml
 COPY apps/svc-embed/pyproject.toml apps/svc-embed/pyproject.toml
 COPY apps/worker-indexer/pyproject.toml apps/worker-indexer/pyproject.toml
-COPY packages/factory-core/src packages/factory-core/src
-COPY apps/worker-indexer/src apps/worker-indexer/src
-COPY apps/worker-indexer/alembic apps/worker-indexer/alembic
-COPY apps/worker-indexer/scripts apps/worker-indexer/scripts
 
 ENV UV_NO_CACHE=1 \
     UV_TOOL_DIR="/opt/eidos/uv-tools" \
@@ -32,11 +28,17 @@ ENV UV_NO_CACHE=1 \
 
 RUN set -eu; \
     pip install --no-cache-dir "uv==${UV_VERSION}"; \
-    uv sync --frozen --no-dev --no-editable --no-cache --package eidos-factory-worker-indexer; \
-    chmod +x apps/worker-indexer/scripts/*.sh
+    uv sync --locked --no-dev --no-editable --no-cache --no-install-workspace --package eidos-factory-worker-indexer; \
+    uv tool install "eidos-ai==1.4.0"
+
+COPY packages/factory-core/src packages/factory-core/src
+COPY apps/worker-indexer/src apps/worker-indexer/src
+COPY apps/worker-indexer/alembic apps/worker-indexer/alembic
+COPY apps/worker-indexer/scripts/migrate.sh apps/worker-indexer/scripts/migrate.sh
 
 RUN set -eu; \
-    uv tool install "eidos-ai==1.4.0"; \
+    uv sync --locked --no-dev --no-editable --no-cache --package eidos-factory-worker-indexer; \
+    chmod +x /app/apps/worker-indexer/scripts/migrate.sh; \
     chown -R root:root /app /opt/eidos; \
     chmod -R a+rX,go-w /app /opt/eidos; \
     chown -R 1000:1000 /home/factory /work

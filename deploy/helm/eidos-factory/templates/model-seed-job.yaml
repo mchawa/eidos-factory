@@ -26,6 +26,7 @@ metadata:
   {{- end }}
 spec:
   backoffLimit: {{ .Values.modelSeed.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.modelSeed.activeDeadlineSeconds }}
   ttlSecondsAfterFinished: {{ .Values.modelSeed.ttlSecondsAfterFinished }}
   template:
     metadata:
@@ -77,6 +78,11 @@ spec:
             - name: EMBED_SEED_STAGING_DIR
               value: {{ .Values.modelSeed.offline.localDir | quote }}
             {{- end }}
+            - name: EMBED_SEED_STORAGE_WAIT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: EMBED_SEED_STORAGE_WAIT_SECONDS
             - name: STORAGE_BACKEND
               valueFrom:
                 configMapKeyRef:
@@ -102,6 +108,11 @@ spec:
                 configMapKeyRef:
                   name: {{ include "eidos-factory.configMapName" . }}
                   key: S3_FORCE_PATH_STYLE
+            - name: S3_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: S3_TIMEOUT_SECONDS
             - name: S3_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:
@@ -112,6 +123,12 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.secrets.existingSecrets.storage }}
                   key: S3_SECRET_ACCESS_KEY
+            - name: S3_SESSION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecrets.storage }}
+                  key: S3_SESSION_TOKEN
+                  optional: true
             - name: LOG_LEVEL
               valueFrom:
                 configMapKeyRef:

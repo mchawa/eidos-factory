@@ -78,7 +78,8 @@ def test_no_cross_service_imports_or_peer_dependencies() -> None:
     """Verify INV-ARCH-NO-CROSS-SERVICE-IMPORTS across apps/{api-index,svc-embed,worker-indexer}/, factory-core, and DB-free svc_embed."""
     violations: list[str] = []
 
-    # 1. No service under apps/<svc>/src/ may import any sibling app package.
+    # 1. No service under apps/<svc>/src/ or apps/<svc>/alembic/migrations/ may import any sibling app package.
+    alembic_scanned = 0
     for service_dir, own_pkg in SERVICE_PACKAGES.items():
         src_root = REPO_ROOT / "apps" / service_dir / "src" / own_pkg
         assert src_root.is_dir(), f"Missing service package directory: {src_root}"
@@ -89,7 +90,25 @@ def test_no_cross_service_imports_or_peer_dependencies() -> None:
                 if root in peer_pkgs:
                     violations.append(f"{py_file.relative_to(REPO_ROOT)}:{lineno} imports peer service '{root}'")
 
-    # 2. No service pyproject.toml may declare a dependency or uv.sources entry on any sibling app distribution.
+        migrations_root = REPO_ROOT / "apps" / service_dir / "alembic" / "migrations"
+        if service_dir == "svc-embed":
+            if (REPO_ROOT / "apps" / service_dir / "alembic").exists():
+                violations.append("apps/svc-embed/alembic must not exist (svc-embed is strictly DB-free)")
+            continue
+        assert migrations_root.is_dir(), f"Missing migrations directory: {migrations_root}"
+        migration_files = sorted(migrations_root.rglob("*.py"))
+        assert migration_files, f"Expected Python migration files under {migrations_root}"
+        for py_file in migration_files:
+            alembic_scanned += 1
+            for lineno, mod in _iter_imported_modules(py_file):
+                root = mod.split(".")[0]
+                if root in peer_pkgs:
+                    violations.append(f"{py_file.relative_to(REPO_ROOT)}:{lineno} imports peer service '{root}'")
+    assert alembic_scanned >= 2, "Expected alembic/migrations Python files across DB-backed services"
+
+    # 2. No service pyproject.toml may declare a dependency or uv.sources entry on any sibling app distribution,
+    #    and apps/svc-embed/pyproject.toml must NEVER request eidos-factory-core[db] or any SQL driver.
+    db_driver_dists = {"alembic", "sqlalchemy", "sqlmodel", "psycopg"}
     for service_dir, own_dist in SERVICE_DISTRIBUTIONS.items():
         pyproject_path = REPO_ROOT / "apps" / service_dir / "pyproject.toml"
         data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
@@ -107,6 +126,17 @@ def test_no_cross_service_imports_or_peer_dependencies() -> None:
         bad_sources = sorted(uv_sources & peer_dists)
         if bad_sources:
             violations.append(f"{pyproject_path.relative_to(REPO_ROOT)} declares uv.sources for peers: {bad_sources}")
+
+        if service_dir == "svc-embed":
+            compact_deps = [re.sub(r"\s+", "", str(dep).lower()) for dep in deps]
+            if any(
+                "eidos-factory-core[" in dep and "db" in dep.split("[", 1)[1].split("]", 1)[0].split(",")
+                for dep in compact_deps
+            ):
+                violations.append("apps/svc-embed/pyproject.toml must never request eidos-factory-core[db] extra")
+            bad_db_deps = sorted(normalized_deps & db_driver_dists)
+            if bad_db_deps:
+                violations.append(f"apps/svc-embed/pyproject.toml declares forbidden DB dependencies: {bad_db_deps}")
 
     # 3. ZERO files anywhere under packages/factory-core/src/factory_core/ may import any apps/* package.
     core_root = REPO_ROOT / "packages" / "factory-core" / "src" / "factory_core"

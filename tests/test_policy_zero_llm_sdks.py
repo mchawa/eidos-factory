@@ -1,4 +1,4 @@
-"""Tests enforcing POL-ZERO-LLM-SDKS across workspace manifests, web-console package.json, uv.lock, and src/ AST imports."""
+"""Tests enforcing POL-ZERO-LLM-SDKS across workspace manifests, web-console package.json/pnpm-lock.yaml/TS imports, uv.lock, and Python src/ AST imports."""
 
 from __future__ import annotations
 
@@ -7,7 +7,9 @@ import re
 import tomllib
 from collections import deque
 from pathlib import Path
+from typing import Any
 
+import fast_yaml
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -61,14 +63,38 @@ FORBIDDEN_ML_ONNX_PACKAGES: frozenset[str] = frozenset(
         "huggingface-hub",
         "onnxruntime",
         "onnxruntime-gpu",
+        "onnxruntime-node",
+        "onnxruntime-web",
+        "onnxruntime-common",
         "onnx",
         "tokenizers",
         "numpy",
         "sentence-transformers",
         "torch",
         "fastembed",
+        "@huggingface/transformers",
+        "@xenova/transformers",
     }
 )
+
+FORBIDDEN_WEB_PACKAGES: frozenset[str] = (
+    FORBIDDEN_LLM_PACKAGES
+    | FORBIDDEN_ML_ONNX_PACKAGES
+    | frozenset(
+        {
+            "@ai-sdk/provider",
+            "@ai-sdk/provider-utils",
+            "@ai-sdk/mistral",
+            "@ai-sdk/cohere",
+            "ollama",
+        }
+    )
+)
+
+_JS_IMPORT_FROM_RE = re.compile(
+    r"""(?:\bimport\b[^;"'`]*?\bfrom\s*|\bexport\b[^;"'`]*?\bfrom\s*|\bimport\s+)(['"])([^'"\n]+)\1"""
+)
+_JS_DYNAMIC_IMPORT_RE = re.compile(r"""\b(?:import|require)\s*\(\s*(['"])([^'"\n]+)\1\s*\)""")
 
 SVC_EMBED_ALLOWED_DIRECT_ML_PACKAGES: frozenset[str] = frozenset({"onnxruntime", "tokenizers", "numpy"})
 SVC_EMBED_ALLOWED_TRANSITIVE_ML_PACKAGES: frozenset[str] = frozenset(
@@ -133,6 +159,110 @@ def _is_forbidden_import(module_name: str, *, allow_svc_embed_onnx: bool = False
     if allow_svc_embed_onnx and _matches_prefix(module_name, SVC_EMBED_ALLOWED_ML_IMPORT_PREFIXES):
         return False
     return _matches_prefix(module_name, FORBIDDEN_ML_ONNX_IMPORT_PREFIXES)
+
+
+def _extract_pnpm_lock_package_name(raw_key: str) -> str:
+    """Extract normalized npm package name from a pnpm-lock.yaml packages/snapshots key."""
+    key = raw_key.strip().strip("'\"")
+    if "(" in key:
+        key = key.split("(", 1)[0]
+    if key.startswith("/"):
+        key = key.lstrip("/")
+    if key.startswith("@"):
+        # Scoped package: @scope/name@version (or @scope/name)
+        second_at = key.find("@", 1)
+        pkg = key[:second_at] if second_at != -1 else key
+    else:
+        pkg = key.split("@", 1)[0]
+    return pkg.strip().lower().replace("_", "-")
+
+
+def _normalize_js_import_package(specifier: str) -> str | None:
+    """Normalize a bare JS/TS package import specifier to its npm package name, or None for local/builtin imports."""
+    spec = specifier.strip()
+    if not spec or spec.startswith((".", "/", "~", "#", "node:", "http:", "https:")):
+        return None
+    if spec.startswith("@"):
+        parts = spec.split("/")
+        if len(parts) < 2:
+            return None
+        return f"{parts[0]}/{parts[1]}".lower().replace("_", "-")
+    return spec.split("/", 1)[0].lower().replace("_", "-")
+
+
+def _strip_js_comments(source: str) -> str:
+    """Strip JS/TS // and /* */ comments while preserving string literals and line numbers."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if ch in ("'", '"', "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = source[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(source[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == quote:
+                    break
+            continue
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            i += 2
+            while i < n - 1 and not (source[i] == "*" and source[i + 1] == "/"):
+                if source[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i = min(n, i + 2)
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _iter_js_ts_imported_packages(source: str) -> list[tuple[int, str]]:
+    """Return (lineno, normalized_npm_pkg) pairs for static, re-export, dynamic import(), and require() statements."""
+    cleaned = _strip_js_comments(source)
+    hits: list[tuple[int, str]] = []
+    for pattern in (_JS_IMPORT_FROM_RE, _JS_DYNAMIC_IMPORT_RE):
+        for match in pattern.finditer(cleaned):
+            pkg = _normalize_js_import_package(match.group(2))
+            if pkg is not None:
+                lineno = cleaned.count("\n", 0, match.start()) + 1
+                hits.append((lineno, pkg))
+    return hits
+
+
+def _collect_pnpm_lock_packages(lock_data: dict[Any, Any]) -> set[str]:
+    """Collect all direct and transitive package names recorded in pnpm-lock.yaml."""
+    found: set[str] = set()
+    importers = lock_data.get("importers")
+    if isinstance(importers, dict):
+        for importer in importers.values():
+            if not isinstance(importer, dict):
+                continue
+            for section in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+                sec_map = importer.get(section)
+                if isinstance(sec_map, dict):
+                    for pkg_name in sec_map:
+                        found.add(_extract_pnpm_lock_package_name(str(pkg_name)))
+    for section in ("packages", "snapshots"):
+        entries = lock_data.get(section)
+        if isinstance(entries, dict):
+            for key in entries:
+                found.add(_extract_pnpm_lock_package_name(str(key)))
+    return {p for p in found if p}
 
 
 def _collect_manifest_deps(pyproject_data: dict[str, object]) -> set[str]:
@@ -244,9 +374,35 @@ def test_pyproject_contains_zero_llm_sdk_dependencies() -> None:
         for pkg_name in pkg_json.get(section, {}):
             web_deps.add(str(pkg_name).strip().lower().replace("_", "-"))
     all_manifest_deps |= web_deps
-    assert sorted(web_deps & (FORBIDDEN_LLM_PACKAGES | FORBIDDEN_ML_ONNX_PACKAGES)) == [], (
-        f"Forbidden LLM/ML/ONNX deps in apps/web-console/package.json: {sorted(web_deps & (FORBIDDEN_LLM_PACKAGES | FORBIDDEN_ML_ONNX_PACKAGES))}"
+    assert sorted(web_deps & FORBIDDEN_WEB_PACKAGES) == [], (
+        f"Forbidden LLM/ML/ONNX deps in apps/web-console/package.json: {sorted(web_deps & FORBIDDEN_WEB_PACKAGES)}"
     )
+
+    # Verify apps/web-console/pnpm-lock.yaml transitive packages contain zero LLM/ML/ONNX packages.
+    pnpm_lock = REPO_ROOT / "apps/web-console/pnpm-lock.yaml"
+    assert pnpm_lock.is_file(), "apps/web-console/pnpm-lock.yaml must exist to verify transitive JS policy"
+    pnpm_lock_data = fast_yaml.safe_load(pnpm_lock.read_text(encoding="utf-8"))
+    assert isinstance(pnpm_lock_data, dict), "pnpm-lock.yaml must parse as a YAML mapping"
+    pnpm_locked_pkgs = _collect_pnpm_lock_packages(pnpm_lock_data)
+    assert pnpm_locked_pkgs, "pnpm-lock.yaml must list resolved packages"
+    pnpm_violations = sorted(pnpm_locked_pkgs & FORBIDDEN_WEB_PACKAGES)
+    assert pnpm_violations == [], (
+        f"Forbidden transitive LLM/ML/ONNX packages in apps/web-console/pnpm-lock.yaml: {pnpm_violations}"
+    )
+
+    # Verify apps/web-console/app/**/*.{ts,tsx} and server.mjs imports contain zero LLM/ML/ONNX packages.
+    web_app_dir = REPO_ROOT / "apps/web-console/app"
+    assert web_app_dir.is_dir(), "apps/web-console/app directory must exist"
+    web_source_files = sorted(
+        [*web_app_dir.rglob("*.ts"), *web_app_dir.rglob("*.tsx"), REPO_ROOT / "apps/web-console/server.mjs"]
+    )
+    assert web_source_files, "Expected TypeScript/JS files under apps/web-console/"
+    web_import_violations: list[str] = []
+    for js_file in web_source_files:
+        for lineno, pkg in _iter_js_ts_imported_packages(js_file.read_text(encoding="utf-8")):
+            if pkg in FORBIDDEN_WEB_PACKAGES:
+                web_import_violations.append(f"{js_file.relative_to(REPO_ROOT)}:{lineno} imports '{pkg}'")
+    assert web_import_violations == [], f"Forbidden LLM/ML/ONNX imports in apps/web-console: {web_import_violations}"
 
     # Verify uv.lock contains zero LLM SDKs anywhere and isolates ML/ONNX/HF packages strictly to eidos-factory-svc-embed.
     uv_lock = REPO_ROOT / "uv.lock"
@@ -320,8 +476,26 @@ def test_pyproject_contains_zero_llm_sdk_dependencies() -> None:
                     ast_violations.append(f"{py_file.relative_to(REPO_ROOT)}: dynamic import {first_arg.value!r}")
     assert ast_violations == [], f"Forbidden LLM or unauthorized ML/ONNX imports in workspace source: {ast_violations}"
 
-    # Guard helper behavior against PEP 508 URL refs and ML/LLM module idioms.
+    # Guard helper behavior against PEP 508 URL refs, pnpm-lock keys, JS/TS imports, and ML/LLM module idioms.
     assert _normalize_dep_name("Google_GenAI @ https://example.com/pkg.whl") == "google-genai"
+    assert _extract_pnpm_lock_package_name("@ai-sdk/openai@1.2.3(zod@3.24.0)") == "@ai-sdk/openai"
+    assert _extract_pnpm_lock_package_name("onnxruntime-node@1.20.0") == "onnxruntime-node"
+    assert _extract_pnpm_lock_package_name("openai@4.77.0") == "openai"
+    sample_ts = """
+        // import OpenAI from "openai";
+        /* import "@huggingface/transformers"; */
+        import OpenAI from "openai/resources/embeddings";
+        export { pipeline } from "@huggingface/transformers";
+        const ort = await import("onnxruntime-node");
+        const local = require("./local-helper");
+        const sdk = require("@ai-sdk/anthropic");
+    """
+    assert [pkg for _, pkg in _iter_js_ts_imported_packages(sample_ts)] == [
+        "openai",
+        "@huggingface/transformers",
+        "onnxruntime-node",
+        "@ai-sdk/anthropic",
+    ]
     assert _is_forbidden_import("google.genai")
     assert _is_forbidden_import("google.cloud.aiplatform")
     assert _is_forbidden_import("onnxruntime.capi", allow_svc_embed_onnx=False)

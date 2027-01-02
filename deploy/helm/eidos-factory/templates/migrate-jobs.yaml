@@ -23,6 +23,7 @@ metadata:
   {{- end }}
 spec:
   backoffLimit: {{ .Values.migrations.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.migrations.activeDeadlineSeconds }}
   ttlSecondsAfterFinished: {{ .Values.migrations.ttlSecondsAfterFinished }}
   template:
     metadata:
@@ -84,6 +85,16 @@ spec:
                 configMapKeyRef:
                   name: {{ include "eidos-factory.configMapName" . }}
                   key: S3_FORCE_PATH_STYLE
+            - name: S3_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: S3_TIMEOUT_SECONDS
+            - name: S3_AUTO_CREATE_BUCKET
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: S3_AUTO_CREATE_BUCKET
             - name: S3_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:
@@ -94,6 +105,12 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.secrets.existingSecrets.storage }}
                   key: S3_SECRET_ACCESS_KEY
+            - name: S3_SESSION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecrets.storage }}
+                  key: S3_SESSION_TOKEN
+                  optional: true
             - name: TMPDIR
               value: /tmp
           securityContext:
@@ -132,6 +149,7 @@ metadata:
   {{- end }}
 spec:
   backoffLimit: {{ .Values.migrations.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.migrations.activeDeadlineSeconds }}
   ttlSecondsAfterFinished: {{ .Values.migrations.ttlSecondsAfterFinished }}
   template:
     metadata:

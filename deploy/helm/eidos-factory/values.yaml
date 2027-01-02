@@ -18,29 +18,38 @@ commonAnnotations: {}
 # Non-secret ConfigMap keys kept in 1-to-1 parity with deploy/k8s/base/configmap.yaml.
 # When externalS3.enabled=true, the S3_* values below are overridden by externalS3.* settings.
 config:
-  POSTGRES_HOST: "postgres"
-  POSTGRES_PORT: "5432"
   POSTGRES_DB: "eidos_factory"
+  DB_POOL_SIZE: "5"
+  DB_MAX_OVERFLOW: "10"
+  DB_POOL_RECYCLE: "1800"
   STORAGE_BACKEND: "s3"
   S3_ENDPOINT_URL: "http://rustfs.eidos-factory.svc.cluster.local:9000"
-  S3_PUBLIC_ENDPOINT_URL: ""
+  # Optional: omit when unset so api-index does not presign against an empty endpoint.
+  # S3_PUBLIC_ENDPOINT_URL: "https://s3.example.com"
   S3_BUCKET: "eidos-snapshots"
   S3_REGION: "us-east-1"
   S3_FORCE_PATH_STYLE: "true"
+  S3_TIMEOUT_SECONDS: "60"
+  S3_AUTO_CREATE_BUCKET: "true"
   API_INDEX_URL: "http://api-index.eidos-factory.svc.cluster.local:8081"
   EMBED_SERVICE_URL: "http://svc-embed.eidos-factory.svc.cluster.local:8082"
+  EMBED_BACKEND: "harrier"
   EMBED_ENABLED: "true"
   EMBED_WORKERS: "2"
+  EMBED_ONNX_INTRA_OP_THREADS: ""
   EMBED_MAX_QUEUE_DEPTH: "32"
   EMBED_STARTUP_TIMEOUT_SECONDS: "120"
   EMBED_REQUEST_TIMEOUT_SECONDS: "30"
   EMBED_PROXY_TIMEOUT_SECONDS: "35"
+  EMBED_MODEL_SYNC_RETRY_SECONDS: "5"
+  EMBED_SEED_STORAGE_WAIT_SECONDS: "120"
   EIDOS_SEMANTIC_VARIANT: "quantized"
   EMBED_MODEL_S3_PREFIX: "models/harrier-oss-v1-0.6b/quantized"
   ALLOWED_SECRET_ENVS: ""
   ALLOWED_SECRET_FILE_DIRS: "/var/run/secrets/eidos-factory/github-app"
   API_INDEX_ALLOW_PRIVATE_CLONE_HOSTS: "false"
   API_INDEX_ALLOW_LOOPBACK_CLONE_HOSTS: "false"
+  API_INDEX_TRUST_PROXY_HEADERS: "false"
   PORTAL_TICKET_TTL_SECONDS: "3600"
   INDEXER_MAX_CONCURRENCY: "2"
   INDEXER_MAX_MIRROR_DISK_MB: "4096"
@@ -62,6 +71,7 @@ config:
   INDEXER_ALLOW_LOOPBACK_CLONE_HOSTS: "false"
   CONSOLE_COOKIE_SECURE: "true"
   CONSOLE_PUBLIC_ORIGIN: ""
+  CONSOLE_TRUST_PROXY_HEADERS: "false"
   LOG_LEVEL: "INFO"
 
 # Trust-boundary partitioned Secrets. Provision real Secrets out-of-band via External Secrets Operator,
@@ -87,6 +97,7 @@ secrets:
       RUSTFS_SECRET_KEY: ""
       S3_ACCESS_KEY_ID: ""
       S3_SECRET_ACCESS_KEY: ""
+      S3_SESSION_TOKEN: ""
     api:
       ADMIN_API_TOKEN: ""
       PORTAL_SIGNING_SECRET: ""
@@ -99,8 +110,6 @@ secrets:
       EMBED_INTERNAL_TOKEN: ""
       GITHUB_TOKEN: ""
       GITLAB_TOKEN: ""
-      GITHUB_WEBHOOK_SECRET: ""
-      GITLAB_WEBHOOK_TOKEN: ""
     console:
       CONSOLE_SESSION_SECRET: ""
 
@@ -142,7 +151,7 @@ rustfs:
   enabled: true
   image:
     repository: rustfs/rustfs
-    tag: latest
+    tag: "1.1.0"
   replicaCount: 1
   ports:
     s3Api: 9000
@@ -178,6 +187,7 @@ externalS3:
   bucket: "eidos-snapshots"
   region: "us-east-1"
   forcePathStyle: "false"
+  autoCreateBucket: "false"
   egressCIDRs: []
   egressPort: 443
 
@@ -222,6 +232,13 @@ svcEmbed:
     repository: ghcr.io/mchawa/eidos-factory/svc-embed
     tag: "0.1"
   port: 8082
+  terminationGracePeriodSeconds: 45
+  preStopSleepSeconds: 5
+  startupProbe:
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 30
   securityContext:
     runAsNonRoot: true
     runAsUser: 1000
@@ -325,7 +342,8 @@ webConsole:
 migrations:
   enabled: true
   backoffLimit: 3
-  ttlSecondsAfterFinished: 600
+  activeDeadlineSeconds: 600
+  ttlSecondsAfterFinished: 86400
   helmHooks:
     # Keep false for fresh installs with bundled postgresql/rustfs (migrate.sh waits for DB/S3).
     # Set true only for upgrades or external DB/S3 where ConfigMap, Secrets, PG, and S3 already exist.
@@ -342,7 +360,8 @@ migrations:
 modelSeed:
   enabled: true
   backoffLimit: 3
-  ttlSecondsAfterFinished: 600
+  activeDeadlineSeconds: 1800
+  ttlSecondsAfterFinished: 86400
   helmHooks:
     # Keep false for fresh installs with bundled rustfs (model_seed waits up to EMBED_SEED_STORAGE_WAIT_SECONDS).
     # Set true only for upgrades or external S3 where ConfigMap, Secrets, and S3 already exist.

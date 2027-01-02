@@ -127,6 +127,11 @@ spec:
                   name: {{ include "eidos-factory.configMapName" . }}
                   key: CONSOLE_PUBLIC_ORIGIN
                   optional: true
+            - name: CONSOLE_TRUST_PROXY_HEADERS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: CONSOLE_TRUST_PROXY_HEADERS
             - name: TMPDIR
               value: /tmp
           volumeMounts:

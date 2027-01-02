@@ -20,15 +20,22 @@ data:
   {{- range $key, $val := .Values.config }}
   {{- if and $.Values.externalS3.enabled (eq $key "S3_ENDPOINT_URL") }}
   S3_ENDPOINT_URL: {{ $.Values.externalS3.endpointUrl | quote }}
-  {{- else if and $.Values.externalS3.enabled (eq $key "S3_PUBLIC_ENDPOINT_URL") }}
-  S3_PUBLIC_ENDPOINT_URL: {{ $.Values.externalS3.publicEndpointUrl | quote }}
+  {{- else if eq $key "S3_PUBLIC_ENDPOINT_URL" }}
+  {{- if and (not $.Values.externalS3.enabled) $val }}
+  S3_PUBLIC_ENDPOINT_URL: {{ $val | quote }}
+  {{- end }}
   {{- else if and $.Values.externalS3.enabled (eq $key "S3_BUCKET") }}
   S3_BUCKET: {{ $.Values.externalS3.bucket | quote }}
   {{- else if and $.Values.externalS3.enabled (eq $key "S3_REGION") }}
   S3_REGION: {{ $.Values.externalS3.region | quote }}
   {{- else if and $.Values.externalS3.enabled (eq $key "S3_FORCE_PATH_STYLE") }}
   S3_FORCE_PATH_STYLE: {{ $.Values.externalS3.forcePathStyle | quote }}
+  {{- else if and $.Values.externalS3.enabled (eq $key "S3_AUTO_CREATE_BUCKET") }}
+  S3_AUTO_CREATE_BUCKET: {{ $.Values.externalS3.autoCreateBucket | default "false" | quote }}
   {{- else }}
   {{ $key }}: {{ $val | quote }}
   {{- end }}
+  {{- end }}
+  {{- if and .Values.externalS3.enabled .Values.externalS3.publicEndpointUrl }}
+  S3_PUBLIC_ENDPOINT_URL: {{ .Values.externalS3.publicEndpointUrl | quote }}
   {{- end }}

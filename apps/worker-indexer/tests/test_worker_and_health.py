@@ -766,7 +766,8 @@ def test_config_cli_entrypoint_and_dockerfile(tmp_path: Path) -> None:
     assert 'UV_TOOL_DIR="/opt/eidos/uv-tools"' in content
     assert 'UV_TOOL_BIN_DIR="/opt/eidos/bin"' in content
     assert "COPY apps/worker-indexer/alembic apps/worker-indexer/alembic" in content
-    assert "COPY apps/worker-indexer/scripts apps/worker-indexer/scripts" in content
+    assert "COPY apps/worker-indexer/scripts/migrate.sh apps/worker-indexer/scripts/migrate.sh" in content
+    assert "makemigrations.sh" not in content
     assert "EXPOSE 8083" in content
     assert 'CMD ["python", "-m", "worker_indexer", "--host", "0.0.0.0", "--port", "8083"]' in content
 

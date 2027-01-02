@@ -1,6 +1,6 @@
 # `api-index`
 
-Stateless HTTP API service (`apps/api-index/`, port `8081`) distributing immutable compressed Eidos SQLite snapshots, proxying warm Harrier ONNX embeddings to `svc-embed`, ingesting GitHub/GitLab push webhooks, and serving the `/v1/admin/*` management API for `web-console`.
+Stateless HTTP API service (`apps/api-index/`, port `8081`) distributing immutable compressed per-branch Eidos SQLite snapshots, serving sandboxed static Eidos Portals, proxying warm embeddings to `svc-embed` (Harrier ONNX or OpenAI-compatible HTTP upstream), ingesting GitHub/GitLab push webhooks, and serving the `/v1/admin/*` management API (including credential profiles and org/group discovery sources) for `web-console`.
 
 Distribution name: `eidos-factory-api-index` · Import root: `api_index` · Source docs: `apps/api-index/docs/`
 

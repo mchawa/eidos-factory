@@ -338,6 +338,8 @@ def test_mirror_lru_eviction_and_leader_elected_poller(tmp_path: Path) -> None:
         assert jobs_after[0].requested_sha == new_head
 
     asyncio.run(_run())
+    # 4. Multi-branch tracked_branches glob polling, legacy last_remote_sha fallback, and is_branch_head tracking
+    _assert_multibranch_poller_upgrade_fallback_and_mirror_branch_head(tmp_path / "multibranch")
 
 
 def test_mirror_cache_and_poller_edge_cases(tmp_path: Path) -> None:
@@ -414,10 +416,11 @@ def test_mirror_cache_and_poller_edge_cases(tmp_path: Path) -> None:
     asyncio.run(_run())
 
 
-def test_multibranch_poller_upgrade_fallback_and_mirror_branch_head(tmp_path: Path) -> None:
-    """RepoPoller discovers matching refs via ls-remote --heads, honors legacy last_remote_sha fallback, and MirrorCache tracks is_branch_head."""
+def _assert_multibranch_poller_upgrade_fallback_and_mirror_branch_head(tmp_path: Path) -> None:
+    """Shared assertions: RepoPoller ls-remote --heads glob matching, legacy last_remote_sha fallback, and is_branch_head."""
 
     async def _run() -> None:
+        tmp_path.mkdir(parents=True, exist_ok=True)
         origins_dir = tmp_path / "origins"
         origin, main_shas = _create_bare_repo(origins_dir, "multi", payload_kb=4, commits=2)
         work = origins_dir / "multi-src" if (origins_dir / "multi-src").exists() else origins_dir / "multi-work"
@@ -503,8 +506,13 @@ def test_multibranch_poller_upgrade_fallback_and_mirror_branch_head(tmp_path: Pa
     asyncio.run(_run())
 
 
+def test_multibranch_poller_upgrade_fallback_and_mirror_branch_head(tmp_path: Path) -> None:
+    """RepoPoller discovers matching refs via ls-remote --heads, honors legacy last_remote_sha fallback, and MirrorCache tracks is_branch_head."""
+    _assert_multibranch_poller_upgrade_fallback_and_mirror_branch_head(tmp_path)
+
+
 def test_mirror_df_conflict_safety_and_ls_remote_tab_parsing(tmp_path: Path) -> None:
-    """MirrorCache uses flat scratch ref refs/eidos/target so replacing branch 'release' with 'release/2.x' never causes a Git D/F conflict."""
+    """MirrorCache uses flat per-job scratch refs (refs/eidos/job-...) so replacing branch 'release' with 'release/2.x' never causes a Git D/F conflict."""
     origins_dir = tmp_path / "origins"
     origin, _ = _create_bare_repo(origins_dir, "df-repo", payload_kb=4, commits=1)
     work = origins_dir / "df-repo-work"

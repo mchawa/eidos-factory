@@ -356,6 +356,10 @@ def test_snapshot_scoped_auth_etag_headers_and_presign_redirect(tmp_path: Path) 
         assert redir.headers["x-eidos-embedding-schema-version"] == "harrier-v1"
         assert redir.headers["x-eidos-has-embeddings"] == "true"
 
+    # Multi-branch invariant assertions: untruncated branch_snapshots, ?branch= lookup + default fallback,
+    # and 404 available_snapshots branch/schema_version filtering.
+    _assert_branch_snapshots_untruncated_and_404_filters(tmp_path / "multibranch")
+
 
 class _CountingClientStore(InMemoryApiIndexRepository):
     """Counting InMemoryApiIndexRepository subclass to assert query batching and settings caching."""
@@ -1257,8 +1261,8 @@ def test_multi_schema_same_commit_sha_disambiguation_and_deduplication(tmp_path:
         assert resp_v4_missing.json()["available_snapshots"] == []
 
 
-def test_branch_snapshots_not_truncated_by_max_per_repo_and_404_filters_branch_and_schema(tmp_path: Path) -> None:
-    """M2: GET /v1/repos returns all active branches' is_latest snapshots beyond max_snapshots, and 404 filters branch/schema_version."""
+def _assert_branch_snapshots_untruncated_and_404_filters(tmp_path: Path) -> None:
+    """Shared assertions for untruncated branch_snapshots, ?branch= resolution, and 404 branch/schema filtering."""
     store = InMemoryApiIndexRepository()
     fs_store = FilesystemSnapshotStore(tmp_path / "snaps")
     base_ts = datetime(2027, 1, 2, 10, 0, tzinfo=UTC)
@@ -1364,6 +1368,7 @@ def test_branch_snapshots_not_truncated_by_max_per_repo_and_404_filters_branch_a
         # Even though max_snapshots=1, GET /v1/repos returns ALL 4 active branches in branch_snapshots!
         repos_body = client.get("/v1/repos", headers=headers).json()
         item = repos_body["items"][0]
+        assert item["tracked_branches"] == ["main", "release/*"]
         assert item["latest_snapshot"]["branch"] == "main"
         assert [s["branch"] for s in item["branch_snapshots"]] == [
             "main",
@@ -1372,6 +1377,15 @@ def test_branch_snapshots_not_truncated_by_max_per_repo_and_404_filters_branch_a
             "release/3.x",
         ]
         assert len(item["available_snapshots"]) == 1
+
+        # Omitted ?branch= defaults strictly to repo.default_branch; explicit ?branch= selects that branch
+        default_resp = client.get(f"/v1/repos/{repo_id}/index-snapshot?sha=latest", headers=headers)
+        assert default_resp.status_code == 200
+        assert default_resp.headers["x-eidos-branch"] == "main"
+        rel2_resp = client.get(f"/v1/repos/{repo_id}/index-snapshot?sha=latest&branch=release/2.x", headers=headers)
+        assert rel2_resp.status_code == 200
+        assert rel2_resp.headers["x-eidos-branch"] == "release/2.x"
+        assert rel2_resp.headers["x-eidos-commit-sha"] == sha_rel2_v5
 
         # 404 with ?branch=release/2.x&schema_version=4 returns ONLY release/2.x schema_version=4 (not crowded out by v5 or other branches!)
         miss_rel2_v4 = client.get(
@@ -1400,3 +1414,8 @@ def test_branch_snapshots_not_truncated_by_max_per_repo_and_404_filters_branch_a
         )
         assert miss_unknown_br.status_code == 404
         assert miss_unknown_br.json()["available_snapshots"] == []
+
+
+def test_branch_snapshots_not_truncated_by_max_per_repo_and_404_filters_branch_and_schema(tmp_path: Path) -> None:
+    """M2: GET /v1/repos returns all active branches' is_latest snapshots beyond max_snapshots, and 404 filters branch/schema_version."""
+    _assert_branch_snapshots_untruncated_and_404_filters(tmp_path)

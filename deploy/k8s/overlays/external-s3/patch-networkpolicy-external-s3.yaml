@@ -1,7 +1,15 @@
-# JSON 6902 patch adding public HTTPS (TCP 443) egress to reach external S3/GCS/R2 endpoints
-# while preserving private/CGNAT/link-local/metadata CIDR exclusions.
-- op: add
-  path: /spec/egress/-
+# JSON 6902 patch verifying and replacing the bundled `object-storage:9000` egress rule (`/spec/egress/1`)
+# with public HTTPS (TCP 443) egress for external AWS S3 / GCS / Cloudflare R2 while preserving
+# private/CGNAT/link-local/metadata CIDR exclusions (no dangling RustFS egress rules remain).
+#
+# For private VPC / on-prem S3, MinIO, or standalone RustFS endpoints on RFC1918 CIDRs or custom ports,
+# override `ipBlock.cidr` (remove `except`) and `ports[0].port` in your cluster overlay, and mirror the
+# same CIDR/port rule onto `model-seed-egress` and `worker-indexer-egress`.
+- op: test
+  path: /spec/egress/1/to/0/podSelector/matchLabels/app.kubernetes.io~1component
+  value: object-storage
+- op: replace
+  path: /spec/egress/1
   value:
     to:
       - ipBlock:

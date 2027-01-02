@@ -247,6 +247,9 @@ def test_github_and_gitlab_push_webhooks_verify_and_coalesce_jobs(tmp_path: Path
         assert gl_ok.status_code == 202
         assert gl_ok.json()["repo_id"] == gl_repo.id
 
+    # 10. Multi-branch tracked_branches glob matching & independent per-(repo_id, branch) coalescing
+    _assert_webhooks_multibranch_glob_and_coalescing(tmp_path / "multibranch")
+
 
 def test_webhook_rejects_disallowed_or_missing_secret_env(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     """H1: Pre-auth secret resolution failures return uniform 401 (never 403/503 oracle) and log details server-side."""
@@ -714,8 +717,8 @@ def test_webhook_parsers_unit_edge_cases() -> None:
     )
 
 
-def test_webhooks_multibranch_glob_and_independent_coalescing(tmp_path: Path) -> None:
-    """Push webhooks matching tracked_branches enqueue per (repo_id, branch) without overwriting other branches."""
+def _assert_webhooks_multibranch_glob_and_coalescing(tmp_path: Path) -> None:
+    """Shared assertions for multi-branch tracked_branches glob matching and independent per-branch coalescing."""
     store = InMemoryApiIndexRepository()
     fs_store = FilesystemSnapshotStore(tmp_path / "snaps")
     gh_repo = asyncio.run(
@@ -805,3 +808,8 @@ def test_webhooks_multibranch_glob_and_independent_coalescing(tmp_path: Path) ->
         assert gl_resp.status_code == 202
         gl_jobs = asyncio.run(store.list_jobs(repo_id=gl_repo.id, status="queued"))
         assert len(gl_jobs) == 1 and gl_jobs[0].branch == "release/3.0"
+
+
+def test_webhooks_multibranch_glob_and_independent_coalescing(tmp_path: Path) -> None:
+    """Push webhooks matching tracked_branches enqueue per (repo_id, branch) without overwriting other branches."""
+    _assert_webhooks_multibranch_glob_and_coalescing(tmp_path)

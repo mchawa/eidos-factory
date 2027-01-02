@@ -30,7 +30,7 @@ jobs:
       - name: Run prek hooks
         uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
         with:
-          prek-version: "latest-known"
+          prek-version: "0.6.1"
 
   test:
     name: Lint, Typecheck & Test
@@ -57,8 +57,8 @@ jobs:
 
       - name: Ruff check & format check
         run: |
-          uv run ruff check packages apps tests
-          uv run ruff format --check packages apps tests
+          uv run ruff check packages apps tests docs
+          uv run ruff format --check packages apps tests docs
 
       - name: Type check (ty)
         run: uv run ty check
@@ -145,6 +145,59 @@ jobs:
           pnpm run typecheck
           pnpm run test
           pnpm run build
+
+  k8s-manifests:
+    name: Kubernetes Manifests (Kustomize & Helm)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install SHA-256 pinned kubectl, helm, and kubeconform
+        run: |
+          set -euo pipefail
+          BIN_DIR="${RUNNER_TEMP}/k8s-bin"
+          mkdir -p "$BIN_DIR"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
+          KUBECTL_SHA256="1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd"
+          HELM_SHA256="6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656"
+          KUBECONFORM_SHA256="9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883"
+
+          curl -fsSL -o "${TMP_DIR}/kubectl" "https://dl.k8s.io/release/v1.38.0/bin/linux/amd64/kubectl"
+          printf '%s  %s\n' "$KUBECTL_SHA256" "${TMP_DIR}/kubectl" | sha256sum -c -
+          install -m 0755 "${TMP_DIR}/kubectl" "${BIN_DIR}/kubectl"
+
+          curl -fsSL -o "${TMP_DIR}/helm.tar.gz" "https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz"
+          printf '%s  %s\n' "$HELM_SHA256" "${TMP_DIR}/helm.tar.gz" | sha256sum -c -
+          tar -xzf "${TMP_DIR}/helm.tar.gz" -C "$TMP_DIR" linux-amd64/helm
+          install -m 0755 "${TMP_DIR}/linux-amd64/helm" "${BIN_DIR}/helm"
+
+          curl -fsSL -o "${TMP_DIR}/kubeconform.tar.gz" "https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz"
+          printf '%s  %s\n' "$KUBECONFORM_SHA256" "${TMP_DIR}/kubeconform.tar.gz" | sha256sum -c -
+          tar -xzf "${TMP_DIR}/kubeconform.tar.gz" -C "$TMP_DIR" kubeconform
+          install -m 0755 "${TMP_DIR}/kubeconform" "${BIN_DIR}/kubeconform"
+
+          printf '%s\n' "$BIN_DIR" >> "$GITHUB_PATH"
+
+      - name: Validate Kustomize base & overlays and Helm chart
+        run: |
+          set -euo pipefail
+          kubectl kustomize deploy/k8s/base | kubeconform -strict -summary
+          kubectl kustomize deploy/k8s/overlays/external-s3 | kubeconform -strict -summary
+          helm lint --strict deploy/helm/eidos-factory
+          helm template eidos-factory deploy/helm/eidos-factory | kubeconform -strict -ignore-missing-schemas -summary
+          helm template eidos-factory deploy/helm/eidos-factory \
+            --set externalS3.enabled=true \
+            --set rustfs.enabled=false | kubeconform -strict -ignore-missing-schemas -summary
+          helm template eidos-factory deploy/helm/eidos-factory \
+            --set config.EMBED_BACKEND=openai_compat | kubeconform -strict -ignore-missing-schemas -summary
+          helm template eidos-factory deploy/helm/eidos-factory \
+            -f deploy/helm/eidos-factory/values-victoriastack.yaml | kubeconform -strict -ignore-missing-schemas -summary
 
   compose-smoke:
     name: Container Builds & Live Compose E2E Smoke
@@ -273,6 +326,8 @@ jobs:
               test "$(id -u)" = "1000"
               git --version
               eidos --version
+              python -c "import importlib.util, sys; bad = [m for m in (\"onnxruntime\", \"tokenizers\", \"torch\", \"transformers\", \"huggingface_hub\") if importlib.util.find_spec(m)]; sys.exit(f\"unexpected ML packages in worker-indexer: {bad}\" if bad else 0)"
+              /opt/eidos/uv-tools/eidos-ai/bin/python -c "import importlib.util, sys; bad = [m for m in (\"onnxruntime\", \"tokenizers\", \"torch\", \"transformers\", \"huggingface_hub\") if importlib.util.find_spec(m)]; sys.exit(f\"unexpected ML packages in worker-indexer eidos-ai venv: {bad}\" if bad else 0)"
             '
 
           SMOKE_ADMIN_TOKEN="$ADMIN_TOK" SMOKE_EMBED_TOKEN="$EMBED_TOK" python3 - <<'PY'

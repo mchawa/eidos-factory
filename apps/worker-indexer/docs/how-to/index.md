@@ -33,7 +33,7 @@ Edit `apps/worker-indexer/src/worker_indexer/db/models.py` (`WORKER_INDEXER_META
 - Set `INDEXER_MAX_CONCURRENCY` (default `2`) to control simultaneous repository builds per replica.
 - Set `INDEXER_MAX_MIRROR_DISK_MB` (default `4096`) to bound shallow bare Git mirrors under `${INDEXER_WORK_DIR}/mirrors/`.
 - Set `INDEXER_POLLER_ENABLED=true` and `INDEXER_POLL_CONCURRENCY=8` to run bounded parallel `git ls-remote` polling under PostgreSQL leader election (`POLLER_LEADER_LOCK_KEY`).
-- Set `INDEXER_ORPHAN_GC_INTERVAL_SECONDS` (default `3600`) and `INDEXER_ORPHAN_MIN_AGE_SECONDS` (floor `max(3600, 2 * INDEXER_LEASE_SECONDS)`) to periodically remove unreferenced grace-aged objects under `snapshots/`.
+- Set `INDEXER_ORPHAN_GC_INTERVAL_SECONDS` (default `3600`) and `INDEXER_ORPHAN_MIN_AGE_SECONDS` (floor `max(3600, 2 * INDEXER_LEASE_SECONDS)`) to periodically remove unreferenced grace-aged objects under `snapshots/` and `portals/` under dedicated `ORPHAN_GC_LEADER_LOCK_KEY`.
 
 ## Run the test suite
 

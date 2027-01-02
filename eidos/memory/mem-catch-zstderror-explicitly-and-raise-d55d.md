@@ -12,14 +12,14 @@ targets:
   paths:
     - apps/svc-embed/src/svc_embed/services/pool.py
     - apps/worker-indexer/src/worker_indexer/services/builder.py
-verified_at: "2026-12-30"
-verified_commit: 64ab986b7f3002846aed119d847e6a53d7301ccb
+verified_at: "2027-01-02"
+verified_commit: 8e5c99886ffc21f60dbf3931cee58d4ec0f51cbe
 ---
 # Memory: Catch ZstdError explicitly and raise asyncio StreamReader limit for stdio workers
 
 ## Guidance
 
-In Python 3.14, compression.zstd.ZstdError subclasses Exception directly (not OSError or ValueError), so fail-open zstd readers must explicitly catch zstd.ZstdError. For persistent stdio JSON-lines subprocesses (such as EmbeddingServer), pass an explicit limit (e.g. 4 MiB) to asyncio.create_subprocess_exec instead of the 64 KiB StreamReader default and continuously drain stderr in a bounded background task so >64 KiB responses or verbose stderr cannot raise ValueError or deadlock the worker.
+In Python 3.14, compression.zstd.ZstdError subclasses Exception directly (not OSError or ValueError), so fail-open zstd readers must explicitly catch zstd.ZstdError. For persistent stdio JSON-lines subprocesses (such as EmbeddingWorkerPool spawning python -m svc_embed.services.harrier), pass an explicit limit (e.g. 4 MiB) to asyncio.create_subprocess_exec instead of the 64 KiB StreamReader default and continuously drain stderr in a bounded background task so >64 KiB responses or verbose stderr cannot raise ValueError or deadlock the worker.
 
 ## Why
 

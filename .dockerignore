@@ -14,3 +14,12 @@ docs/site
 eidos/.cache
 .companion_repos
 deploy/compose/.env
+deploy/compose/.env.*
+!deploy/compose/.env.*.example
+apps/*/.env
+apps/*/.env.*
+!apps/*/.env.*.example
+apps/*/config/.env
+apps/*/config/.env.*
+!apps/*/config/.env.example
+!apps/*/config/.env.*.example

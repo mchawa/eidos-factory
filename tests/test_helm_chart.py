@@ -557,9 +557,25 @@ def test_helm_chart_metadata_values_schema_and_configmap_parity() -> None:
             schema,
         )
 
-    # Values config defaults must match deploy/k8s/base/configmap.yaml 1-to-1.
+    # Values config defaults must match deploy/k8s/base/configmap.yaml 1-to-1 and omit orphaned keys.
     k8s_cm = _load_yaml_dict((REPO_ROOT / "deploy/k8s/base/configmap.yaml").read_text(encoding="utf-8"))
     assert values["config"] == k8s_cm["data"]
+    assert "POSTGRES_HOST" not in values["config"]
+    assert "POSTGRES_PORT" not in values["config"]
+    assert "S3_PUBLIC_ENDPOINT_URL" not in values["config"]
+    assert values["config"]["S3_AUTO_CREATE_BUCKET"] == "true"
+    assert values["config"]["EMBED_BACKEND"] == "harrier"
+    assert values["rustfs"]["image"]["tag"] == "1.1.0"
+    assert values["svcEmbed"]["terminationGracePeriodSeconds"] == 45
+    assert values["svcEmbed"]["preStopSleepSeconds"] == 5
+    assert values["svcEmbed"]["startupProbe"]["failureThreshold"] >= 30
+    assert values["migrations"]["activeDeadlineSeconds"] == 600
+    assert values["migrations"]["ttlSecondsAfterFinished"] == 86400
+    assert values["modelSeed"]["activeDeadlineSeconds"] == 1800
+    assert values["modelSeed"]["ttlSecondsAfterFinished"] == 86400
+    assert values["externalS3"]["autoCreateBucket"] == "false"
+    assert "GITHUB_WEBHOOK_SECRET" not in values["secrets"]["data"]["indexer"]
+    assert "GITLAB_WEBHOOK_TOKEN" not in values["secrets"]["data"]["indexer"]
 
     # Default fresh-install & secret safety checks.
     assert values["secrets"]["create"] is False
@@ -633,6 +649,29 @@ def test_helm_templates_balanced_hardened_and_isolated() -> None:
     assert 'checksum/config: {{ include "eidos-factory.configChecksum" . | quote }}' in (
         TEMPLATES_DIR / "web-console.yaml"
     ).read_text(encoding="utf-8")
+
+    # svc-embed template guards Harrier S3 secrets without optional: true and includes C3 startupProbe + preStop.
+    embed_tpl = (TEMPLATES_DIR / "svc-embed.yaml").read_text(encoding="utf-8")
+    assert "startupProbe:" in embed_tpl
+    assert "preStop:" in embed_tpl
+    assert "terminationGracePeriodSeconds:" in embed_tpl
+    assert '{{- if eq $embedBackend "harrier" }}' in embed_tpl
+    harrier_s3_block = embed_tpl.split('{{- if eq $embedBackend "harrier" }}', 1)[1].split("{{- end }}", 1)[0]
+    assert "key: S3_ACCESS_KEY_ID" in harrier_s3_block
+    assert "key: S3_SECRET_ACCESS_KEY" in harrier_s3_block
+    s3_key_chunk = harrier_s3_block.split("name: S3_SESSION_TOKEN", 1)[0]
+    assert "optional: true" not in s3_key_chunk
+
+    # Migrate and model-seed templates declare activeDeadlineSeconds and ttlSecondsAfterFinished.
+    for job_tpl in ("migrate-jobs.yaml", "model-seed-job.yaml"):
+        jt_text = (TEMPLATES_DIR / job_tpl).read_text(encoding="utf-8")
+        assert "activeDeadlineSeconds:" in jt_text, job_tpl
+        assert "ttlSecondsAfterFinished:" in jt_text, job_tpl
+
+    # worker-indexer template omits webhook secrets (M20).
+    wi_tpl = (TEMPLATES_DIR / "worker-indexer.yaml").read_text(encoding="utf-8")
+    assert "GITHUB_WEBHOOK_SECRET" not in wi_tpl
+    assert "GITLAB_WEBHOOK_TOKEN" not in wi_tpl
 
     # model-seed-job omits EMBED_SEED_STAGING_DIR when offline.enabled=true.
     ms_text = (TEMPLATES_DIR / "model-seed-job.yaml").read_text(encoding="utf-8")

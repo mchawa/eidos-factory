@@ -9,18 +9,18 @@
   - `configmap.yaml` — non-secret configuration (`S3_*`, `API_INDEX_URL`, `EMBED_*`, `INDEXER_*`).
   - `secret.example.yaml` — **6 least-privilege Secrets** partitioned by trust boundary (`db`, `storage`, `api`, `embed`, `indexer`, `console`), plus optional `eidos-factory-github-app-secrets` mounted read-only into `worker-indexer` only. Intentionally omitted from `kustomization.yaml`.
   - `postgres.yaml` — PostgreSQL 18 `StatefulSet` (UID/GID/fsGroup `70`, `PGDATA=/var/lib/postgresql/18/docker`, 20Gi PVC).
-  - `rustfs.yaml` — Apache-2.0 RustFS `StatefulSet` (UID/GID/fsGroup `10001`, ports `9000`/`9001`, 50Gi PVC).
-  - `migrate-job.yaml` — two independent per-service `Job`s: `eidos-factory-migrate-api-index` (`/app/apps/api-index/scripts/migrate.sh`: `python -m api_index.db.migrate` + idempotent S3 bucket initialization) and `eidos-factory-migrate-worker-indexer` (`/app/apps/worker-indexer/scripts/migrate.sh`: `python -m worker_indexer.db.migrate`).
-  - `model-seed-job.yaml` — one-shot idempotent CPU/ONNX `Job` (`eidos-factory-model-seed`, running `python -m svc_embed.services.model_seed`) that downloads pinned Harrier ONNX weights directly over HTTPS, uploads payload artifacts first, and publishes `model-manifest.json` last into RustFS/S3 (required only for default `EMBED_BACKEND=harrier`; skipped in `openai_compat` mode).
+  - `rustfs.yaml` — Apache-2.0 RustFS `StatefulSet` (`rustfs/rustfs:1.1.0`, UID/GID/fsGroup `10001`, ports `9000`/`9001`, 50Gi PVC).
+  - `migrate-job.yaml` — two independent per-service `Job`s with bounded `activeDeadlineSeconds: 600` and `ttlSecondsAfterFinished: 86400`: `eidos-factory-migrate-api-index` (`/app/apps/api-index/scripts/migrate.sh`: `python -m api_index.db.migrate` + conditional idempotent S3 bucket initialization honoring `S3_AUTO_CREATE_BUCKET`) and `eidos-factory-migrate-worker-indexer` (`/app/apps/worker-indexer/scripts/migrate.sh`: `python -m worker_indexer.db.migrate`).
+  - `model-seed-job.yaml` — one-shot idempotent CPU/ONNX `Job` (`eidos-factory-model-seed`, `activeDeadlineSeconds: 1800`, `ttlSecondsAfterFinished: 86400`, running `python -m svc_embed.services.model_seed`) that downloads pinned Harrier ONNX weights directly over HTTPS, uploads payload artifacts first, and publishes `model-manifest.json` last into RustFS/S3 (required only for default `EMBED_BACKEND=harrier`; skipped in `openai_compat` mode).
   - `api-index.yaml` — `Service` (`:8081`), `Deployment` (`replicas: 2`), `HPA` (`2..10`), `PDB` (`minAvailable: 1`).
-  - `svc-embed.yaml` — `Service` (`:8082`), `Deployment` (`replicas: 2`, **zero `DATABASE_URL`**, `HF_HUB_OFFLINE=1`, default `EMBED_BACKEND=harrier` or optional `EMBED_BACKEND=openai_compat`), `HPA` (`2..8`), `PDB` (`minAvailable: 1`).
-  - `worker-indexer.yaml` — `Service` (`:8083`), `Deployment` (`replicas: 2`), `HPA` (`2..10`), `PDB` (`minAvailable: 1`).
+  - `svc-embed.yaml` — `Service` (`:8082`), `Deployment` (`replicas: 2`, **zero `DATABASE_URL`**, `HF_HUB_OFFLINE=1`, `startupProbe` + `preStop` sleep + `terminationGracePeriodSeconds: 45`, required non-optional S3 secrets in default `EMBED_BACKEND=harrier` mode or optional `EMBED_BACKEND=openai_compat`), `HPA` (`2..8`), `PDB` (`minAvailable: 1`).
+  - `worker-indexer.yaml` — `Service` (`:8083`), `Deployment` (`replicas: 2`, zero webhook verification secrets), `HPA` (`2..10`), `PDB` (`minAvailable: 1`).
   - `web-console.yaml` — `Service` (`:3000`), `Deployment` (`replicas: 2`, **zero `DATABASE_URL`**), `PDB` (`minAvailable: 1`).
-  - `networkpolicy.yaml` — strict least-privilege Ingress + Egress policies for all 8 components (`svc-embed` egress is strictly DNS + RustFS `:9000` with zero internet egress by default; `model-seed` egress allows DNS + RustFS `:9000` + public HTTPS `:443`).
+  - `networkpolicy.yaml` — strict least-privilege Ingress + Egress policies for all 8 components (`svc-embed-ingress` allows `api-index`, `worker-indexer`, and `monitoring` namespace scrapers on `:8082`; `worker-indexer-ingress` restricts `:8083` to `monitoring` namespace and same-namespace pods; `svc-embed-egress` is strictly DNS + RustFS `:9000` with zero internet egress by default; `model-seed` egress allows DNS + RustFS `:9000` + public HTTPS `:443`).
 - **`deploy/k8s/overlays/external-s3/`**:
-  - Deletes the bundled `rustfs` `StatefulSet`, `Service`, and `NetworkPolicy`.
-  - Patches `eidos-factory-config` for external AWS S3 / GCS / Cloudflare R2 / standalone RustFS.
-  - Extends `api-index-egress`, `svc-embed-egress`, and `migration-egress` with outbound public HTTPS (`TCP 443`, excluding private/CGNAT/metadata CIDRs).
+  - Uses explicit `target:` selectors (`namespace: eidos-factory`) to delete the bundled `rustfs` `StatefulSet`, `Service`, and `NetworkPolicy`.
+  - Patches `eidos-factory-config` for external AWS S3 / GCS / Cloudflare R2 / standalone RustFS (including `S3_AUTO_CREATE_BUCKET: "false"` for pre-provisioned least-privilege buckets).
+  - Replaces the bundled `object-storage:9000` egress rule (`op: test` + `op: replace`) with outbound public HTTPS (`TCP 443`, excluding private/CGNAT/metadata CIDRs) on `api-index-egress`, `svc-embed-egress`, and `migration-egress`, and removes (`op: test` + `op: remove`) the dangling `object-storage:9000` rule from `model-seed-egress` and `worker-indexer-egress`.
 
 ## 1. Provision Secrets
 
@@ -63,24 +63,34 @@ kubectl -n eidos-factory wait --for=condition=complete job/eidos-factory-model-s
 kubectl -n eidos-factory get pods,hpa,pdb
 ```
 
-On a fresh apply, `eidos-factory-model-seed` retries object storage readiness for up to `EMBED_SEED_STORAGE_WAIT_SECONDS` (default `120s`) while RustFS binds its PVC, and `svc-embed` pods hold `/readyz` at `503` while retrying sync every `EMBED_MODEL_SYNC_RETRY_SECONDS` (default `5s`) until `model-manifest.json` appears and passes SHA-256 verification—automatically warming workers without manual pod restarts.
+On a fresh apply, `api-index` and `worker-indexer` hold `/readyz` at `503` (verifying core PostgreSQL tables exist via `to_regclass`) until the migration Jobs finish, `eidos-factory-model-seed` retries object storage readiness for up to `EMBED_SEED_STORAGE_WAIT_SECONDS` (default `120s`) while RustFS binds its PVC, and `svc-embed` starts Harrier sync/warmup in a non-blocking background task (returning `200` on `/healthz` with `startupProbe` protection while holding `/readyz` at `503` and retrying with bounded exponential backoff until `model-manifest.json` passes SHA-256 verification) — automatically becoming ready without manual pod restarts.
 
-### Upgrading or Re-running `model-seed`
+### Upgrading or Re-running Migration Jobs & `model-seed`
 
-- **Immutable Job template**: Kubernetes forbids mutating a `Job`'s `spec.template` in place. Before re-applying manifests during image or model upgrades, remove the finished Job first:
+- **Immutable Job template (Delete Before Re-apply)**: Kubernetes forbids mutating an existing `Job`'s `spec.template` in place (HTTP `422`). Both migration Jobs (`activeDeadlineSeconds: 600`, `ttlSecondsAfterFinished: 86400`) and `eidos-factory-model-seed` (`activeDeadlineSeconds: 1800`, `ttlSecondsAfterFinished: 86400`) auto-clean after 24 hours, but during same-day image, schema, or model upgrades you **must** delete any existing finished Jobs before running `kubectl apply -k`:
 
   ```bash
-  kubectl -n eidos-factory delete job eidos-factory-model-seed --ignore-not-found
+  kubectl -n eidos-factory delete job \
+    eidos-factory-migrate-api-index \
+    eidos-factory-migrate-worker-indexer \
+    eidos-factory-model-seed \
+    --ignore-not-found
   kubectl apply -k deploy/k8s/base
+  kubectl -n eidos-factory wait --for=condition=complete \
+    job/eidos-factory-migrate-api-index \
+    job/eidos-factory-migrate-worker-indexer \
+    --timeout=180s
   ```
 
-- **GitOps (Argo CD / Flux)**: Annotate `eidos-factory-model-seed` in your cluster overlay as a PreSync hook (`argocd.argoproj.io/hook: PreSync` with `argocd.argoproj.io/hook-delete-policy: BeforeHookCreation`) or enable Flux `force: true` so the Job recreates cleanly on every sync.
+- **Helm & GitOps Hook Alternatives**:
+  - **Helm**: When using `deploy/helm/eidos-factory/` against external or pre-existing PostgreSQL/S3, set `--set migrations.helmHooks.enabled=true` (and `--set modelSeed.helmHooks.enabled=true` for `harrier` mode) to run migrations as ordered `pre-install,pre-upgrade` Helm hooks (`before-hook-creation` cleanup) before Deployments roll out.
+  - **Argo CD / Flux**: In Helm, set `--set argocd.enabled=true` to annotate both migrate Jobs (`sync-wave: "-2"`) and `model-seed` (`sync-wave: "-1"`) with `argocd.argoproj.io/hook: PreSync` and `argocd.argoproj.io/hook-delete-policy: BeforeHookCreation`. In raw Kustomize, add those same PreSync annotations in your cluster overlay or enable Flux `force: true` so Jobs recreate cleanly on every sync.
 - **Zero-downtime model upgrades**: Prefer an immutable versioned `EMBED_MODEL_S3_PREFIX` (for example `models/harrier-oss-v1-0.6b/quantized-v2`) rather than overwriting an active prefix in place so running `svc-embed` replicas keep serving cleanly while the new prefix is seeded and rolled out.
 - **Fully offline clusters (no internet egress on `model-seed`)**: Pre-populate a read-only PVC with the Harrier ONNX directory, mount it at `/staging`, remove TCP `443` from `model-seed-egress`, and override container `args` to `["python", "-m", "svc_embed.services.model_seed", "--local-dir", "/staging"]`.
 
 ## 3. Or Apply External S3 Overlay (AWS S3 / GCS / R2)
 
-Customize `deploy/k8s/overlays/external-s3/patch-configmap-external-s3.yaml` (`S3_ENDPOINT_URL`, `S3_BUCKET`, `S3_REGION`, `S3_FORCE_PATH_STYLE`), populate `eidos-factory-storage-secrets` with your S3/R2/GCS HMAC credentials, and apply:
+Customize `deploy/k8s/overlays/external-s3/patch-configmap-external-s3.yaml` (`S3_ENDPOINT_URL`, `S3_BUCKET`, `S3_REGION`, `S3_FORCE_PATH_STYLE`, `S3_AUTO_CREATE_BUCKET: "false"` for pre-provisioned least-privilege IAM buckets), populate `eidos-factory-storage-secrets` with your S3/R2/GCS HMAC credentials, and apply:
 
 ```bash
 kubectl apply -k deploy/k8s/overlays/external-s3
@@ -150,7 +160,7 @@ Every pod and container across `deploy/k8s/base/` enforces:
 - Explicit `sizeLimit` on every `emptyDir` volume and explicit CPU/memory `requests` + `limits`
 - Zero `envFrom` directives (every secret key is bound explicitly via `secretKeyRef`)
 
-## 5. Deploy with Helm (with Argo CD & Observability Pack)
+## 6. Deploy with Helm (with Argo CD & Observability Pack)
 
 `deploy/helm/eidos-factory/` ships a versioned Helm v3 chart (`apiVersion: v2`, `version: 0.1.0`) with strict JSON Schema validation (`values.schema.json`) mirroring every Kustomize security control above (`automountServiceAccountToken: false`, non-root UIDs `70`/`10001`/`1000`, `readOnlyRootFilesystem: true`, `capabilities.drop: ["ALL"]`, `defaultMode: 292` on the GitHub App Secret, `PORTAL_SIGNING_SECRET` strictly on `api-index`, and zero `envFrom`).
 

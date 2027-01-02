@@ -114,6 +114,21 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.secrets.existingSecrets.db }}
                   key: DATABASE_URL
+            - name: DB_POOL_SIZE
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: DB_POOL_SIZE
+            - name: DB_MAX_OVERFLOW
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: DB_MAX_OVERFLOW
+            - name: DB_POOL_RECYCLE
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: DB_POOL_RECYCLE
             - name: STORAGE_BACKEND
               valueFrom:
                 configMapKeyRef:
@@ -139,6 +154,11 @@ spec:
                 configMapKeyRef:
                   name: {{ include "eidos-factory.configMapName" . }}
                   key: S3_FORCE_PATH_STYLE
+            - name: S3_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: S3_TIMEOUT_SECONDS
             - name: S3_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:
@@ -149,6 +169,12 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.secrets.existingSecrets.storage }}
                   key: S3_SECRET_ACCESS_KEY
+            - name: S3_SESSION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecrets.storage }}
+                  key: S3_SESSION_TOKEN
+                  optional: true
             - name: EMBED_SERVICE_URL
               valueFrom:
                 configMapKeyRef:
@@ -272,18 +298,6 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.secrets.existingSecrets.indexer }}
                   key: GITLAB_TOKEN
-                  optional: true
-            - name: GITHUB_WEBHOOK_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.existingSecrets.indexer }}
-                  key: GITHUB_WEBHOOK_SECRET
-                  optional: true
-            - name: GITLAB_WEBHOOK_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.existingSecrets.indexer }}
-                  key: GITLAB_WEBHOOK_TOKEN
                   optional: true
             - name: LOG_LEVEL
               valueFrom:

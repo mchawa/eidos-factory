@@ -21,6 +21,9 @@
 | Variable | Default | Required On | Purpose |
 | :--- | :--- | :--- | :--- |
 | `DATABASE_URL` | — | `migrate-api-index`, `migrate-worker-indexer`, `api-index`, `worker-indexer` | PostgreSQL 18 connection URI (`postgresql://...` normalized to Psycopg v3 async driver). **Never set on `svc-embed` or `web-console`.** |
+| `DB_POOL_SIZE` | `5` | `api-index`, `worker-indexer` | Base SQLAlchemy async connection pool size per replica |
+| `DB_MAX_OVERFLOW` | `10` | `api-index`, `worker-indexer` | Max burst overflow connections above `DB_POOL_SIZE` per replica |
+| `DB_POOL_RECYCLE` | `1800` | `api-index`, `worker-indexer` | Connection recycle interval in seconds to prevent stale idle connections |
 | `POSTGRES_USER` | `eidos` | `postgres` | Database superuser / owner |
 | `POSTGRES_PASSWORD` | — | `postgres` | Database password |
 | `POSTGRES_DB` | `eidos_factory` | `postgres` | Database name |
@@ -36,7 +39,10 @@
 | `S3_REGION` | `us-east-1` | `s3` backend | AWS SigV4 credential scope region |
 | `S3_ACCESS_KEY_ID` | — | `s3` backend | S3 / RustFS access key |
 | `S3_SECRET_ACCESS_KEY` | — | `s3` backend | S3 / RustFS secret key |
+| `S3_SESSION_TOKEN` | *(unset)* | `s3` backend | Optional temporary AWS STS session token included in SigV4 signing (`X-Amz-Security-Token`) |
 | `S3_FORCE_PATH_STYLE` | `true` | `s3` backend | Must be `true` for RustFS (`:9000`); set `false` for virtual-hosted AWS S3 |
+| `S3_TIMEOUT_SECONDS` | `60` | `s3` backend | Per-request S3 HTTP timeout in seconds |
+| `S3_AUTO_CREATE_BUCKET` | `true` (`false` in `external-s3`) | `migrate-api-index` | Controls whether `migrate.sh` calls region-aware `ensure_bucket()`; set `false` (or `SKIP_BUCKET_ENSURE=true`) for pre-provisioned least-privilege IAM buckets |
 | `SNAPSHOT_LOCAL_DIR` | `.eidos-factory-snapshots` | `filesystem` backend | Local directory for unit tests and dev setups |
 | `RUSTFS_ACCESS_KEY` / `RUSTFS_SECRET_KEY` | — | `rustfs` | Root credentials for bundled RustFS container (UID `10001`) |
 
@@ -54,6 +60,7 @@
 | `GITLAB_WEBHOOK_TOKEN` | `""` | Default GitLab webhook token (referenced via repo/discovery `webhook_secret_env`) |
 | `API_INDEX_ALLOW_PRIVATE_CLONE_HOSTS` | `false` | Opt-in allowlist for private RFC1918/ULA hosts on `clone_url` and self-hosted discovery `api_base_url` (never relaxes cloud metadata/link-local blocks) |
 | `API_INDEX_ALLOW_LOOPBACK_CLONE_HOSTS` | `false` | Opt-in allowlist for loopback hosts on `clone_url` / discovery `api_base_url` (local dev/tests only) |
+| `API_INDEX_TRUST_PROXY_HEADERS` | `false` | Opt-in trust of `X-Forwarded-Host`/`X-Forwarded-Proto` for Portal CSP origin derivation when `server_settings.public_api_url` is unset |
 | `PORTAL_SIGNING_SECRET` | unset (falls back to HMAC-SHA256 subkey derived from `ADMIN_API_TOKEN`) | Optional HMAC-SHA256 secret signing `/v1/portal/{ticket}` capabilities; mounted strictly on `api-index` (`eidos-factory-api-secrets`), never on `worker-indexer`, `svc-embed`, or `web-console` |
 | `PORTAL_TICKET_TTL_SECONDS` | `3600` (`60..86400`) | Default lifetime in seconds for minted stateless portal viewing tickets |
 | `LOG_LEVEL` | `INFO` | Structured JSON log level |
@@ -80,7 +87,8 @@
 | `EMBED_QUERY_PREFIX` | `""` | `openai_compat` | Optional raw prefix prepended to `is_query=true` inputs (preserves trailing spaces, e.g. `"query: "`) |
 | `EMBED_DOC_PREFIX` | `""` | `openai_compat` | Optional raw prefix prepended to `is_query=false` inputs (preserves trailing spaces, e.g. `"passage: "`) |
 | `EMBED_STARTUP_TIMEOUT_SECONDS` | `120` | `harrier` | Startup/model-load timeout per worker subprocess |
-| `EMBED_MODEL_SYNC_RETRY_SECONDS` | `5` | `harrier` | Background retry interval when `svc-embed` is awaiting initial `model-manifest.json` seeding or RustFS readiness |
+| `EMBED_ONNX_INTRA_OP_THREADS` | *(auto)* | `harrier` | Optional explicit ONNX Runtime / BLAS intra-op thread count per worker (`>= 1`; defaults to cgroup CPU quota / `EMBED_WORKERS`, min `1`; `inter_op_num_threads=1`) |
+| `EMBED_MODEL_SYNC_RETRY_SECONDS` | `5` | `harrier` | Initial background retry interval (bounded exponential backoff with jitter up to `60s`) when `svc-embed` is awaiting initial `model-manifest.json` seeding or RustFS readiness |
 | `EIDOS_SEMANTIC_MODEL_DIR` | `/models` | `harrier` | Writable directory storing Harrier ONNX model artifacts |
 | `EIDOS_SEMANTIC_VARIANT` | `quantized` | `harrier` | Model variant passed to `svc_embed.services.harrier` and `model_seed` (verified against `model-manifest.json`) |
 | `HF_HUB_OFFLINE` | `1` (Compose/K8s) | `harrier` | When `1`, runs air-gapped and requires SHA-256 verification against `model-manifest.json` if `EMBED_MODEL_S3_PREFIX` is set |
@@ -102,6 +110,7 @@
 | `INDEXER_MAX_CONCURRENCY` | `2` | Concurrent indexing job slots per worker replica |
 | `INDEXER_MAX_MIRROR_DISK_MB` | `4096` | LRU disk budget for bare Git mirrors before oldest mirrors are evicted |
 | `INDEXER_LEASE_SECONDS` | `300` | PostgreSQL job lease TTL (heartbeats renew every `lease_seconds / 3`) |
+| `INDEXER_SHUTDOWN_GRACE_SECONDS` | `20` | Bounded graceful drain window on `SIGTERM` before cancelling active slots and releasing DB leases |
 | `INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS` | `120` | Per-job timeout for fail-open `eidos portal build -p eidos -o <dir> --no-single-file` subprocesses |
 | `INDEXER_ORPHAN_GC_INTERVAL_SECONDS` | `3600` | Interval between leader-elected unreferenced S3 object GC sweeps (`snapshots/` and `portals/`) |
 | `INDEXER_ORPHAN_MIN_AGE_SECONDS` | `3600` | Minimum age before deleting unreferenced S3 objects (clamped to `>= max(3600, 2 * lease_seconds)`) |
@@ -117,8 +126,7 @@
 | `INDEXER_DISCOVERY_MAX_BACKOFF_SECONDS` | `3600` | Maximum discovery error backoff ceiling |
 | `INDEXER_ALLOW_PRIVATE_CLONE_HOSTS` | `false` | Opt-in allowlist for private RFC1918/ULA hosts on Git mirrors and self-hosted discovery APIs (blocks cloud metadata/link-local) |
 | `INDEXER_ALLOW_LOOPBACK_CLONE_HOSTS` | `false` | Opt-in allowlist for loopback hosts on Git mirrors and discovery APIs (local dev/tests only) |
-| `GITHUB_TOKEN` / `GITLAB_TOKEN` | `""` | Read-only Forge PATs referenced via repo/profile/discovery `token_env` (ephemeral `0o700` `GIT_ASKPASS` and discovery API auth); GitHub App repos and Org discovery sources use short-lived cached installation tokens instead, and `webhook_token_env` isolates optional least-privilege webhook provisioning PATs |
-| `GITHUB_WEBHOOK_SECRET` / `GITLAB_WEBHOOK_TOKEN` | `""` | Optional webhook secrets mounted on `worker-indexer` only when a discovery source enables `auto_provision_webhook=true` |
+| `GITHUB_TOKEN` / `GITLAB_TOKEN` | `""` | Read-only Forge PATs referenced via repo/profile/discovery `token_env` (ephemeral `0o700` `GIT_ASKPASS` and discovery API auth); GitHub App repos and Org discovery sources use short-lived permission-scoped installation tokens instead, and `webhook_token_env` isolates optional least-privilege webhook provisioning PATs. Webhook verification secrets (`GITHUB_WEBHOOK_SECRET`/`GITLAB_WEBHOOK_TOKEN`) belong strictly on `api-index` |
 | `LOG_LEVEL` | `INFO` | Structured JSON log level |
 
 ## `web-console` (`:3000`)
@@ -126,10 +134,11 @@
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `API_INDEX_URL` | `http://api-index:8081` | Upstream `api-index` base URL |
-| `CONSOLE_SESSION_SECRET` | — (required, `>= 32` chars) | Secret key for HKDF-SHA256 + AES-256-GCM HttpOnly cookies (fails closed if unset or `< 32` chars) |
-| `CONSOLE_COOKIE_SECURE` | `true` (prod) / `false` (local Compose) | Sets `Secure` attribute on session cookies and upgrades proxied Portal CSP scheme to `https:` behind TLS termination |
+| `CONSOLE_SESSION_SECRET` | — (required, `>= 32` chars) | Secret key for HKDF-SHA256 + AES-256-GCM HttpOnly cookies (`__Host-`-prefixed when secure; fails closed if unset or `< 32` chars) |
+| `CONSOLE_COOKIE_SECURE` | `true` (prod) / `false` (local Compose) | Sets `Secure` attribute and `__Host-` prefix on session cookies and upgrades proxied Portal CSP scheme to `https:` behind TLS termination |
 | `CONSOLE_PUBLIC_ORIGIN` | unset | Optional bare `http://` or `https://` public origin (e.g. `https://console.example.com`) emitted in `/portal/:ticket/*` CSP headers behind reverse proxies |
-| `PORT` | `3000` | SSR HTTP listen port |
+| `CONSOLE_TRUST_PROXY_HEADERS` | `false` | Opt-in trust of `X-Forwarded-Host`/`X-Forwarded-Proto` for `/portal/:ticket/*` CSP origin derivation when `CONSOLE_PUBLIC_ORIGIN` is unset |
+| `PORT` | `3000` | SSR HTTP listen port bound by `server.mjs` |
 
 ## Runtime Platform Settings (`server_settings` Table)
 

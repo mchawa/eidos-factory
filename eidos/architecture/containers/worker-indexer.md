@@ -40,9 +40,14 @@ Combines four subsystems:
 4. **Service-Owned PostgreSQL Repository (`CMP-WORKER-INDEXER-REPOSITORY`)**: `WorkerIndexerRepository` and `PostgresWorkerIndexerRepository` (including `get_queue_health_metrics` returning `QueueHealthMetrics`, `cancel_running_job`, and `release_job_lease`) built on `worker_indexer.db.models` and `factory_core.db.{engine,types}`.
 
 ## Public Surface
+- `DEFAULT_SHUTDOWN_GRACE_SECONDS`
+- `GITHUB_APP_PERMISSIONS_READ`
+- `GITHUB_APP_PERMISSIONS_WEBHOOK_ADMIN`
 - `HARDENED_GIT_FLAGS`
 - `MAX_GITHUB_API_RESPONSE_BYTES`
 - `MAX_RSA_KEY_BITS`
+- `ORPHAN_GC_LEADER_LOCK_KEY`
+- `PORTAL_TRANSFER_CONCURRENCY`
 - `BuildArtifacts`
 - `CachedInstallationToken`
 - `CheckedOutWorktree`
@@ -50,6 +55,7 @@ Combines four subsystems:
 - `DiscoveryCycleResult`
 - `DiscoveryRunner`
 - `DiscoverySyncResult`
+- `DnsResolver`
 - `ForgeAuthHeaderProvider`
 - `ForgeDiscoveryClient`
 - `ForgeDiscoveryError`
@@ -74,14 +80,18 @@ Combines four subsystems:
 - `PollCycleResult`
 - `PostgresWorkerIndexerRepository`
 - `PublishedSnapshotResult`
+- `QueueHealthMetrics`
 - `RSAPrivateKey`
 - `ReadyResponse`
 - `RepoPoller`
+- `RequestAuthProvider`
+- `ResolvedRequestAuth`
 - `SeedOutcome`
 - `SnapshotBuildError`
 - `WorkerIndexerRepository`
 - `build_indexer_health_app`
 - `build_worker_runtime`
+- `delete_pruned_snapshot_keys`
 - `export_clean_sqlite_backup`
 - `load_worker_config_from_env`
 - `minimal_subprocess_env`
@@ -90,3 +100,4 @@ Combines four subsystems:
 - `serve_worker_indexer`
 - `sign_rs256_jwt`
 - `validate_commit_sha`
+- `validate_resolved_url_ips`

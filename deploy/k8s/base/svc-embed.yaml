@@ -33,6 +33,7 @@ spec:
         app.kubernetes.io/component: svc-embed
     spec:
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 45
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -66,6 +67,18 @@ spec:
             limits:
               cpu: "4"
               memory: 4Gi
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 5"]
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8082
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 30
           livenessProbe:
             httpGet:
               path: /healthz
@@ -86,6 +99,11 @@ spec:
                 secretKeyRef:
                   name: eidos-factory-embed-secrets
                   key: EMBED_INTERNAL_TOKEN
+            - name: EMBED_BACKEND
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: EMBED_BACKEND
             - name: EMBED_ENABLED
               valueFrom:
                 configMapKeyRef:
@@ -96,6 +114,12 @@ spec:
                 configMapKeyRef:
                   name: eidos-factory-config
                   key: EMBED_WORKERS
+            - name: EMBED_ONNX_INTRA_OP_THREADS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: EMBED_ONNX_INTRA_OP_THREADS
+                  optional: true
             - name: EMBED_MAX_QUEUE_DEPTH
               valueFrom:
                 configMapKeyRef:
@@ -111,6 +135,11 @@ spec:
                 configMapKeyRef:
                   name: eidos-factory-config
                   key: EMBED_REQUEST_TIMEOUT_SECONDS
+            - name: EMBED_MODEL_SYNC_RETRY_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: EMBED_MODEL_SYNC_RETRY_SECONDS
             - name: EIDOS_SEMANTIC_MODEL_DIR
               value: /models
             - name: HF_HUB_OFFLINE
@@ -150,17 +179,26 @@ spec:
                 configMapKeyRef:
                   name: eidos-factory-config
                   key: S3_FORCE_PATH_STYLE
+            - name: S3_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: S3_TIMEOUT_SECONDS
             - name: S3_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:
                   name: eidos-factory-storage-secrets
                   key: S3_ACCESS_KEY_ID
-                  optional: true
             - name: S3_SECRET_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
                   name: eidos-factory-storage-secrets
                   key: S3_SECRET_ACCESS_KEY
+            - name: S3_SESSION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-storage-secrets
+                  key: S3_SESSION_TOKEN
                   optional: true
             - name: LOG_LEVEL
               valueFrom:

@@ -322,6 +322,8 @@ def test_job_queue_claim_heartbeat_recovery_backoff_and_coalescing() -> None:
         assert "index_jobs.repo_id NOT IN" in sql_list[2]
 
     asyncio.run(_run())
+    # 8. Multi-branch per-(repo_id, branch) coalescing, single-mirror exclusivity, and shared-key-safe pruning
+    _assert_multibranch_queue_coalescing_pruning_and_superseding_isolation()
 
 
 def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation() -> None:
@@ -1670,8 +1672,8 @@ def test_live_postgres_worker_indexer_queue_and_fencing() -> None:
     asyncio.run(_exercise())
 
 
-def test_multibranch_queue_coalescing_pruning_and_superseding_isolation() -> None:
-    """Verify per-(repo_id, branch) job coalescing, shared-key-safe pruning, and non-superseding retries across branches."""
+def _assert_multibranch_queue_coalescing_pruning_and_superseding_isolation() -> None:
+    """Shared assertions for per-(repo_id, branch) coalescing, shared-key-safe pruning, and non-superseding retries."""
 
     async def _run() -> None:
         clock = [datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC)]
@@ -1722,6 +1724,11 @@ def test_multibranch_queue_coalescing_pruning_and_superseding_isolation() -> Non
         assert await store.get_latest_snapshot(repo.id, branch="release/2.x") == s_rel
 
     asyncio.run(_run())
+
+
+def test_multibranch_queue_coalescing_pruning_and_superseding_isolation() -> None:
+    """Verify per-(repo_id, branch) job coalescing, shared-key-safe pruning, and non-superseding retries across branches."""
+    _assert_multibranch_queue_coalescing_pruning_and_superseding_isolation()
 
 
 @pytest.mark.postgres

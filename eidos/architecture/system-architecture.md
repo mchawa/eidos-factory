@@ -55,7 +55,7 @@ decisions:
         reason_rejected: "Duplicates multi-hundred-MB model memory across every background Git indexing pod."
   - id: DEC-ARCH-INCREMENTAL-SNAPSHOT-PIPELINE
     title: "Incremental Prior-Snapshot Seeding, Content-Addressed Uploads, and Fenced Atomic Commits"
-    decision: "Run worker-indexer with a PostgreSQL 18 FOR UPDATE SKIP LOCKED queue enforced by uq_index_jobs_repo_running (at-most-one running build per repo) and uq_index_jobs_repo_queued (commit coalescing), seeding prior .zst snapshots from S3/RustFS before incremental eidos index sync + fail-open remote semantic sync, uploading content-addressed immutable objects before fenced (id, worker_id, attempts) atomic PG snapshot commits, and running global orphan GC only under the leader lock with a minimum grace age."
+    decision: "Run worker-indexer with a PostgreSQL 18 FOR UPDATE SKIP LOCKED queue enforced by uq_index_jobs_repo_running (at-most-one running build per repo) and uq_index_jobs_repo_branch_queued (per-(repo_id, branch) commit coalescing), seeding prior .zst snapshots from S3/RustFS before incremental eidos index sync + fail-open remote semantic sync and optional fail-open static portal build, uploading content-addressed immutable snapshot and portal objects before fenced (id, worker_id, attempts) atomic PG snapshot commits, and sweeping unreferenced aged objects asynchronously under dedicated ORPHAN_GC_LEADER_LOCK_KEY with a minimum grace age."
     rationale: "Eliminates concurrent per-repo race conditions, zombie-worker overwrites, and in-flight orphan deletion races while keeping rebuilds fast across 100+ repositories."
     rejected_alternatives:
       - option: "Run global S3 orphan cleanup after every completed job without an age window"
@@ -99,6 +99,6 @@ All three Python services under `apps/{api-index,svc-embed,worker-indexer}/` run
 | `CNT-API-INDEX` | `service` | `active` | `apps/api-index/src/api_index`, `apps/api-index/alembic` |
 | `CNT-SVC-EMBED` | `service` | `active` | `apps/svc-embed/src/svc_embed` |
 | `CNT-WORKER-INDEXER` | `service` | `active` | `apps/worker-indexer/src/worker_indexer`, `apps/worker-indexer/alembic` |
-| `CNT-WEB-CONSOLE` | `presentation` | `active` | `apps/web-console/app` |
+| `CNT-WEB-CONSOLE` | `presentation` | `active` | `apps/web-console/app`, `apps/web-console/server.mjs`, `apps/web-console/server.d.mts` |
 
 See [`docs/src/explanation/architecture.md`](../../docs/src/explanation/architecture.md), [`indexing-pipeline.md`](../../docs/src/explanation/indexing-pipeline.md), [`security.md`](../../docs/src/explanation/security.md), and [`data-model.md`](../../docs/src/reference/data-model.md) for detailed narrative and reference docs.

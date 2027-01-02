@@ -22,10 +22,79 @@ permissions:
 
 env:
   REGISTRY: ghcr.io
+  UV_VERSION: "0.13.13"
 
 jobs:
+  validate-python:
+    name: Validate Python (Lint, Typecheck & Tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          version: ${{ env.UV_VERSION }}
+
+      - name: Set up Python
+        run: uv python install 3.14
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Ruff check & format check
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Type check (ty)
+        run: uv run ty check
+
+      - name: Pytest with coverage
+        run: uv run pytest --cov --cov-report=term-missing
+
+  validate-web-console:
+    name: Validate Web Console (Typecheck, Test & Build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: apps/web-console
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Enable pnpm via Corepack
+        run: |
+          corepack enable
+          corepack prepare pnpm@12.21.0 --activate
+
+      - name: Install web dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck, Test & Build
+        run: |
+          pnpm run typecheck
+          pnpm run test
+          pnpm run build
+
   publish-images:
     name: Build & Publish (${{ matrix.name }})
+    needs:
+      - validate-python
+      - validate-web-console
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:

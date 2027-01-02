@@ -13,8 +13,8 @@ For running a single service directly on your host during development, each serv
 
 | Service | Port (loopback) | Role |
 | :--- | :--- | :--- |
-| `postgres` | internal `:5432` | PostgreSQL 18 (`postgres:18-alpine`, `/var/lib/postgresql`) |
-| `rustfs` | `127.0.0.1:9000`, `127.0.0.1:9001` | Apache-2.0 S3-compatible object storage (UID `10001:10001`) |
+| `postgres` | internal `:5432` | Hardened PostgreSQL 18 (`postgres:18-alpine`, UID `70:70`, `read_only: true`, bounded `tmpfs`, `mem_limit: 2g`, `/var/lib/postgresql`) |
+| `rustfs` | `127.0.0.1:9000`, `127.0.0.1:9001` | Apache-2.0 S3-compatible object storage (`rustfs/rustfs:1.1.0`, UID `10001:10001`, `read_only: true`, `mem_limit: 2g`) |
 
 ### Application Stack (`docker-compose.apps.yml`)
 
@@ -51,8 +51,8 @@ Replace every placeholder secret in `deploy/compose/.env.apps`:
 - `EMBED_INTERNAL_TOKEN` (shared secret between `api-index`, `worker-indexer`, and `svc-embed`)
 - `CONSOLE_SESSION_SECRET` (minimum 32 random characters; `web-console` fails closed if shorter)
 - Optional `GITHUB_TOKEN` / `GITLAB_TOKEN` (Forge PATs for cloning & org/group auto-discovery, mounted **only** into `worker-indexer`)
-- Optional `GITHUB_WEBHOOK_SECRET` / `GITLAB_WEBHOOK_TOKEN` (mounted into `api-index` for webhook verification, and optionally into `worker-indexer` when discovery `auto_provision_webhook=true` is enabled)
-- Optional `INDEXER_DISCOVERY_*` and `*_ALLOW_PRIVATE_CLONE_HOSTS` tuning (for self-hosted GitHub Enterprise / GitLab instances)
+- Optional `GITHUB_WEBHOOK_SECRET` / `GITLAB_WEBHOOK_TOKEN` (mounted strictly into `api-index` for webhook verification — never mounted on `worker-indexer`)
+- Optional `S3_AUTO_CREATE_BUCKET` (`true` default for local RustFS; set `false` for pre-provisioned least-privilege external S3 buckets), `DB_POOL_*`, `S3_TIMEOUT_SECONDS`, `S3_SESSION_TOKEN`, `API_INDEX_TRUST_PROXY_HEADERS`, `CONSOLE_TRUST_PROXY_HEADERS`, `EMBED_ONNX_INTRA_OP_THREADS`, and `INDEXER_DISCOVERY_*` / `*_ALLOW_PRIVATE_CLONE_HOSTS` tuning
 
 Launch the application services:
 
@@ -72,7 +72,7 @@ docker compose --env-file deploy/compose/.env \
   -f deploy/compose/docker-compose.apps.yml up --build -d
 ```
 
-`migrate-api-index` (`/app/apps/api-index/scripts/migrate.sh`) and `migrate-worker-indexer` (`/app/apps/worker-indexer/scripts/migrate.sh`) retry briefly until PostgreSQL 18 and RustFS accept connections, run independently in any order against their isolated Alembic version tables, and exit `0` before `api-index` and `worker-indexer` start. All services enforce `read_only: true`, `cap_drop: ["ALL"]`, and `no-new-privileges:true`.
+`migrate-api-index` (`/app/apps/api-index/scripts/migrate.sh`) and `migrate-worker-indexer` (`/app/apps/worker-indexer/scripts/migrate.sh`) retry briefly until PostgreSQL 18 and RustFS accept connections, run independently in any order against their isolated Alembic version tables, and exit `0` before `api-index` and `worker-indexer` start. All services enforce `read_only: true`, `cap_drop: ["ALL"]`, `no-new-privileges:true`, explicit `mem_limit` bounds, bounded `tmpfs` (including `5 GiB` `/work` on `worker-indexer`), and container `healthcheck` probes (using Python `urllib` / Node `fetch`).
 
 To seed Harrier ONNX weights into RustFS once so `svc-embed` boots air-gapped (`HF_HUB_OFFLINE=1`) with `EMBED_MODEL_S3_PREFIX=models/harrier-oss-v1-0.6b/quantized`:
 

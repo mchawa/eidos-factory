@@ -46,16 +46,16 @@
     "config": {
       "type": "object",
       "required": [
-        "POSTGRES_HOST",
-        "POSTGRES_PORT",
         "POSTGRES_DB",
         "STORAGE_BACKEND",
         "S3_ENDPOINT_URL",
         "S3_BUCKET",
         "S3_REGION",
         "S3_FORCE_PATH_STYLE",
+        "S3_AUTO_CREATE_BUCKET",
         "API_INDEX_URL",
         "EMBED_SERVICE_URL",
+        "EMBED_BACKEND",
         "EMBED_ENABLED",
         "EIDOS_SEMANTIC_VARIANT",
         "LOG_LEVEL"
@@ -63,15 +63,19 @@
       "properties": {
         "STORAGE_BACKEND": { "type": "string", "enum": ["s3", "filesystem"] },
         "S3_FORCE_PATH_STYLE": { "type": "string", "enum": ["true", "false"] },
+        "S3_AUTO_CREATE_BUCKET": { "type": "string", "enum": ["true", "false"] },
+        "EMBED_BACKEND": { "type": "string", "enum": ["harrier", "openai_compat"] },
         "EMBED_ENABLED": { "type": "string", "enum": ["true", "false"] },
         "EIDOS_SEMANTIC_VARIANT": { "type": "string", "enum": ["quantized", "fp32", "fp16"] },
         "API_INDEX_ALLOW_PRIVATE_CLONE_HOSTS": { "type": "string", "enum": ["true", "false"] },
         "API_INDEX_ALLOW_LOOPBACK_CLONE_HOSTS": { "type": "string", "enum": ["true", "false"] },
+        "API_INDEX_TRUST_PROXY_HEADERS": { "type": "string", "enum": ["true", "false"] },
         "INDEXER_POLLER_ENABLED": { "type": "string", "enum": ["true", "false"] },
         "INDEXER_DISCOVERY_ENABLED": { "type": "string", "enum": ["true", "false"] },
         "INDEXER_ALLOW_PRIVATE_CLONE_HOSTS": { "type": "string", "enum": ["true", "false"] },
         "INDEXER_ALLOW_LOOPBACK_CLONE_HOSTS": { "type": "string", "enum": ["true", "false"] },
         "CONSOLE_COOKIE_SECURE": { "type": "string", "enum": ["true", "false"] },
+        "CONSOLE_TRUST_PROXY_HEADERS": { "type": "string", "enum": ["true", "false"] },
         "LOG_LEVEL": { "type": "string", "enum": ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] }
       },
       "additionalProperties": { "type": "string" }
@@ -104,7 +108,8 @@
                 "RUSTFS_ACCESS_KEY": { "type": "string" },
                 "RUSTFS_SECRET_KEY": { "type": "string" },
                 "S3_ACCESS_KEY_ID": { "type": "string" },
-                "S3_SECRET_ACCESS_KEY": { "type": "string" }
+                "S3_SECRET_ACCESS_KEY": { "type": "string" },
+                "S3_SESSION_TOKEN": { "type": "string" }
               },
               "additionalProperties": false
             },
@@ -131,9 +136,7 @@
               "properties": {
                 "EMBED_INTERNAL_TOKEN": { "type": "string" },
                 "GITHUB_TOKEN": { "type": "string" },
-                "GITLAB_TOKEN": { "type": "string" },
-                "GITHUB_WEBHOOK_SECRET": { "type": "string" },
-                "GITLAB_WEBHOOK_TOKEN": { "type": "string" }
+                "GITLAB_TOKEN": { "type": "string" }
               },
               "additionalProperties": false
             },
@@ -241,6 +244,7 @@
         "bucket": { "type": "string", "minLength": 1 },
         "region": { "type": "string", "minLength": 1 },
         "forcePathStyle": { "type": "string", "enum": ["true", "false"] },
+        "autoCreateBucket": { "type": "string", "enum": ["true", "false"] },
         "egressCIDRs": { "type": "array", "items": { "type": "string", "minLength": 1 } },
         "egressPort": { "type": "integer", "minimum": 1, "maximum": 65535 }
       },
@@ -272,6 +276,18 @@
         "replicaCount": { "type": "integer", "minimum": 1 },
         "image": { "$ref": "#/definitions/imageSpec" },
         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 1 },
+        "preStopSleepSeconds": { "type": "integer", "minimum": 0 },
+        "startupProbe": {
+          "type": "object",
+          "properties": {
+            "initialDelaySeconds": { "type": "integer", "minimum": 0 },
+            "periodSeconds": { "type": "integer", "minimum": 1 },
+            "timeoutSeconds": { "type": "integer", "minimum": 1 },
+            "failureThreshold": { "type": "integer", "minimum": 1 }
+          },
+          "additionalProperties": false
+        },
         "securityContext": { "$ref": "#/definitions/podSecurityContext" },
         "resources": { "$ref": "#/definitions/resourcesSpec" },
         "modelsSizeLimit": { "type": "string", "minLength": 1 },
@@ -337,10 +353,11 @@
     },
     "migrations": {
       "type": "object",
-      "required": ["enabled", "backoffLimit", "ttlSecondsAfterFinished", "helmHooks", "resources"],
+      "required": ["enabled", "backoffLimit", "activeDeadlineSeconds", "ttlSecondsAfterFinished", "helmHooks", "resources"],
       "properties": {
         "enabled": { "type": "boolean" },
         "backoffLimit": { "type": "integer", "minimum": 0 },
+        "activeDeadlineSeconds": { "type": "integer", "minimum": 1 },
         "ttlSecondsAfterFinished": { "type": "integer", "minimum": 0 },
         "helmHooks": {
           "type": "object",
@@ -355,10 +372,11 @@
     },
     "modelSeed": {
       "type": "object",
-      "required": ["enabled", "backoffLimit", "ttlSecondsAfterFinished", "helmHooks", "offline", "resources"],
+      "required": ["enabled", "backoffLimit", "activeDeadlineSeconds", "ttlSecondsAfterFinished", "helmHooks", "offline", "resources"],
       "properties": {
         "enabled": { "type": "boolean" },
         "backoffLimit": { "type": "integer", "minimum": 0 },
+        "activeDeadlineSeconds": { "type": "integer", "minimum": 1 },
         "ttlSecondsAfterFinished": { "type": "integer", "minimum": 0 },
         "helmHooks": {
           "type": "object",

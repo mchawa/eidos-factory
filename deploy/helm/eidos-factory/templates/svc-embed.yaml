@@ -1,3 +1,13 @@
+{{- $embedBackend := .Values.config.EMBED_BACKEND | default "harrier" -}}
+{{- $preStopSleep := 5 -}}
+{{- if and (hasKey .Values.svcEmbed "preStopSleepSeconds") (not (kindIs "invalid" .Values.svcEmbed.preStopSleepSeconds)) -}}
+{{- $preStopSleep = int .Values.svcEmbed.preStopSleepSeconds -}}
+{{- end -}}
+{{- $startupProbe := .Values.svcEmbed.startupProbe | default dict -}}
+{{- $startupInitialDelay := 10 -}}
+{{- if and (hasKey $startupProbe "initialDelaySeconds") (not (kindIs "invalid" $startupProbe.initialDelaySeconds)) -}}
+{{- $startupInitialDelay = int $startupProbe.initialDelaySeconds -}}
+{{- end -}}
 # DB-free stateless Harrier ONNX embedding pool service (port 8082).
 # NEVER mount DATABASE_URL, ADMIN_API_TOKEN, Forge tokens, or PORTAL_SIGNING_SECRET here.
 apiVersion: v1
@@ -55,6 +65,7 @@ spec:
         {{- end }}
     spec:
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.svcEmbed.terminationGracePeriodSeconds | default 45 }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -96,6 +107,23 @@ spec:
                 - "ALL"
           resources:
             {{- toYaml .Values.svcEmbed.resources | nindent 12 }}
+          {{- if gt $preStopSleep 0 }}
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - sh
+                  - -c
+                  - {{ printf "sleep %d" $preStopSleep | quote }}
+          {{- end }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.svcEmbed.port }}
+            initialDelaySeconds: {{ $startupInitialDelay }}
+            periodSeconds: {{ $startupProbe.periodSeconds | default 10 }}
+            timeoutSeconds: {{ $startupProbe.timeoutSeconds | default 5 }}
+            failureThreshold: {{ $startupProbe.failureThreshold | default 30 }}
           livenessProbe:
             httpGet:
               path: /healthz
@@ -116,6 +144,11 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.secrets.existingSecrets.embed }}
                   key: EMBED_INTERNAL_TOKEN
+            - name: EMBED_BACKEND
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: EMBED_BACKEND
             - name: EMBED_ENABLED
               valueFrom:
                 configMapKeyRef:
@@ -126,6 +159,12 @@ spec:
                 configMapKeyRef:
                   name: {{ include "eidos-factory.configMapName" . }}
                   key: EMBED_WORKERS
+            - name: EMBED_ONNX_INTRA_OP_THREADS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: EMBED_ONNX_INTRA_OP_THREADS
+                  optional: true
             - name: EMBED_MAX_QUEUE_DEPTH
               valueFrom:
                 configMapKeyRef:
@@ -141,6 +180,11 @@ spec:
                 configMapKeyRef:
                   name: {{ include "eidos-factory.configMapName" . }}
                   key: EMBED_REQUEST_TIMEOUT_SECONDS
+            - name: EMBED_MODEL_SYNC_RETRY_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: EMBED_MODEL_SYNC_RETRY_SECONDS
             - name: EIDOS_SEMANTIC_MODEL_DIR
               value: /models
             - name: HF_HUB_OFFLINE
@@ -180,18 +224,29 @@ spec:
                 configMapKeyRef:
                   name: {{ include "eidos-factory.configMapName" . }}
                   key: S3_FORCE_PATH_STYLE
+            {{- if eq $embedBackend "harrier" }}
+            - name: S3_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "eidos-factory.configMapName" . }}
+                  key: S3_TIMEOUT_SECONDS
             - name: S3_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.secrets.existingSecrets.storage }}
                   key: S3_ACCESS_KEY_ID
-                  optional: true
             - name: S3_SECRET_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.secrets.existingSecrets.storage }}
                   key: S3_SECRET_ACCESS_KEY
+            - name: S3_SESSION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecrets.storage }}
+                  key: S3_SESSION_TOKEN
                   optional: true
+            {{- end }}
             - name: LOG_LEVEL
               valueFrom:
                 configMapKeyRef:

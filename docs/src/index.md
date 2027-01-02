@@ -1,6 +1,6 @@
 # eidos-factory Documentation
 
-`eidos-factory` is an open-source (MIT), horizontally scalable multi-repository [Eidos](https://github.com/mchawa/eidos) remote index snapshot and warm Harrier ONNX embedding platform engineered for **100+ repositories**.
+`eidos-factory` is an open-source (MIT), horizontally scalable multi-repository [Eidos](https://github.com/mchawa/eidos) remote index snapshot, static Eidos Portal, and warm embedding platform (default local Harrier ONNX pool or optional OpenAI-compatible HTTP upstream) engineered for **100+ repositories**.
 
 It splits the remote index workload into four focused stateless services (`api-index`, `svc-embed`, `worker-indexer`, and `web-console`) built on **Python 3.14** (`FastAPI`, `Pydantic v2`, `SQLModel`, `Psycopg v3`, `Alembic`, `orjson`, `fastyaml-rs`, `httpx`) and **React Router v8 SSR**, backed by **PostgreSQL 18** and **S3-compatible object storage (Apache-2.0 RustFS, AWS S3, GCS, or Cloudflare R2)**.
 
@@ -11,7 +11,7 @@ These docs follow [Diátaxis](https://diataxis.fr/):
 | Section | Purpose | Start here |
 | :--- | :--- | :--- |
 | **How-to guides** | Task-oriented operator and client integration recipes | [How-to overview](how-to/index.md) — Compose, Kubernetes, Web Console, and `mchawa/eidos` client contract |
-| **Reference** | Lookup tables for environment variables, PostgreSQL schema, CLI, and HTTP APIs | [Reference overview](reference/index.md) — env vars, 7-table schema, CLI & OpenAPI contracts |
+| **Reference** | Lookup tables for environment variables, PostgreSQL schema, CLI, and HTTP APIs | [Reference overview](reference/index.md) — env vars, 10-table schema (`7` `api-index` + `3` `worker-indexer`), CLI & OpenAPI contracts |
 | **Explanation** | Architecture, incremental build pipeline, trust boundaries, scaling, and rationale | [Overview & Goals](explanation/index.md) — 4-service topology and architectural trade-offs |
 
 ## Services & Packages (Local Diátaxis Docs)

@@ -12,6 +12,7 @@ services:
   postgres:
     image: postgres:18-alpine
     restart: unless-stopped
+    user: "70:70"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-eidos}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.infra}
@@ -20,6 +21,15 @@ services:
       - postgres_data:/var/lib/postgresql
     networks:
       - eidos-factory
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m
+      - /var/run/postgresql:rw,nosuid,nodev,uid=70,gid=70,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 2g
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-eidos} -d ${POSTGRES_DB:-eidos_factory}"]
       interval: 5s
@@ -27,7 +37,7 @@ services:
       retries: 10
 
   rustfs:
-    image: rustfs/rustfs:latest
+    image: rustfs/rustfs:1.1.0
     restart: unless-stopped
     user: "10001:10001"
     ports:
@@ -47,12 +57,13 @@ services:
       - eidos-factory
     read_only: true
     tmpfs:
-      - /tmp
-      - /logs
+      - /tmp:rw,nosuid,nodev,size=128m
+      - /logs:rw,nosuid,nodev,uid=10001,gid=10001,size=256m
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    mem_limit: 2g
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/health/ready || curl -fsS http://127.0.0.1:9000/health"]
       interval: 5s

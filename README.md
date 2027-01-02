@@ -1,6 +1,6 @@
 # eidos-factory
 
-Open-source (MIT), horizontally scalable multi-repository [Eidos](https://github.com/mchawa/eidos) remote index snapshot and warm embedding platform (default local Harrier ONNX pool or OpenAI-compatible HTTP upstream) designed for **100+ repositories**.
+Open-source (MIT), horizontally scalable multi-repository [Eidos](https://github.com/mchawa/eidos) remote index snapshot, static Eidos Portal, and warm embedding platform (default local Harrier ONNX pool or OpenAI-compatible HTTP upstream) designed for **100+ repositories** with multi-branch tracking, GitHub Org / GitLab Group auto-discovery, and reusable Forge credential profiles.
 
 This repository is governed by Eidos living specifications under [`eidos/`](eidos/) and follows modern Python 3.14 (`uv`, `ruff`, `ty`, `pytest`, `prek`) and React Router v8 SSR (`pnpm`, Tailwind v4, shadcn/ui, Vitest) conventions.
 
@@ -8,10 +8,10 @@ This repository is governed by Eidos living specifications under [`eidos/`](eido
 
 Four focused, stateless, horizontally scalable services backed by **PostgreSQL 18** and **S3-compatible object storage (Apache-2.0 RustFS, AWS S3, GCS, or Cloudflare R2)**:
 
-- **`apps/api-index` (`:8081`)** — Stateless client, webhook, embed-proxy, and admin HTTP API. Serves immutable SQLite index snapshots (direct streaming or optional `302` presigned S3 redirects with `ETag`/`304`), proxies `POST /v1/embed`, verifies GitHub/GitLab push webhooks, and exposes `/v1/admin/*` for the Web Console. Contains **zero `git`, zero `eidos` CLI, and zero ONNX weights**.
-- **`apps/svc-embed` (`:8082`)** — 100% PostgreSQL-free stateless warm embedding service supporting two backends behind the same internal HTTP contract (`EMBED_INTERNAL_TOKEN`): the default local Harrier ONNX pool (`EMBED_BACKEND=harrier`, running `K` persistent `python -m svc_embed.services.harrier` subprocesses with `onnxruntime`, `tokenizers`, and `numpy` directly in `apps/svc-embed`, bounded backpressure queues, crash respawn, and optional startup model-cache sync from RustFS/S3) or a model-agnostic OpenAI-compatible HTTP upstream (`EMBED_BACKEND=openai_compat` over plain `httpx` + `orjson` with zero LLM SDKs for OpenAI, Azure OpenAI, Gemini, Ollama, vLLM, or TEI, skipping local ONNX and S3 model sync).
-- **`apps/worker-indexer` (`:8083` ops/metrics)** — Stateless background Git + Eidos indexer and leader-elected repository poller. Claims coalesced jobs from PostgreSQL via `FOR UPDATE SKIP LOCKED`, seeds incremental builds from prior snapshots, runs `git` + plain `eidos-ai==1.4.0` (zero local ONNX weights; offloads embeddings to `svc-embed`), publishes content-addressed `.zst`/`.gz` snapshots to RustFS/S3, and runs retention pruning + grace-aged orphan GC.
-- **`apps/web-console` (`:3000`)** — React Router v8 SSR Operator Web Console talking directly to `api-index` `/v1/admin/*` over server-side AEAD-encrypted `HttpOnly; SameSite=Strict` session cookies. Manages 100+ repositories (including bulk JSON/YAML import), indexing jobs, repo-scoped SHA-256 API tokens, global settings, live storage/embed health, and audit logs.
+- **`apps/api-index` (`:8081`)** — Stateless client, static portal, webhook, embed-proxy, and admin HTTP API (`CTR-API-INDEX` `1.3.0`). Serves immutable per-branch SQLite index snapshots (direct streaming with `Cache-Control: private` + `Vary: Authorization` or optional `302` presigned S3 redirects with `ETag`/`304`), serves sandboxed static Eidos Portals (`CSP: sandbox allow-scripts` + short-lived HMAC capability tickets), proxies `POST /v1/embed`, verifies GitHub/GitLab push webhooks, and exposes `/v1/admin/*` (including credential profiles and org/group discovery sources) for the Web Console. Contains **zero `git`, zero `eidos` CLI, and zero ONNX weights**.
+- **`apps/svc-embed` (`:8082`)** — 100% PostgreSQL-free stateless warm embedding service supporting two backends behind the same internal HTTP contract (`EMBED_INTERNAL_TOKEN`): the default local Harrier ONNX pool (`EMBED_BACKEND=harrier`, running `K` persistent `python -m svc_embed.services.harrier` subprocesses with `onnxruntime`, `tokenizers`, and `numpy` directly in `apps/svc-embed`, cgroup-aware thread caps, non-blocking startup sync/warmup, bounded backpressure queues, crash respawn, and optional startup model-cache sync from RustFS/S3) or a model-agnostic OpenAI-compatible HTTP upstream (`EMBED_BACKEND=openai_compat` over plain `httpx` + `orjson` with zero LLM SDKs for OpenAI, Azure OpenAI, Gemini, Ollama, vLLM, or TEI, skipping local ONNX and S3 model sync).
+- **`apps/worker-indexer` (`:8083` ops/metrics)** — Stateless background Git + Eidos indexer, leader-elected repository poller, and GitHub Org / GitLab Group auto-discovery runner. Claims coalesced per-branch jobs from PostgreSQL via `FOR UPDATE SKIP LOCKED`, resolves PAT or permission-scoped GitHub App credential profiles, seeds incremental builds from prior snapshots, runs `git` + plain `eidos-ai==1.4.0` (zero local ONNX weights; offloads embeddings to `svc-embed`), builds optional static Eidos Portals, publishes content-addressed `.zst`/`.gz` snapshots and immutable portal bundles to RustFS/S3, and runs grace-aged orphan GC under a dedicated leader lock.
+- **`apps/web-console` (`:3000`)** — React Router v8 SSR Operator Web Console served via custom `server.mjs` (redacting `/portal/<ticket>` access logs and enforcing global security/`no-store` headers), talking directly to `api-index` `/v1/admin/*` over server-side AEAD-encrypted `HttpOnly; SameSite=Strict` session cookies (`__Host-`-prefixed when secure, with same-origin CSRF checks). Manages 100+ multi-branch repositories (including bulk JSON/YAML import), reusable credential profiles, org/group discovery sources, indexing jobs, per-branch portal history, repo-scoped SHA-256 API tokens, global settings, live storage/embed health, and audit logs.
 
 ## Core Principles
 
@@ -41,6 +41,7 @@ eidos-factory/
 │   └── web-console/            # React Router v8 SSR Operator Web Console (:3000): scripts/, app/{config,routes,components,lib}/, config/.env.example, tests/, docs/, Dockerfile
 ├── deploy/
 │   ├── compose/                # Split Docker Compose stacks (docker-compose.infra.yml + docker-compose.apps.yml & .env.{infra,apps}.example)
+│   ├── helm/eidos-factory/     # Versioned Helm v3 chart (values.schema.json, optional Argo CD/Helm hooks, VictoriaStack & Grafana dashboards)
 │   └── k8s/                    # Cloud-agnostic Kustomize base (Deployments, HPA, PDB, NetworkPolicies, RustFS) + overlays/external-s3/
 ├── prek.toml                   # Pre-commit hooks (ruff, uv-lock, gitleaks, typos, shellcheck, actionlint, zizmor)
 └── tests/                      # Cross-service boundary, zero-SDK policy, and deployment isolation tests
@@ -57,8 +58,8 @@ uv run python -m worker_indexer.db.migrate --help
 uv run python -m api_index --help
 
 # Lint, format, typecheck, and test Python workspace
-uv run ruff check packages apps tests
-uv run ruff format --check packages apps tests
+uv run ruff check .
+uv run ruff format --check .
 uv run ty check
 uv run pytest --cov --cov-report=term-missing
 
@@ -98,18 +99,21 @@ docker compose --env-file deploy/compose/.env.apps -f deploy/compose/docker-comp
 
 Each service also ships its own standalone `apps/<service>/config/.env.example` template and `apps/<service>/scripts/` folder (`migrate.sh` and `makemigrations.sh` for `api-index` and `worker-indexer`). `migrate-api-index` (`/app/apps/api-index/scripts/migrate.sh`) and `migrate-worker-indexer` (`/app/apps/worker-indexer/scripts/migrate.sh`) independently apply each service's autogenerated Alembic migrations against isolated version tables (`alembic_version_api_index`, `alembic_version_worker_indexer`), seed singleton `server_settings`, and ensure the `eidos-snapshots` bucket exists in RustFS (`:9000` S3 API / `:9001` Console). Sign into the Web Console at `http://127.0.0.1:3000/login` using `ADMIN_API_TOKEN`, onboard repositories (single or bulk JSON/YAML), and mint repo-scoped `read` API tokens for developers and CI.
 
-### Option B: Kubernetes (Cloud-Agnostic Kustomize)
+### Option B: Kubernetes (Cloud-Agnostic Kustomize or Helm v3)
 
 ```bash
 # 1. Create namespace and partitioned least-privilege Secrets (never commit real values)
 kubectl apply -f deploy/k8s/base/namespace.yaml
 # Populate and apply deploy/k8s/base/secret.example.yaml via External Secrets / sealed-secrets / kubectl
 
-# 2. Deploy with bundled PostgreSQL 18 + RustFS StatefulSet (includes Deployments, HPA, PDB, NetworkPolicies, migrate Job):
+# 2. Deploy with bundled PostgreSQL 18 + RustFS StatefulSet (includes Deployments, HPA, PDB, NetworkPolicies, migrate Jobs, model-seed Job):
 kubectl apply -k deploy/k8s/base
 
 # Or deploy against external AWS S3 / Google Cloud Storage / Cloudflare R2 / external RustFS:
 kubectl apply -k deploy/k8s/overlays/external-s3
+
+# Or install with the bundled Helm v3 chart (supports Argo CD hooks and VictoriaStack/Grafana observability):
+helm upgrade --install eidos-factory deploy/helm/eidos-factory --namespace eidos-factory --create-namespace
 ```
 
 ## Developer Client Usage (`mchawa/eidos`)

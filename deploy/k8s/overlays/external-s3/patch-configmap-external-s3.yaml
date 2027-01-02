@@ -1,12 +1,14 @@
-# Customize S3_ENDPOINT_URL, S3_BUCKET, S3_REGION, and S3_FORCE_PATH_STYLE for your external
-# AWS S3, Google Cloud Storage, Cloudflare R2, or standalone RustFS endpoint.
+# Customize S3_ENDPOINT_URL, S3_BUCKET, S3_REGION, S3_FORCE_PATH_STYLE, and S3_AUTO_CREATE_BUCKET
+# for your external AWS S3, Google Cloud Storage, Cloudflare R2, or standalone RustFS/MinIO endpoint.
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: eidos-factory-config
 data:
   S3_ENDPOINT_URL: "https://s3.us-east-1.amazonaws.com"
-  S3_PUBLIC_ENDPOINT_URL: ""
+  # Optional: omit when clients presign against S3_ENDPOINT_URL directly.
+  # S3_PUBLIC_ENDPOINT_URL: "https://s3.us-east-1.amazonaws.com"
   S3_BUCKET: "eidos-snapshots"
   S3_REGION: "us-east-1"
   S3_FORCE_PATH_STYLE: "false"
+  S3_AUTO_CREATE_BUCKET: "false"

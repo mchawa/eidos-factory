@@ -1,45 +1,96 @@
 # Overlay for external S3-compatible object storage (AWS S3, Google Cloud Storage, Cloudflare R2,
-# or an external RustFS cluster): removes the bundled RustFS StatefulSet/Service/NetworkPolicy,
-# updates S3 endpoint defaults, and grants api-index, svc-embed, and migration outbound HTTPS (443) egress.
+# or an external RustFS/MinIO cluster): removes the bundled RustFS StatefulSet/Service/NetworkPolicy,
+# disables S3_AUTO_CREATE_BUCKET for pre-provisioned least-privilege buckets, replaces dangling
+# `object-storage:9000` egress rules with outbound HTTPS (443) on api-index/svc-embed/migration,
+# and removes dangling `object-storage:9000` rules from model-seed and worker-indexer (which already allow HTTPS 443).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - ../../base
 patches:
-  - patch: |-
+  - target:
+      version: v1
+      kind: Service
+      name: rustfs
+      namespace: eidos-factory
+    patch: |-
+      $patch: delete
       apiVersion: v1
       kind: Service
       metadata:
         name: rustfs
+  - target:
+      group: apps
+      version: v1
+      kind: StatefulSet
+      name: rustfs
+      namespace: eidos-factory
+    patch: |-
       $patch: delete
-  - patch: |-
       apiVersion: apps/v1
       kind: StatefulSet
       metadata:
         name: rustfs
+  - target:
+      group: networking.k8s.io
+      version: v1
+      kind: NetworkPolicy
+      name: rustfs-ingress
+      namespace: eidos-factory
+    patch: |-
       $patch: delete
-  - patch: |-
       apiVersion: networking.k8s.io/v1
       kind: NetworkPolicy
       metadata:
         name: rustfs-ingress
-      $patch: delete
-  - path: patch-configmap-external-s3.yaml
+  - target:
+      version: v1
+      kind: ConfigMap
+      name: eidos-factory-config
+      namespace: eidos-factory
+    path: patch-configmap-external-s3.yaml
   - target:
       group: networking.k8s.io
       version: v1
       kind: NetworkPolicy
       name: api-index-egress
+      namespace: eidos-factory
     path: patch-networkpolicy-external-s3.yaml
   - target:
       group: networking.k8s.io
       version: v1
       kind: NetworkPolicy
       name: svc-embed-egress
+      namespace: eidos-factory
     path: patch-networkpolicy-external-s3.yaml
   - target:
       group: networking.k8s.io
       version: v1
       kind: NetworkPolicy
       name: migration-egress
+      namespace: eidos-factory
     path: patch-networkpolicy-external-s3.yaml
+  - target:
+      group: networking.k8s.io
+      version: v1
+      kind: NetworkPolicy
+      name: model-seed-egress
+      namespace: eidos-factory
+    patch: |-
+      - op: test
+        path: /spec/egress/1/to/0/podSelector/matchLabels/app.kubernetes.io~1component
+        value: object-storage
+      - op: remove
+        path: /spec/egress/1
+  - target:
+      group: networking.k8s.io
+      version: v1
+      kind: NetworkPolicy
+      name: worker-indexer-egress
+      namespace: eidos-factory
+    patch: |-
+      - op: test
+        path: /spec/egress/1/to/0/podSelector/matchLabels/app.kubernetes.io~1component
+        value: object-storage
+      - op: remove
+        path: /spec/egress/1

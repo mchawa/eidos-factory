@@ -11,7 +11,8 @@ metadata:
     app.kubernetes.io/component: migration
 spec:
   backoffLimit: 3
-  ttlSecondsAfterFinished: 600
+  activeDeadlineSeconds: 600
+  ttlSecondsAfterFinished: 86400
   template:
     metadata:
       labels:
@@ -63,6 +64,16 @@ spec:
                 configMapKeyRef:
                   name: eidos-factory-config
                   key: S3_FORCE_PATH_STYLE
+            - name: S3_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: S3_TIMEOUT_SECONDS
+            - name: S3_AUTO_CREATE_BUCKET
+              valueFrom:
+                configMapKeyRef:
+                  name: eidos-factory-config
+                  key: S3_AUTO_CREATE_BUCKET
             - name: S3_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:
@@ -73,6 +84,12 @@ spec:
                 secretKeyRef:
                   name: eidos-factory-storage-secrets
                   key: S3_SECRET_ACCESS_KEY
+            - name: S3_SESSION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: eidos-factory-storage-secrets
+                  key: S3_SESSION_TOKEN
+                  optional: true
             - name: TMPDIR
               value: /tmp
           securityContext:
@@ -104,7 +121,8 @@ metadata:
     app.kubernetes.io/component: migration
 spec:
   backoffLimit: 3
-  ttlSecondsAfterFinished: 600
+  activeDeadlineSeconds: 600
+  ttlSecondsAfterFinished: 86400
   template:
     metadata:
       labels:

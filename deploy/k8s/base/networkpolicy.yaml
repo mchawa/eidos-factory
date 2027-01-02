@@ -1,10 +1,14 @@
 # Least-privilege Kubernetes NetworkPolicies enforcing strict service trust boundaries:
 # - postgres (TCP 5432): reachable ONLY from api-index, worker-indexer, and migration (svc-embed & web-console BLOCKED).
 # - rustfs (TCP 9000): reachable from api-index, worker-indexer, svc-embed (model sync), model-seed, and migration (bucket init).
-# - svc-embed (TCP 8082): reachable ONLY from api-index and worker-indexer; egress strictly limited to DNS and RustFS 9000 (air-gapped; blocks Postgres 5432 & internet 443).
+# - svc-embed (TCP 8082): reachable ONLY from api-index, worker-indexer, and monitoring scrapers (namespace `monitoring`); egress strictly limited to DNS and RustFS 9000 (air-gapped; blocks Postgres 5432 & internet 443).
 # - model-seed Job: ingress blocked; egress limited to DNS, RustFS 9000, and public HTTPS 443 for one-shot seeding (blocks Postgres 5432 & RFC1918/metadata CIDRs).
 # - web-console (TCP 3000): egress strictly limited to DNS and api-index:8081.
-# - worker-indexer (TCP 8083): egress allows DNS, Postgres 5432, RustFS 9000, svc-embed 8082, and public HTTPS 443.
+# - worker-indexer (TCP 8083): ingress restricted to monitoring scrapers and same-namespace peers; egress allows DNS, RustFS 9000, Postgres 5432, svc-embed 8082, and public HTTPS 443.
+#
+# Ordering invariant: every egress policy targeting bundled RustFS places `object-storage:9000` at
+# `/spec/egress/1` (immediately after DNS at `/spec/egress/0`) so `overlays/external-s3` JSON patches
+# cleanly verify (`op: test`) and replace/remove `/spec/egress/1` without leaving dangling rules.
 
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -83,8 +87,8 @@ spec:
         - protocol: TCP
           port: 8081
 ---
-# Restrict api-index egress to DNS, PostgreSQL (5432), bundled RustFS (9000), and svc-embed (8082).
-# When using external AWS S3 / GCS / R2, apply deploy/k8s/overlays/external-s3 to allow outbound HTTPS 443.
+# Restrict api-index egress to DNS, bundled RustFS (9000), PostgreSQL (5432), and svc-embed (8082).
+# When using external AWS S3 / GCS / R2, apply deploy/k8s/overlays/external-s3 to replace RustFS with outbound HTTPS 443.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -117,17 +121,17 @@ spec:
     - to:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/component: persistence
-      ports:
-        - protocol: TCP
-          port: 5432
-    - to:
-        - podSelector:
-            matchLabels:
               app.kubernetes.io/component: object-storage
       ports:
         - protocol: TCP
           port: 9000
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: persistence
+      ports:
+        - protocol: TCP
+          port: 5432
     - to:
         - podSelector:
             matchLabels:
@@ -136,7 +140,7 @@ spec:
         - protocol: TCP
           port: 8082
 ---
-# Restrict svc-embed ingress exclusively to api-index and worker-indexer on TCP 8082.
+# Restrict svc-embed ingress exclusively to api-index, worker-indexer, and monitoring scrapers (Prometheus / VMAgent) on TCP 8082.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -158,10 +162,17 @@ spec:
       ports:
         - protocol: TCP
           port: 8082
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 8082
 ---
 # Restrict svc-embed egress ONLY to DNS and bundled RustFS (9000) for verified air-gapped model sync
 # (blocking PostgreSQL 5432 and all external internet egress).
-# When using external AWS S3 / GCS / R2, apply deploy/k8s/overlays/external-s3 to allow outbound HTTPS 443.
+# When using external AWS S3 / GCS / R2, apply deploy/k8s/overlays/external-s3 to replace RustFS with outbound HTTPS 443.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -254,7 +265,8 @@ spec:
         - protocol: TCP
           port: 443
 ---
-# Allow ops/metrics scraping on worker-indexer port 8083; in production, restrict `from:` to Prometheus.
+# Restrict ops/metrics scraping on worker-indexer port 8083 to monitoring namespace scrapers
+# and same-namespace diagnostic pods rather than unrestricted cluster-wide ingress.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -266,11 +278,16 @@ spec:
   policyTypes:
     - Ingress
   ingress:
-    - ports:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+        - podSelector: {}
+      ports:
         - protocol: TCP
           port: 8083
 ---
-# Allow worker-indexer egress to DNS, PostgreSQL (5432), bundled RustFS (9000), svc-embed (8082),
+# Allow worker-indexer egress to DNS, bundled RustFS (9000), PostgreSQL (5432), svc-embed (8082),
 # and public HTTPS (443) for Git clone/fetch (blocking private/CGNAT/link-local/metadata CIDRs).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -304,17 +321,17 @@ spec:
     - to:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/component: persistence
-      ports:
-        - protocol: TCP
-          port: 5432
-    - to:
-        - podSelector:
-            matchLabels:
               app.kubernetes.io/component: object-storage
       ports:
         - protocol: TCP
           port: 9000
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: persistence
+      ports:
+        - protocol: TCP
+          port: 5432
     - to:
         - podSelector:
             matchLabels:
@@ -390,7 +407,7 @@ spec:
         - protocol: TCP
           port: 8081
 ---
-# Restrict migration Job egress strictly to DNS, PostgreSQL (5432), and bundled RustFS (9000) for bucket init.
+# Restrict migration Job egress strictly to DNS, bundled RustFS (9000) for bucket init, and PostgreSQL (5432).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -425,14 +442,14 @@ spec:
     - to:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/component: persistence
-      ports:
-        - protocol: TCP
-          port: 5432
-    - to:
-        - podSelector:
-            matchLabels:
               app.kubernetes.io/component: object-storage
       ports:
         - protocol: TCP
           port: 9000
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: persistence
+      ports:
+        - protocol: TCP
+          port: 5432

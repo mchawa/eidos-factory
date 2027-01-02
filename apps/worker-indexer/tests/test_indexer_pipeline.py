@@ -429,6 +429,8 @@ def test_incremental_seed_build_upload_atomic_commit_and_gc(tmp_path: Path) -> N
         assert await snapshot_store.head_object(snap3.zstd_object_key) is not None
 
     asyncio.run(_run())
+    # 6. Multi-branch prior-snapshot seeding fallback (branch latest -> default_branch latest)
+    _assert_seed_from_latest_snapshot_branch_fallback(tmp_path / "branch-seed")
 
 
 def test_builder_edge_cases_missing_seed_non_sqlite_and_failures(tmp_path: Path) -> None:
@@ -908,6 +910,25 @@ def test_portal_build_upload_fail_open_prune_and_gc(tmp_path: Path) -> None:
         assert await snapshot_store.head_object(recent_orphan) is not None
         assert await snapshot_store.head_object(f"{sha2_prefix}/index.html") is not None
 
+        # 6. Direct M38 assertions: _collect_portal_files rejects FIFOs/special files and
+        # delete_pruned_snapshot_keys expands trailing-'/' portal prefixes cleanly!
+        from worker_indexer.services import builder as builder_mod
+
+        fifo_dir = tmp_path / "portal-fifo-inv"
+        fifo_dir.mkdir()
+        (fifo_dir / "index.html").write_text("<html>ok</html>", encoding="utf-8")
+        os.mkfifo(fifo_dir / "pipe.js")
+        with pytest.raises(StorageError, match="non-regular"):
+            builder_mod._collect_portal_files(fifo_dir, repo_id=repo.id, commit_sha=sha_1)
+
+        pruned_prefix = f"portals/repo-{repo.id}/{'c' * 40}-0000111122223333"
+        await snapshot_store.put_object_bytes(f"{pruned_prefix}/index.html", b"<html>old</html>")
+        await snapshot_store.put_object_bytes(f"{pruned_prefix}/assets/app.js", b"console.log(1);")
+        deleted_keys = await builder_mod.delete_pruned_snapshot_keys(snapshot_store, [f"{pruned_prefix}/"])
+        assert set(deleted_keys) == {f"{pruned_prefix}/index.html", f"{pruned_prefix}/assets/app.js"}
+        assert await snapshot_store.head_object(f"{pruned_prefix}/index.html") is None
+        assert await snapshot_store.head_object(f"{pruned_prefix}/assets/app.js") is None
+
     asyncio.run(_run())
 
 
@@ -1087,12 +1108,13 @@ def test_portal_builder_timeout_missing_eidos_symlink_eidos_and_bundle_caps(
         builder_mod._collect_portal_files(cap_dir, repo_id=1, commit_sha="a" * 40)
 
 
-def test_seed_from_latest_snapshot_prefers_branch_then_falls_back_to_default(tmp_path: Path) -> None:
-    """New tracked branch seeds from default_branch snapshot when absent, then prefers its own branch snapshot."""
+def _assert_seed_from_latest_snapshot_branch_fallback(tmp_path: Path) -> None:
+    """Shared assertions: new tracked branch seeds from default_branch snapshot, then prefers its own branch snapshot."""
 
     async def _run() -> None:
         from factory_core.db.types import SnapshotCreate
 
+        tmp_path.mkdir(parents=True, exist_ok=True)
         state_store = _new_fake_store()
         snapshot_store = FilesystemSnapshotStore(tmp_path / "snaps")
         mirror_cache = MirrorCache(tmp_path / "work", allow_local_paths=True)
@@ -1171,6 +1193,11 @@ def test_seed_from_latest_snapshot_prefers_branch_then_falls_back_to_default(tmp
         assert seed_id_2 == s_rel.id and outcome_2 == "hit"
 
     asyncio.run(_run())
+
+
+def test_seed_from_latest_snapshot_prefers_branch_then_falls_back_to_default(tmp_path: Path) -> None:
+    """New tracked branch seeds from default_branch snapshot when absent, then prefers its own branch snapshot."""
+    _assert_seed_from_latest_snapshot_branch_fallback(tmp_path)
 
 
 def test_c1_h6_m16_m38_symlink_wal_purge_fifo_corrupt_quick_check_and_killpg(tmp_path: Path) -> None:

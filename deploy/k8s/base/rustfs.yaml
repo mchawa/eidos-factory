@@ -45,7 +45,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: rustfs
-          image: rustfs/rustfs:latest
+          image: rustfs/rustfs:1.1.0
           ports:
             - name: s3-api
               containerPort: 9000

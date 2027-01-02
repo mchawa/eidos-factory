@@ -253,6 +253,9 @@ def test_security_scope_trust_boundaries() -> None:
     ):
         assert "CONSOLE_SESSION_SECRET" not in _service_env_blob(svc_name)
     assert "S3_SECRET_ACCESS_KEY" not in _service_env_blob("web-console")
+    # M20: webhook verification secrets belong strictly on api-index, never worker-indexer.
+    assert "GITHUB_WEBHOOK_SECRET" not in _service_env_blob("worker-indexer")
+    assert "GITLAB_WEBHOOK_TOKEN" not in _service_env_blob("worker-indexer")
 
     # 4. Kubernetes manifests partition secret mounts strictly to owning workloads.
     k8s_workload_secrets: dict[str, set[str]] = {}
@@ -309,6 +312,11 @@ def test_security_scope_trust_boundaries() -> None:
     embed_ingress = netpol_by_name["svc-embed-ingress"]["spec"].get("ingress", [])
     assert _netpol_peer_components(embed_ingress, "from") == {"api-index", "worker-indexer"}
     assert _netpol_ports(embed_ingress) == {8082}
+
+    wi_ingress = netpol_by_name["worker-indexer-ingress"]["spec"].get("ingress", [])
+    assert _netpol_ports(wi_ingress) == {8083}
+    wi_peers = [peer for rule in wi_ingress for peer in rule.get("from", [])]
+    assert wi_peers and all(peer != {} for peer in wi_peers)
 
     embed_egress = netpol_by_name["svc-embed-egress"]["spec"].get("egress", [])
     assert 5432 not in _netpol_ports(embed_egress)

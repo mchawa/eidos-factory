@@ -69,7 +69,7 @@ Query parameters:
 Conditional caching, redirect & `404` fallback semantics:
 
 1. **Conditional `304 Not Modified`**: Clients send `If-None-Match: "<uncompressed_sha256>"`. `api-index` evaluates `If-None-Match` **before** generating any `302` presigned URL so unchanged clients skip both S3 signing and downloads.
-2. **Direct Stream (`200 OK`)**: Default mode when `presigned_redirect_enabled=false`. Streams compressed `.zst`/`.gz` bytes directly from `SnapshotStore` with `Content-Length`, `ETag`, and `Cache-Control: no-cache` (for `sha=latest`) or `Cache-Control: public, max-age=31536000, immutable` (for pinned SHAs).
+2. **Direct Stream (`200 OK`)**: Default mode when `presigned_redirect_enabled=false`. Streams compressed `.zst`/`.gz` bytes directly from `SnapshotStore` with `Content-Length`, `ETag`, `Vary: Authorization` (emitted across `200`, `302`, and `304`), and `Cache-Control: no-cache` (for `sha=latest`) or `Cache-Control: private, max-age=31536000, immutable` (for pinned SHAs).
 3. **Presigned S3 Redirect (`302 Found`)**: When `presigned_redirect_enabled=true` on S3/RustFS backends, `api-index` returns `302 Found` with `Location` signed against `S3_PUBLIC_ENDPOINT_URL` (or `S3_ENDPOINT_URL`), `Cache-Control: private, no-store`, `ETag`, and all `X-Eidos-*` headers below. Clients follow the `302` **without forwarding `Authorization`** to S3/RustFS.
 4. **Structured `404 Not Found` (Snapshot Miss)**: When a caller is authorized for an enabled repository and the requested `sha` (or optional `schema_version`) is missing — or its backing object is no longer in object storage on a direct stream request — `api-index` returns `Cache-Control: no-store` with deduplicated `available_snapshots` so a single missed merge-base request immediately provides all retained candidates for client-side schema filtering:
    ```json
@@ -88,8 +88,8 @@ Conditional caching, redirect & `404` fallback semantics:
    ```
    When the backing object disappeared from storage on a direct stream request, the requested snapshot row is excluded from `available_snapshots` before applying the `max_snapshots` bound so healthy fallback rows remain visible. When the repository itself is missing or disabled, `api-index` returns `404` with `Cache-Control: no-store` and omits `available_snapshots`; out-of-scope tokens continue receiving `403 Forbidden` before any repository lookup.
 
-!!! warning "Shared Caches & CDNs"
-    Pinned-SHA `200 OK` responses emit `Cache-Control: public, max-age=31536000, immutable`. Shared caches or CDNs placed in front of `api-index` **must** enforce Bearer authentication and repository-scope authorization checks (or avoid caching authenticated responses across principals) before honoring `public`.
+!!! note "Private Client Caching & Shared Proxies"
+    Pinned-SHA `200 OK` responses emit `Cache-Control: private, max-age=31536000, immutable` alongside `Vary: Authorization` so shared reverse proxies or CDNs never serve authenticated repository snapshots across principals while individual clients can cache immutable commit snapshots safely. For high-bandwidth download offload to object storage or a CDN, enable `presigned_redirect_enabled=true` (`302 Found` with short-lived per-request SigV4 URLs).
 
 Response headers emitted on **`200`, `302`, and `304`**:
 
@@ -182,6 +182,9 @@ Dockerfiles and CI currently pin **`eidos-ai==1.4.0`** for `worker-indexer`. `sv
 | `EIDOS_NO_UPDATE_CHECK` | `1` |
 
 When `mchawa/eidos` honors these env vars, `eidos index semantic sync --json` batches changed chunks (`is_query: false`, up to 16 per request) against `POST {EIDOS_SEMANTIC_REMOTE_EMBED_URL}` with `Authorization: Bearer ${EIDOS_INDEX_REMOTE_TOKEN}` and writes vectors directly into `eidos/.cache/index.db`. Until that release is pinned, `worker-indexer` records a non-fatal `embedding_warning` and still publishes the complete AST/BM25 snapshot.
+
+!!! note "Custom `context.index.token_env` Precedence (`mchawa/eidos` `feat/eidos-factory-integration`)"
+    Repositories may declare a custom developer `context.index.token_env` (for example `MY_ORG_EIDOS_TOKEN`) inside `eidos/eidos.yaml`, whereas `worker-indexer` injects `EMBED_INTERNAL_TOKEN` solely via `EIDOS_INDEX_REMOTE_TOKEN`. Companion `mchawa/eidos` PR branch `feat/eidos-factory-integration` (commit `bbfe9486`) resolves this by preferring `EIDOS_INDEX_REMOTE_TOKEN` whenever `EIDOS_SEMANTIC_REMOTE_EMBED_URL` is set, ensuring authenticated `worker-indexer` -> `svc-embed` semantic sync works regardless of repo-level `token_env` once that companion release is published and pinned in `apps/worker-indexer/Dockerfile`.
 
 ### Follow-Up B: Developer CLI Snapshot Pull & Remote Query Embeddings
 

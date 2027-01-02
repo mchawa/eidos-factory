@@ -28,8 +28,8 @@ hooks = [
 repo = "https://github.com/astral-sh/ruff-pre-commit"
 rev = "580f4ecf88124e8226fb96231fe92f115d14b339" # v0.17.8
 hooks = [
-  { id = "ruff-check", files = "^(packages|apps|tests)/" },
-  { id = "ruff-format", files = "^(packages|apps|tests)/" },
+  { id = "ruff-check", files = "^(packages|apps|tests|docs)/" },
+  { id = "ruff-format", files = "^(packages|apps|tests|docs)/" },
 ]
 
 [[repos]]

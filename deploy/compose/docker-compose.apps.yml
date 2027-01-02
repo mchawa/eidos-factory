@@ -22,16 +22,20 @@ services:
       S3_REGION: ${S3_REGION:-us-east-1}
       S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?Set S3_ACCESS_KEY_ID in .env.apps}
       S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?Set S3_SECRET_ACCESS_KEY in .env.apps}
+      S3_SESSION_TOKEN: ${S3_SESSION_TOKEN:-}
       S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+      S3_TIMEOUT_SECONDS: ${S3_TIMEOUT_SECONDS:-60}
+      S3_AUTO_CREATE_BUCKET: ${S3_AUTO_CREATE_BUCKET:-true}
     networks:
       - eidos-factory
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:rw,nosuid,nodev,size=64m
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    mem_limit: 512m
 
   migrate-worker-indexer:
     build:
@@ -46,11 +50,12 @@ services:
       - eidos-factory
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:rw,nosuid,nodev,size=64m
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    mem_limit: 512m
 
   api-index:
     build:
@@ -74,6 +79,9 @@ services:
       - "8081"
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env.apps}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
+      DB_POOL_RECYCLE: ${DB_POOL_RECYCLE:-1800}
       STORAGE_BACKEND: ${STORAGE_BACKEND:-s3}
       S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-http://rustfs:9000}
       S3_PUBLIC_ENDPOINT_URL: ${S3_PUBLIC_ENDPOINT_URL:-http://127.0.0.1:9000}
@@ -81,7 +89,9 @@ services:
       S3_REGION: ${S3_REGION:-us-east-1}
       S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?Set S3_ACCESS_KEY_ID in .env.apps}
       S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?Set S3_SECRET_ACCESS_KEY in .env.apps}
+      S3_SESSION_TOKEN: ${S3_SESSION_TOKEN:-}
       S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+      S3_TIMEOUT_SECONDS: ${S3_TIMEOUT_SECONDS:-60}
       ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:?Set ADMIN_API_TOKEN in .env.apps}
       EMBED_SERVICE_URL: ${EMBED_SERVICE_URL:-http://svc-embed:8082}
       EMBED_INTERNAL_TOKEN: ${EMBED_INTERNAL_TOKEN:?Set EMBED_INTERNAL_TOKEN in .env.apps}
@@ -93,6 +103,7 @@ services:
       GITLAB_WEBHOOK_TOKEN: ${GITLAB_WEBHOOK_TOKEN:-}
       API_INDEX_ALLOW_PRIVATE_CLONE_HOSTS: ${API_INDEX_ALLOW_PRIVATE_CLONE_HOSTS:-false}
       API_INDEX_ALLOW_LOOPBACK_CLONE_HOSTS: ${API_INDEX_ALLOW_LOOPBACK_CLONE_HOSTS:-false}
+      API_INDEX_TRUST_PROXY_HEADERS: ${API_INDEX_TRUST_PROXY_HEADERS:-false}
       PORTAL_SIGNING_SECRET: ${PORTAL_SIGNING_SECRET:-}
       PORTAL_TICKET_TTL_SECONDS: ${PORTAL_TICKET_TTL_SECONDS:-3600}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
@@ -102,17 +113,25 @@ services:
       - eidos-factory
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:rw,nosuid,nodev,size=256m
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/healthz', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
 
   svc-embed:
     build:
       context: ../..
       dockerfile: apps/svc-embed/Dockerfile
     restart: unless-stopped
+    stop_grace_period: 45s
     command:
       - python
       - -m
@@ -128,9 +147,11 @@ services:
       EMBED_BACKEND: ${EMBED_BACKEND:-harrier}
       EMBED_ENABLED: ${EMBED_ENABLED:-true}
       EMBED_WORKERS: ${EMBED_WORKERS:-2}
+      EMBED_ONNX_INTRA_OP_THREADS: ${EMBED_ONNX_INTRA_OP_THREADS:-}
       EMBED_MAX_QUEUE_DEPTH: ${EMBED_MAX_QUEUE_DEPTH:-32}
       EMBED_STARTUP_TIMEOUT_SECONDS: ${EMBED_STARTUP_TIMEOUT_SECONDS:-120}
       EMBED_REQUEST_TIMEOUT_SECONDS: ${EMBED_REQUEST_TIMEOUT_SECONDS:-30}
+      EMBED_MODEL_SYNC_RETRY_SECONDS: ${EMBED_MODEL_SYNC_RETRY_SECONDS:-5}
       EMBED_UPSTREAM_URL: ${EMBED_UPSTREAM_URL:-}
       EMBED_UPSTREAM_MODEL: ${EMBED_UPSTREAM_MODEL:-}
       EMBED_UPSTREAM_API_KEY: ${EMBED_UPSTREAM_API_KEY:-}
@@ -150,7 +171,9 @@ services:
       S3_REGION: ${S3_REGION:-us-east-1}
       S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
       S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      S3_SESSION_TOKEN: ${S3_SESSION_TOKEN:-}
       S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+      S3_TIMEOUT_SECONDS: ${S3_TIMEOUT_SECONDS:-60}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
       - embed_models:/models
@@ -160,12 +183,19 @@ services:
       - eidos-factory
     read_only: true
     tmpfs:
-      - /tmp
-      - /home/factory
+      - /tmp:rw,nosuid,nodev,size=256m
+      - /home/factory:rw,nosuid,nodev,uid=1000,gid=1000,size=128m
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    mem_limit: 4g
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8082/healthz', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 120s
 
   model-seed:
     profiles:
@@ -191,7 +221,9 @@ services:
       S3_REGION: ${S3_REGION:-us-east-1}
       S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?Set S3_ACCESS_KEY_ID in .env.apps}
       S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?Set S3_SECRET_ACCESS_KEY in .env.apps}
+      S3_SESSION_TOKEN: ${S3_SESSION_TOKEN:-}
       S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+      S3_TIMEOUT_SECONDS: ${S3_TIMEOUT_SECONDS:-60}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
       - embed_seed_staging:/staging
@@ -199,18 +231,20 @@ services:
       - eidos-factory
     read_only: true
     tmpfs:
-      - /tmp
-      - /home/factory
+      - /tmp:rw,nosuid,nodev,size=256m
+      - /home/factory:rw,nosuid,nodev,uid=1000,gid=1000,size=128m
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    mem_limit: 2g
 
   worker-indexer:
     build:
       context: ../..
       dockerfile: apps/worker-indexer/Dockerfile
     restart: unless-stopped
+    stop_grace_period: 30s
     depends_on:
       migrate-api-index:
         condition: service_completed_successfully
@@ -228,13 +262,18 @@ services:
       - "8083"
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env.apps}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
+      DB_POOL_RECYCLE: ${DB_POOL_RECYCLE:-1800}
       STORAGE_BACKEND: ${STORAGE_BACKEND:-s3}
       S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-http://rustfs:9000}
       S3_BUCKET: ${S3_BUCKET:-eidos-snapshots}
       S3_REGION: ${S3_REGION:-us-east-1}
       S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?Set S3_ACCESS_KEY_ID in .env.apps}
       S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?Set S3_SECRET_ACCESS_KEY in .env.apps}
+      S3_SESSION_TOKEN: ${S3_SESSION_TOKEN:-}
       S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+      S3_TIMEOUT_SECONDS: ${S3_TIMEOUT_SECONDS:-60}
       EMBED_SERVICE_URL: ${EMBED_SERVICE_URL:-http://svc-embed:8082}
       EMBED_INTERNAL_TOKEN: ${EMBED_INTERNAL_TOKEN:?Set EMBED_INTERNAL_TOKEN in .env.apps}
       ALLOWED_SECRET_ENVS: ${ALLOWED_SECRET_ENVS:-}
@@ -258,10 +297,9 @@ services:
       INDEXER_DISCOVERY_MAX_BACKOFF_SECONDS: ${INDEXER_DISCOVERY_MAX_BACKOFF_SECONDS:-3600}
       INDEXER_ALLOW_PRIVATE_CLONE_HOSTS: ${INDEXER_ALLOW_PRIVATE_CLONE_HOSTS:-false}
       INDEXER_ALLOW_LOOPBACK_CLONE_HOSTS: ${INDEXER_ALLOW_LOOPBACK_CLONE_HOSTS:-false}
+      # Webhook verification secrets belong strictly on api-index; mount only read-only Forge PATs here.
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       GITLAB_TOKEN: ${GITLAB_TOKEN:-}
-      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
-      GITLAB_WEBHOOK_TOKEN: ${GITLAB_WEBHOOK_TOKEN:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     ports:
       - "127.0.0.1:8083:8083"
@@ -269,13 +307,20 @@ services:
       - eidos-factory
     read_only: true
     tmpfs:
-      - /tmp
-      - /home/factory
-      - /work:rw,nosuid,nodev,uid=1000,gid=1000
+      - /tmp:rw,nosuid,nodev,size=512m
+      - /home/factory:rw,nosuid,nodev,uid=1000,gid=1000,size=128m
+      - /work:rw,nosuid,nodev,uid=1000,gid=1000,size=5368709120
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    mem_limit: 2g
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8083/healthz', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
 
   web-console:
     build:
@@ -293,17 +338,25 @@ services:
       CONSOLE_SESSION_SECRET: ${CONSOLE_SESSION_SECRET:?Set CONSOLE_SESSION_SECRET in .env.apps}
       CONSOLE_COOKIE_SECURE: ${CONSOLE_COOKIE_SECURE:-false}
       CONSOLE_PUBLIC_ORIGIN: ${CONSOLE_PUBLIC_ORIGIN:-}
+      CONSOLE_TRUST_PROXY_HEADERS: ${CONSOLE_TRUST_PROXY_HEADERS:-false}
     ports:
       - "127.0.0.1:3000:3000"
     networks:
       - eidos-factory
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:rw,nosuid,nodev,size=128m
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/healthz',{signal:AbortSignal.timeout(3000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
 
 volumes:
   embed_models:

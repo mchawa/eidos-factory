@@ -86,7 +86,7 @@ src = [
     "apps/worker-indexer/src",
 ]
 include = ["*.py", "*.pyi"]
-extend-exclude = ["apps/web-console"]
+extend-exclude = ["apps/web-console", ".agents"]
 
 [tool.ruff.lint]
 select = [

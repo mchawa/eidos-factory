@@ -30,18 +30,18 @@ apps/worker-indexer/scripts/makemigrations.sh "describe schema change"
 
 ---
 
-## `api-index` HTTP API (`CTR-API-INDEX`, `:8081`)
+## `api-index` HTTP API (`CTR-API-INDEX` `1.3.0`, `:8081`)
 
-Built with **FastAPI**, **Pydantic v2**, and **`orjson`**. Canonical OpenAPI 3.1 schema: `apps/api-index/openapi.yaml`.
+Built with **FastAPI**, **Pydantic v2**, and **`orjson`**. Canonical OpenAPI 3.1 schema: `apps/api-index/openapi.yaml` (`32` paths / `47` operations).
 
 ### Client Endpoints (`read` or `admin` Bearer Token)
 
 | Method & Path | Description |
 | :--- | :--- |
-| `GET /v1/repos` | List enabled repositories authorized for the calling token with `tracked_branches`, default-branch `latest_snapshot`, per-branch `branch_snapshots` (each including `has_portal`), portal metadata (`portal_prefix`, `portal_built_at`, `portal_warning`), and bounded newest-first `available_snapshots` (deduplicated per `(commit_sha, schema_version)`) |
-| `GET /v1/repos/{repo_id}/index-snapshot` | Pull immutable SQLite snapshot (`?sha=latest\|<hex>&branch=<name>&encoding=zstd\|gzip&schema_version=<ver>`); omitted `branch` defaults strictly to `repo.default_branch` for `sha=latest` and prefers `repo.default_branch` on ties for pinned `sha`; supports `If-None-Match` (`304`), `200` stream (immutable `Cache-Control` on pinned SHA), `302` presigned redirect + `ETag`, `X-Eidos-Branch`, and all `X-Eidos-*` headers, and `404` `available_snapshots` (`Cache-Control: no-store`) on snapshot miss |
+| `GET /v1/repos` | List enabled repositories authorized for the calling token with `tracked_branches`, default-branch `latest_snapshot`, untruncated per-branch `branch_snapshots` (each nested snapshot object carries `has_portal`, `portal_prefix`, `portal_built_at`, and `portal_warning` — not top-level sibling fields on the repository object), and bounded newest-first `available_snapshots` (deduplicated per `(commit_sha, schema_version)`) |
+| `GET /v1/repos/{repo_id}/index-snapshot` | Pull immutable SQLite snapshot (`?sha=latest\|<hex>&branch=<name>&encoding=zstd\|gzip&schema_version=<ver>`); omitted `branch` defaults strictly to `repo.default_branch` for `sha=latest` and prefers `repo.default_branch` on ties for pinned `sha`; supports `If-None-Match` (`304`), `200` stream (`Cache-Control: private, max-age=31536000, immutable` on pinned SHA, `no-cache` on `latest`, with `Vary: Authorization` across `200`/`302`/`304`), `302` presigned redirect + `ETag`, `X-Eidos-Branch`, and all `X-Eidos-*` headers, and `404` `available_snapshots` filtered by requested `branch`/`schema_version` (`Cache-Control: no-store`) on snapshot miss |
 | `GET /v1/repos/{repo_id}/snapshots` | List retained snapshot history ordered newest-first (`?branch=<name>&has_portal=true\|false&limit=<1..100>`, default `25`, `Cache-Control: no-store`); enforces repo scope before lookup (`403`, `404` missing/disabled) and omits internal `portal_prefix` and object-storage keys |
-| `POST /v1/repos/{repo_id}/portal/ticket` | Mint short-lived HMAC-SHA256 signed portal ticket (optional `branch` and `sha` accepting `"latest"` or hex commit SHA) for authorized repository with portal enabled, returning `branch`, `commit_sha`, and `portal_built_at` (`404` when missing/disabled/unbuilt, `403` when unauthorized) |
+| `POST /v1/repos/{repo_id}/portal/ticket` | Mint short-lived HMAC-SHA256 signed portal ticket (optional `branch` and `sha` accepting `"latest"` or hex commit SHA, clamping `exp` to issuing token expiry and failing closed `503` when signing secrets are unset) for authorized repository with portal enabled, returning `branch`, `commit_sha`, and `portal_built_at` (`404` when missing/disabled/unbuilt, `403` when unauthorized) |
 | `GET /v1/repos/{repo_id}/portal` (`HEAD`) | Validate optional `?branch=`/`?sha=`, check repository existence and `effective_portal_enabled` (`404` if missing/disabled), then redirect (`302`) to `/v1/repos/{repo_id}/portal/` preserving validated query parameters |
 | `GET /v1/repos/{repo_id}/portal/{asset_path}` (`HEAD`) | Validate optional `?branch=`/`?sha=` and stream static portal asset from the resolved branch/commit portal bundle with strict CSP/security and caching headers; `HEAD` short-circuits via storage `head_object` metadata (`ETag` + `Content-Length`) without streaming body |
 | `GET /v1/portal/{ticket}` (`HEAD`) | Validate signed bearer ticket (no `Authorization` header required) and redirect (`302`) to `/v1/portal/{ticket}/` (`401` invalid/expired, `404` disabled) |
@@ -52,8 +52,8 @@ Built with **FastAPI**, **Pydantic v2**, and **`orjson`**. Canonical OpenAPI 3.1
 
 | Method & Path | Description |
 | :--- | :--- |
-| `POST /webhooks/github` | Verify `X-Hub-Signature-256` HMAC using repo's `webhook_secret_env`; ignore tags/deletes/untracked branches (`200`); coalesce pushes matching `repo.tracked_branches` into `index_jobs` per `(repo_id, branch)` (`202`) |
-| `POST /webhooks/gitlab` | Verify `X-Gitlab-Token` constant-time match; coalesce pushes matching `repo.tracked_branches` into `index_jobs` per `(repo_id, branch)` (`202`) |
+| `POST /webhooks/github` | Validate auth headers and repo slug before DB lookup (`401`), verify `X-Hub-Signature-256` HMAC using repo's `webhook_secret_env`, deduplicate delivery IDs via bounded TTL cache, ignore tags/deletes/untracked branches/already-indexed SHAs (`200`), and coalesce pushes matching `repo.tracked_branches` into `index_jobs` per `(repo_id, branch)` (`202`) |
+| `POST /webhooks/gitlab` | Validate auth header and repo slug before DB lookup (`401`), verify `X-Gitlab-Token` constant-time match, deduplicate `X-Gitlab-Event-UUID` deliveries via bounded TTL cache, ignore tags/deletes/untracked branches/already-indexed SHAs (`200`), and coalesce pushes matching `repo.tracked_branches` into `index_jobs` per `(repo_id, branch)` (`202`) |
 
 ### Admin Endpoints (`admin` Role Only, Audited in `audit_events`)
 
@@ -76,8 +76,8 @@ Built with **FastAPI**, **Pydantic v2**, and **`orjson`**. Canonical OpenAPI 3.1
 | `GET /v1/admin/jobs/{job_id}` | Fetch single job details |
 | `POST /v1/admin/jobs/{job_id}/retry` | Retry a `failed` or `cancelled` job via coalescing enqueue (`409` on active/succeeded jobs) |
 | `POST /v1/admin/jobs/{job_id}/cancel` | Cancel a `queued` or `running` job |
-| `GET /v1/admin/tokens` | List API token metadata (never returns hashes or plaintext) |
-| `POST /v1/admin/tokens` | Mint `read` or `admin` token (`201`, reveal-once `plaintext_token`; rejects `admin` + `selected_repos` with `400`) |
+| `GET /v1/admin/tokens` | SQL-paginated/filtered API token metadata (`status`, `q`, `limit`, `offset`; never returns hashes or plaintext) |
+| `POST /v1/admin/tokens` | Mint `read` or `admin` token (`201`, `Cache-Control: no-store`, reveal-once `plaintext_token`; rejects `admin` + `selected_repos` with `400`) |
 | `DELETE /v1/admin/tokens/{token_id}` | Immediately revoke a token |
 | `GET /v1/admin/settings` | Read singleton `server_settings` (including global `portal_enabled` toggle) |
 | `PUT /v1/admin/settings` | Update singleton `server_settings` (including global `portal_enabled` toggle) |

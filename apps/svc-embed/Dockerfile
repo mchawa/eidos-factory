@@ -14,15 +14,21 @@ COPY packages/factory-core/pyproject.toml packages/factory-core/pyproject.toml
 COPY apps/api-index/pyproject.toml apps/api-index/pyproject.toml
 COPY apps/svc-embed/pyproject.toml apps/svc-embed/pyproject.toml
 COPY apps/worker-indexer/pyproject.toml apps/worker-indexer/pyproject.toml
-COPY packages/factory-core/src packages/factory-core/src
-COPY apps/svc-embed/src apps/svc-embed/src
-COPY apps/svc-embed/openapi.yaml apps/svc-embed/openapi.yaml
 
 ENV UV_NO_CACHE=1
 RUN set -eu; \
     pip install --no-cache-dir "uv==${UV_VERSION}"; \
-    uv sync --frozen --no-dev --no-editable --no-cache --package eidos-factory-svc-embed; \
-    chown -R 1000:1000 /app /home/factory /models /staging
+    uv sync --locked --no-dev --no-editable --no-cache --no-install-workspace --package eidos-factory-svc-embed
+
+COPY packages/factory-core/src packages/factory-core/src
+COPY apps/svc-embed/src apps/svc-embed/src
+COPY apps/svc-embed/openapi.yaml apps/svc-embed/openapi.yaml
+
+RUN set -eu; \
+    uv sync --locked --no-dev --no-editable --no-cache --package eidos-factory-svc-embed; \
+    chown -R root:root /app; \
+    chmod -R a+rX,go-w /app; \
+    chown -R 1000:1000 /home/factory /models /staging
 
 USER 1000:1000
 ENV HOME="/home/factory" \

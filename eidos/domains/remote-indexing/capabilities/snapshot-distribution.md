@@ -33,7 +33,7 @@ technical:
     - "CTR-API-INDEX"
   invariants:
     - id: INV-ARCH-NO-CROSS-SERVICE-IMPORTS
-      rule: "Python services under apps/{api-index,svc-embed,worker-indexer}/ must never import sibling app packages or declare peer-service pyproject.toml dependencies; zero files under packages/factory-core/src/factory_core/ may import apps/* packages (retired cli.py absent), and svc_embed must depend only on plain eidos-factory-core (no [db] extra) and never import factory_core.db or SQL drivers."
+      rule: "Python services under apps/{api-index,svc-embed,worker-indexer}/ (including src/ and alembic/migrations/) must never import sibling app packages or declare peer-service pyproject.toml dependencies; zero files under packages/factory-core/src/factory_core/ may import apps/* packages (retired cli.py absent), and svc_embed must depend only on plain eidos-factory-core (never eidos-factory-core[db] or SQL drivers) and never import factory_core.db or SQL drivers."
       test_binding: "tests/test_no_cross_service_imports.py::test_no_cross_service_imports_or_peer_dependencies"
     - id: INV-AUTH-TOKEN-SCOPED-AND-HASHED
       rule: "DB-managed API tokens must be stored strictly as SHA-256 hex digests (never plaintext), verified in constant time with role (read|admin), scope (all_repos|selected_repos), admin/all_repos enforcement, expiration, revocation, debounced last_used_at tracking, bootstrap ADMIN_API_TOKEN support, and bounded per-token rate limiting."
