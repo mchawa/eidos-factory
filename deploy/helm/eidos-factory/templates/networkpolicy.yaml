@@ -1,0 +1,461 @@
+{{- if .Values.networkPolicies.enabled }}
+{{- $bundledRustfs := eq (include "eidos-factory.bundledRustfsEnabled" .) "true" -}}
+{{- $hasScrapeNs := not (empty .Values.monitoring.scrapeNamespaceSelector) -}}
+{{- $hasScrapePod := not (empty .Values.monitoring.scrapePodSelector) -}}
+{{- $hasScrapeSelector := or $hasScrapeNs $hasScrapePod -}}
+{{- $npAnn := include "eidos-factory.commonAnnotations" . -}}
+# Least-privilege Kubernetes NetworkPolicies mirroring deploy/k8s/base/networkpolicy.yaml 1-to-1.
+{{- if .Values.postgresql.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-ingress
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+  {{- with $npAnn }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: persistence
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: api-index
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: worker-indexer
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: migration
+      ports:
+        - protocol: TCP
+          port: {{ .Values.postgresql.port }}
+  egress: []
+{{- end }}
+{{- if $bundledRustfs }}
+{{- if .Values.postgresql.enabled }}
+---
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rustfs-ingress
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+  {{- with $npAnn }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: object-storage
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: api-index
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: worker-indexer
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: svc-embed
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: model-seed
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: migration
+      ports:
+        - protocol: TCP
+          port: {{ .Values.rustfs.ports.s3Api }}
+  egress: []
+{{- end }}
+{{- if or .Values.postgresql.enabled $bundledRustfs }}
+---
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-index-ingress
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+  {{- with $npAnn }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: api-index
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.apiIndex.port }}
+      {{- with .Values.networkPolicies.apiIndexIngressFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- if $hasScrapeSelector }}
+    - from:
+        {{- if and $hasScrapeNs $hasScrapePod }}
+        - namespaceSelector:
+            {{- toYaml .Values.monitoring.scrapeNamespaceSelector | nindent 12 }}
+          podSelector:
+            {{- toYaml .Values.monitoring.scrapePodSelector | nindent 12 }}
+        {{- else if $hasScrapeNs }}
+        - namespaceSelector:
+            {{- toYaml .Values.monitoring.scrapeNamespaceSelector | nindent 12 }}
+        {{- else }}
+        - podSelector:
+            {{- toYaml .Values.monitoring.scrapePodSelector | nindent 12 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.apiIndex.port }}
+    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-index-egress
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+  {{- with $npAnn }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: api-index
+  policyTypes:
+    - Egress
+  egress:
+    {{- include "eidos-factory.dnsEgressRule" . | nindent 4 }}
+    {{- if or .Values.postgresql.enabled .Values.postgresql.externalEgress }}
+    {{- include "eidos-factory.postgresEgressRule" . | nindent 4 }}
+    {{- end }}
+    {{- if $bundledRustfs }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: object-storage
+      ports:
+        - protocol: TCP
+          port: {{ .Values.rustfs.ports.s3Api }}
+    {{- end }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: svc-embed
+      ports:
+        - protocol: TCP
+          port: {{ .Values.svcEmbed.port }}
+    {{- if .Values.externalS3.enabled }}
+    {{- include "eidos-factory.externalS3EgressRule" . | nindent 4 }}
+    {{- end }}
+---
+# Restrict svc-embed ingress exclusively to api-index, worker-indexer, and optional metrics scraper (VMAgent / Prometheus).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: svc-embed-ingress
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+  {{- with $npAnn }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: svc-embed
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: api-index
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: worker-indexer
+      ports:
+        - protocol: TCP
+          port: {{ .Values.svcEmbed.port }}
+    {{- if $hasScrapeSelector }}
+    - from:
+        {{- if and $hasScrapeNs $hasScrapePod }}
+        - namespaceSelector:
+            {{- toYaml .Values.monitoring.scrapeNamespaceSelector | nindent 12 }}
+          podSelector:
+            {{- toYaml .Values.monitoring.scrapePodSelector | nindent 12 }}
+        {{- else if $hasScrapeNs }}
+        - namespaceSelector:
+            {{- toYaml .Values.monitoring.scrapeNamespaceSelector | nindent 12 }}
+        {{- else }}
+        - podSelector:
+            {{- toYaml .Values.monitoring.scrapePodSelector | nindent 12 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.svcEmbed.port }}
+    {{- end }}
+---
+# Air-gapped svc-embed egress: DNS + RustFS 9000 only (or externalS3 egress when externalS3.enabled=true).
+# Always blocks PostgreSQL 5432 and RFC1918/CGNAT/link-local/metadata CIDRs unless explicit externalS3.egressCIDRs are configured.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: svc-embed-egress
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+  {{- with $npAnn }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: svc-embed
+  policyTypes:
+    - Egress
+  egress:
+    {{- include "eidos-factory.dnsEgressRule" . | nindent 4 }}
+    {{- if $bundledRustfs }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: object-storage
+      ports:
+        - protocol: TCP
+          port: {{ .Values.rustfs.ports.s3Api }}
+    {{- end }}
+    {{- if .Values.externalS3.enabled }}
+    {{- include "eidos-factory.externalS3EgressRule" . | nindent 4 }}
+    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: model-seed-egress
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+  {{- with $npAnn }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: model-seed
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    {{- include "eidos-factory.dnsEgressRule" . | nindent 4 }}
+    {{- if $bundledRustfs }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: object-storage
+      ports:
+        - protocol: TCP
+          port: {{ .Values.rustfs.ports.s3Api }}
+    {{- end }}
+    {{- if not .Values.modelSeed.offline.enabled }}
+    {{- include "eidos-factory.publicHttpsEgressRule" . | nindent 4 }}
+    {{- end }}
+    {{- if and .Values.externalS3.enabled (or .Values.externalS3.egressCIDRs .Values.modelSeed.offline.enabled) }}
+    {{- include "eidos-factory.externalS3EgressRule" . | nindent 4 }}
+    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: worker-indexer-ingress
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+  {{- with $npAnn }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: worker-indexer
+  policyTypes:
+    - Ingress
+  ingress:
+    {{- if or .Values.networkPolicies.workerIndexerIngressFrom (not $hasScrapeSelector) }}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.workerIndexer.port }}
+      {{- with .Values.networkPolicies.workerIndexerIngressFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- if $hasScrapeSelector }}
+    - from:
+        {{- if and $hasScrapeNs $hasScrapePod }}
+        - namespaceSelector:
+            {{- toYaml .Values.monitoring.scrapeNamespaceSelector | nindent 12 }}
+          podSelector:
+            {{- toYaml .Values.monitoring.scrapePodSelector | nindent 12 }}
+        {{- else if $hasScrapeNs }}
+        - namespaceSelector:
+            {{- toYaml .Values.monitoring.scrapeNamespaceSelector | nindent 12 }}
+        {{- else }}
+        - podSelector:
+            {{- toYaml .Values.monitoring.scrapePodSelector | nindent 12 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.workerIndexer.port }}
+    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: worker-indexer-egress
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+  {{- with $npAnn }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: worker-indexer
+  policyTypes:
+    - Egress
+  egress:
+    {{- include "eidos-factory.dnsEgressRule" . | nindent 4 }}
+    {{- if or .Values.postgresql.enabled .Values.postgresql.externalEgress }}
+    {{- include "eidos-factory.postgresEgressRule" . | nindent 4 }}
+    {{- end }}
+    {{- if $bundledRustfs }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: object-storage
+      ports:
+        - protocol: TCP
+          port: {{ .Values.rustfs.ports.s3Api }}
+    {{- end }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: svc-embed
+      ports:
+        - protocol: TCP
+          port: {{ .Values.svcEmbed.port }}
+    {{- include "eidos-factory.publicHttpsEgressRule" . | nindent 4 }}
+    {{- if and .Values.externalS3.enabled .Values.externalS3.egressCIDRs }}
+    {{- include "eidos-factory.externalS3EgressRule" . | nindent 4 }}
+    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: web-console-ingress
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+  {{- with $npAnn }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: web-console
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.webConsole.port }}
+      {{- with .Values.networkPolicies.webConsoleIngressFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: web-console-egress
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+  {{- with $npAnn }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: web-console
+  policyTypes:
+    - Egress
+  egress:
+    {{- include "eidos-factory.dnsEgressRule" . | nindent 4 }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: api-index
+      ports:
+        - protocol: TCP
+          port: {{ .Values.apiIndex.port }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: migration-egress
+  labels:
+    {{- include "eidos-factory.labels" . | nindent 4 }}
+  {{- with $npAnn }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: migration
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    {{- include "eidos-factory.dnsEgressRule" . | nindent 4 }}
+    {{- if or .Values.postgresql.enabled .Values.postgresql.externalEgress }}
+    {{- include "eidos-factory.postgresEgressRule" . | nindent 4 }}
+    {{- end }}
+    {{- if $bundledRustfs }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: object-storage
+      ports:
+        - protocol: TCP
+          port: {{ .Values.rustfs.ports.s3Api }}
+    {{- end }}
+    {{- if .Values.externalS3.enabled }}
+    {{- include "eidos-factory.externalS3EgressRule" . | nindent 4 }}
+    {{- end }}
+{{- end }}

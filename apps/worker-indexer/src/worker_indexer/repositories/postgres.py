@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from sqlalchemy import Interval, and_, case, delete, desc, exists, func, literal, or_, select, text, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import SQLAlchemyError
@@ -52,7 +53,7 @@ from worker_indexer.db.models import (
     RepoPollState,
     Snapshot,
 )
-from worker_indexer.repositories.protocol import DiscoveredRepoUpsertResult
+from worker_indexer.repositories.protocol import DiscoveredRepoUpsertResult, QueueHealthMetrics
 
 _MAX_CLAIM_SCAN_ITERATIONS = 32
 _REPO_PRUNE_LOCK_OFFSET = -1_000_000_000
@@ -910,6 +911,102 @@ class PostgresWorkerIndexerRepository:
             jobs_succeeded=counts["succeeded"],
             jobs_failed=counts["failed"],
             jobs_cancelled=counts["cancelled"],
+        )
+
+    async def get_queue_health_metrics(
+        self,
+        *,
+        now: datetime | None = None,
+        overdue_grace_seconds: int = 300,
+        poller_enabled: bool = True,
+    ) -> QueueHealthMetrics:
+        cutoff = ensure_utc(now) or _utc_now()
+        overdue_cutoff = cutoff - timedelta(seconds=max(0, int(overdue_grace_seconds)))
+
+        queue_stmt = select(
+            func.count(col(IndexJob.id)).label("jobs_queued"),
+            func.min(case((col(IndexJob.run_after) <= cutoff, col(IndexJob.run_after)), else_=None)).label(
+                "oldest_runnable_at"
+            ),
+        ).where(col(IndexJob.status) == "queued")
+
+        default_poll_interval_subq = (
+            select(SERVER_SETTINGS_TABLE.c.default_poll_interval_seconds)
+            .where(SERVER_SETTINGS_TABLE.c.id == 1)
+            .scalar_subquery()
+        )
+        effective_poll_interval = func.coalesce(
+            REPOS_TABLE.c.poll_interval_seconds,
+            default_poll_interval_subq,
+            300,
+        )
+        polling_enabled_for_repo = effective_poll_interval > 0
+
+        has_latest_snapshot = exists(
+            select(literal(1)).where(
+                col(Snapshot.repo_id) == REPOS_TABLE.c.id,
+                col(Snapshot.is_latest).is_(True),
+            )
+        )
+        has_active_job = exists(
+            select(literal(1)).where(
+                col(IndexJob.repo_id) == REPOS_TABLE.c.id,
+                col(IndexJob.status).in_(("queued", "running")),
+            )
+        )
+        poll_failed = and_(
+            polling_enabled_for_repo,
+            func.coalesce(col(RepoPollState.poll_failure_count), 0) > 0,
+        )
+        empty_branch_heads = func.coalesce(col(RepoPollState.branch_heads), literal({}, type_=JSONB())) == literal(
+            {}, type_=JSONB()
+        )
+        no_matched_branches = and_(
+            empty_branch_heads,
+            col(RepoPollState.last_remote_sha).is_(None),
+        )
+        missing_snapshot = and_(
+            col(RepoPollState.last_polled_at).is_not(None),
+            ~has_latest_snapshot,
+            ~has_active_job,
+            ~and_(
+                no_matched_branches,
+                or_(
+                    func.coalesce(col(RepoPollState.poll_failure_count), 0) == 0,
+                    ~polling_enabled_for_repo,
+                ),
+            ),
+        )
+        stale_conditions = [poll_failed, missing_snapshot]
+        if poller_enabled:
+            stale_conditions.append(
+                and_(
+                    polling_enabled_for_repo,
+                    col(RepoPollState.next_poll_at).is_not(None),
+                    col(RepoPollState.next_poll_at) < overdue_cutoff,
+                )
+            )
+        stale_stmt = (
+            select(func.count(REPOS_TABLE.c.id))
+            .select_from(REPOS_TABLE.outerjoin(RepoPollState, col(RepoPollState.repo_id) == REPOS_TABLE.c.id))
+            .where(
+                REPOS_TABLE.c.enabled.is_(True),
+                REPOS_TABLE.c.index_enabled.is_(True),
+                or_(*stale_conditions),
+            )
+        )
+
+        async with self._open_session() as session:
+            queue_row = (await session.execute(queue_stmt)).one()
+            jobs_queued = int(queue_row[0] or 0)
+            oldest_runnable_at = ensure_utc(queue_row[1]) if queue_row[1] is not None else None
+            oldest_age = 0.0 if oldest_runnable_at is None else max(0.0, (cutoff - oldest_runnable_at).total_seconds())
+            repos_stale = int((await session.execute(stale_stmt)).scalar_one() or 0)
+
+        return QueueHealthMetrics(
+            jobs_queued=jobs_queued,
+            oldest_queued_job_age_seconds=oldest_age,
+            repos_stale=repos_stale,
         )
 
     # --- Discovery Sources ---

@@ -17,7 +17,7 @@ hooks = [
   { id = "destroyed-symlinks" },
   { id = "forbid-new-submodules" },
   { id = "check-added-large-files" },
-  { id = "check-yaml", args = ["--allow-multiple-documents"] },
+  { id = "check-yaml", args = ["--allow-multiple-documents"], exclude = '^deploy/helm/[^/]+/templates/' },
   { id = "check-toml" },
   { id = "check-json", exclude = '^(\.vscode/|\.devcontainer/)' },
   { id = "check-jsonc", files = '^(\.vscode/|\.devcontainer/).*\.json$|\.jsonc$', types = ["file"] },

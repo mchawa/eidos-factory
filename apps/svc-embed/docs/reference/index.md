@@ -60,3 +60,4 @@
 - `svc_embed_queue_rejected_total` — requests rejected immediately when the bounded queue is full.
 - `svc_embed_workers_ready` / `svc_embed_workers_total` — alive ready workers vs configured pool size `K`.
 - `svc_embed_worker_restarts_total` — total worker respawns after crash or timeout.
+- `svc_embed_model_sync_status` — model cache sync status gauge (`1` synced or disabled, `0` awaiting seed or transient retry, `-1` hard integrity error latched fail-closed).

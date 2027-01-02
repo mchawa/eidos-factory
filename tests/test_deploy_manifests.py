@@ -174,9 +174,13 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     ):
         assert not (REPO_ROOT / retired_rel).exists(), f"Retired deploy path still exists: {retired_rel}"
 
-    # 3. Validate all YAML manifests under deploy/ parse cleanly.
+    # 3. Validate all static YAML manifests under deploy/ parse cleanly (Helm Go templates are tested in test_helm_chart.py).
     deploy_dir = REPO_ROOT / "deploy"
-    yaml_files = sorted(deploy_dir.rglob("*.yaml")) + sorted(deploy_dir.rglob("*.yml"))
+    yaml_files = [
+        p
+        for p in (sorted(deploy_dir.rglob("*.yaml")) + sorted(deploy_dir.rglob("*.yml")))
+        if "templates" not in p.relative_to(deploy_dir).parts
+    ]
     assert yaml_files
 
     parsed: dict[str, list[dict[Any, Any]]] = {}

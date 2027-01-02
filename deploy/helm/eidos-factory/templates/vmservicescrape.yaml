@@ -1,0 +1,99 @@
+{{- if .Values.monitoring.vmServiceScrape.enabled }}
+{{- $vsNamespace := default .Release.Namespace .Values.monitoring.vmServiceScrape.namespace -}}
+{{- $vsAnn := include "eidos-factory.commonAnnotations" . -}}
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMServiceScrape
+metadata:
+  name: {{ include "eidos-factory.fullname" . }}-api-index
+  namespace: {{ $vsNamespace | quote }}
+  labels:
+    {{- include "eidos-factory.mergedLabels" (dict "context" . "extra" .Values.monitoring.vmServiceScrape.additionalLabels) | nindent 4 }}
+  {{- with $vsAnn }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace | quote }}
+  selector:
+    matchLabels:
+      {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "api-index" "component" "api-index") | nindent 6 }}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.monitoring.vmServiceScrape.interval | quote }}
+      scrapeTimeout: {{ .Values.monitoring.vmServiceScrape.scrapeTimeout | quote }}
+      {{- with .Values.monitoring.vmServiceScrape.relabelConfigs }}
+      relabelConfigs:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.monitoring.vmServiceScrape.metricRelabelConfigs }}
+      metricRelabelConfigs:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMServiceScrape
+metadata:
+  name: {{ include "eidos-factory.fullname" . }}-svc-embed
+  namespace: {{ $vsNamespace | quote }}
+  labels:
+    {{- include "eidos-factory.mergedLabels" (dict "context" . "extra" .Values.monitoring.vmServiceScrape.additionalLabels) | nindent 4 }}
+  {{- with $vsAnn }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace | quote }}
+  selector:
+    matchLabels:
+      {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "svc-embed" "component" "svc-embed") | nindent 6 }}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.monitoring.vmServiceScrape.interval | quote }}
+      scrapeTimeout: {{ .Values.monitoring.vmServiceScrape.scrapeTimeout | quote }}
+      {{- with .Values.monitoring.vmServiceScrape.relabelConfigs }}
+      relabelConfigs:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.monitoring.vmServiceScrape.metricRelabelConfigs }}
+      metricRelabelConfigs:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMServiceScrape
+metadata:
+  name: {{ include "eidos-factory.fullname" . }}-worker-indexer
+  namespace: {{ $vsNamespace | quote }}
+  labels:
+    {{- include "eidos-factory.mergedLabels" (dict "context" . "extra" .Values.monitoring.vmServiceScrape.additionalLabels) | nindent 4 }}
+  {{- with $vsAnn }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace | quote }}
+  selector:
+    matchLabels:
+      {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "worker-indexer" "component" "worker-indexer") | nindent 6 }}
+  endpoints:
+    - port: ops
+      path: /metrics
+      interval: {{ .Values.monitoring.vmServiceScrape.interval | quote }}
+      scrapeTimeout: {{ .Values.monitoring.vmServiceScrape.scrapeTimeout | quote }}
+      {{- with .Values.monitoring.vmServiceScrape.relabelConfigs }}
+      relabelConfigs:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.monitoring.vmServiceScrape.metricRelabelConfigs }}
+      metricRelabelConfigs:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

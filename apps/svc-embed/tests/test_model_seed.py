@@ -494,7 +494,10 @@ def test_model_manifest_and_path_traversal_guards(tmp_path: Path) -> None:
             store=_ErrorGetStore(store_root),
             env={"HF_HUB_OFFLINE": "1"},
         )
-        assert res_dl_err.integrity_error is True
+        assert res_dl_err.succeeded is False
+        assert res_dl_err.integrity_error is False
+        assert res_dl_err.awaiting_seed is True
+        assert "Transient model sync error" in (res_dl_err.warning or "")
         assert (out_err_dir / "config.json").read_bytes() == b"preserved-existing"
         assert not list(out_err_dir.rglob(".verify-*"))
 
@@ -762,7 +765,7 @@ def test_model_seed_direct_download_staging_and_edge_cases(
 
 
 def test_post_manifest_errors_fail_closed_and_fifo_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify post-manifest list_objects StorageError and OSError fail closed (integrity_error=True, /readyz=503)."""
+    """Verify post-manifest list_objects StorageError and OSError stay fail-closed and retryable (not latched -1)."""
     src_dir = tmp_path / "src"
     _populate_harrier_dir(src_dir)
     store_root = tmp_path / "store"
@@ -798,7 +801,7 @@ def test_post_manifest_errors_fail_closed_and_fifo_rejected(tmp_path: Path, monk
         assert res_pre.awaiting_seed is True
         assert "RustFS transiently down" in (res_pre.warning or "")
 
-        # 2. Post-manifest list_objects StorageError fails closed (integrity_error=True, /readyz=503, /v1/embed=503).
+        # 2. Post-manifest list_objects StorageError fails closed AND stays retryable (integrity_error=False, awaiting_seed=True).
         class _ListFailStore(FilesystemSnapshotStore):
             async def list_objects(self, prefix: str = "") -> list[StoredObjectMeta]:
                 del prefix
@@ -821,7 +824,8 @@ def test_post_manifest_errors_fail_closed_and_fifo_rejected(tmp_path: Path, monk
         ):
             sr = app_list.state.model_sync_result
             assert sr is not None and sr.succeeded is False
-            assert sr.integrity_error is True
+            assert sr.integrity_error is False
+            assert sr.awaiting_seed is True
             assert "RustFS 500 during list" in (sr.warning or "")
             assert pool_list.workers_ready == 0
             assert (await client.get("/readyz")).status_code == 503
@@ -829,7 +833,7 @@ def test_post_manifest_errors_fail_closed_and_fifo_rejected(tmp_path: Path, monk
                 await client.post("/v1/embed", headers={"Authorization": "Bearer tok"}, json={"texts": ["x"]})
             ).status_code == 503
 
-        # 3. Post-manifest OSError (e.g. disk full on manifest write) fails closed (integrity_error=True, /readyz=503).
+        # 3. Post-manifest OSError (e.g. disk full on manifest write) fails closed AND stays retryable (not latched -1).
         def _boom_write(dest: Path, data: bytes) -> None:
             del dest, data
             raise OSError("No space left on device")
@@ -852,7 +856,8 @@ def test_post_manifest_errors_fail_closed_and_fifo_rejected(tmp_path: Path, monk
         ):
             sr_os = app_os.state.model_sync_result
             assert sr_os is not None and sr_os.succeeded is False
-            assert sr_os.integrity_error is True
+            assert sr_os.integrity_error is False
+            assert sr_os.awaiting_seed is True
             assert "No space left on device" in (sr_os.warning or "")
             assert pool_os.workers_ready == 0
             assert (await client.get("/readyz")).status_code == 503
@@ -901,6 +906,7 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
             assert rz.status_code == 200
             assert rz.json()["enabled"] is False
             assert rz.json()["ready"] is True
+            assert "svc_embed_model_sync_status 1\n" in (await client.get("/metrics")).text
 
         # 2. Fresh-apply race: svc-embed boots before model-seed publishes manifest -> /readyz=503, then auto-recovers -> 200!
         store_race = FilesystemSnapshotStore(tmp_path / "race-store")
@@ -931,6 +937,7 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
             assert app_race.state.model_sync_result.integrity_error is False
             assert pool_race.workers_ready == 0
             assert (await client.get("/readyz")).status_code == 503
+            assert "svc_embed_model_sync_status 0\n" in (await client.get("/metrics")).text
             assert (
                 await client.post("/v1/embed", headers={"Authorization": "Bearer tok"}, json={"texts": ["wait"]})
             ).status_code == 503
@@ -948,6 +955,7 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
             assert recovered, "svc-embed failed to auto-recover /readyz 503->200 after model-seed completed"
             assert app_race.state.model_sync_result.manifest_verified is True
             assert app_race.state.model_sync_result.awaiting_seed is False
+            assert "svc_embed_model_sync_status 1\n" in (await client.get("/metrics")).text
             emb = await client.post("/v1/embed", headers={"Authorization": "Bearer tok"}, json={"texts": ["ready now"]})
             assert emb.status_code == 200
 
@@ -988,6 +996,7 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
         ):
             assert app_boot.state.model_sync_result.awaiting_seed is True
             assert (await client.get("/readyz")).status_code == 503
+            assert "svc_embed_model_sync_status 0\n" in (await client.get("/metrics")).text
             booting_store.booted = True
             recovered_boot = False
             for _ in range(80):
@@ -996,6 +1005,7 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
                     break
                 await asyncio.sleep(0.05)
             assert recovered_boot
+            assert "svc_embed_model_sync_status 1\n" in (await client.get("/metrics")).text
 
         # 4. Corrupt manifest appearing during background retry latches integrity_error=True permanently (no worker start).
         corrupt_retry_store = FilesystemSnapshotStore(tmp_path / "corrupt-retry-store")
@@ -1028,6 +1038,7 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
             assert app_cr.state.model_sync_result.awaiting_seed is False
             assert pool_cr.workers_ready == 0
             assert (await client.get("/readyz")).status_code == 503
+            assert "svc_embed_model_sync_status -1\n" in (await client.get("/metrics")).text
             emb_cr = await client.post("/v1/embed", headers={"Authorization": "Bearer tok"}, json={"texts": ["x"]})
             assert emb_cr.status_code == 503
             assert "integrity verification failed" in emb_cr.json()["error"]
@@ -1037,6 +1048,23 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
             build_svc_embed_app(model_sync_retry_seconds=0)
         with pytest.raises(ValueError, match="EMBED_MODEL_SYNC_RETRY_SECONDS"):
             build_svc_embed_app(host_env={"EMBED_MODEL_SYNC_RETRY_SECONDS": "nan"})
+
+        # 6. Unattempted failed sync (prefix set without S3 env) reports status gauge 0.0 (degraded), never 1.0.
+        from svc_embed.api.app import _compute_model_sync_status
+        from svc_embed.services.model_sync import ModelSyncResult
+
+        assert (
+            _compute_model_sync_status(enabled=True, sync_result=ModelSyncResult(attempted=False, succeeded=False))
+            == 0.0
+        )
+        assert (
+            _compute_model_sync_status(enabled=True, sync_result=ModelSyncResult(attempted=False, succeeded=True))
+            == 1.0
+        )
+        assert (
+            _compute_model_sync_status(enabled=False, sync_result=ModelSyncResult(attempted=False, succeeded=False))
+            == 1.0
+        )
 
     asyncio.run(_run())
 

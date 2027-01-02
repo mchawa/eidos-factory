@@ -32,6 +32,15 @@ class DiscoveredRepoUpsertResult:
     outcome: DiscoveredRepoOutcome
 
 
+@dataclass(frozen=True, slots=True)
+class QueueHealthMetrics:
+    """Aggregate cluster queue depth, runnable lag age, and stale-repository counts for Prometheus gauges."""
+
+    jobs_queued: int
+    oldest_queued_job_age_seconds: float
+    repos_stale: int
+
+
 class WorkerIndexerRepository(Protocol):
     """Async persistence contract scoped strictly to worker-indexer operations."""
 
@@ -175,6 +184,16 @@ class WorkerIndexerRepository(Protocol):
         """Return aggregate repository, snapshot, active token, and job status counts."""
         ...
 
+    async def get_queue_health_metrics(
+        self,
+        *,
+        now: datetime | None = None,
+        overdue_grace_seconds: int = 300,
+        poller_enabled: bool = True,
+    ) -> QueueHealthMetrics:
+        """Return queued job count, oldest runnable job age in seconds, and stale enabled repo count."""
+        ...
+
     # --- Discovery Sources ---
     async def list_discovery_sources_due_for_sync(
         self,
@@ -245,4 +264,9 @@ class WorkerIndexerRepository(Protocol):
         ...
 
 
-__all__ = ["DiscoveredRepoOutcome", "DiscoveredRepoUpsertResult", "WorkerIndexerRepository"]
+__all__ = [
+    "DiscoveredRepoOutcome",
+    "DiscoveredRepoUpsertResult",
+    "QueueHealthMetrics",
+    "WorkerIndexerRepository",
+]

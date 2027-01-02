@@ -1,0 +1,51 @@
+{{- $ds := .Values.monitoring.grafanaDatasources -}}
+{{- if and $ds.enabled (or $ds.victoriaMetrics.enabled $ds.victoriaLogs.enabled $ds.victoriaTraces.enabled) }}
+{{- if and $ds.victoriaMetrics.enabled $ds.victoriaMetrics.isDefault $ds.victoriaLogs.enabled $ds.victoriaLogs.isDefault }}
+{{- fail "monitoring.grafanaDatasources: at most one of victoriaMetrics.isDefault and victoriaLogs.isDefault may be true" }}
+{{- end }}
+{{- $dsNamespace := default .Release.Namespace $ds.namespace -}}
+{{- $dsLabels := dict $ds.sidecarLabel ($ds.sidecarLabelValue | toString) -}}
+{{- $dsAnn := mergeOverwrite (dict) (.Values.commonAnnotations | default dict) ($ds.annotations | default dict) -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "eidos-factory.fullname" . }}-grafana-datasources
+  namespace: {{ $dsNamespace | quote }}
+  labels:
+    {{- include "eidos-factory.mergedLabels" (dict "context" . "extra" $dsLabels) | nindent 4 }}
+  {{- with $dsAnn }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  eidos-factory-victoriastack.yaml: |
+    apiVersion: 1
+    datasources:
+      {{- if $ds.victoriaMetrics.enabled }}
+      - name: {{ $ds.victoriaMetrics.name | quote }}
+        type: {{ $ds.victoriaMetrics.type | quote }}
+        uid: {{ $ds.victoriaMetrics.uid | quote }}
+        access: proxy
+        url: {{ $ds.victoriaMetrics.url | quote }}
+        isDefault: {{ $ds.victoriaMetrics.isDefault }}
+        editable: false
+      {{- end }}
+      {{- if $ds.victoriaLogs.enabled }}
+      - name: {{ $ds.victoriaLogs.name | quote }}
+        type: victoriametrics-logs-datasource
+        uid: {{ $ds.victoriaLogs.uid | quote }}
+        access: proxy
+        url: {{ $ds.victoriaLogs.url | quote }}
+        isDefault: {{ $ds.victoriaLogs.isDefault }}
+        editable: false
+      {{- end }}
+      {{- if $ds.victoriaTraces.enabled }}
+      - name: {{ $ds.victoriaTraces.name | quote }}
+        type: jaeger
+        uid: {{ $ds.victoriaTraces.uid | quote }}
+        access: proxy
+        url: {{ $ds.victoriaTraces.url | quote }}
+        isDefault: false
+        editable: false
+      {{- end }}
+{{- end }}

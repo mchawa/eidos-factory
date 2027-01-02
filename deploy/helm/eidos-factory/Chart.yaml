@@ -1,0 +1,23 @@
+apiVersion: v2
+name: eidos-factory
+description: Cloud-agnostic, security-hardened Helm chart for Eidos Factory multi-repo remote indexing, warm Harrier ONNX embeddings, and VictoriaStack + Grafana observability.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/mchawa/eidos-factory
+sources:
+  - https://github.com/mchawa/eidos-factory
+keywords:
+  - eidos
+  - eidos-factory
+  - semantic-search
+  - embeddings
+  - kubernetes
+  - observability
+  - victoriastack
+  - victoriametrics
+  - victorialogs
+  - grafana
+maintainers:
+  - name: Eidos Contributors
+    url: https://github.com/mchawa/eidos-factory

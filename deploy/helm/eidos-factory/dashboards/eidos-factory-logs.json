@@ -1,0 +1,301 @@
+{
+  "uid": "eidos-factory-logs",
+  "title": "Eidos Factory Logs (VictoriaLogs)",
+  "description": "Structured JSON log exploration and error signals across api-index, worker-indexer, and svc-embed stored in VictoriaLogs.",
+  "tags": ["eidos-factory", "victoriastack", "victorialogs", "logs"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "editable": true,
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "__inputs": [
+    {
+      "name": "DS_VICTORIALOGS",
+      "label": "VictoriaLogs",
+      "description": "VictoriaLogs datasource (victoriametrics-logs-datasource plugin) ingesting structured JSON logs from eidos-factory pods",
+      "type": "datasource",
+      "pluginId": "victoriametrics-logs-datasource",
+      "pluginName": "VictoriaLogs"
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "query": "victoriametrics-logs-datasource",
+        "current": {
+          "text": "${DS_VICTORIALOGS}",
+          "value": "${DS_VICTORIALOGS}"
+        }
+      },
+      {
+        "name": "service",
+        "type": "custom",
+        "label": "Service",
+        "query": "api-index,eidos-factory-svc-embed,eidos-factory-worker-indexer",
+        "includeAll": true,
+        "multi": true,
+        "current": {
+          "text": "All",
+          "value": ["$__all"]
+        },
+        "options": [
+          { "text": "All", "value": "$__all", "selected": true },
+          { "text": "api-index", "value": "api-index", "selected": false },
+          { "text": "eidos-factory-svc-embed", "value": "eidos-factory-svc-embed", "selected": false },
+          { "text": "eidos-factory-worker-indexer", "value": "eidos-factory-worker-indexer", "selected": false }
+        ]
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "Log Volume & Severity",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "ERROR / CRITICAL Logs",
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "${datasource}" },
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 1 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 1 },
+              { "color": "red", "value": 10 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "service:in(${service:doublequote}) level:in(\"ERROR\",\"CRITICAL\") | stats count() as errors",
+          "queryType": "stats",
+          "legendFormat": "errors",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "WARNING Logs",
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "${datasource}" },
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 1 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 10 },
+              { "color": "orange", "value": 50 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "service:in(${service:doublequote}) level:\"WARNING\" | stats count() as warnings",
+          "queryType": "stats",
+          "legendFormat": "warnings",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Model Integrity Errors",
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "${datasource}" },
+      "gridPos": { "h": 5, "w": 6, "x": 12, "y": 1 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "service:\"eidos-factory-svc-embed\" level:\"ERROR\" (_msg:\"Model integrity verification failed\" OR message:\"Model integrity verification failed\") | stats count() as integrity_errors",
+          "queryType": "stats",
+          "legendFormat": "integrity errors",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Ephemeral Portal Key Warnings",
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "${datasource}" },
+      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 1 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "service:\"api-index\" level:\"WARNING\" (_msg:\"ephemeral per-process portal signing key\" OR message:\"ephemeral per-process portal signing key\") | stats count() as warnings",
+          "queryType": "stats",
+          "legendFormat": "ephemeral key",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Log Volume by Service",
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "${datasource}" },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 6 },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        {
+          "expr": "service:in(${service:doublequote}) | stats by (service) count() as logs",
+          "queryType": "statsRange",
+          "legendFormat": "{{service}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Log Volume by Level",
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "${datasource}" },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 6 },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        {
+          "expr": "service:in(${service:doublequote}) | stats by (level) count() as logs",
+          "queryType": "statsRange",
+          "legendFormat": "{{level}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "row",
+      "title": "Top Noisy Loggers & Service Signals",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 13 }
+    },
+    {
+      "id": 9,
+      "type": "bargauge",
+      "title": "Top Loggers (WARNING / ERROR / CRITICAL)",
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "${datasource}" },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 14 },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        {
+          "expr": "service:in(${service:doublequote}) level:in(\"WARNING\",\"ERROR\",\"CRITICAL\") | stats by (service, logger) count() as events | sort by (events) desc | limit 15",
+          "queryType": "stats",
+          "legendFormat": "{{service}} / {{logger}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Worker Indexer & svc-embed Warnings/Errors",
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "${datasource}" },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 14 },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        {
+          "expr": "service:in(\"eidos-factory-worker-indexer\",\"eidos-factory-svc-embed\") level:in(\"WARNING\",\"ERROR\",\"CRITICAL\") | stats by (service, level) count() as events",
+          "queryType": "statsRange",
+          "legendFormat": "{{service}} / {{level}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "row",
+      "title": "Log Explorer",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 21 }
+    },
+    {
+      "id": 12,
+      "type": "logs",
+      "title": "WARNING / ERROR / CRITICAL Stream",
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "${datasource}" },
+      "gridPos": { "h": 10, "w": 24, "x": 0, "y": 22 },
+      "options": {
+        "showTime": true,
+        "showLabels": true,
+        "wrapLogMessage": true,
+        "enableLogDetails": true,
+        "sortOrder": "Descending"
+      },
+      "targets": [
+        {
+          "expr": "service:in(${service:doublequote}) level:in(\"WARNING\",\"ERROR\",\"CRITICAL\")",
+          "queryType": "instant",
+          "maxLines": 500,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "logs",
+      "title": "All Service Logs",
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "${datasource}" },
+      "gridPos": { "h": 10, "w": 24, "x": 0, "y": 32 },
+      "options": {
+        "showTime": true,
+        "showLabels": true,
+        "wrapLogMessage": true,
+        "enableLogDetails": true,
+        "sortOrder": "Descending"
+      },
+      "targets": [
+        {
+          "expr": "service:in(${service:doublequote})",
+          "queryType": "instant",
+          "maxLines": 500,
+          "refId": "A"
+        }
+      ]
+    }
+  ]
+}
