@@ -288,6 +288,8 @@ def test_runtime_from_env_and_serve_entrypoint(tmp_path: Path, monkeypatch: pyte
     asyncio.run(runtime.aclose())
 
     called: dict[str, Any] = {}
+    logged_services: list[str] = []
+    monkeypatch.setattr(api_app_mod, "configure_json_logging", lambda service, **kw: logged_services.append(service))
     monkeypatch.setattr(api_app_mod, "build_api_index_runtime_from_env", lambda: runtime)
     monkeypatch.setattr(
         api_app_mod.uvicorn,
@@ -297,6 +299,7 @@ def test_runtime_from_env_and_serve_entrypoint(tmp_path: Path, monkeypatch: pyte
         ),
     )
     serve_api_index(host="0.0.0.0", port=8081)
+    assert logged_services == ["eidos-factory-api-index"]
     assert called["host"] == "0.0.0.0"
     assert called["port"] == 8081
     assert called["log_config"] is None

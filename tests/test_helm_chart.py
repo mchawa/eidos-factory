@@ -999,7 +999,7 @@ def test_victoriastack_rules_and_logs_dashboard_reference_only_real_signals() ->
     """Verify VMServiceScrape, VMRule (metrics + vlogs), Grafana datasources, and VictoriaLogs dashboard."""
     exported = _extract_exported_metrics()
     log_services = _extract_emitted_log_services()
-    assert log_services == {"api-index", "eidos-factory-svc-embed", "eidos-factory-worker-indexer"}
+    assert log_services == {"eidos-factory-api-index", "eidos-factory-svc-embed", "eidos-factory-worker-indexer"}
     logging_src = (REPO_ROOT / "packages/factory-core/src/factory_core/observability/logging.py").read_text(
         encoding="utf-8"
     )

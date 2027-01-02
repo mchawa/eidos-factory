@@ -74,7 +74,9 @@ docker compose --env-file deploy/compose/.env \
 
 `migrate-api-index` (`/app/apps/api-index/scripts/migrate.sh`) and `migrate-worker-indexer` (`/app/apps/worker-indexer/scripts/migrate.sh`) retry briefly until PostgreSQL 18 and RustFS accept connections, run independently in any order against their isolated Alembic version tables, and exit `0` before `api-index` and `worker-indexer` start. All services enforce `read_only: true`, `cap_drop: ["ALL"]`, `no-new-privileges:true`, explicit `mem_limit` bounds, bounded `tmpfs` (including `5 GiB` `/work` on `worker-indexer`), and container `healthcheck` probes (using Python `urllib` / Node `fetch`).
 
-To seed Harrier ONNX weights into RustFS once so `svc-embed` boots air-gapped (`HF_HUB_OFFLINE=1`) with `EMBED_MODEL_S3_PREFIX=models/harrier-oss-v1-0.6b/quantized`:
+`.env.apps.example` pre-configures `EMBED_MODEL_S3_PREFIX=models/harrier-oss-v1-0.6b/quantized` with `HF_HUB_OFFLINE=1`, so `svc-embed` stays cleanly in `awaiting_seed` (`503` on `/readyz`, zero worker respawn churn) until Harrier weights are seeded into RustFS (and warms automatically once seeding finishes; clear `EMBED_MODEL_S3_PREFIX=` only if using a pre-mounted `/models` volume, or switch to `EMBED_BACKEND=openai_compat` / `EMBED_ENABLED=false`).
+
+To seed Harrier ONNX weights into RustFS once so `svc-embed` boots air-gapped (`HF_HUB_OFFLINE=1`):
 
 ```bash
 docker compose --env-file deploy/compose/.env.apps \
@@ -96,13 +98,19 @@ docker compose --env-file deploy/compose/.env.apps \
 
 ```bash
 curl -fsS http://127.0.0.1:8081/readyz
-curl -fsS http://127.0.0.1:8082/readyz
+curl -fsS http://127.0.0.1:8082/healthz
 curl -fsS http://127.0.0.1:8083/readyz
 curl -fsS http://127.0.0.1:3000/healthz
 ```
 
+Once `model-seed` finishes (or when using `EMBED_BACKEND=openai_compat` or `EMBED_ENABLED=false`), verify `svc-embed` readiness too:
+
+```bash
+curl -fsS http://127.0.0.1:8082/readyz
+```
+
 - Open the Web Console at `http://127.0.0.1:3000/login` and sign in with `ADMIN_API_TOKEN`.
-- Inspect buckets and snapshots in the RustFS Console at `http://127.0.0.1:9001`.
+- Inspect buckets and snapshots in the RustFS Console at `http://127.0.0.1:9001/rustfs/console/`.
 - Scrape Prometheus metrics from `:8081/metrics`, `:8082/metrics`, and `:8083/metrics`.
 
 ## Using an OpenAI-Compatible Embedding Backend (`EMBED_BACKEND=openai_compat`)

@@ -160,7 +160,7 @@ spec:
       interval: {{ .Values.monitoring.vmLogsRule.interval | quote }}
       rules:
         - alert: EidosServiceErrorLogSpike
-          expr: 'service:in("api-index","eidos-factory-svc-embed","eidos-factory-worker-indexer") level:in("ERROR","CRITICAL") | stats by (service) count() as error_logs | filter error_logs:>{{ $lt.errorLogCount }}'
+          expr: 'service:in("eidos-factory-api-index","eidos-factory-svc-embed","eidos-factory-worker-indexer") level:in("ERROR","CRITICAL") | stats by (service) count() as error_logs | filter error_logs:>{{ $lt.errorLogCount }}'
           for: 5m
           labels:
             severity: warning
@@ -179,7 +179,7 @@ spec:
             summary: "svc-embed logged model integrity verification failure"
             description: "Detected {{ "{{" }} $value {{ "}}" }} integrity failure log entries in {{ "{{" }} $labels.service {{ "}}" }}. Verify model-manifest.json and re-run model-seed."
         - alert: EidosPortalEphemeralSigningKey
-          expr: 'service:"api-index" level:"WARNING" (_msg:"ephemeral per-process portal signing key" OR message:"ephemeral per-process portal signing key") | stats by (service) count() as hits | filter hits:>0'
+          expr: 'service:"eidos-factory-api-index" level:"WARNING" (_msg:"ephemeral per-process portal signing key" OR message:"ephemeral per-process portal signing key") | stats by (service) count() as hits | filter hits:>0'
           for: 0m
           labels:
             severity: warning

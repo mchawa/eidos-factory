@@ -37,7 +37,7 @@
         "name": "service",
         "type": "custom",
         "label": "Service",
-        "query": "api-index,eidos-factory-svc-embed,eidos-factory-worker-indexer",
+        "query": "eidos-factory-api-index,eidos-factory-svc-embed,eidos-factory-worker-indexer",
         "includeAll": true,
         "multi": true,
         "current": {
@@ -46,7 +46,7 @@
         },
         "options": [
           { "text": "All", "value": "$__all", "selected": true },
-          { "text": "api-index", "value": "api-index", "selected": false },
+          { "text": "eidos-factory-api-index", "value": "eidos-factory-api-index", "selected": false },
           { "text": "eidos-factory-svc-embed", "value": "eidos-factory-svc-embed", "selected": false },
           { "text": "eidos-factory-worker-indexer", "value": "eidos-factory-worker-indexer", "selected": false }
         ]
@@ -168,7 +168,7 @@
       },
       "targets": [
         {
-          "expr": "service:\"api-index\" level:\"WARNING\" (_msg:\"ephemeral per-process portal signing key\" OR message:\"ephemeral per-process portal signing key\") | stats count() as warnings",
+          "expr": "service:\"eidos-factory-api-index\" level:\"WARNING\" (_msg:\"ephemeral per-process portal signing key\" OR message:\"ephemeral per-process portal signing key\") | stats count() as warnings",
           "queryType": "stats",
           "legendFormat": "ephemeral key",
           "refId": "A"

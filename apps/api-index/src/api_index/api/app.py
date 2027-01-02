@@ -930,7 +930,7 @@ def build_api_index_app(
 
 def serve_api_index(*, host: str = "127.0.0.1", port: int = 8081) -> None:
     """Configure JSON logging, build the api-index FastAPI app from env, and launch uvicorn."""
-    configure_json_logging("api-index")
+    configure_json_logging(SERVICE_NAME)
     install_portal_access_log_filter()
     runtime = build_api_index_runtime_from_env()
     app = build_api_index_app(runtime=runtime)

@@ -562,7 +562,7 @@ def serve_svc_embed(*, host: str = "127.0.0.1", port: int = 8082) -> None:
     settings = load_svc_embed_settings()
     configure_json_logging(SERVICE_NAME, level=settings.log_level)
     app = build_svc_embed_app()
-    uvicorn.run(app, host=host, port=port, access_log=False)
+    uvicorn.run(app, host=host, port=port, access_log=False, log_config=None)
 
 
 __all__ = [

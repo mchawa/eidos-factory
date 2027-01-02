@@ -451,11 +451,15 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
         "EMBED_REQUEST_TIMEOUT_SECONDS=30",
         "INDEXER_PORTAL_BUILD_TIMEOUT_SECONDS=120",
         "HF_HUB_OFFLINE=1",
+        "EMBED_MODEL_S3_PREFIX=models/harrier-oss-v1-0.6b/quantized",
         "ALLOWED_SECRET_FILE_DIRS=",
         "CONSOLE_SESSION_SECRET=",
         "CONSOLE_PUBLIC_ORIGIN=",
     ):
         assert required_var in env_apps_example
+
+    compose_doc = (REPO_ROOT / "docs/src/how-to/deploy-compose.md").read_text(encoding="utf-8")
+    assert "http://127.0.0.1:9001/rustfs/console/" in compose_doc
 
     # 4b. Per-service standalone config/.env.example templates exist and enforce DB/secret trust boundaries.
     def _parse_env_keys(rel_path: str) -> set[str]:

@@ -92,7 +92,7 @@
 | `EIDOS_SEMANTIC_MODEL_DIR` | `/models` | `harrier` | Writable directory storing Harrier ONNX model artifacts |
 | `EIDOS_SEMANTIC_VARIANT` | `quantized` | `harrier` | Model variant passed to `svc_embed.services.harrier` and `model_seed` (verified against `model-manifest.json`) |
 | `HF_HUB_OFFLINE` | `1` (Compose/K8s) | `harrier` | When `1`, runs air-gapped and requires SHA-256 verification against `model-manifest.json` if `EMBED_MODEL_S3_PREFIX` is set |
-| `EMBED_MODEL_S3_PREFIX` | `""` (Compose) / `models/harrier-oss-v1-0.6b/quantized` (K8s base) | `harrier` | S3/RustFS object prefix seeded by `python -m svc_embed.services.model_seed` and synced into `EIDOS_SEMANTIC_MODEL_DIR` on startup (skipped in `openai_compat` mode) |
+| `EMBED_MODEL_S3_PREFIX` | `models/harrier-oss-v1-0.6b/quantized` (Compose `.env.apps.example` / K8s / Helm) / `""` (standalone) | `harrier` | S3/RustFS object prefix seeded by `python -m svc_embed.services.model_seed` and synced into `EIDOS_SEMANTIC_MODEL_DIR` on startup (skipped in `openai_compat` mode) |
 | `EMBED_SEED_LOCAL_DIR` | *(unset)* | `harrier` (`model-seed`) | Optional pre-staged local directory for `model_seed` offline imports (equivalent to `--local-dir`) |
 | `EMBED_SEED_STAGING_DIR` | temp dir (`/staging` in K8s/Compose) | `harrier` (`model-seed`) | Working directory for direct HTTPS Harrier ONNX downloads during `model_seed` |
 | `EMBED_SEED_STORAGE_WAIT_SECONDS` | `120` | `harrier` (`model-seed`) | Max seconds `model_seed` retries `ensure_bucket()` while RustFS/S3 finishes booting (`0` fails immediately; equivalent to `--storage-wait-seconds`) |

@@ -1129,13 +1129,15 @@ def test_create_pool_from_env_lifespan_and_cli_entrypoints(tmp_path: Path) -> No
     asyncio.run(_run_lifespan())
     assert life_pool.workers_ready == 0
 
-    # serve_svc_embed delegates to uvicorn.run with configured host/port.
+    # serve_svc_embed delegates to uvicorn.run with configured host/port and log_config=None (structured JSON logs).
     with patch("svc_embed.api.app.uvicorn.run") as mock_uvicorn:
         serve_svc_embed(host="127.0.0.1", port=8099)
         mock_uvicorn.assert_called_once()
         _, kwargs = mock_uvicorn.call_args
         assert kwargs["host"] == "127.0.0.1"
         assert kwargs["port"] == 8099
+        assert kwargs["access_log"] is False
+        assert kwargs["log_config"] is None
 
     # python -m svc_embed uses stdlib argparse and delegates to serve_svc_embed.
     with (
