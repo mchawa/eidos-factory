@@ -360,7 +360,7 @@ async def _verify_and_sync_manifest(
             staged_temps.append(tmp_dest)
             try:
                 await store.get_object_to_file(remote_key, tmp_dest)
-            except (ObjectNotFoundError, StorageError, OSError) as exc:
+            except ObjectNotFoundError as exc:
                 raise ModelIntegrityError(f"Failed to download model artifact '{remote_key}': {exc}") from exc
 
             actual_size = tmp_dest.stat().st_size
@@ -595,8 +595,8 @@ async def sync_model_cache_from_store(
         )
     except Exception as exc:
         if manifest_present:
-            warning = f"Model integrity verification failed for prefix '{norm_prefix}': {exc}"
-            _logger.error(warning)
+            warning = f"Transient model sync error after reading manifest for prefix '{norm_prefix}' (retrying): {exc}"
+            _logger.warning(warning)
             return ModelSyncResult(
                 attempted=True,
                 succeeded=False,
@@ -605,8 +605,8 @@ async def sync_model_cache_from_store(
                 target_dir=str(target_dir),
                 warning=warning,
                 manifest_verified=False,
-                integrity_error=True,
-                awaiting_seed=False,
+                integrity_error=False,
+                awaiting_seed=True,
             )
         if effective_require_manifest and isinstance(exc, StorageError):
             warning = (

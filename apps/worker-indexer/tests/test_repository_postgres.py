@@ -774,12 +774,16 @@ def test_postgres_worker_repository_full_sql_paths_and_leader_lock_invalidation(
         assert hm.repos_stale == 2
         assert "FROM index_jobs" in hm_sessions[0].executed_sql[0]
         assert "FROM repos LEFT OUTER JOIN repo_poll_state" in hm_sessions[0].executed_sql[1]
+        assert "FROM server_settings" in hm_sessions[0].executed_sql[1]
+        assert "next_poll_at" in hm_sessions[0].executed_sql[1]
+        assert "branch_heads" in hm_sessions[0].executed_sql[1]
 
-        pg_hm_empty, _ = _pg_repo_with([_FakeResult(one=(0, None)), _FakeResult(scalar=0)])
-        hm_empty = await pg_hm_empty.get_queue_health_metrics(now=now_ts)
+        pg_hm_empty, hm_empty_sessions = _pg_repo_with([_FakeResult(one=(0, None)), _FakeResult(scalar=0)])
+        hm_empty = await pg_hm_empty.get_queue_health_metrics(now=now_ts, poller_enabled=False)
         assert hm_empty.jobs_queued == 0
         assert hm_empty.oldest_queued_job_age_seconds == 0.0
         assert hm_empty.repos_stale == 0
+        assert "next_poll_at" not in hm_empty_sessions[0].executed_sql[1]
 
         async with pg_jobs.leader_lock() as held:
             assert held is True
@@ -1426,6 +1430,90 @@ def test_live_postgres_worker_indexer_queue_and_fencing() -> None:
             assert hm_live.jobs_queued >= 2
             assert hm_live.oldest_queued_job_age_seconds >= 119.0
             assert hm_live.repos_stale >= 1
+
+            # Verify all 4 false-positive configurations report repos_stale == 0 against live PostgreSQL 18.
+            fp_repo_ids: list[int] = []
+            async with engine.begin() as conn:
+                for slug in (
+                    "acme/fp-global-off",
+                    "acme/fp-repo-off",
+                    "acme/fp-glob-empty",
+                    "acme/fp-poller-off",
+                ):
+                    rid = (
+                        await conn.execute(
+                            text(
+                                "INSERT INTO repos (forge, slug, default_branch, enabled, index_enabled) "
+                                "VALUES ('github', :slug, 'main', TRUE, TRUE) "
+                                "ON CONFLICT (forge, slug) DO UPDATE SET enabled = TRUE, index_enabled = TRUE "
+                                "RETURNING id"
+                            ),
+                            {"slug": slug},
+                        )
+                    ).scalar_one()
+                    fp_repo_ids.append(int(rid))
+                await conn.execute(
+                    text("UPDATE repos SET poll_interval_seconds = 0 WHERE id = :id"), {"id": fp_repo_ids[1]}
+                )
+                await conn.execute(
+                    text("UPDATE repos SET tracked_branches = '[\"release/*\"]'::jsonb WHERE id = :id"),
+                    {"id": fp_repo_ids[2]},
+                )
+                await conn.execute(
+                    text("UPDATE repos SET poll_interval_seconds = 300 WHERE id = :id"), {"id": fp_repo_ids[3]}
+                )
+                # Isolate to only our 4 false-positive repos while testing global default_poll_interval_seconds = 0.
+                await conn.execute(
+                    text("UPDATE repos SET enabled = FALSE WHERE id != ALL(:ids)"),
+                    {"ids": list(fp_repo_ids)},
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO server_settings (id, default_poll_interval_seconds) VALUES (1, 0) "
+                        "ON CONFLICT (id) DO UPDATE SET default_poll_interval_seconds = 0"
+                    )
+                )
+            await repo_store.record_repo_poll_result(
+                fp_repo_ids[0],
+                next_poll_at=hm_now - timedelta(hours=2),
+                failed=True,
+                polled_at=hm_now - timedelta(hours=3),
+            )
+            await repo_store.record_repo_poll_result(
+                fp_repo_ids[1],
+                next_poll_at=hm_now - timedelta(hours=2),
+                failed=True,
+                polled_at=hm_now - timedelta(hours=3),
+            )
+            await repo_store.record_repo_poll_result(
+                fp_repo_ids[2],
+                next_poll_at=hm_now + timedelta(seconds=300),
+                branch_heads={},
+                clear_last_remote_sha=True,
+                failed=False,
+                polled_at=hm_now - timedelta(seconds=30),
+            )
+            await repo_store.record_repo_poll_result(
+                fp_repo_ids[3],
+                next_poll_at=hm_now - timedelta(hours=2),
+                branch_heads={},
+                clear_last_remote_sha=True,
+                failed=False,
+                polled_at=hm_now - timedelta(hours=3),
+            )
+            hm_fp = await repo_store.get_queue_health_metrics(
+                now=hm_now,
+                overdue_grace_seconds=300,
+                poller_enabled=False,
+            )
+            assert hm_fp.repos_stale == 0
+            # Confirm fp-poller-off IS flagged once poller_enabled=True, while the other 3 remain excluded.
+            hm_poller_on = await repo_store.get_queue_health_metrics(
+                now=hm_now,
+                overdue_grace_seconds=300,
+                poller_enabled=True,
+            )
+            assert hm_poller_on.repos_stale == 1
 
             async with repo_store.leader_lock() as got_1:
                 assert got_1 is True

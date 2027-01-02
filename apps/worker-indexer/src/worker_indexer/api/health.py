@@ -130,6 +130,11 @@ class IndexerMetrics:
             "Total repository mutations performed by auto-discovery (registered, updated, enabled, disabled).",
             labels=("action",),
         )
+        # Pre-initialize alerted labeled outcome series to 0 so Prometheus increase(...[15m]) captures the first event.
+        self.poller_checks.inc(0.0, outcome="failed")
+        for forge in ("github", "gitlab"):
+            self.discovery_sources_synced.inc(0.0, forge=forge, outcome="rate_limited")
+            self.discovery_sources_synced.inc(0.0, forge=forge, outcome="webhook_error")
 
 
 def build_indexer_health_app(

@@ -12,6 +12,16 @@
     "from": "now-6h",
     "to": "now"
   },
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "description": "Prometheus datasource scraping eidos-factory /metrics endpoints",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
   "templating": {
     "list": [
       {
@@ -19,8 +29,8 @@
         "type": "datasource",
         "query": "prometheus",
         "current": {
-          "text": "Prometheus",
-          "value": "Prometheus"
+          "text": "${DS_PROMETHEUS}",
+          "value": "${DS_PROMETHEUS}"
         }
       }
     ]
@@ -95,7 +105,7 @@
       },
       "targets": [
         {
-          "expr": "sum(rate(eidos_api_http_requests_total{status=~\"5..\"}[5m])) / clamp_min(sum(rate(eidos_api_http_requests_total[5m])), 0.001)",
+          "expr": "sum(rate(eidos_api_http_requests_total{status=~\"5..\",route!~\"/healthz|/readyz|/metrics\"}[5m])) / clamp_min(sum(rate(eidos_api_http_requests_total{route!~\"/healthz|/readyz|/metrics\"}[5m])), 0.001)",
           "legendFormat": "5xx rate",
           "refId": "A"
         }

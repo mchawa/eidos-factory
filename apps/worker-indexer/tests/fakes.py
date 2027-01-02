@@ -768,6 +768,7 @@ class InMemoryWorkerIndexerRepository:
         *,
         now: datetime | None = None,
         overdue_grace_seconds: int = 300,
+        poller_enabled: bool = True,
     ) -> Any:
         from worker_indexer.repositories.protocol import QueueHealthMetrics
 
@@ -783,22 +784,37 @@ class InMemoryWorkerIndexerRepository:
         if runnable_times:
             oldest_age = max(0.0, (cutoff - min(runnable_times)).total_seconds())
 
+        default_interval = self._settings.default_poll_interval_seconds if self._settings is not None else 300
         stale_count = 0
         for repo in self._repos.values():
             if not repo.enabled or not repo.index_enabled:
                 continue
-            poll_failed = repo.poll_failure_count > 0
+            effective_interval = (
+                repo.poll_interval_seconds if repo.poll_interval_seconds is not None else default_interval
+            )
+            polling_enabled_for_repo = effective_interval > 0
+            poll_failed = polling_enabled_for_repo and repo.poll_failure_count > 0
             next_poll_utc = ensure_utc(repo.next_poll_at)
             poll_overdue = (
-                next_poll_utc is not None
+                poller_enabled
+                and polling_enabled_for_repo
+                and next_poll_utc is not None
                 and next_poll_utc < overdue_cutoff
-                and (repo.poll_interval_seconds is None or repo.poll_interval_seconds > 0)
             )
             has_latest = any(s.repo_id == repo.id and s.is_latest for s in self._snapshots.values())
             has_active_job = any(
                 j.repo_id == repo.id and j.status in ("queued", "running") for j in self._jobs.values()
             )
-            missing_snapshot = repo.last_polled_at is not None and not has_latest and not has_active_job
+            no_matched_branches = not repo.branch_heads and repo.last_remote_sha is None
+            suppress_missing_snapshot = no_matched_branches and (
+                repo.poll_failure_count == 0 or not polling_enabled_for_repo
+            )
+            missing_snapshot = (
+                repo.last_polled_at is not None
+                and not has_latest
+                and not has_active_job
+                and not suppress_missing_snapshot
+            )
             if poll_failed or poll_overdue or missing_snapshot:
                 stale_count += 1
 

@@ -29,17 +29,33 @@ Chart label value.
 {{- end -}}
 
 {{/*
-Common labels applied to all resources.
+Common non-selector labels applied to all resources (safe to combine with selectorLabels without duplicate keys).
 */}}
-{{- define "eidos-factory.labels" -}}
+{{- define "eidos-factory.metadataLabels" -}}
 helm.sh/chart: {{ include "eidos-factory.chart" . }}
 app.kubernetes.io/name: {{ include "eidos-factory.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 app.kubernetes.io/part-of: eidos-factory
-{{- with .Values.commonLabels }}
-{{ toYaml . }}
+{{- range $k, $v := .Values.commonLabels }}
+{{ $k }}: {{ $v | toString | quote }}
+{{- end }}
+{{- end -}}
+
+{{/*
+Common labels applied to standalone resources that do not include selectorLabels.
+*/}}
+{{- define "eidos-factory.labels" -}}
+{{ include "eidos-factory.metadataLabels" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end -}}
+
+{{/*
+Common annotations applied across chart resources.
+*/}}
+{{- define "eidos-factory.commonAnnotations" -}}
+{{- with .Values.commonAnnotations }}
+{{- toYaml . }}
 {{- end }}
 {{- end -}}
 
@@ -54,15 +70,20 @@ app.kubernetes.io/instance: {{ .context.Release.Name }}
 {{- end -}}
 
 {{/*
-Render container image respecting global.imageRegistry.
+Render container image respecting global.imageRegistry and empty tag (digest pinning).
 Usage: {{ include "eidos-factory.image" (dict "global" .Values.global "image" .Values.apiIndex.image) }}
 */}}
 {{- define "eidos-factory.image" -}}
 {{- $registry := .global.imageRegistry | default "" -}}
+{{- $repo := .image.repository -}}
+{{- $tag := .image.tag | default "" -}}
 {{- if $registry -}}
-{{- printf "%s/%s:%s" ($registry | trimSuffix "/") .image.repository .image.tag -}}
+{{- $repo = printf "%s/%s" ($registry | trimSuffix "/") $repo -}}
+{{- end -}}
+{{- if $tag -}}
+{{- printf "%s:%s" $repo $tag -}}
 {{- else -}}
-{{- printf "%s:%s" .image.repository .image.tag -}}
+{{- $repo -}}
 {{- end -}}
 {{- end -}}
 
@@ -128,6 +149,33 @@ Shared DNS egress rule allowing kube-dns and CoreDNS on TCP/UDP 53 and 5353.
 {{- end -}}
 
 {{/*
+PostgreSQL egress rule for bundled StatefulSet or external RDS/Cloud SQL peers.
+*/}}
+{{- define "eidos-factory.postgresEgressRule" -}}
+{{- if .Values.postgresql.enabled -}}
+- to:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/component: persistence
+  ports:
+    - protocol: TCP
+      port: {{ .Values.postgresql.port }}
+{{- else -}}
+{{- range .Values.postgresql.externalEgress }}
+- to:
+    {{- toYaml .to | nindent 4 }}
+  ports:
+    {{- if .ports }}
+    {{- toYaml .ports | nindent 4 }}
+    {{- else }}
+    - protocol: TCP
+      port: {{ $.Values.postgresql.port }}
+    {{- end }}
+{{- end }}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Public HTTPS egress rule excluding private/CGNAT/link-local/metadata CIDRs.
 */}}
 {{- define "eidos-factory.publicHttpsEgressRule" -}}
@@ -141,4 +189,22 @@ Public HTTPS egress rule excluding private/CGNAT/link-local/metadata CIDRs.
   ports:
     - protocol: TCP
       port: 443
+{{- end -}}
+
+{{/*
+External S3/MinIO egress rule (private CIDRs + egressPort when configured, else public HTTPS 443).
+*/}}
+{{- define "eidos-factory.externalS3EgressRule" -}}
+{{- if .Values.externalS3.egressCIDRs -}}
+- to:
+    {{- range .Values.externalS3.egressCIDRs }}
+    - ipBlock:
+        cidr: {{ . | quote }}
+    {{- end }}
+  ports:
+    - protocol: TCP
+      port: {{ .Values.externalS3.egressPort | default 443 }}
+{{- else -}}
+{{- include "eidos-factory.publicHttpsEgressRule" . }}
+{{- end -}}
 {{- end -}}

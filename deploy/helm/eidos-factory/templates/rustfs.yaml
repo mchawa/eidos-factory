@@ -6,8 +6,12 @@ kind: Service
 metadata:
   name: rustfs
   labels:
-    {{- include "eidos-factory.labels" . | nindent 4 }}
+    {{- include "eidos-factory.metadataLabels" . | nindent 4 }}
     {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "rustfs" "component" "object-storage") | nindent 4 }}
+  {{- with (include "eidos-factory.commonAnnotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   selector:
     {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "rustfs" "component" "object-storage") | nindent 4 }}
@@ -24,8 +28,12 @@ kind: StatefulSet
 metadata:
   name: rustfs
   labels:
-    {{- include "eidos-factory.labels" . | nindent 4 }}
+    {{- include "eidos-factory.metadataLabels" . | nindent 4 }}
     {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "rustfs" "component" "object-storage") | nindent 4 }}
+  {{- with (include "eidos-factory.commonAnnotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   serviceName: rustfs
   replicas: {{ .Values.rustfs.replicaCount }}
@@ -35,8 +43,12 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "eidos-factory.labels" . | nindent 8 }}
+        {{- include "eidos-factory.metadataLabels" . | nindent 8 }}
         {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "rustfs" "component" "object-storage") | nindent 8 }}
+      {{- with (include "eidos-factory.commonAnnotations" .) }}
+      annotations:
+        {{- . | nindent 8 }}
+      {{- end }}
     spec:
       automountServiceAccountToken: false
       {{- with .Values.global.imagePullSecrets }}

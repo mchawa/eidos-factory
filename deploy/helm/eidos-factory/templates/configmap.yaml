@@ -4,9 +4,17 @@ metadata:
   name: {{ include "eidos-factory.configMapName" . }}
   labels:
     {{- include "eidos-factory.labels" . | nindent 4 }}
-  {{- with .Values.commonAnnotations }}
+  {{- $cmAnnotations := include "eidos-factory.commonAnnotations" . }}
+  {{- if or $cmAnnotations .Values.argocd.enabled }}
   annotations:
+    {{- if .Values.argocd.enabled }}
+    argocd.argoproj.io/sync-wave: "-3"
+    {{- with (omit (.Values.commonAnnotations | default dict) "argocd.argoproj.io/sync-wave") }}
     {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- else }}
+    {{- $cmAnnotations | nindent 4 }}
+    {{- end }}
   {{- end }}
 data:
   {{- range $key, $val := .Values.config }}

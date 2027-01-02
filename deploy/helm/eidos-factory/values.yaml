@@ -132,6 +132,9 @@ postgresql:
       memory: 2Gi
   tmpSizeLimit: 64Mi
   runSizeLimit: 64Mi
+  # When postgresql.enabled=false, optional NetworkPolicy egress entries for external RDS/Cloud SQL.
+  # Each item takes `to` (list of NetworkPolicyPeer objects) and optional `ports` (defaults to TCP postgresql.port).
+  externalEgress: []
 
 # Bundled Apache-2.0 RustFS S3-compatible StatefulSet (UID/GID/fsGroup 10001).
 # Automatically omitted when externalS3.enabled=true.
@@ -166,7 +169,8 @@ rustfs:
   tmpSizeLimit: 128Mi
 
 # External S3-compatible object storage toggle mirroring deploy/k8s/overlays/external-s3/.
-# When enabled, omits bundled RustFS and grants public HTTPS (443) egress to api-index, svc-embed, and migrations.
+# When enabled, omits bundled RustFS and grants HTTPS (443) egress (or egressCIDRs:egressPort for private VPC S3/MinIO)
+# to api-index, svc-embed, worker-indexer, model-seed, and migrations.
 externalS3:
   enabled: false
   endpointUrl: "https://s3.us-east-1.amazonaws.com"
@@ -174,6 +178,8 @@ externalS3:
   bucket: "eidos-snapshots"
   region: "us-east-1"
   forcePathStyle: "false"
+  egressCIDRs: []
+  egressPort: 443
 
 apiIndex:
   replicaCount: 2
@@ -321,7 +327,9 @@ migrations:
   backoffLimit: 3
   ttlSecondsAfterFinished: 600
   helmHooks:
-    enabled: true
+    # Keep false for fresh installs with bundled postgresql/rustfs (migrate.sh waits for DB/S3).
+    # Set true only for upgrades or external DB/S3 where ConfigMap, Secrets, PG, and S3 already exist.
+    enabled: false
   resources:
     requests:
       cpu: 100m
@@ -336,7 +344,9 @@ modelSeed:
   backoffLimit: 3
   ttlSecondsAfterFinished: 600
   helmHooks:
-    enabled: true
+    # Keep false for fresh installs with bundled rustfs (model_seed waits up to EMBED_SEED_STORAGE_WAIT_SECONDS).
+    # Set true only for upgrades or external S3 where ConfigMap, Secrets, and S3 already exist.
+    enabled: false
   offline:
     # For air-gapped clusters with zero internet egress on model-seed, mount a pre-populated read-only PVC.
     enabled: false
@@ -354,7 +364,9 @@ modelSeed:
   homeSizeLimit: 128Mi
 
 # GitOps Argo CD hook annotations (PreSync + BeforeHookCreation + sync-waves).
-# When enabled, replaces standard helm.sh/hook annotations on migration and model-seed Jobs.
+# When enabled, replaces standard helm.sh/hook annotations on migration and model-seed Jobs
+# and tags ConfigMap/Secrets with sync-wave "-3". Intended for external DB/S3 or upgrades
+# where ConfigMap, Secrets, PostgreSQL, and S3 are already reachable.
 argocd:
   enabled: false
   hookDeletePolicy: BeforeHookCreation

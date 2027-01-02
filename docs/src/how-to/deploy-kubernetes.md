@@ -112,7 +112,9 @@ Every pod and container across `deploy/k8s/base/` enforces:
 
 `deploy/helm/eidos-factory/` ships a versioned Helm v3 chart (`apiVersion: v2`, `version: 0.1.0`) with strict JSON Schema validation (`values.schema.json`) mirroring every Kustomize security control above (`automountServiceAccountToken: false`, non-root UIDs `70`/`10001`/`1000`, `readOnlyRootFilesystem: true`, `capabilities.drop: ["ALL"]`, `defaultMode: 292` on the GitHub App Secret, `PORTAL_SIGNING_SECRET` strictly on `api-index`, and zero `envFrom`).
 
-### Standard Helm Install (Bundled RustFS)
+By default, the chart is **single-release-per-namespace** to preserve Kustomize Service/Deployment/NetworkPolicy name parity. In production, set `networkPolicies.apiIndexIngressFrom` and `networkPolicies.webConsoleIngressFrom` to match your Ingress Controller namespace/pod selectors.
+
+### Standard Helm Install (Bundled PostgreSQL 18 + RustFS)
 
 ```bash
 helm upgrade --install eidos-factory deploy/helm/eidos-factory \
@@ -120,11 +122,14 @@ helm upgrade --install eidos-factory deploy/helm/eidos-factory \
   --create-namespace
 ```
 
-### External S3 & Argo CD PreSync Hooks
+Fresh installs default `migrations.helmHooks.enabled=false` and `modelSeed.helmHooks.enabled=false` so `ConfigMap`, `Secret`, `postgres`, `rustfs`, `NetworkPolicies`, and Jobs are deployed together without hook deadlocks (`migrate.sh` and `model_seed.py` wait for PG/RustFS readiness, and `svc-embed` auto-recovers from `awaiting_seed`).
+
+### External PostgreSQL / S3 & Argo CD PreSync Hooks
 
 ```bash
 helm upgrade --install eidos-factory deploy/helm/eidos-factory \
   --namespace eidos-factory \
+  --set postgresql.enabled=false \
   --set rustfs.enabled=false \
   --set externalS3.enabled=true \
   --set externalS3.endpointUrl=https://s3.us-east-1.amazonaws.com \
@@ -134,7 +139,7 @@ helm upgrade --install eidos-factory deploy/helm/eidos-factory \
   --set argocd.enabled=true
 ```
 
-Enabling `argocd.enabled=true` annotates both migration Jobs (`sync-wave: "-2"`) and `model-seed` (`sync-wave: "-1"`) with `argocd.argoproj.io/hook: PreSync` and `argocd.argoproj.io/hook-delete-policy: BeforeHookCreation`, suppressing conflicting `helm.sh/hook` annotations.
+Enabling `argocd.enabled=true` annotates both migration Jobs (`sync-wave: "-2"`) and `model-seed` (`sync-wave: "-1"`) with `argocd.argoproj.io/hook: PreSync` and `argocd.argoproj.io/hook-delete-policy: BeforeHookCreation`, tags `ConfigMap`/`Secrets` with `sync-wave: "-3"`, and suppresses conflicting `helm.sh/hook` annotations. Both `argocd.enabled=true` and `helmHooks.enabled=true` expect external or pre-existing PostgreSQL, S3, `ConfigMap`, and `Secrets`. When `postgresql.enabled=false`, configure `postgresql.externalEgress` for RDS/Cloud SQL egress; for private/VPC S3 or MinIO endpoints, set `externalS3.egressCIDRs` and `externalS3.egressPort` (default `443`).
 
 ### Prometheus Operator & Grafana Dashboard
 
@@ -147,7 +152,6 @@ helm upgrade --install eidos-factory deploy/helm/eidos-factory \
   --set monitoring.scrapeNamespaceSelector.matchLabels.kubernetes\\.io/metadata\\.name=monitoring
 ```
 
-- **`ServiceMonitor`** scrapes `/metrics` on `api-index:8081`, `svc-embed:8082`, and `worker-indexer:8083`.
-- **`PrometheusRule`** alerts on queue lag (`indexer_oldest_queued_job_age_seconds`), queue depth (`indexer_jobs_queued`), stale repos (`indexer_repos_stale_total`), poll failures (`indexer_poller_checks_total{outcome="failed"}`), discovery rate limits and webhook errors (`indexer_discovery_sources_synced_total`), `svc-embed` queue saturation, model sync degradation / integrity failure (`svc_embed_model_sync_status`), zero ready workers, and `api-index` 5xx rate (`eidos_api_http_requests_total`).
-- **`GrafanaDashboard`** packages `deploy/helm/eidos-factory/dashboards/eidos-factory-overview.json` into a sidecar-labeled `ConfigMap`.
-
+- **`ServiceMonitor`** scrapes `/metrics` on `api-index:8081`, `svc-embed:8082`, and `worker-indexer:8083`. Setting `monitoring.scrapeNamespaceSelector` or `monitoring.scrapePodSelector` with an empty `networkPolicies.workerIndexerIngressFrom` restricts `:8083` strictly to the Prometheus scraper.
+- **`PrometheusRule`** alerts on queue lag (`indexer_oldest_queued_job_age_seconds`), queue depth (`indexer_jobs_queued`), stale repos (`indexer_repos_stale_total`), poll failures (`indexer_poller_checks_total{outcome="failed"}`), discovery rate limits and webhook errors (`indexer_discovery_sources_synced_total`), `svc-embed` queue saturation, model sync degradation / integrity failure (`svc_embed_model_sync_status`), zero ready workers (`for: 5m`), and `api-index` 5xx rate (`eidos_api_http_requests_total`, excluding `/healthz`, `/readyz`, `/metrics`).
+- **`GrafanaDashboard`** packages `deploy/helm/eidos-factory/dashboards/eidos-factory-overview.json` (using `${DS_PROMETHEUS}`) into a sidecar-labeled `ConfigMap`.

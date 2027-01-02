@@ -1,5 +1,6 @@
 {{- if .Values.monitoring.serviceMonitor.enabled }}
 {{- $smNamespace := default .Release.Namespace .Values.monitoring.serviceMonitor.namespace -}}
+{{- $smAnn := include "eidos-factory.commonAnnotations" . -}}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -10,6 +11,10 @@ metadata:
     {{- with .Values.monitoring.serviceMonitor.additionalLabels }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
+  {{- with $smAnn }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   namespaceSelector:
     matchNames:
@@ -41,6 +46,10 @@ metadata:
     {{- with .Values.monitoring.serviceMonitor.additionalLabels }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
+  {{- with $smAnn }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   namespaceSelector:
     matchNames:
@@ -72,6 +81,10 @@ metadata:
     {{- with .Values.monitoring.serviceMonitor.additionalLabels }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
+  {{- with $smAnn }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   namespaceSelector:
     matchNames:

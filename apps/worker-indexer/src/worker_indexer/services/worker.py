@@ -366,7 +366,7 @@ class IndexerWorker:
     async def refresh_queue_metrics_once(self) -> QueueHealthMetrics | None:
         """Refresh cluster queue depth, oldest runnable job age, and stale-repository Prometheus gauges."""
         try:
-            snapshot = await self.state_store.get_queue_health_metrics()
+            snapshot = await self.state_store.get_queue_health_metrics(poller_enabled=self.poller_enabled)
         except Exception as exc:
             _logger.warning("Failed to refresh queue health gauges: %s", exc)
             return None

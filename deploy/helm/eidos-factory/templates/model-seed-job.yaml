@@ -9,12 +9,20 @@ kind: Job
 metadata:
   name: {{ include "eidos-factory.fullname" . }}-model-seed
   labels:
-    {{- include "eidos-factory.labels" . | nindent 4 }}
+    {{- include "eidos-factory.metadataLabels" . | nindent 4 }}
     {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "model-seed" "component" "model-seed") | nindent 4 }}
   {{- $hooks := include "eidos-factory.jobHookAnnotations" (dict "context" . "helmEnabled" .Values.modelSeed.helmHooks.enabled "wave" .Values.argocd.modelSeedSyncWave) }}
-  {{- if $hooks }}
+  {{- $commonAnn := include "eidos-factory.commonAnnotations" . }}
+  {{- if or $hooks $commonAnn }}
   annotations:
+    {{- if $hooks }}
     {{- $hooks | nindent 4 }}
+    {{- with (omit (.Values.commonAnnotations | default dict) "argocd.argoproj.io/hook" "argocd.argoproj.io/hook-delete-policy" "argocd.argoproj.io/sync-wave" "helm.sh/hook" "helm.sh/hook-weight" "helm.sh/hook-delete-policy") }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- else }}
+    {{- $commonAnn | nindent 4 }}
+    {{- end }}
   {{- end }}
 spec:
   backoffLimit: {{ .Values.modelSeed.backoffLimit }}
@@ -22,8 +30,12 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "eidos-factory.labels" . | nindent 8 }}
+        {{- include "eidos-factory.metadataLabels" . | nindent 8 }}
         {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "model-seed" "component" "model-seed") | nindent 8 }}
+      {{- with $commonAnn }}
+      annotations:
+        {{- . | nindent 8 }}
+      {{- end }}
     spec:
       automountServiceAccountToken: false
       restartPolicy: OnFailure
@@ -61,8 +73,10 @@ spec:
                 configMapKeyRef:
                   name: {{ include "eidos-factory.configMapName" . }}
                   key: EIDOS_SEMANTIC_VARIANT
+            {{- if not .Values.modelSeed.offline.enabled }}
             - name: EMBED_SEED_STAGING_DIR
               value: {{ .Values.modelSeed.offline.localDir | quote }}
+            {{- end }}
             - name: STORAGE_BACKEND
               valueFrom:
                 configMapKeyRef:

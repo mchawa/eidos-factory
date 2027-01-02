@@ -41,7 +41,7 @@
       },
       "additionalProperties": false
     },
-    "commonLabels": { "type": "object", "additionalProperties": { "type": "string" } },
+    "commonLabels": { "type": "object", "additionalProperties": { "type": ["string", "number", "boolean"] } },
     "commonAnnotations": { "type": "object", "additionalProperties": { "type": "string" } },
     "config": {
       "type": "object",
@@ -86,8 +86,85 @@
           "required": ["db", "storage", "api", "embed", "indexer", "githubApp", "console"],
           "additionalProperties": { "type": "string", "minLength": 1 }
         },
-        "data": { "type": "object" }
+        "data": {
+          "type": "object",
+          "properties": {
+            "db": {
+              "type": "object",
+              "properties": {
+                "POSTGRES_USER": { "type": "string" },
+                "POSTGRES_PASSWORD": { "type": "string" },
+                "DATABASE_URL": { "type": "string" }
+              },
+              "additionalProperties": false
+            },
+            "storage": {
+              "type": "object",
+              "properties": {
+                "RUSTFS_ACCESS_KEY": { "type": "string" },
+                "RUSTFS_SECRET_KEY": { "type": "string" },
+                "S3_ACCESS_KEY_ID": { "type": "string" },
+                "S3_SECRET_ACCESS_KEY": { "type": "string" }
+              },
+              "additionalProperties": false
+            },
+            "api": {
+              "type": "object",
+              "properties": {
+                "ADMIN_API_TOKEN": { "type": "string" },
+                "PORTAL_SIGNING_SECRET": { "type": "string" },
+                "EMBED_INTERNAL_TOKEN": { "type": "string" },
+                "GITHUB_WEBHOOK_SECRET": { "type": "string" },
+                "GITLAB_WEBHOOK_TOKEN": { "type": "string" }
+              },
+              "additionalProperties": false
+            },
+            "embed": {
+              "type": "object",
+              "properties": {
+                "EMBED_INTERNAL_TOKEN": { "type": "string" }
+              },
+              "additionalProperties": false
+            },
+            "indexer": {
+              "type": "object",
+              "properties": {
+                "EMBED_INTERNAL_TOKEN": { "type": "string" },
+                "GITHUB_TOKEN": { "type": "string" },
+                "GITLAB_TOKEN": { "type": "string" },
+                "GITHUB_WEBHOOK_SECRET": { "type": "string" },
+                "GITLAB_WEBHOOK_TOKEN": { "type": "string" }
+              },
+              "additionalProperties": false
+            },
+            "console": {
+              "type": "object",
+              "properties": {
+                "CONSOLE_SESSION_SECRET": { "type": "string" }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        }
       },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "create": { "const": true }
+            }
+          },
+          "then": {
+            "required": ["data"],
+            "properties": {
+              "data": {
+                "required": ["db", "storage", "api", "embed", "indexer", "console"]
+              }
+            }
+          }
+        }
+      ],
       "additionalProperties": false
     },
     "postgresql": {
@@ -103,7 +180,29 @@
         "securityContext": { "$ref": "#/definitions/podSecurityContext" },
         "resources": { "$ref": "#/definitions/resourcesSpec" },
         "tmpSizeLimit": { "type": "string", "minLength": 1 },
-        "runSizeLimit": { "type": "string", "minLength": 1 }
+        "runSizeLimit": { "type": "string", "minLength": 1 },
+        "externalEgress": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["to"],
+            "properties": {
+              "to": { "type": "array", "minItems": 1, "items": { "type": "object" } },
+              "ports": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "protocol": { "type": "string", "enum": ["TCP", "UDP", "SCTP"] },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+                  },
+                  "additionalProperties": false
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        }
       },
       "additionalProperties": false
     },
@@ -141,7 +240,9 @@
         "publicEndpointUrl": { "type": "string" },
         "bucket": { "type": "string", "minLength": 1 },
         "region": { "type": "string", "minLength": 1 },
-        "forcePathStyle": { "type": "string", "enum": ["true", "false"] }
+        "forcePathStyle": { "type": "string", "enum": ["true", "false"] },
+        "egressCIDRs": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "egressPort": { "type": "integer", "minimum": 1, "maximum": 65535 }
       },
       "additionalProperties": false
     },
@@ -288,8 +389,8 @@
       "properties": {
         "enabled": { "type": "boolean" },
         "hookDeletePolicy": { "type": "string", "enum": ["BeforeHookCreation", "HookSucceeded", "HookFailed"] },
-        "migrationSyncWave": { "type": "string" },
-        "modelSeedSyncWave": { "type": "string" }
+        "migrationSyncWave": { "type": "string", "pattern": "^-?[0-9]+$" },
+        "modelSeedSyncWave": { "type": "string", "pattern": "^-?[0-9]+$" }
       },
       "additionalProperties": false
     },
@@ -382,7 +483,7 @@
       "required": ["repository", "tag"],
       "properties": {
         "repository": { "type": "string", "minLength": 1 },
-        "tag": { "type": "string", "minLength": 1 }
+        "tag": { "type": "string" }
       },
       "additionalProperties": false
     },
@@ -437,7 +538,12 @@
       "required": ["enabled", "minAvailable"],
       "properties": {
         "enabled": { "type": "boolean" },
-        "minAvailable": { "type": "integer", "minimum": 0 }
+        "minAvailable": {
+          "oneOf": [
+            { "type": "integer", "minimum": 0 },
+            { "type": "string", "pattern": "^(100|[1-9]?[0-9])%$" }
+          ]
+        }
       },
       "additionalProperties": false
     },

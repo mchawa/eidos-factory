@@ -403,6 +403,11 @@ def test_health_readyz_metrics_and_runtime_lifespan(tmp_path: Path) -> None:
         assert "indexer_build_duration_seconds_count 1" in body
         assert 'indexer_incremental_seed_total{outcome="hit"} 1' in body
         assert 'indexer_poller_checks_total{outcome="unchanged"} 4' in body
+        assert 'indexer_poller_checks_total{outcome="failed"} 0' in body
+        assert 'indexer_discovery_sources_synced_total{forge="github",outcome="rate_limited"} 0' in body
+        assert 'indexer_discovery_sources_synced_total{forge="github",outcome="webhook_error"} 0' in body
+        assert 'indexer_discovery_sources_synced_total{forge="gitlab",outcome="rate_limited"} 0' in body
+        assert 'indexer_discovery_sources_synced_total{forge="gitlab",outcome="webhook_error"} 0' in body
         assert "indexer_orphan_gc_deleted_total 2" in body
         assert "indexer_jobs_queued 4" in body
         assert "indexer_oldest_queued_job_age_seconds 42.5" in body
@@ -435,7 +440,14 @@ def test_health_readyz_metrics_and_runtime_lifespan(tmp_path: Path) -> None:
         r_webhook = await rt_store.create_repo(
             forge="github", slug="acme/webhook", default_branch="main", poll_interval_seconds=0
         )
-        # r_stale has poll failure; r_webhook has overdue next_poll_at but poll_interval_seconds=0 (ignored);
+        r_glob = await rt_store.create_repo(
+            forge="github",
+            slug="acme/glob-empty",
+            default_branch="main",
+            tracked_branches=["release/*"],
+        )
+        # r_stale has poll failure; r_webhook has overdue next_poll_at + failure but poll_interval_seconds=0 (ignored);
+        # r_glob polled cleanly with empty branch_heads and no last_remote_sha (ignored);
         # r_ok has not been polled yet (healthy).
         await rt_store.record_repo_poll_result(
             r_stale.id,
@@ -446,8 +458,16 @@ def test_health_readyz_metrics_and_runtime_lifespan(tmp_path: Path) -> None:
         await rt_store.record_repo_poll_result(
             r_webhook.id,
             next_poll_at=datetime(2027, 1, 1, 11, 0, 0, tzinfo=UTC),
-            failed=False,
+            failed=True,
             polled_at=datetime(2027, 1, 1, 10, 50, 0, tzinfo=UTC),
+        )
+        await rt_store.record_repo_poll_result(
+            r_glob.id,
+            next_poll_at=datetime(2027, 1, 1, 12, 10, 0, tzinfo=UTC),
+            branch_heads={},
+            clear_last_remote_sha=True,
+            failed=False,
+            polled_at=datetime(2027, 1, 1, 11, 59, 0, tzinfo=UTC),
         )
         await rt_store.enqueue_job(
             r_webhook.id,
@@ -475,6 +495,54 @@ def test_health_readyz_metrics_and_runtime_lifespan(tmp_path: Path) -> None:
         assert snap.jobs_queued == 2
         assert snap.oldest_queued_job_age_seconds == 120.0
         assert snap.repos_stale == 1
+
+        # Verify all 4 false-positive configurations report repos_stale == 0.
+        fp_store = _new_fake_store(clock=lambda: datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC))
+        await fp_store.update_server_settings(default_poll_interval_seconds=0)
+        r_global_off = await fp_store.create_repo(forge="github", slug="acme/global-off", default_branch="main")
+        await fp_store.record_repo_poll_result(
+            r_global_off.id,
+            next_poll_at=datetime(2027, 1, 1, 10, 0, 0, tzinfo=UTC),
+            failed=True,
+            polled_at=datetime(2027, 1, 1, 9, 55, 0, tzinfo=UTC),
+        )
+        r_repo_off = await fp_store.create_repo(
+            forge="github", slug="acme/repo-off", default_branch="main", poll_interval_seconds=0
+        )
+        await fp_store.record_repo_poll_result(
+            r_repo_off.id,
+            next_poll_at=datetime(2027, 1, 1, 10, 0, 0, tzinfo=UTC),
+            failed=True,
+            polled_at=datetime(2027, 1, 1, 9, 55, 0, tzinfo=UTC),
+        )
+        r_glob_only = await fp_store.create_repo(
+            forge="github", slug="acme/glob-only", default_branch="main", tracked_branches=["release/*"]
+        )
+        await fp_store.record_repo_poll_result(
+            r_glob_only.id,
+            next_poll_at=datetime(2027, 1, 1, 12, 10, 0, tzinfo=UTC),
+            branch_heads={},
+            clear_last_remote_sha=True,
+            failed=False,
+            polled_at=datetime(2027, 1, 1, 11, 59, 0, tzinfo=UTC),
+        )
+        r_poller_off = await fp_store.create_repo(
+            forge="github", slug="acme/poller-off", default_branch="main", poll_interval_seconds=300
+        )
+        await fp_store.record_repo_poll_result(
+            r_poller_off.id,
+            next_poll_at=datetime(2027, 1, 1, 10, 0, 0, tzinfo=UTC),
+            branch_heads={},
+            clear_last_remote_sha=True,
+            failed=False,
+            polled_at=datetime(2027, 1, 1, 9, 55, 0, tzinfo=UTC),
+        )
+        fp_snap = await fp_store.get_queue_health_metrics(
+            now=datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC),
+            overdue_grace_seconds=300,
+            poller_enabled=False,
+        )
+        assert fp_snap.repos_stale == 0
 
         orig_fn = rt_store.get_queue_health_metrics
 

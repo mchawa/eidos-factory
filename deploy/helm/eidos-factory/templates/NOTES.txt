@@ -3,7 +3,7 @@ Eidos Factory (`{{ .Chart.Name }}` {{ .Chart.Version }}) has been deployed to na
 1. Verify workloads and autoscaling:
    kubectl -n {{ .Release.Namespace }} get pods,svc,hpa,pdb
 
-2. Confirm pre-install/pre-sync Jobs completed:
+2. Confirm migration and model-seed Jobs completed:
    {{- if .Values.migrations.enabled }}
    kubectl -n {{ .Release.Namespace }} get job {{ include "eidos-factory.fullname" . }}-migrate-api-index {{ include "eidos-factory.fullname" . }}-migrate-worker-indexer
    {{- end }}
@@ -14,10 +14,10 @@ Eidos Factory (`{{ .Chart.Name }}` {{ .Chart.Version }}) has been deployed to na
 3. Access endpoints (never expose svc-embed:8082, worker-indexer:8083, postgres:5432, or rustfs:9001 publicly):
    {{- if .Values.ingress.enabled }}
    {{- if .Values.ingress.apiIndex.enabled }}
-   - api-index:   https://{{ .Values.ingress.apiIndex.host }}
+   - api-index:   http{{ if .Values.ingress.apiIndex.tls }}s{{ end }}://{{ .Values.ingress.apiIndex.host }}
    {{- end }}
    {{- if .Values.ingress.webConsole.enabled }}
-   - web-console: https://{{ .Values.ingress.webConsole.host }}
+   - web-console: http{{ if .Values.ingress.webConsole.tls }}s{{ end }}://{{ .Values.ingress.webConsole.host }}
    {{- end }}
    {{- else }}
    - api-index:   kubectl -n {{ .Release.Namespace }} port-forward svc/api-index {{ .Values.apiIndex.port }}:{{ .Values.apiIndex.port }}
@@ -27,6 +27,9 @@ Eidos Factory (`{{ .Chart.Name }}` {{ .Chart.Version }}) has been deployed to na
 4. Security reminders:
    {{- if .Values.secrets.create }}
    - WARNING: secrets.create=true is intended for ephemeral dev/CI installs only. Use External Secrets Operator, Sealed Secrets, or Vault with secrets.create=false in production.
+   {{- end }}
+   {{- if and (or .Values.argocd.enabled .Values.migrations.helmHooks.enabled .Values.modelSeed.helmHooks.enabled) (or .Values.postgresql.enabled (eq (include "eidos-factory.bundledRustfsEnabled" .) "true")) }}
+   - WARNING: PreSync/Helm hooks expect external or pre-existing PostgreSQL, S3, ConfigMap, and Secrets. Keep hooks disabled on fresh installs with bundled PostgreSQL/RustFS.
    {{- end }}
    - Redact `/portal/<ticket>` and `/v1/portal/<ticket>` in your Ingress controller access logs.
    - If installing outside namespace `eidos-factory`, override `config.S3_ENDPOINT_URL`, `config.API_INDEX_URL`, and `config.EMBED_SERVICE_URL` to match `{{ .Release.Namespace }}.svc.cluster.local`.

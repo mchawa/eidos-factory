@@ -6,8 +6,12 @@ kind: Service
 metadata:
   name: web-console
   labels:
-    {{- include "eidos-factory.labels" . | nindent 4 }}
+    {{- include "eidos-factory.metadataLabels" . | nindent 4 }}
     {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "web-console" "component" "web-console") | nindent 4 }}
+  {{- with (include "eidos-factory.commonAnnotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   selector:
     {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "web-console" "component" "web-console") | nindent 4 }}
@@ -21,8 +25,12 @@ kind: Deployment
 metadata:
   name: web-console
   labels:
-    {{- include "eidos-factory.labels" . | nindent 4 }}
+    {{- include "eidos-factory.metadataLabels" . | nindent 4 }}
     {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "web-console" "component" "web-console") | nindent 4 }}
+  {{- with (include "eidos-factory.commonAnnotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   replicas: {{ .Values.webConsole.replicaCount }}
   strategy:
@@ -36,11 +44,12 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "eidos-factory.labels" . | nindent 8 }}
+        {{- include "eidos-factory.metadataLabels" . | nindent 8 }}
         {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "web-console" "component" "web-console") | nindent 8 }}
       annotations:
-        checksum/config: {{ include "eidos-factory.configChecksum" . }}
-        {{- with .Values.webConsole.podAnnotations }}
+        {{- $podAnn := mergeOverwrite (dict) (.Values.commonAnnotations | default dict) (.Values.webConsole.podAnnotations | default dict) }}
+        checksum/config: {{ include "eidos-factory.configChecksum" . | quote }}
+        {{- with (omit $podAnn "checksum/config") }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
@@ -135,6 +144,10 @@ metadata:
   name: web-console
   labels:
     {{- include "eidos-factory.labels" . | nindent 4 }}
+  {{- with (include "eidos-factory.commonAnnotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   minAvailable: {{ .Values.webConsole.pdb.minAvailable }}
   selector:

@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from sqlalchemy import Interval, and_, case, delete, desc, exists, func, literal, or_, select, text, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import SQLAlchemyError
@@ -917,6 +918,7 @@ class PostgresWorkerIndexerRepository:
         *,
         now: datetime | None = None,
         overdue_grace_seconds: int = 300,
+        poller_enabled: bool = True,
     ) -> QueueHealthMetrics:
         cutoff = ensure_utc(now) or _utc_now()
         overdue_cutoff = cutoff - timedelta(seconds=max(0, int(overdue_grace_seconds)))
@@ -927,6 +929,18 @@ class PostgresWorkerIndexerRepository:
                 "oldest_runnable_at"
             ),
         ).where(col(IndexJob.status) == "queued")
+
+        default_poll_interval_subq = (
+            select(SERVER_SETTINGS_TABLE.c.default_poll_interval_seconds)
+            .where(SERVER_SETTINGS_TABLE.c.id == 1)
+            .scalar_subquery()
+        )
+        effective_poll_interval = func.coalesce(
+            REPOS_TABLE.c.poll_interval_seconds,
+            default_poll_interval_subq,
+            300,
+        )
+        polling_enabled_for_repo = effective_poll_interval > 0
 
         has_latest_snapshot = exists(
             select(literal(1)).where(
@@ -940,24 +954,45 @@ class PostgresWorkerIndexerRepository:
                 col(IndexJob.status).in_(("queued", "running")),
             )
         )
-        poll_failed = func.coalesce(col(RepoPollState.poll_failure_count), 0) > 0
-        poll_overdue = and_(
-            col(RepoPollState.next_poll_at).is_not(None),
-            col(RepoPollState.next_poll_at) < overdue_cutoff,
-            or_(REPOS_TABLE.c.poll_interval_seconds.is_(None), REPOS_TABLE.c.poll_interval_seconds > 0),
+        poll_failed = and_(
+            polling_enabled_for_repo,
+            func.coalesce(col(RepoPollState.poll_failure_count), 0) > 0,
+        )
+        empty_branch_heads = func.coalesce(col(RepoPollState.branch_heads), literal({}, type_=JSONB())) == literal(
+            {}, type_=JSONB()
+        )
+        no_matched_branches = and_(
+            empty_branch_heads,
+            col(RepoPollState.last_remote_sha).is_(None),
         )
         missing_snapshot = and_(
             col(RepoPollState.last_polled_at).is_not(None),
             ~has_latest_snapshot,
             ~has_active_job,
+            ~and_(
+                no_matched_branches,
+                or_(
+                    func.coalesce(col(RepoPollState.poll_failure_count), 0) == 0,
+                    ~polling_enabled_for_repo,
+                ),
+            ),
         )
+        stale_conditions = [poll_failed, missing_snapshot]
+        if poller_enabled:
+            stale_conditions.append(
+                and_(
+                    polling_enabled_for_repo,
+                    col(RepoPollState.next_poll_at).is_not(None),
+                    col(RepoPollState.next_poll_at) < overdue_cutoff,
+                )
+            )
         stale_stmt = (
             select(func.count(REPOS_TABLE.c.id))
             .select_from(REPOS_TABLE.outerjoin(RepoPollState, col(RepoPollState.repo_id) == REPOS_TABLE.c.id))
             .where(
                 REPOS_TABLE.c.enabled.is_(True),
                 REPOS_TABLE.c.index_enabled.is_(True),
-                or_(poll_failed, poll_overdue, missing_snapshot),
+                or_(*stale_conditions),
             )
         )
 

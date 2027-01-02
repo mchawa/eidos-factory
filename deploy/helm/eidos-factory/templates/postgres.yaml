@@ -4,8 +4,12 @@ kind: Service
 metadata:
   name: postgres
   labels:
-    {{- include "eidos-factory.labels" . | nindent 4 }}
+    {{- include "eidos-factory.metadataLabels" . | nindent 4 }}
     {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "postgres" "component" "persistence") | nindent 4 }}
+  {{- with (include "eidos-factory.commonAnnotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   selector:
     {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "postgres" "component" "persistence") | nindent 4 }}
@@ -19,8 +23,12 @@ kind: StatefulSet
 metadata:
   name: postgres
   labels:
-    {{- include "eidos-factory.labels" . | nindent 4 }}
+    {{- include "eidos-factory.metadataLabels" . | nindent 4 }}
     {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "postgres" "component" "persistence") | nindent 4 }}
+  {{- with (include "eidos-factory.commonAnnotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   serviceName: postgres
   replicas: {{ .Values.postgresql.replicaCount }}
@@ -30,8 +38,12 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "eidos-factory.labels" . | nindent 8 }}
+        {{- include "eidos-factory.metadataLabels" . | nindent 8 }}
         {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "postgres" "component" "persistence") | nindent 8 }}
+      {{- with (include "eidos-factory.commonAnnotations" .) }}
+      annotations:
+        {{- . | nindent 8 }}
+      {{- end }}
     spec:
       automountServiceAccountToken: false
       {{- with .Values.global.imagePullSecrets }}

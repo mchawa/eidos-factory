@@ -494,7 +494,10 @@ def test_model_manifest_and_path_traversal_guards(tmp_path: Path) -> None:
             store=_ErrorGetStore(store_root),
             env={"HF_HUB_OFFLINE": "1"},
         )
-        assert res_dl_err.integrity_error is True
+        assert res_dl_err.succeeded is False
+        assert res_dl_err.integrity_error is False
+        assert res_dl_err.awaiting_seed is True
+        assert "Transient model sync error" in (res_dl_err.warning or "")
         assert (out_err_dir / "config.json").read_bytes() == b"preserved-existing"
         assert not list(out_err_dir.rglob(".verify-*"))
 
@@ -802,7 +805,7 @@ sys.stdout.write(orjson.dumps(payload).decode() + "\\n")
 
 
 def test_post_manifest_errors_fail_closed_and_fifo_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify post-manifest list_objects StorageError and OSError fail closed (integrity_error=True, /readyz=503)."""
+    """Verify post-manifest list_objects StorageError and OSError stay fail-closed and retryable (not latched -1)."""
     src_dir = tmp_path / "src"
     _populate_harrier_dir(src_dir)
     store_root = tmp_path / "store"
@@ -838,7 +841,7 @@ def test_post_manifest_errors_fail_closed_and_fifo_rejected(tmp_path: Path, monk
         assert res_pre.awaiting_seed is True
         assert "RustFS transiently down" in (res_pre.warning or "")
 
-        # 2. Post-manifest list_objects StorageError fails closed (integrity_error=True, /readyz=503, /v1/embed=503).
+        # 2. Post-manifest list_objects StorageError fails closed AND stays retryable (integrity_error=False, awaiting_seed=True).
         class _ListFailStore(FilesystemSnapshotStore):
             async def list_objects(self, prefix: str = "") -> list[StoredObjectMeta]:
                 del prefix
@@ -861,7 +864,8 @@ def test_post_manifest_errors_fail_closed_and_fifo_rejected(tmp_path: Path, monk
         ):
             sr = app_list.state.model_sync_result
             assert sr is not None and sr.succeeded is False
-            assert sr.integrity_error is True
+            assert sr.integrity_error is False
+            assert sr.awaiting_seed is True
             assert "RustFS 500 during list" in (sr.warning or "")
             assert pool_list.workers_ready == 0
             assert (await client.get("/readyz")).status_code == 503
@@ -869,7 +873,7 @@ def test_post_manifest_errors_fail_closed_and_fifo_rejected(tmp_path: Path, monk
                 await client.post("/v1/embed", headers={"Authorization": "Bearer tok"}, json={"texts": ["x"]})
             ).status_code == 503
 
-        # 3. Post-manifest OSError (e.g. disk full on manifest write) fails closed (integrity_error=True, /readyz=503).
+        # 3. Post-manifest OSError (e.g. disk full on manifest write) fails closed AND stays retryable (not latched -1).
         def _boom_write(dest: Path, data: bytes) -> None:
             del dest, data
             raise OSError("No space left on device")
@@ -892,7 +896,8 @@ def test_post_manifest_errors_fail_closed_and_fifo_rejected(tmp_path: Path, monk
         ):
             sr_os = app_os.state.model_sync_result
             assert sr_os is not None and sr_os.succeeded is False
-            assert sr_os.integrity_error is True
+            assert sr_os.integrity_error is False
+            assert sr_os.awaiting_seed is True
             assert "No space left on device" in (sr_os.warning or "")
             assert pool_os.workers_ready == 0
             assert (await client.get("/readyz")).status_code == 503
@@ -1083,6 +1088,23 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
             build_svc_embed_app(model_sync_retry_seconds=0)
         with pytest.raises(ValueError, match="EMBED_MODEL_SYNC_RETRY_SECONDS"):
             build_svc_embed_app(host_env={"EMBED_MODEL_SYNC_RETRY_SECONDS": "nan"})
+
+        # 6. Unattempted failed sync (prefix set without S3 env) reports status gauge 0.0 (degraded), never 1.0.
+        from svc_embed.api.app import _compute_model_sync_status
+        from svc_embed.services.model_sync import ModelSyncResult
+
+        assert (
+            _compute_model_sync_status(enabled=True, sync_result=ModelSyncResult(attempted=False, succeeded=False))
+            == 0.0
+        )
+        assert (
+            _compute_model_sync_status(enabled=True, sync_result=ModelSyncResult(attempted=False, succeeded=True))
+            == 1.0
+        )
+        assert (
+            _compute_model_sync_status(enabled=False, sync_result=ModelSyncResult(attempted=False, succeeded=False))
+            == 1.0
+        )
 
     asyncio.run(_run())
 

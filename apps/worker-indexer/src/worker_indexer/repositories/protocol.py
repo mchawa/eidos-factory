@@ -189,6 +189,7 @@ class WorkerIndexerRepository(Protocol):
         *,
         now: datetime | None = None,
         overdue_grace_seconds: int = 300,
+        poller_enabled: bool = True,
     ) -> QueueHealthMetrics:
         """Return queued job count, oldest runnable job age in seconds, and stale enabled repo count."""
         ...

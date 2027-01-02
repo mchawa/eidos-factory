@@ -5,8 +5,12 @@ kind: Service
 metadata:
   name: svc-embed
   labels:
-    {{- include "eidos-factory.labels" . | nindent 4 }}
+    {{- include "eidos-factory.metadataLabels" . | nindent 4 }}
     {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "svc-embed" "component" "svc-embed") | nindent 4 }}
+  {{- with (include "eidos-factory.commonAnnotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   selector:
     {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "svc-embed" "component" "svc-embed") | nindent 4 }}
@@ -20,10 +24,16 @@ kind: Deployment
 metadata:
   name: svc-embed
   labels:
-    {{- include "eidos-factory.labels" . | nindent 4 }}
+    {{- include "eidos-factory.metadataLabels" . | nindent 4 }}
     {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "svc-embed" "component" "svc-embed") | nindent 4 }}
+  {{- with (include "eidos-factory.commonAnnotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
+  {{- if not .Values.svcEmbed.hpa.enabled }}
   replicas: {{ .Values.svcEmbed.replicaCount }}
+  {{- end }}
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -35,11 +45,12 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "eidos-factory.labels" . | nindent 8 }}
+        {{- include "eidos-factory.metadataLabels" . | nindent 8 }}
         {{- include "eidos-factory.selectorLabels" (dict "context" . "app" "svc-embed" "component" "svc-embed") | nindent 8 }}
       annotations:
-        checksum/config: {{ include "eidos-factory.configChecksum" . }}
-        {{- with .Values.svcEmbed.podAnnotations }}
+        {{- $podAnn := mergeOverwrite (dict) (.Values.commonAnnotations | default dict) (.Values.svcEmbed.podAnnotations | default dict) }}
+        checksum/config: {{ include "eidos-factory.configChecksum" . | quote }}
+        {{- with (omit $podAnn "checksum/config") }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
@@ -213,6 +224,10 @@ metadata:
   name: svc-embed
   labels:
     {{- include "eidos-factory.labels" . | nindent 4 }}
+  {{- with (include "eidos-factory.commonAnnotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
@@ -236,6 +251,10 @@ metadata:
   name: svc-embed
   labels:
     {{- include "eidos-factory.labels" . | nindent 4 }}
+  {{- with (include "eidos-factory.commonAnnotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   minAvailable: {{ .Values.svcEmbed.pdb.minAvailable }}
   selector:

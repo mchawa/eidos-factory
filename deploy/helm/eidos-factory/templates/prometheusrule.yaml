@@ -11,6 +11,10 @@ metadata:
     {{- with .Values.monitoring.prometheusRule.additionalLabels }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
+  {{- with (include "eidos-factory.commonAnnotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   groups:
     - name: eidos-factory.indexer
@@ -103,28 +107,28 @@ spec:
         {{- if eq (toString .Values.config.EMBED_ENABLED) "true" }}
         - alert: EidosSvcEmbedNoReadyWorkers
           expr: svc_embed_workers_ready == 0 and svc_embed_model_sync_status == 1
-          for: 2m
+          for: 5m
           labels:
             severity: critical
             service: svc-embed
           annotations:
             summary: "svc-embed replica has zero ready embedding workers"
-            description: "A synced svc-embed pod has reported svc_embed_workers_ready == 0 for 2 minutes."
+            description: "A synced svc-embed pod has reported svc_embed_workers_ready == 0 for 5 minutes."
         {{- end }}
     - name: eidos-factory.api-index
       rules:
         - alert: EidosApiIndexHigh5xxRate
           expr: |
             (
-              sum(rate(eidos_api_http_requests_total{status=~"5.."}[5m]))
-              / clamp_min(sum(rate(eidos_api_http_requests_total[5m])), 0.001)
+              sum(rate(eidos_api_http_requests_total{status=~"5..",route!~"/healthz|/readyz|/metrics"}[5m]))
+              / clamp_min(sum(rate(eidos_api_http_requests_total{route!~"/healthz|/readyz|/metrics"}[5m])), 0.001)
             ) > {{ $t.api5xxRate }}
-            and sum(increase(eidos_api_http_requests_total[5m])) >= {{ $t.apiMinRequests5m }}
+            and sum(increase(eidos_api_http_requests_total{route!~"/healthz|/readyz|/metrics"}[5m])) >= {{ $t.apiMinRequests5m }}
           for: 5m
           labels:
             severity: critical
             service: api-index
           annotations:
             summary: "api-index HTTP 5xx error rate exceeds {{ $t.api5xxRate }}"
-            description: "More than {{ $t.api5xxRate }} fraction of api-index requests returned 5xx over the last 5 minutes."
+            description: "api-index HTTP 5xx error rate is {{ "{{" }} $value | humanizePercentage {{ "}}" }} (threshold {{ $t.api5xxRate }} fraction) over the last 5 minutes."
 {{- end }}

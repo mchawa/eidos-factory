@@ -116,7 +116,7 @@ def _compute_model_sync_status(*, enabled: bool, sync_result: ModelSyncResult | 
         return 0.0
     if sync_result.integrity_error:
         return -1.0
-    if sync_result.awaiting_seed or (sync_result.attempted and not sync_result.succeeded):
+    if sync_result.awaiting_seed or not sync_result.succeeded:
         return 0.0
     return 1.0
 

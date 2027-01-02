@@ -59,24 +59,47 @@ def _validate_json_schema(instance: Any, schema: dict[str, Any], root: dict[str,
         _validate_json_schema(instance, target, root, path)
         return
 
+    if "allOf" in schema:
+        for idx, sub in enumerate(schema["allOf"]):
+            _validate_json_schema(instance, sub, root, f"{path}[allOf:{idx}]")
+
+    if "if" in schema:
+        try:
+            _validate_json_schema(instance, schema["if"], root, path)
+            matched = True
+        except AssertionError:
+            matched = False
+        if matched and "then" in schema:
+            _validate_json_schema(instance, schema["then"], root, path)
+        elif not matched and "else" in schema:
+            _validate_json_schema(instance, schema["else"], root, path)
+
+    if "oneOf" in schema:
+        matches = 0
+        errors: list[str] = []
+        for sub in schema["oneOf"]:
+            try:
+                _validate_json_schema(instance, sub, root, path)
+                matches += 1
+            except AssertionError as exc:
+                errors.append(str(exc))
+        assert matches == 1, f"{path}: expected exactly 1 oneOf match, got {matches} (errors: {errors})"
+
     expected_type = schema.get("type")
     if expected_type is not None:
-        if expected_type == "object":
-            assert isinstance(instance, dict), f"{path}: expected object, got {type(instance).__name__}"
-        elif expected_type == "array":
-            assert isinstance(instance, list), f"{path}: expected array, got {type(instance).__name__}"
-        elif expected_type == "string":
-            assert isinstance(instance, str), f"{path}: expected string, got {type(instance).__name__}"
-        elif expected_type == "boolean":
-            assert isinstance(instance, bool), f"{path}: expected boolean, got {type(instance).__name__}"
-        elif expected_type == "integer":
-            assert isinstance(instance, int) and not isinstance(instance, bool), (
-                f"{path}: expected integer, got {type(instance).__name__}"
+        allowed_types = expected_type if isinstance(expected_type, list) else [expected_type]
+        type_ok = any(
+            (
+                (t == "object" and isinstance(instance, dict))
+                or (t == "array" and isinstance(instance, list))
+                or (t == "string" and isinstance(instance, str))
+                or (t == "boolean" and isinstance(instance, bool))
+                or (t == "integer" and isinstance(instance, int) and not isinstance(instance, bool))
+                or (t == "number" and isinstance(instance, (int, float)) and not isinstance(instance, bool))
             )
-        elif expected_type == "number":
-            assert isinstance(instance, (int, float)) and not isinstance(instance, bool), (
-                f"{path}: expected number, got {type(instance).__name__}"
-            )
+            for t in allowed_types
+        )
+        assert type_ok, f"{path}: expected type {expected_type!r}, got {type(instance).__name__}"
 
     if "const" in schema:
         assert instance == schema["const"] and type(instance) is type(schema["const"]), (
@@ -86,8 +109,13 @@ def _validate_json_schema(instance: Any, schema: dict[str, Any], root: dict[str,
     if "enum" in schema:
         assert instance in schema["enum"], f"{path}: value {instance!r} not in enum {schema['enum']!r}"
 
-    if isinstance(instance, str) and "minLength" in schema:
-        assert len(instance) >= schema["minLength"], f"{path}: length {len(instance)} < {schema['minLength']}"
+    if isinstance(instance, str):
+        if "minLength" in schema:
+            assert len(instance) >= schema["minLength"], f"{path}: length {len(instance)} < {schema['minLength']}"
+        if "pattern" in schema:
+            assert re.search(schema["pattern"], instance) is not None, (
+                f"{path}: value {instance!r} does not match pattern {schema['pattern']!r}"
+            )
 
     if isinstance(instance, (int, float)) and not isinstance(instance, bool):
         if "minimum" in schema:
@@ -162,7 +190,6 @@ def _extract_metric_refs_from_promql(expr: str) -> list[tuple[str, set[str]]]:
         tail = stripped_quotes[match.end() :].lstrip()
         if tail.startswith("(") and match.group(2) is None:
             continue
-        # Skip duration suffixes like 5m, 15m, 1h if regex ever starts with letter (none do).
         label_keys: set[str] = set()
         if match.group(2) is not None:
             label_keys = set(re.findall(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*=~?", match.group(2)))
@@ -173,10 +200,8 @@ def _extract_metric_refs_from_promql(expr: str) -> list[tuple[str, set[str]]]:
 def _check_go_template_balance(path: Path) -> None:
     """Verify balanced {{ }} delimiters and if/range/with/define ... end block nesting."""
     text = path.read_text(encoding="utf-8")
-    # Strip Go template comments {{/* ... */}} before block-keyword scanning.
     assert text.count("{{") == text.count("}}"), f"Unbalanced braces in {path.name}"
     comment_stripped = re.sub(r"\{\{-?\s*/\*.*?\*/\s*-?\}\}", "", text, flags=re.DOTALL)
-    # Remove escaped literal strings like {{ "{{" }} used in PrometheusRule alert annotations.
     actions = re.findall(r"\{\{-?(.*?)-?\}\}", comment_stripped, flags=re.DOTALL)
     stack: list[str] = []
     for raw_action in actions:
@@ -194,17 +219,115 @@ def _check_go_template_balance(path: Path) -> None:
     assert not stack, f"Unclosed Go-template blocks in {path.name}: {stack}"
 
 
-def _render_yaml_skeleton(text: str) -> str:
-    """Replace Helm Go-template control blocks and value expressions so static YAML keys remain parseable."""
+def _extract_helper_static_lines() -> dict[str, str]:
+    """Build concrete static YAML snippets for key Helm helpers so duplicate keys across helpers are caught."""
+    helpers_text = (TEMPLATES_DIR / "_helpers.tpl").read_text(encoding="utf-8")
+    defs: dict[str, str] = {}
+    for match in re.finditer(
+        r'\{\{-?\s*define\s+"([^"]+)"\s*-?\}\}(.*?)\{\{-?\s*end\s*-?\}\}', helpers_text, re.DOTALL
+    ):
+        name, body = match.group(1), match.group(2)
+        if name in (
+            "eidos-factory.metadataLabels",
+            "eidos-factory.labels",
+            "eidos-factory.selectorLabels",
+            "eidos-factory.dnsEgressRule",
+            "eidos-factory.postgresEgressRule",
+            "eidos-factory.publicHttpsEgressRule",
+            "eidos-factory.externalS3EgressRule",
+            "eidos-factory.commonAnnotations",
+        ):
+            defs[name] = body
+
+    def _expand_body(body: str) -> str:
+        # Resolve nested labels -> metadataLabels and externalS3 -> publicHttps.
+        expanded = body.replace(
+            '{{ include "eidos-factory.metadataLabels" . }}',
+            defs["eidos-factory.metadataLabels"],
+        )
+        out_lines: list[str] = []
+        for line in expanded.splitlines():
+            s = line.lstrip()
+            if s.startswith("{{-") or s.startswith("{{"):
+                continue
+            cleaned = re.sub(r"\{\{.*?\}\}", "placeholder", line)
+            out_lines.append(cleaned)
+        return "\n".join(out_lines)
+
+    return {
+        "eidos-factory.metadataLabels": _expand_body(defs["eidos-factory.metadataLabels"]),
+        "eidos-factory.labels": _expand_body(defs["eidos-factory.labels"]),
+        "eidos-factory.selectorLabels": _expand_body(defs["eidos-factory.selectorLabels"]),
+        "eidos-factory.commonAnnotations": "common.example/owner: platform",
+        "eidos-factory.dnsEgressRule": (
+            "- to:\n    - namespaceSelector: {}\n  ports:\n    - protocol: UDP\n      port: 53"
+        ),
+        "eidos-factory.postgresEgressRule": (
+            "- to:\n"
+            "    - podSelector:\n"
+            "        matchLabels:\n"
+            "          app.kubernetes.io/component: persistence\n"
+            "  ports:\n"
+            "    - protocol: TCP\n"
+            "      port: 5432"
+        ),
+        "eidos-factory.publicHttpsEgressRule": (
+            "- to:\n    - ipBlock:\n        cidr: 0.0.0.0/0\n  ports:\n    - protocol: TCP\n      port: 443"
+        ),
+        "eidos-factory.externalS3EgressRule": (
+            "- to:\n    - ipBlock:\n        cidr: 10.30.0.0/16\n  ports:\n    - protocol: TCP\n      port: 443"
+        ),
+    }
+
+
+def _render_yaml_skeleton(text: str, *, helper_map: dict[str, str] | None = None) -> str:
+    """Expand key Helm helpers and strip Go-template control blocks so static YAML keys and duplicates are lintable."""
+    helpers = helper_map or {}
     lines: list[str] = []
+    # Track simple {{- else }} branches inside annotations/labels blocks so mutually exclusive branches
+    # (e.g. if $hooks ... else ... end, or if $hasScrapeNs ... else if ... else ... end) don't emit twice.
+    skip_stack: list[bool] = []
     for line in text.splitlines():
         stripped = line.lstrip()
         if stripped.startswith("{{-") or stripped.startswith("{{"):
+            if re.match(r"\{\{-?\s*(if|with|range)\b", stripped):
+                skip_stack.append(bool(skip_stack and skip_stack[-1]))
+                continue
+            if re.match(r"\{\{-?\s*else\b", stripped):
+                if skip_stack:
+                    skip_stack[-1] = True
+                continue
+            if re.match(r"\{\{-?\s*end\b", stripped):
+                if skip_stack:
+                    skip_stack.pop()
+                continue
+            if skip_stack and skip_stack[-1]:
+                continue
+            inc_match = re.match(r'\{\{-?\s*include\s+"([^"]+)"[^|]*\|\s*nindent\s+(\d+)\s*-?\}\}', stripped)
+            if inc_match and inc_match.group(1) in helpers:
+                pad = " " * int(inc_match.group(2))
+                for h_line in helpers[inc_match.group(1)].splitlines():
+                    lines.append(f"{pad}{h_line}")
+                continue
+            if re.match(r"\{\{-?\s*toYaml\b", stripped):
+                continue
+            continue
+        if skip_stack and skip_stack[-1]:
             continue
         cleaned = re.sub(r'\{\{\s*"(?:\{\{|\}\})"\s*\}\}', "", line)
         cleaned = re.sub(r"\{\{.*?\}\}", "placeholder", cleaned)
         lines.append(cleaned)
     return "\n".join(lines)
+
+
+def _check_no_duplicate_yaml_keys(yaml_text: str, label: str) -> None:
+    """Strictly reject duplicate mapping keys using fast_yaml.lint (PyYAML SafeLoader equivalent)."""
+    diags = fast_yaml.lint.lint(yaml_text)
+    dups = [d for d in diags if d.code in ("duplicate-key", "key-duplicates")]
+    assert not dups, f"Duplicate YAML keys detected in {label}: {[d.message for d in dups]}"
+    # Also ensure every document parses cleanly as YAML.
+    for doc in fast_yaml.safe_load_all(yaml_text):
+        assert doc is None or isinstance(doc, dict), f"Expected mapping document in {label}"
 
 
 def _load_yaml_dict(text: str) -> dict[str, Any]:
@@ -215,7 +338,7 @@ def _load_yaml_dict(text: str) -> dict[str, Any]:
 
 @pytest.mark.invariant
 def test_helm_chart_metadata_values_schema_and_configmap_parity() -> None:
-    """Verify Chart.yaml, values.yaml, values.schema.json validation, and 1-to-1 parity with Kustomize configmap.yaml."""
+    """Verify Chart.yaml, values.yaml, values.schema.json validation, override matrix, and Kustomize parity."""
     chart = _load_yaml_dict((CHART_DIR / "Chart.yaml").read_text(encoding="utf-8"))
     assert chart["apiVersion"] == "v2"
     assert chart["name"] == "eidos-factory"
@@ -228,17 +351,115 @@ def test_helm_chart_metadata_values_schema_and_configmap_parity() -> None:
     assert schema["$schema"] == "http://json-schema.org/draft-07/schema#"
     _validate_json_schema(values, schema, schema)
 
+    # Override matrix validation (all valid production/CI overrides pass strict draft-07 schema).
+    valid_overrides: list[dict[str, Any]] = [
+        {
+            **values,
+            "externalS3": {
+                **values["externalS3"],
+                "enabled": True,
+                "endpointUrl": "https://minio.internal:9443",
+                "egressCIDRs": ["10.30.0.0/16"],
+                "egressPort": 9443,
+            },
+            "rustfs": {**values["rustfs"], "enabled": False},
+        },
+        {
+            **values,
+            "postgresql": {
+                **values["postgresql"],
+                "enabled": False,
+                "externalEgress": [
+                    {"to": [{"ipBlock": {"cidr": "10.20.0.0/16"}}]},
+                    {
+                        "to": [{"namespaceSelector": {"matchLabels": {"name": "db"}}}],
+                        "ports": [{"protocol": "TCP", "port": 5432}],
+                    },
+                ],
+            },
+        },
+        {
+            **values,
+            "argocd": {**values["argocd"], "enabled": True, "migrationSyncWave": "-2", "modelSeedSyncWave": "-1"},
+        },
+        {
+            **values,
+            "secrets": {
+                **values["secrets"],
+                "create": True,
+                "data": {
+                    "db": {"POSTGRES_USER": "u", "POSTGRES_PASSWORD": "p", "DATABASE_URL": "postgresql://u:p@db/ef"},
+                    "storage": {
+                        "RUSTFS_ACCESS_KEY": "ak",
+                        "RUSTFS_SECRET_KEY": "sk",
+                        "S3_ACCESS_KEY_ID": "ak",
+                        "S3_SECRET_ACCESS_KEY": "sk",
+                    },
+                    "api": {"ADMIN_API_TOKEN": "a", "EMBED_INTERNAL_TOKEN": "e"},
+                    "embed": {"EMBED_INTERNAL_TOKEN": "e"},
+                    "indexer": {"EMBED_INTERNAL_TOKEN": "e"},
+                    "console": {"CONSOLE_SESSION_SECRET": "c"},
+                },
+            },
+        },
+        {**values, "ingress": {**values["ingress"], "enabled": True}},
+        {
+            **values,
+            "monitoring": {
+                **values["monitoring"],
+                "serviceMonitor": {**values["monitoring"]["serviceMonitor"], "enabled": True},
+                "prometheusRule": {**values["monitoring"]["prometheusRule"], "enabled": True},
+                "grafanaDashboard": {**values["monitoring"]["grafanaDashboard"], "enabled": True},
+            },
+        },
+        {**values, "apiIndex": {**values["apiIndex"], "pdb": {**values["apiIndex"]["pdb"], "minAvailable": "50%"}}},
+        {**values, "apiIndex": {**values["apiIndex"], "image": {**values["apiIndex"]["image"], "tag": ""}}},
+        {**values, "commonLabels": {"env": "prod", "tier": 1, "managed": True}},
+    ]
+    for override in valid_overrides:
+        _validate_json_schema(override, schema, schema)
+
     # Confirm schema rejects invalid values (not vacuous).
-    bad_values = {**values, "apiIndex": {**values["apiIndex"], "replicaCount": 0}}
     with pytest.raises(AssertionError, match="minimum"):
-        _validate_json_schema(bad_values, schema, schema)
+        _validate_json_schema({**values, "apiIndex": {**values["apiIndex"], "replicaCount": 0}}, schema, schema)
+    with pytest.raises(AssertionError, match="missing required key 'data'"):
+        _validate_json_schema(
+            {**values, "secrets": {"create": True, "existingSecrets": values["secrets"]["existingSecrets"]}},
+            schema,
+            schema,
+        )
+    with pytest.raises(AssertionError, match="unexpected additional property"):
+        _validate_json_schema(
+            {
+                **values,
+                "secrets": {
+                    **values["secrets"],
+                    "data": {**values["secrets"]["data"], "api": {"ADMIN_API_TOKEN": "x", "ROGUE_KEY": "y"}},
+                },
+            },
+            schema,
+            schema,
+        )
+    with pytest.raises(AssertionError, match="pattern"):
+        _validate_json_schema({**values, "argocd": {**values["argocd"], "migrationSyncWave": "abc"}}, schema, schema)
+    with pytest.raises(AssertionError, match="oneOf"):
+        _validate_json_schema(
+            {
+                **values,
+                "apiIndex": {**values["apiIndex"], "pdb": {**values["apiIndex"]["pdb"], "minAvailable": "150%"}},
+            },
+            schema,
+            schema,
+        )
 
     # Values config defaults must match deploy/k8s/base/configmap.yaml 1-to-1.
     k8s_cm = _load_yaml_dict((REPO_ROOT / "deploy/k8s/base/configmap.yaml").read_text(encoding="utf-8"))
     assert values["config"] == k8s_cm["data"]
 
-    # Default secret safety: create=false, all placeholder data values empty, decimal 292 mode for GitHub App Secret.
+    # Default fresh-install & secret safety checks.
     assert values["secrets"]["create"] is False
+    assert values["migrations"]["helmHooks"]["enabled"] is False
+    assert values["modelSeed"]["helmHooks"]["enabled"] is False
     for group_name, entries in values["secrets"]["data"].items():
         for k, v in entries.items():
             assert v == "", f"Non-empty default secret placeholder in values.yaml secrets.data.{group_name}.{k}"
@@ -253,7 +474,16 @@ def test_helm_chart_metadata_values_schema_and_configmap_parity() -> None:
 
 
 def test_helm_templates_balanced_hardened_and_isolated() -> None:
-    """Verify Go-template balance, security hardening, zero envFrom, and strict secret trust boundaries across templates."""
+    """Verify Go-template balance, strict duplicate-key linting, security hardening, zero envFrom, and trust boundaries."""
+    # Prove duplicate-key checker is non-vacuous.
+    with pytest.raises(AssertionError, match="Duplicate YAML keys"):
+        _check_no_duplicate_yaml_keys("a: 1\na: 2\n", "synthetic")
+
+    helper_map = _extract_helper_static_lines()
+    assert "app.kubernetes.io/instance" not in helper_map["eidos-factory.metadataLabels"]
+    assert "app.kubernetes.io/instance" in helper_map["eidos-factory.labels"]
+    assert "app.kubernetes.io/instance" in helper_map["eidos-factory.selectorLabels"]
+
     template_files = sorted(TEMPLATES_DIR.iterdir())
     assert template_files
     for path in template_files:
@@ -261,6 +491,9 @@ def test_helm_templates_balanced_hardened_and_isolated() -> None:
         text = path.read_text(encoding="utf-8")
         assert "envFrom:" not in text, f"envFrom is forbidden in {path.name}"
         assert "- {{-" not in text, f"Left-trim after YAML list dash risks '-key:' syntax error in {path.name}"
+        if path.suffix == ".yaml":
+            skeleton = _render_yaml_skeleton(text, helper_map=helper_map)
+            _check_no_duplicate_yaml_keys(skeleton, path.name)
 
     workload_files = (
         "postgres.yaml",
@@ -278,6 +511,33 @@ def test_helm_templates_balanced_hardened_and_isolated() -> None:
         assert "allowPrivilegeEscalation: false" in text, name
         assert "readOnlyRootFilesystem: true" in text, name
         assert '- "ALL"' in text, name
+        assert "eidos-factory.metadataLabels" in text, name
+        assert "eidos-factory.labels" not in text.split("HorizontalPodAutoscaler")[0].split("PodDisruptionBudget")[0], (
+            f"Use eidos-factory.metadataLabels (not labels) alongside selectorLabels in {name}"
+        )
+
+    # HPA-managed Deployments guard spec.replicas and quote checksum/config.
+    for hpa_tpl, key in (
+        ("api-index.yaml", "apiIndex"),
+        ("svc-embed.yaml", "svcEmbed"),
+        ("worker-indexer.yaml", "workerIndexer"),
+    ):
+        text = (TEMPLATES_DIR / hpa_tpl).read_text(encoding="utf-8")
+        assert f"{{{{- if not .Values.{key}.hpa.enabled }}}}" in text, hpa_tpl
+        assert 'checksum/config: {{ include "eidos-factory.configChecksum" . | quote }}' in text, hpa_tpl
+    assert 'checksum/config: {{ include "eidos-factory.configChecksum" . | quote }}' in (
+        TEMPLATES_DIR / "web-console.yaml"
+    ).read_text(encoding="utf-8")
+
+    # model-seed-job omits EMBED_SEED_STAGING_DIR when offline.enabled=true.
+    ms_text = (TEMPLATES_DIR / "model-seed-job.yaml").read_text(encoding="utf-8")
+    assert "{{- if not .Values.modelSeed.offline.enabled }}" in ms_text
+    assert "EMBED_SEED_STAGING_DIR" in ms_text
+
+    # NOTES.txt picks http:// vs https:// dynamically from tls lists.
+    notes_text = (TEMPLATES_DIR / "NOTES.txt").read_text(encoding="utf-8")
+    assert "http{{ if .Values.ingress.apiIndex.tls }}s{{ end }}://" in notes_text
+    assert "http{{ if .Values.ingress.webConsole.tls }}s{{ end }}://" in notes_text
 
     # PORTAL_SIGNING_SECRET strictly on api-index (and gated secrets.yaml under api).
     for path in template_files:
@@ -288,6 +548,13 @@ def test_helm_templates_balanced_hardened_and_isolated() -> None:
             assert "PORTAL_SIGNING_SECRET" in uncommented
         else:
             assert "PORTAL_SIGNING_SECRET" not in uncommented, f"PORTAL_SIGNING_SECRET leaked into {path.name}"
+
+    # secrets.yaml enforces required mandatory keys and omits blank optional keys.
+    secrets_text = (TEMPLATES_DIR / "secrets.yaml").read_text(encoding="utf-8")
+    assert "required " in secrets_text
+    assert "{{- with $api.PORTAL_SIGNING_SECRET }}" in secrets_text
+    assert 'argocd.argoproj.io/sync-wave: "-3"' in secrets_text
+    assert 'argocd.argoproj.io/sync-wave: "-3"' in (TEMPLATES_DIR / "configmap.yaml").read_text(encoding="utf-8")
 
     # DATABASE_URL strictly excluded from svc-embed, web-console, and model-seed.
     for forbidden_db in ("svc-embed.yaml", "web-console.yaml", "model-seed-job.yaml"):
@@ -304,8 +571,10 @@ def test_helm_templates_balanced_hardened_and_isolated() -> None:
     assert "argocd.argoproj.io/hook-delete-policy:" in helpers
     assert "argocd.argoproj.io/sync-wave:" in helpers
     assert "helm.sh/hook: pre-install,pre-upgrade" in helpers
+    assert 'define "eidos-factory.postgresEgressRule"' in helpers
+    assert 'define "eidos-factory.externalS3EgressRule"' in helpers
 
-    # NetworkPolicy covers all 12 Kustomize policies plus externalS3 & Prometheus scrape hooks.
+    # NetworkPolicy covers all 12 Kustomize policies plus conditional PG/RustFS gating & scraper selector guards.
     netpol = (TEMPLATES_DIR / "networkpolicy.yaml").read_text(encoding="utf-8")
     for expected_np in (
         "postgres-ingress",
@@ -322,13 +591,23 @@ def test_helm_templates_balanced_hardened_and_isolated() -> None:
         "migration-egress",
     ):
         assert f"name: {expected_np}" in netpol, f"Missing NetworkPolicy {expected_np}"
-    assert "monitoring.scrapeNamespaceSelector" in netpol
-    assert "externalS3.enabled" in netpol
+    assert (
+        "{{- if .Values.postgresql.enabled }}\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: postgres-ingress"
+        in netpol
+    )
+    assert netpol.count("app.kubernetes.io/component: object-storage") >= 5
+    assert "{{- if $bundledRustfs }}" in netpol
+    assert "{{- if or .Values.networkPolicies.workerIndexerIngressFrom (not $hasScrapeSelector) }}" in netpol
+    assert netpol.count("{{- if $hasScrapeSelector }}") == 3
+    assert "eidos-factory.postgresEgressRule" in netpol
+    assert "eidos-factory.externalS3EgressRule" in netpol
 
     # PrometheusRule skeleton parses cleanly as YAML.
     pr_docs: list[dict[str, Any]] = []
     for doc in fast_yaml.safe_load_all(
-        _render_yaml_skeleton((TEMPLATES_DIR / "prometheusrule.yaml").read_text(encoding="utf-8"))
+        _render_yaml_skeleton(
+            (TEMPLATES_DIR / "prometheusrule.yaml").read_text(encoding="utf-8"), helper_map=helper_map
+        )
     ):
         if doc is not None:
             assert isinstance(doc, dict)
@@ -346,15 +625,16 @@ def test_helm_templates_balanced_hardened_and_isolated() -> None:
 def test_prometheus_rules_and_grafana_dashboard_reference_only_real_metrics() -> None:
     """Verify every metric and label used in PrometheusRule alerts and Grafana dashboard exists in apps/*/src/."""
     exported = _extract_exported_metrics()
+    helper_map = _extract_helper_static_lines()
 
     # 1. Verify PrometheusRule alerts.
     pr_raw = (TEMPLATES_DIR / "prometheusrule.yaml").read_text(encoding="utf-8")
-    pr_doc = _load_yaml_dict(_render_yaml_skeleton(pr_raw))
-    alert_names: set[str] = set()
+    pr_doc = _load_yaml_dict(_render_yaml_skeleton(pr_raw, helper_map=helper_map))
+    alert_rules: dict[str, dict[str, Any]] = {}
     pr_metric_hits: set[str] = set()
     for group in pr_doc["spec"]["groups"]:
         for rule in group["rules"]:
-            alert_names.add(rule["alert"])
+            alert_rules[rule["alert"]] = rule
             expr = rule["expr"]
             refs = _extract_metric_refs_from_promql(expr)
             assert refs, f"Alert '{rule['alert']}' has no recognized metric refs: {expr!r}"
@@ -385,7 +665,10 @@ def test_prometheus_rules_and_grafana_dashboard_reference_only_real_metrics() ->
         "EidosSvcEmbedNoReadyWorkers",
         "EidosApiIndexHigh5xxRate",
     }
-    assert expected_alerts.issubset(alert_names)
+    assert expected_alerts.issubset(alert_rules)
+    assert alert_rules["EidosSvcEmbedNoReadyWorkers"]["for"] == "5m"
+    assert "/healthz|/readyz|/metrics" in alert_rules["EidosApiIndexHigh5xxRate"]["expr"]
+    assert "humanizePercentage" in alert_rules["EidosApiIndexHigh5xxRate"]["annotations"]["description"]
     assert {
         "indexer_oldest_queued_job_age_seconds",
         "indexer_jobs_queued",
@@ -396,10 +679,12 @@ def test_prometheus_rules_and_grafana_dashboard_reference_only_real_metrics() ->
         "eidos_api_http_requests_total",
     }.issubset(pr_metric_hits)
 
-    # 2. Verify Grafana dashboard JSON structure and metric names.
+    # 2. Verify Grafana dashboard JSON structure, datasource variable, and metric names.
     dashboard = orjson.loads(DASHBOARD_PATH.read_bytes())
     assert dashboard["uid"] == "eidos-factory-overview"
     assert dashboard["schemaVersion"] >= 30
+    assert dashboard["templating"]["list"][0]["current"]["value"] == "${DS_PROMETHEUS}"
+    assert dashboard["__inputs"][0]["name"] == "DS_PROMETHEUS"
     panels = dashboard["panels"]
     assert len(panels) >= 15
     seen_ids: set[int] = set()
@@ -427,7 +712,6 @@ def test_prometheus_rules_and_grafana_dashboard_reference_only_real_metrics() ->
                 )
                 dashboard_metrics.add(metric_name)
 
-    # Ensure key observability signals from all 3 services appear in the overview dashboard.
     assert {
         "eidos_api_http_requests_total",
         "eidos_api_http_request_duration_seconds_bucket",

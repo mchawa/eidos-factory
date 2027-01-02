@@ -6,13 +6,14 @@
 # Configure your Ingress controller to redact or omit `/portal/<ticket>` and `/v1/portal/<ticket>`
 # paths from access logs so signed short-lived portal viewing tickets are never persisted to logs.
 {{- if .Values.ingress.apiIndex.enabled }}
+{{- $ingressAnn := mergeOverwrite (dict) (.Values.commonAnnotations | default dict) (.Values.ingress.annotations | default dict) }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: {{ include "eidos-factory.fullname" . }}-api-index
   labels:
     {{- include "eidos-factory.labels" . | nindent 4 }}
-  {{- with .Values.ingress.annotations }}
+  {{- with $ingressAnn }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
@@ -39,6 +40,7 @@ spec:
           {{- end }}
 {{- end }}
 {{- if .Values.ingress.webConsole.enabled }}
+{{- $ingressAnn := mergeOverwrite (dict) (.Values.commonAnnotations | default dict) (.Values.ingress.annotations | default dict) }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -46,7 +48,7 @@ metadata:
   name: {{ include "eidos-factory.fullname" . }}-web-console
   labels:
     {{- include "eidos-factory.labels" . | nindent 4 }}
-  {{- with .Values.ingress.annotations }}
+  {{- with $ingressAnn }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
