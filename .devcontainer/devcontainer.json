@@ -26,6 +26,11 @@
     "ghcr.io/devcontainers/features/node:latest": {
       "version": "22",
       "pnpmVersion": "12.21.0"
+    },
+    "ghcr.io/devcontainers/features/kubectl-helm-minikube:latest": {
+      "version": "1.38.0",
+      "helm": "4.3.3",
+      "minikube": "none"
     }
   },
   "forwardPorts": [
