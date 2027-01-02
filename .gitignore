@@ -23,6 +23,7 @@ docs/site/
 docs/src/services/
 
 # Node / React Router console
+.pnpm-store/
 apps/web-console/node_modules/
 apps/web-console/build/
 apps/web-console/.react-router/

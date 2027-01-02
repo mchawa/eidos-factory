@@ -82,8 +82,11 @@
     // copy mode avoids "Invalid cross-device link" errors.
     "UV_LINK_MODE": "copy"
   },
+  // Ensure the host ~/.gemini directory exists before Docker bind-mounts it.
+  // Use localEnv:HOME only: both HOME and USERPROFILE can be set on Linux/Antigravity.
+  "initializeCommand": "mkdir -p \"${localEnv:HOME}/.gemini\"",
   "mounts": [
-    "source=eidos-factory-gemini-config,target=/home/ubuntu/.gemini,type=volume"
+    "source=${localEnv:HOME}/.gemini,target=/home/ubuntu/.gemini,type=bind"
   ],
   "remoteUser": "ubuntu",
   "updateRemoteUserUID": true,

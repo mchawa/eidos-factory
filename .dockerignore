@@ -5,6 +5,7 @@
 .mypy_cache
 **/__pycache__
 *.pyc
+**/.pnpm-store
 apps/web-console/node_modules
 apps/web-console/build
 apps/web-console/.react-router

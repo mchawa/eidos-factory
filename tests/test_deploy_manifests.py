@@ -885,10 +885,12 @@ def test_devcontainer_config_and_post_create_valid() -> None:
     assert dc_cfg["remoteUser"] == "ubuntu"
     assert dc_cfg["updateRemoteUserUID"] is True
     assert dc_cfg["containerEnv"]["UV_LINK_MODE"] == "copy"
+    assert dc_cfg["initializeCommand"] == 'mkdir -p "${localEnv:HOME}/.gemini"'
+    assert "onCreateCommand" not in dc_cfg
     assert dc_cfg["postCreateCommand"] == "bash .devcontainer/post-create.sh"
     assert set(dc_cfg["forwardPorts"]) == {3000, 5173, 8000, 8081, 8082, 8083, 9000, 9001, 5432}
     assert set(dc_cfg["portsAttributes"]) == {str(p) for p in dc_cfg["forwardPorts"]}
-    assert any("source=eidos-factory-gemini-config," in m for m in dc_cfg["mounts"])
+    assert "source=${localEnv:HOME}/.gemini,target=/home/ubuntu/.gemini,type=bind" in dc_cfg["mounts"]
     assert dc_cfg["features"]["ghcr.io/devcontainers/features/node:latest"] == {
         "version": "22",
         "pnpmVersion": "12.21.0",
