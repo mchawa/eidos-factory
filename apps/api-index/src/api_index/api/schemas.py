@@ -34,6 +34,7 @@ MAX_EMBED_TEXTS = 16
 MAX_EMBED_TEXT_CHARS = 16_384
 
 _COMMIT_SHA_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def _validate_tracked_branches_field(value: list[str] | None) -> list[str] | None:
@@ -356,18 +357,35 @@ class PortalTicketRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     sha: StrictStr | None = None
+    branch: StrictStr | None = None
 
     @field_validator("sha")
     @classmethod
     def _validate_sha(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        cleaned = value.strip().lower()
+        if _CONTROL_CHARS_RE.search(value) is not None:
+            raise ValueError("'sha' must be 'latest' or a 7..64 character hexadecimal commit SHA.")
+        cleaned = value.strip(" ").lower()
         if not cleaned:
             return None
+        if cleaned == "latest":
+            return "latest"
         if not _COMMIT_SHA_RE.fullmatch(cleaned):
-            raise ValueError("'sha' must be a 7..64 character hexadecimal commit SHA.")
+            raise ValueError("'sha' must be 'latest' or a 7..64 character hexadecimal commit SHA.")
         return cleaned
+
+    @field_validator("branch")
+    @classmethod
+    def _validate_branch(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if _CONTROL_CHARS_RE.search(value) is not None:
+            raise ValueError("'branch' must not contain control characters.")
+        cleaned = value.strip(" ")
+        if not cleaned:
+            return None
+        return validate_branch_name(cleaned)
 
 
 class SettingsUpdateRequest(BaseModel):

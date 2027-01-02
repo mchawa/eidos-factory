@@ -547,7 +547,7 @@ def test_available_snapshots_bounds_backfill_is_latest_and_openapi_schema(tmp_pa
     raw_spec = fast_yaml.safe_load(openapi_path.read_text(encoding="utf-8"))
     assert isinstance(raw_spec, dict)
     spec = cast(dict[str, Any], raw_spec)
-    assert spec["info"]["version"] == "1.1.0"
+    assert spec["info"]["version"] == "1.2.0"
     schemas = spec["components"]["schemas"]
     assert set(schemas["RetainedSnapshotSummary"]["required"]) == {
         "commit_sha",

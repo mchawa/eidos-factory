@@ -605,10 +605,25 @@ class InMemoryApiIndexRepository:
         )
         return matches[0]
 
-    async def list_snapshots(self, repo_id: int, *, limit: int = 50) -> list[SnapshotRecord]:
-        rows = [s for s in self._snapshots.values() if s.repo_id == repo_id]
+    async def list_snapshots(
+        self,
+        repo_id: int,
+        *,
+        branch: str | None = None,
+        has_portal: bool | None = None,
+        limit: int = 50,
+    ) -> list[SnapshotRecord]:
+        clean_branch = branch.strip() if isinstance(branch, str) and branch.strip() else None
+        clamped_limit = max(1, min(100, int(limit)))
+        rows = [
+            s
+            for s in self._snapshots.values()
+            if s.repo_id == repo_id
+            and (clean_branch is None or s.branch == clean_branch)
+            and (has_portal is None or (bool(s.portal_prefix and s.portal_prefix.strip()) is has_portal))
+        ]
         rows.sort(key=lambda s: (s.built_at, s.id), reverse=True)
-        return rows[:limit]
+        return rows[:clamped_limit]
 
     async def count_indexed_repos(self) -> int:
         return len({snap.repo_id for snap in self._snapshots.values() if snap.is_latest})

@@ -147,8 +147,21 @@ function hasDisallowedBranchSegments(value: string): boolean {
   return false;
 }
 
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
+
+export function hasControlChars(raw: string): boolean {
+  return CONTROL_CHARS_RE.test(raw);
+}
+
+export function stripAsciiSpaces(raw: string): string {
+  return raw.replace(/^ +| +$/g, "");
+}
+
 export function validateBranchName(raw: string): { ok: true; value: string } | { ok: false; error: string } {
-  const trimmed = raw.trim() || "main";
+  if (hasControlChars(raw)) {
+    return { ok: false, error: "Branch name contains disallowed Git ref characters." };
+  }
+  const trimmed = stripAsciiSpaces(raw) || "main";
   if (trimmed.length > 255) {
     return { ok: false, error: "Branch name must be 255 characters or fewer." };
   }
@@ -169,6 +182,33 @@ export function validateBranchName(raw: string): { ok: true; value: string } | {
     return { ok: false, error: "Branch name contains disallowed Git ref characters." };
   }
   return { ok: true, value: trimmed };
+}
+
+const SNAPSHOT_SHA_RE = /^(?:latest|[0-9a-f]{7,64})$/i;
+
+export function validateSnapshotSha(
+  raw: string | null | undefined,
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  if (raw === null || raw === undefined) {
+    return { ok: true, value: null };
+  }
+  if (hasControlChars(raw)) {
+    return {
+      ok: false,
+      error: "Invalid 'sha' parameter; expected 'latest' or a 7..64 character hexadecimal commit SHA.",
+    };
+  }
+  const trimmed = stripAsciiSpaces(raw);
+  if (!trimmed) {
+    return { ok: true, value: null };
+  }
+  if (!SNAPSHOT_SHA_RE.test(trimmed)) {
+    return {
+      ok: false,
+      error: "Invalid 'sha' parameter; expected 'latest' or a 7..64 character hexadecimal commit SHA.",
+    };
+  }
+  return { ok: true, value: trimmed.toLowerCase() };
 }
 
 export const MAX_TRACKED_BRANCHES = 50;

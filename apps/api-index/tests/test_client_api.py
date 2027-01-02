@@ -389,9 +389,16 @@ class _CountingClientStore(InMemoryApiIndexRepository):
         self.batch_latest_calls += 1
         return await super().get_branch_latest_snapshots_for_repos(repo_ids)
 
-    async def list_snapshots(self, repo_id: int, *, limit: int = 50):  # type: ignore[override]
+    async def list_snapshots(
+        self,
+        repo_id: int,
+        *,
+        branch: str | None = None,
+        has_portal: bool | None = None,
+        limit: int = 50,
+    ):  # type: ignore[override]
         self.single_list_calls += 1
-        return await super().list_snapshots(repo_id, limit=limit)
+        return await super().list_snapshots(repo_id, branch=branch, has_portal=has_portal, limit=limit)
 
     async def list_snapshots_for_repos(
         self,

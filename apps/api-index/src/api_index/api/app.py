@@ -143,11 +143,16 @@ async def read_bounded_json(
     return parsed
 
 
-def parse_positive_int(raw: str, *, label: str) -> int | Response:
+def parse_positive_int(
+    raw: str,
+    *,
+    label: str,
+    headers: Mapping[str, str] | None = None,
+) -> int | Response:
     """Parse a positive base-10 integer string (path or query param), returning 400 on error."""
     cleaned = raw.strip()
     if not _POSITIVE_INT_RE.fullmatch(cleaned):
-        return error_response(f"Invalid '{label}'; expected a positive integer.", status_code=400)
+        return error_response(f"Invalid '{label}'; expected a positive integer.", status_code=400, headers=headers)
     return int(cleaned)
 
 
@@ -233,6 +238,10 @@ def serialize_settings(settings: ServerSettingsRecord) -> dict[str, Any]:
     }
 
 
+def _snapshot_has_portal(snapshot: SnapshotRecord) -> bool:
+    return bool(snapshot.portal_prefix and snapshot.portal_prefix.strip())
+
+
 def serialize_snapshot(snapshot: SnapshotRecord) -> dict[str, Any]:
     """Serialize SnapshotRecord for client and admin API responses."""
     return {
@@ -252,12 +261,30 @@ def serialize_snapshot(snapshot: SnapshotRecord) -> dict[str, Any]:
         "gzip_bytes": snapshot.gzip_bytes,
         "has_embeddings": snapshot.has_embeddings,
         "embedding_warning": snapshot.embedding_warning,
+        "has_portal": _snapshot_has_portal(snapshot),
         "portal_prefix": snapshot.portal_prefix,
         "portal_built_at": format_iso(snapshot.portal_built_at),
         "portal_warning": snapshot.portal_warning,
         "is_latest": snapshot.is_latest,
         "built_at": format_iso(snapshot.built_at),
         "build_duration_ms": snapshot.build_duration_ms,
+    }
+
+
+def serialize_snapshot_history_item(snapshot: SnapshotRecord) -> dict[str, Any]:
+    """Serialize a lightweight SnapshotRecord history entry omitting internal storage keys and portal_prefix."""
+    return {
+        "id": snapshot.id,
+        "branch": snapshot.branch,
+        "commit_sha": snapshot.commit_sha,
+        "is_latest": snapshot.is_latest,
+        "schema_version": snapshot.schema_version,
+        "embedding_schema_version": snapshot.embedding_schema_version,
+        "has_embeddings": snapshot.has_embeddings,
+        "built_at": format_iso(snapshot.built_at),
+        "has_portal": _snapshot_has_portal(snapshot),
+        "portal_built_at": format_iso(snapshot.portal_built_at),
+        "portal_warning": snapshot.portal_warning,
     }
 
 
@@ -869,6 +896,7 @@ __all__ = [
     "serialize_retained_snapshot",
     "serialize_settings",
     "serialize_snapshot",
+    "serialize_snapshot_history_item",
     "serialize_token",
     "serve_api_index",
 ]
