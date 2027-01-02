@@ -11,7 +11,7 @@ These docs follow [Diátaxis](https://diataxis.fr/):
 | Section | Purpose | Start here |
 | :--- | :--- | :--- |
 | **How-to guides** | Task-oriented operator and client integration recipes | [How-to overview](how-to/index.md) — Compose, Kubernetes, Web Console, and `mchawa/eidos` client contract |
-| **Reference** | Lookup tables for environment variables, PostgreSQL schema, CLI, and HTTP APIs | [Reference overview](reference/index.md) — env vars, 10-table schema (`7` `api-index` + `3` `worker-indexer`), CLI & OpenAPI contracts |
+| **Reference** | Lookup tables for environment variables, PostgreSQL schema, entrypoints, and HTTP APIs | [Reference overview](reference/index.md) — env vars, 10-table schema (`7` `api-index` + `3` `worker-indexer`), entrypoints & OpenAPI contracts |
 | **Explanation** | Architecture, incremental build pipeline, trust boundaries, scaling, and rationale | [Overview & Goals](explanation/index.md) — 4-service topology and architectural trade-offs |
 
 ## Services & Packages (Local Diátaxis Docs)

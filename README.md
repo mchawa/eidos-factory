@@ -19,7 +19,7 @@ Four focused, stateless, horizontally scalable services backed by **PostgreSQL 1
 - **Zero LLM SDKs & isolated ONNX runtime** — enforced by `POL-ZERO-LLM-SDKS` (`INV-POL-ZERO-LLM-SDKS`); zero LLM SDKs anywhere (even `EMBED_BACKEND=openai_compat` uses plain `httpx` + `orjson` + stdlib), and Harrier ONNX deps (`onnxruntime`, `tokenizers`, `numpy`) stay isolated strictly inside `apps/svc-embed`.
 - **Zero cross-service imports** — enforced by `INV-ARCH-NO-CROSS-SERVICE-IMPORTS`; `api_index`, `svc_embed`, and `worker_indexer` share only `packages/factory-core/`, and `svc_embed` never imports `factory_core.db`.
 - **Repo-scoped SHA-256 API tokens** — DB-managed `api_tokens` + `api_token_repos` (`read`|`admin`, `all_repos`|`selected_repos`, expiration, revocation, per-token rate limiting) plus bootstrap `ADMIN_API_TOKEN`.
-- **Client-side local query execution** — developers pull immutable `index.db` snapshots once per commit and run `eidos context`, `eidos index`, and `blast-radius` locally with millisecond latency; `api-index` never executes remote context or blast-radius queries server-side.
+- **Client-side local query execution** — developers pull immutable `index.db` snapshots once per commit and run `eidos context`, `eidos index`, and `blast-radius` locally at native SQLite speed.
 
 ## Repository Layout
 
@@ -106,7 +106,7 @@ Each service also ships its own standalone `apps/<service>/config/.env.example` 
 kubectl apply -f deploy/k8s/base/namespace.yaml
 # Populate and apply deploy/k8s/base/secret.example.yaml via External Secrets / sealed-secrets / kubectl
 
-# 2. Deploy with bundled PostgreSQL 18 + RustFS StatefulSet (includes Deployments, HPA, PDB, NetworkPolicies, migrate Jobs, model-seed Job):
+# 2. Deploy with bundled PostgreSQL 18 + RustFS StatefulSet (includes Deployments, HPA, PDB, NetworkPolicies, split migration Jobs, model-seed Job):
 kubectl apply -k deploy/k8s/base
 
 # Or deploy against external AWS S3 / Google Cloud Storage / Cloudflare R2 / external RustFS:

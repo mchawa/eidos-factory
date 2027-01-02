@@ -2,7 +2,7 @@
 
 ## Direct Module Entrypoints
 
-Each Python service and the database migrator launches directly via `python -m` using stdlib `argparse` (zero wrapper CLI binaries, zero `typer`/`rich` dependencies). Repository, token, and settings management live strictly in the HTTP Admin API and Web Console.
+Each Python service and database migrator launches directly via `python -m` using stdlib `argparse`. Repository, token, and settings management live in the HTTP Admin API and Web Console.
 
 ```bash
 python -m api_index.db.migrate [--revision head] [--database-url-env DATABASE_URL] [--sql]
@@ -65,7 +65,7 @@ Built with **FastAPI**, **Pydantic v2**, and **`orjson`**. Canonical OpenAPI 3.1
 | `POST /v1/admin/repos/bulk` | Bulk upsert up to 500 repositories (omitting `tracked_branches` preserves existing patterns on update; explicit `[]` resets to `[default_branch]`; supports `credential_profile_id` or inline auth) with optional `trigger_rebuild` and `portal_enabled` override |
 | `GET /v1/admin/repos/{repo_id}` | Fetch single repository detail, per-branch latest snapshots (including portal metadata), recent snapshots, active jobs, and `auth_mode` / `credential_profile_*` summary |
 | `PATCH /v1/admin/repos/{repo_id}` | Update repository metadata, `tracked_branches` patterns, credential profile or inline auth refs, or per-repo indexing/portal overrides (`portal_enabled: true\|false\|null`) |
-| `DELETE /v1/admin/repos/{repo_id}` | Remove repository (cascades snapshots, jobs, and token-repo grants) |
+| `DELETE /v1/admin/repos/{repo_id}` | Remove repository (deletes `api_token_repos` grants via FK cascade and cleans `snapshots`, `index_jobs`, and `repo_poll_state` under `pg_advisory_xact_lock`) |
 | `POST /v1/admin/repos/{repo_id}/rebuild` | Enqueue coalesced indexing job (`202 Accepted`; optional `{"branch": "...", "sha": "...", "priority": ...}` body) |
 | `GET /v1/admin/credentials` | List reusable Forge credential profiles (`forge`, `auth_kind`, `limit`, `offset`) with `repos_count` and `discovery_sources_count` usage counts (never exposes secrets or PEMs) |
 | `POST /v1/admin/credentials` | Create a reusable `pat` or `github_app` Forge credential profile (SSRF-validated `api_base_url`, env-var / secret-file ref validation, raw PEM rejection; `409` on duplicate name) |

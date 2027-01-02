@@ -30,7 +30,7 @@ decisions:
   - id: DEC-SVC-EMBED-ASYNC-STARTUP-AND-CGROUP-THREADS
     title: "Decouple Harrier Startup Warmup From ASGI Lifespan Binding and Cap ONNX Threads to Container cgroup Quota"
     decision: "Run Harrier initial model-cache sync and EmbeddingWorkerPool.start() inside a supervised background asyncio.Task during FastAPI lifespan so Uvicorn binds :8082 and /healthz returns 200 immediately while /readyz and /v1/embed stay fail-closed 503 until warmup completes; size ONNX intra_op_num_threads from cgroup v2/v1 CPU quota divided by EMBED_WORKERS (with inter_op_num_threads=1 and explicit OMP/OPENBLAS/MKL/TOKENIZERS_PARALLELISM env caps); and enforce a single end-to-end request_timeout_seconds deadline with automatic dead-on-boot slot recovery."
-    rationale: "Prevents Kubernetes livenessProbe SIGKILL loops during multi-minute Harrier model download/ONNX warmup without weakening readiness gates, eliminates CPU thread oversubscription across multi-worker containers, and bounds tail request latency against upstream 35s proxy timeouts."
+    rationale: "Prevents Kubernetes livenessProbe SIGKILL loops during multi-minute Harrier model download/ONNX warmup without weakening readiness gates, prevents CPU thread oversubscription across multi-worker containers, and bounds tail request latency against upstream 35s proxy timeouts."
     rejected_alternatives:
       - option: "Keep synchronous lifespan blocking and rely solely on Kubernetes startupProbe overrides"
         reason_rejected: "Leaves Compose/non-K8s liveness probes and default manifests vulnerable to startup kills whenever cold ONNX downloads exceed probe windows."

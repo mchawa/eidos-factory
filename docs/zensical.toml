@@ -25,7 +25,7 @@ nav = [
     "reference/index.md",
     { "Configuration & Environment Variables" = "reference/configuration.md" },
     { "Data Model (PostgreSQL 18)" = "reference/data-model.md" },
-    { "Entrypoints & HTTP APIs" = "reference/cli-and-api.md" },
+    { "Entrypoints & HTTP APIs" = "reference/entrypoints-and-api.md" },
   ] },
   { "Explanation" = [
     "explanation/index.md",

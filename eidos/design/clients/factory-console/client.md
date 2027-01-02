@@ -20,7 +20,7 @@ decisions:
   - id: DEC-CLT-DIRECT-ADMIN-API-BFF
     title: "Connect React Router v8 SSR Web Console Directly to api-index /v1/admin/*"
     decision: "Implement the operator UI in apps/web-console/ using React Router v8 framework mode (server loaders, server actions, stateless HKDF+AES-256-GCM HttpOnly SameSite=Strict session cookies) talking directly to CNT-API-INDEX /v1/admin/* over the internal network."
-    rationale: "Keeps admin tokens strictly server-side behind encrypted cookies, eliminates redundant proxy services, scales horizontally with zero session store, and supports both bootstrap ADMIN_API_TOKEN and DB-managed admin tokens."
+    rationale: "Keeps admin tokens strictly server-side behind encrypted cookies, talks directly to api-index, scales horizontally with zero session store, and supports both bootstrap ADMIN_API_TOKEN and DB-managed admin tokens."
     rejected_alternatives:
       - option: "Route UI calls through a separate backend-for-frontend API service"
         reason_rejected: "Adds deployment complexity and duplicates auth, validation, and audit logic already owned by CNT-API-INDEX."

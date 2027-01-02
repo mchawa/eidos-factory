@@ -19,9 +19,9 @@ contracts:
 
 decisions:
   - id: DEC-WEB-CONSOLE-CUSTOM-SERVER-PORTAL-REDACTION
-    title: "Replace react-router-serve With Custom server.mjs for Portal Ticket Redaction and Security Headers"
-    decision: "Serve the production React Router v8 SSR bundle with a minimal zero-extra-dependency Node HTTP server (apps/web-console/server.mjs built on Node built-ins and @react-router/node createRequestListener, dropping @react-router/serve and morgan) that redacts /portal/<ticket> paths and v1.<payload>.<sig> tokens from access logs, enforces global Cache-Control: no-store plus X-Frame-Options: DENY, Content-Security-Policy: frame-ancestors 'none', X-Content-Type-Options: nosniff, and Referrer-Policy: no-referrer on console HTML/data responses while preserving portal-proxy.ts sandbox CSP on /portal/* and immutable caching on /assets/*."
-    rationale: "Eliminates verbatim logging of bearer-equivalent signed portal capability tickets by morgan('tiny') and prevents authenticated console pages and reveal-once token responses from being cached or clickjacked without adding Express or third-party middleware."
+    title: "Serve SSR Bundle via Custom server.mjs for Portal Ticket Redaction and Security Headers"
+    decision: "Serve the production React Router v8 SSR bundle with a minimal zero-extra-dependency Node HTTP server (apps/web-console/server.mjs built on Node built-ins and @react-router/node createRequestListener) that redacts /portal/<ticket> paths and v1.<payload>.<sig> tokens from access logs, enforces global Cache-Control: no-store plus X-Frame-Options: DENY, Content-Security-Policy: frame-ancestors 'none', X-Content-Type-Options: nosniff, and Referrer-Policy: no-referrer on console HTML/data responses while preserving portal-proxy.ts sandbox CSP on /portal/* and immutable caching on /assets/*."
+    rationale: "Redacts bearer-equivalent signed portal capability tickets from stdout access logs and prevents authenticated console pages and reveal-once token responses from being cached or clickjacked without adding Express or third-party middleware."
     rejected_alternatives:
       - option: "Keep @react-router/serve and attempt to redact portal URLs solely at a reverse proxy"
         reason_rejected: "Leaves container stdout logs leaking raw portal tickets directly from Node/morgan regardless of ingress configuration."

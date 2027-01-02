@@ -4,7 +4,7 @@ This page summarizes the key architectural decisions recorded in [`SYS-EIDOS-FAC
 
 ## 1. Four Focused Stateless Services (`DEC-SYS-MONOREPO-FOUR-SERVICES`, `DEC-ARCH-STATELESS-SERVICES-NO-CROSS-IMPORTS`)
 
-Splitting HTTP API serving (`api-index`), warm embedding serving (`svc-embed` — default local Harrier ONNX pool or optional zero-SDK OpenAI-compatible HTTP upstream via `DEC-SVC-EMBED-OPENAI-COMPAT-BACKEND`), background Git/Eidos indexing (`worker-indexer`), and SSR UI rendering (`web-console`) eliminates single-replica RWO PVC locks, keeps developer snapshot downloads isolated from CPU-heavy Git rebuilds, and enforces clean security boundaries (for example, `api-index` has zero `git` or `eidos` binaries and `svc-embed` has zero database access).
+Splitting HTTP API serving (`api-index`), warm embedding serving (`svc-embed` — default local Harrier ONNX pool or optional zero-SDK OpenAI-compatible HTTP upstream via `DEC-SVC-EMBED-OPENAI-COMPAT-BACKEND`), background Git/Eidos indexing (`worker-indexer`), and SSR UI rendering (`web-console`) lets every tier scale horizontally on stateless pods, keeps developer snapshot downloads isolated from CPU-heavy Git rebuilds, and enforces clean security boundaries (for example, `api-index` has zero `git` or `eidos` binaries and `svc-embed` has zero database access).
 
 ## 2. PostgreSQL 18 `FOR UPDATE SKIP LOCKED` Queue & Per-Service Migrations (`DEC-SYS-PG-QUEUE-PLUS-S3-STORE`, `DEC-DB-TABLE-FREE-CORE-AND-PER-SERVICE-ALEMBIC`, `DEC-ARCH-INCREMENTAL-SNAPSHOT-PIPELINE`)
 
@@ -12,7 +12,7 @@ Using PostgreSQL 18 directly as the durable job queue — reinforced by per-bran
 
 ## 3. RustFS / S3 via Pure Async `httpx` SigV4 & Immutable Prefixes (`DEC-STORAGE-HTTPX-SIGV4-PATH-STYLE`, `DEC-STORAGE-IMMUTABLE-PORTAL-PREFIXES`, `DEC-INDEXER-GRACE-AGED-S3-DELETION`)
 
-Storing immutable `.zst`/`.gz` snapshots (`snapshots/{slug_part}--{id}/...`) and content-addressed static portal bundles (`portals/{slug_part}--{id}/{commit_sha}-{build_id}`) in S3-compatible object storage (bundled Apache-2.0 RustFS by default, or AWS S3 / GCS / Cloudflare R2 via `overlays/external-s3` or Helm `externalS3.enabled=true`) keeps PostgreSQL WAL lean and enables stateless multi-replica services plus optional `302` presigned download offload. Implementing AWS SigV4 directly over async `httpx` avoids pulling heavy `boto3`/`aiobotocore` dependency trees into the workspace, while deferring S3 object deletion to the dedicated-lock (`ORPHAN_GC_LEADER_LOCK_KEY`) grace-aged `OrphanGarbageCollector` eliminates 0-second races against active `302` presigned redirects and signed portal tickets.
+Storing immutable `.zst`/`.gz` snapshots (`snapshots/{slug_part}--{id}/...`) and content-addressed static portal bundles (`portals/{slug_part}--{id}/{commit_sha}-{build_id}`) in S3-compatible object storage (bundled Apache-2.0 RustFS by default, or AWS S3 / GCS / Cloudflare R2 via `overlays/external-s3` or Helm `externalS3.enabled=true`) keeps PostgreSQL WAL lean and enables stateless multi-replica services plus optional `302` presigned download offload. Implementing AWS SigV4 directly over async `httpx` avoids pulling heavy `boto3`/`aiobotocore` dependency trees into the workspace, while deferring S3 object deletion to the dedicated-lock (`ORPHAN_GC_LEADER_LOCK_KEY`) grace-aged `OrphanGarbageCollector` prevents races against active `302` presigned redirects and signed portal tickets.
 
 ## 4. DB-Managed Repo-Scoped SHA-256 Tokens & Private Caching (`INV-AUTH-TOKEN-SCOPED-AND-HASHED`, `DEC-API-INDEX-PRIVATE-SNAPSHOT-CACHING`)
 
@@ -20,7 +20,7 @@ Organizations indexing 100+ repositories need least-privilege credentials scoped
 
 ## 5. Direct Web Console to `api-index`, Custom `server.mjs` & Client-Side Queries (`DEC-SYS-DIRECT-WEB-CONSOLE-ADMIN-API`, `DEC-CLT-DIRECT-ADMIN-API-BFF`, `DEC-WEB-CONSOLE-CUSTOM-SERVER-PORTAL-REDACTION`)
 
-Connecting `web-console` directly to `api-index` `/v1/admin/*` eliminates redundant BFF hops and duplicate CRUD/audit logic, while serving the SSR bundle through `apps/web-console/server.mjs` redacts signed `/portal/<ticket>` paths from access logs and emits global security/`no-store` headers. Similarly, dropping remote server-side context and blast-radius execution keeps `api-index` completely free of Git worktrees and `eidos` binaries while developer machines query pulled local `index.db` snapshots at native SQLite speed.
+Connecting `web-console` directly to `api-index` `/v1/admin/*` keeps authentication, CRUD, and audit logic in one service, while serving the SSR bundle through `apps/web-console/server.mjs` redacts signed `/portal/<ticket>` paths from access logs and emits global security/`no-store` headers. Executing context and blast-radius queries locally on developer machines against pulled `index.db` snapshots delivers native SQLite speed while keeping `api-index` free of Git worktrees and `eidos` binaries.
 
 ## 6. Per-Branch Snapshot Tracking with ReDoS-Safe Glob Matching & Shared Object Keys
 

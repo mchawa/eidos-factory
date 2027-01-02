@@ -32,7 +32,7 @@
 
 | Variable | Default | Required On | Purpose |
 | :--- | :--- | :--- | :--- |
-| `STORAGE_BACKEND` | `s3` (if `S3_ENDPOINT_URL` set) else `filesystem` | `migrate`, `api-index`, `worker-indexer`, `svc-embed`, `model-seed` | `s3` or `filesystem` |
+| `STORAGE_BACKEND` | `s3` (if `S3_ENDPOINT_URL` set) else `filesystem` | `migrate-api-index`, `api-index`, `worker-indexer`, `svc-embed`, `model-seed` | `s3` or `filesystem` |
 | `S3_ENDPOINT_URL` | `http://rustfs:9000` | `s3` backend | Internal S3/RustFS API endpoint |
 | `S3_PUBLIC_ENDPOINT_URL` | `S3_ENDPOINT_URL` | `api-index` | Public endpoint used when signing `302` presigned GET URLs for external clients |
 | `S3_BUCKET` | `eidos-factory` | `s3` backend | Target bucket for immutable snapshots, static portals, & optional model cache |

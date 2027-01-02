@@ -5,7 +5,7 @@
 1. Apply `api-index` PostgreSQL 18 migrations (`alembic_version_api_index`) and seed singleton `server_settings`:
 
 ```bash
-export DATABASE_URL="postgresql://factory:factory@127.0.0.1:5432/eidos_factory"
+export DATABASE_URL="postgresql://eidos:password@127.0.0.1:5432/eidos_factory"
 uv run python -m api_index.db.migrate
 # Or run the container retry helper (also creates the S3/RustFS bucket when STORAGE_BACKEND=s3):
 ./apps/api-index/scripts/migrate.sh

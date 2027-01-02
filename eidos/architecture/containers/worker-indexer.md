@@ -18,9 +18,9 @@ contracts:
 
 decisions:
   - id: DEC-INDEXER-GRACE-AGED-S3-DELETION
-    title: "Defer S3 Object Deletion to Leader-Locked OrphanGarbageCollector Instead of 0s-Grace Post-Commit Deletes"
+    title: "Defer S3 Object Deletion to Leader-Locked OrphanGarbageCollector With Grace Age"
     decision: "Default IndexerWorker and RepoPoller to immediate_storage_delete=False so retained DB rows prune immediately while unreferenced snapshot and immutable portal objects are swept asynchronously by OrphanGarbageCollector under its dedicated ORPHAN_GC_LEADER_LOCK_KEY (-4540742) only after max(orphan_min_age_seconds, 3600, 2 * lease_seconds)."
-    rationale: "Eliminates 0-second races against 300s presigned S3 snapshot redirects and 3600s signed portal capability tickets, prevents post-commit S3 cleanup errors from failing committed jobs, and eliminates advisory-lock contention between RepoPoller and OrphanGarbageCollector."
+    rationale: "Prevents races against 300s presigned S3 snapshot redirects and 3600s signed portal capability tickets, isolates post-commit S3 cleanup errors from committed jobs, and avoids advisory-lock contention between RepoPoller and OrphanGarbageCollector."
     rejected_alternatives:
       - option: "Delete pruned S3 snapshot and portal keys synchronously immediately after DB commit"
         reason_rejected: "Breaks in-flight client downloads using valid 300s presigned URLs or 3600s portal tickets and couples job completion to S3 delete latency."
