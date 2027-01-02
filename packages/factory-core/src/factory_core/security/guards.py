@@ -569,16 +569,20 @@ def redact_secret(text: str, secret: str) -> str:
 
 _JWT_LIKE_RE = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*)?")
 _GITHUB_TOKEN_RE = re.compile(r"gh[spou]_[A-Za-z0-9_]+")
+_GITHUB_FINE_GRAINED_PAT_RE = re.compile(r"github_pat_[A-Za-z0-9_]+")
+_GITLAB_TOKEN_RE = re.compile(r"glpat-[A-Za-z0-9._-]+")
 
 
 def redact_secrets(text: str, secrets_to_scrub: Collection[str]) -> str:
-    """Scrub multiple secret values (longest-first) plus JWT-like and GitHub token patterns from logs or errors."""
+    """Scrub multiple secret values (longest-first) plus JWT-like, GitHub token/PAT, and GitLab PAT patterns."""
     out = text
     unique = sorted({item for item in secrets_to_scrub if item}, key=len, reverse=True)
     for secret in unique:
         out = redact_secret(out, secret)
     out = _JWT_LIKE_RE.sub("[REDACTED]", out)
     out = _GITHUB_TOKEN_RE.sub("[REDACTED]", out)
+    out = _GITHUB_FINE_GRAINED_PAT_RE.sub("[REDACTED]", out)
+    out = _GITLAB_TOKEN_RE.sub("[REDACTED]", out)
     return out
 
 

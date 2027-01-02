@@ -2054,4 +2054,132 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
     expect(within(credRow!).getByText(/2 repos/i)).toBeInTheDocument();
     expect(within(credRow!).getByText(/1 source/i)).toBeInTheDocument();
   });
+
+  it("surfaces listCredentials errors on /settings?tab=credentials and renders fallback options when profile is absent", async () => {
+    const user = userEvent.setup();
+    await withAdminCookie(async (cookie) => {
+      const seenUrls: string[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        seenUrls.push(url);
+        if (url.includes("/v1/admin/credentials")) {
+          return Response.json({ error: "backend credentials unavailable" }, { status: 500 });
+        }
+        if (url.includes("/v1/admin/discovery-sources")) {
+          return Response.json({ items: [], total: 0 });
+        }
+        if (url.includes("/v1/admin/settings")) {
+          return Response.json(SAMPLE_SETTINGS);
+        }
+        if (url.includes("/v1/admin/overview")) {
+          return Response.json(SAMPLE_OVERVIEW);
+        }
+        return Response.json({ items: [], total: 0 });
+      });
+
+      const loaded = await settingsLoader({
+        request: new Request("http://console.local/settings?tab=credentials", {
+          headers: { Cookie: cookie },
+        }),
+        params: {},
+        context: {},
+      } as never);
+      expect(loaded.credentials).toEqual([]);
+      expect(loaded.credentialsError).toContain("backend credentials unavailable");
+      expect(seenUrls.some((u) => u.includes("/v1/admin/credentials") && u.includes("limit=500"))).toBe(true);
+    });
+
+    const SettingsErrStub = createRoutesStub([
+      {
+        path: "/",
+        Component: ConsoleLayout,
+        HydrateFallback: () => null,
+        loader: () => ({
+          actor: "ops@acme",
+          expiresAt: "2026-12-31T00:00:00Z",
+          overview: SAMPLE_OVERVIEW,
+          backendError: null,
+        }),
+        children: [
+          {
+            index: true,
+            Component: ReposOverviewPage,
+            HydrateFallback: () => null,
+            loader: () => ({
+              repos: [
+                {
+                  ...SAMPLE_REPOS[0]!,
+                  forge: "github" as const,
+                  token_env: null,
+                  credential_profile_id: 99,
+                  credential_profile_name: null,
+                  credential_profile_auth_kind: "pat" as const,
+                  auth_mode: "profile" as const,
+                },
+              ],
+              total: 1,
+              page: 1,
+              pageSize: 50,
+              filters: { q: "", forge: "", enabled: "" },
+              settings: SAMPLE_SETTINGS,
+              credentials: [],
+              serverNowMs: Date.parse("2027-01-01T00:00:00Z"),
+            }),
+          },
+          {
+            path: "settings",
+            Component: ServerSettingsPage,
+            HydrateFallback: () => null,
+            loader: () => ({
+              settings: SAMPLE_SETTINGS,
+              overview: SAMPLE_OVERVIEW,
+              audit: [],
+              auditTotal: 0,
+              page: 1,
+              pageSize: 50,
+              filters: { actor: "", action: "", targetType: "" },
+              credentials: [],
+              credentialsTotal: 0,
+              credentialsError: "backend credentials unavailable",
+              discoverySources: [
+                {
+                  ...SAMPLE_DISCOVERY_SOURCE,
+                  token_env: null,
+                  credential_profile_id: 42,
+                  credential_profile_name: "missing-named-profile",
+                  credential_profile_auth_kind: "github_app" as const,
+                  auth_mode: "profile" as const,
+                },
+              ],
+              discoveryTotal: 1,
+              serverNowMs: Date.parse("2027-01-01T00:00:00Z"),
+            }),
+          },
+        ],
+      },
+    ]);
+
+    const { unmount } = render(<SettingsErrStub initialEntries={["/settings?tab=credentials"]} />);
+    expect(await screen.findByText(/Credentials \(!\)/)).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("backend credentials unavailable");
+    expect(screen.getByText(/Unable to load credential profiles/i)).toBeInTheDocument();
+    unmount();
+
+    const { unmount: unmountDisc } = render(<SettingsErrStub initialEntries={["/settings?tab=discovery"]} />);
+    const editSourceBtn = await screen.findByRole("button", {
+      name: `Edit discovery source ${SAMPLE_DISCOVERY_SOURCE.org_or_group}`,
+    });
+    await user.click(editSourceBtn);
+    const discSelect = await screen.findByLabelText(/Credential Profile \(github\)/i);
+    expect(within(discSelect).getByRole("option", { name: /missing-named-profile/i })).toHaveValue("42");
+    unmountDisc();
+
+    render(<SettingsErrStub initialEntries={["/"]} />);
+    const editRepoBtn = await screen.findByRole("button", {
+      name: `Edit repository ${SAMPLE_REPOS[0]!.slug}`,
+    });
+    await user.click(editRepoBtn);
+    const repoSelect = await screen.findByLabelText(/Credential Profile \(github\)/i);
+    expect(within(repoSelect).getByRole("option", { name: /#99/ })).toHaveValue("99");
+  });
 });

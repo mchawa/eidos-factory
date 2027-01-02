@@ -1,6 +1,6 @@
 # Data Model (PostgreSQL 18)
 
-`api-index` and `worker-indexer` share a PostgreSQL 18 database while owning **independent schemas, SQLModel `MetaData` registries, and Alembic migration histories** with isolated version tables and **zero cross-service foreign keys** (so either service's migrations can run in any order). `packages/factory-core/` contains zero ORM tables and zero Alembic migrations.
+`api-index` and `worker-indexer` share a PostgreSQL 18 database while owning **independent schemas, SQLModel `MetaData` registries, and Alembic migration histories** with isolated version tables and **zero cross-service foreign keys** (so either service's migration Job can run in any order). Rollout note: `eidos-factory-migrate-api-index` (`0006_forge_credentials.py`) must finish before rolling out `worker-indexer` pods that read `forge_credentials`, `repos.credential_profile_id`, `discovery_sources.credential_profile_id`, or `discovery_sources.webhook_token_env`. `packages/factory-core/` contains zero ORM tables and zero Alembic migrations.
 
 ## Migration Ownership Split
 
@@ -30,7 +30,8 @@ Reusable Forge credential profiles (`id BIGSERIAL PK`, `name TEXT UNIQUE`, `forg
 - `CHECK (btrim(name) <> '')`
 - `CHECK (forge IN ('github', 'gitlab'))`
 - `CHECK (auth_kind IN ('pat', 'github_app'))`
-- `forge_credentials_config_check` enforces that `pat` requires non-blank `token_env` with all four `github_app_*` columns `NULL`, while `github_app` requires `forge = 'github'`, `token_env IS NULL`, both IDs `>= 1`, and strict XOR of non-blank `github_app_private_key_env` vs `github_app_private_key_file`.
+- `CHECK (github_app_id IS NULL OR github_app_id >= 1)` and `CHECK (github_app_installation_id IS NULL OR github_app_installation_id >= 1)`
+- `forge_credentials_config_check` enforces that `pat` requires non-blank (`btrim(...) <> ''`) `token_env` with all four `github_app_*` columns `NULL`, while `github_app` requires `forge = 'github'`, `token_env IS NULL`, both IDs `>= 1`, and strict XOR of non-blank (`btrim(...) <> ''`) `github_app_private_key_env` vs `github_app_private_key_file`.
 
 ### 3. `repos`
 

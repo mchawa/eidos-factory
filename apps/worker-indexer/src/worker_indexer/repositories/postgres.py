@@ -1034,6 +1034,9 @@ class PostgresWorkerIndexerRepository:
                 return DiscoveredRepoUpsertResult(repo=existing_rec, outcome="skipped_manual")
 
             was_disabled = not existing_rec.enabled
+            # Preserve explicit GitHub App / profile overrides on owned repos. Inline token_env is NOT treated
+            # as a manual override here because discovered rows do not record previous source token_env, so doing
+            # so would block migrating an existing PAT discovery source to a reusable credential_profile_id.
             has_manual_override = (
                 existing_rec.github_app_id is not None or existing_rec.credential_profile_id is not None
             )

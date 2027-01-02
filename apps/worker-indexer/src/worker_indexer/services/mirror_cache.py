@@ -16,13 +16,13 @@ from collections import OrderedDict
 from collections.abc import Collection, Generator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from factory_core.db.types import ForgeCredentialRecord, RepoRecord
 from factory_core.security import (
     GitHubAppAuthConfig,
     default_clone_url_for_repo,
     github_api_base_url,
+    normalize_github_api_base_url,
     redact_secret,
     redact_secrets,
     resolve_secret_env,
@@ -340,19 +340,6 @@ class MirrorCache:
             )
         )
 
-    @staticmethod
-    def _normalize_profile_github_api_base(api_base_url: str) -> str:
-        cleaned = api_base_url.strip().rstrip("/")
-        parsed = urlsplit(cleaned)
-        hostname = (parsed.hostname or "").lower().rstrip(".")
-        if hostname == "github.com":
-            return "https://api.github.com"
-        if hostname == "api.github.com" or (hostname.startswith("api.") and hostname.endswith(".ghe.com")):
-            return cleaned
-        if not parsed.path or parsed.path == "/":
-            return f"{cleaned}/api/v3"
-        return cleaned
-
     def _resolve_repo_credentials(
         self,
         repo: RepoRecord,
@@ -398,7 +385,7 @@ class MirrorCache:
                 )
                 if app_config is not None:
                     api_base = (
-                        self._normalize_profile_github_api_base(norm_api_base)
+                        normalize_github_api_base_url(norm_api_base)
                         if norm_api_base
                         else github_api_base_url(
                             repo.clone_url,

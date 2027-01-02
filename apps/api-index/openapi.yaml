@@ -287,9 +287,16 @@ components:
         github_app_private_key_file: { type: [string, "null"] }
     ForgeCredentialUpdateRequest:
       type: object
+      description: >
+        Omitted fields preserve the locked row's current values atomically under SELECT ... FOR UPDATE.
+        When switching auth_kind (pat <-> github_app) or private key source (env <-> file), pass explicit
+        null for the old fields to clear them. 'forge' is immutable after creation.
       properties:
         name: { type: [string, "null"], minLength: 1, maxLength: 120 }
-        forge: { type: [string, "null"], enum: [github, gitlab, null] }
+        forge:
+          type: [string, "null"]
+          enum: [github, gitlab, null]
+          description: Immutable after creation; supplying a different value returns HTTP 400.
         auth_kind: { type: [string, "null"], enum: [pat, github_app, null] }
         api_base_url: { type: [string, "null"] }
         token_env: { type: [string, "null"] }
@@ -297,6 +304,55 @@ components:
         github_app_installation_id: { type: [integer, "null"], format: int64, minimum: 1, maximum: 9223372036854775807 }
         github_app_private_key_env: { type: [string, "null"] }
         github_app_private_key_file: { type: [string, "null"] }
+    DiscoverySource:
+      type: object
+      required:
+        - id
+        - forge
+        - org_or_group
+        - auth_mode
+        - require_eidos_dir
+        - topic_filter
+        - default_index_enabled
+        - auto_provision_webhook
+        - sync_interval_seconds
+        - enabled
+        - last_discovered_count
+        - last_registered_count
+        - last_disabled_count
+        - sync_failure_count
+        - created_at
+        - updated_at
+      properties:
+        id: { type: integer, format: int64, minimum: 1 }
+        forge: { type: string, enum: [github, gitlab] }
+        org_or_group: { type: string }
+        api_base_url: { type: [string, "null"] }
+        auth_mode: { type: string, enum: [none, pat, profile] }
+        credential_profile_id: { type: [integer, "null"], format: int64, minimum: 1, maximum: 9223372036854775807 }
+        credential_profile_name: { type: [string, "null"] }
+        credential_profile_auth_kind: { type: [string, "null"], enum: [pat, github_app, null] }
+        token_env: { type: [string, "null"] }
+        webhook_token_env: { type: [string, "null"] }
+        webhook_secret_env: { type: [string, "null"] }
+        require_eidos_dir: { type: boolean }
+        topic_filter: { type: array, items: { type: string } }
+        include_regex: { type: [string, "null"] }
+        exclude_regex: { type: [string, "null"] }
+        default_index_enabled: { type: boolean }
+        auto_provision_webhook: { type: boolean }
+        sync_interval_seconds: { type: integer, minimum: 0, maximum: 86400 }
+        enabled: { type: boolean }
+        last_synced_at: { type: [string, "null"], format: date-time }
+        last_error: { type: [string, "null"] }
+        last_discovered_count: { type: integer, minimum: 0 }
+        last_registered_count: { type: integer, minimum: 0 }
+        last_disabled_count: { type: integer, minimum: 0 }
+        sync_requested_at: { type: [string, "null"], format: date-time }
+        next_sync_at: { type: [string, "null"], format: date-time }
+        sync_failure_count: { type: integer, minimum: 0 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
     RepoCreateRequest:
       type: object
       required: [forge, slug]
@@ -336,7 +392,10 @@ components:
     RepoUpdateRequest:
       type: object
       properties:
-        forge: { type: [string, "null"], enum: [github, gitlab, bare_git, null] }
+        forge:
+          type: [string, "null"]
+          enum: [github, gitlab, bare_git, null]
+          description: Immutable after creation; supplying a different value returns HTTP 400.
         default_branch: { type: [string, "null"] }
         tracked_branches:
           type: [array, "null"]
@@ -848,6 +907,12 @@ paths:
   /v1/admin/repos/bulk:
     post:
       summary: Atomically upsert up to 500 repositories with optional rebuild enqueueing
+      description: >
+        On conflict for an existing repository, omitting all six auth fields
+        (credential_profile_id, token_env, github_app_id, github_app_installation_id,
+        github_app_private_key_env, github_app_private_key_file) preserves the repository's
+        existing auth configuration. Providing any auth field (including explicit null)
+        replaces all six auth columns atomically.
       security:
         - adminBearer: []
       requestBody:
@@ -1341,6 +1406,18 @@ paths:
       responses:
         "200":
           description: Paginated discovery sources
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total, limit, offset]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/DiscoverySource" }
+                  total: { type: integer, minimum: 0 }
+                  limit: { type: integer, minimum: 1 }
+                  offset: { type: integer, minimum: 0 }
         "400":
           description: Invalid filter or pagination parameters
         "401":
@@ -1377,8 +1454,11 @@ paths:
       responses:
         "201":
           description: Discovery source created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DiscoverySource" }
         "400":
-          description: Validation error (invalid regex/ReDoS, forbidden env ref, invalid api_base_url, conflicting auth)
+          description: Validation error (invalid regex/ReDoS, forbidden env ref, invalid api_base_url, conflicting auth, forge mismatch, or api_base_url origin mismatch with credential profile)
         "401":
           description: Unauthorized
         "403":
@@ -1398,6 +1478,9 @@ paths:
       responses:
         "200":
           description: Discovery source detail
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DiscoverySource" }
         "400":
           description: Invalid source_id
         "401":
@@ -1438,8 +1521,11 @@ paths:
       responses:
         "200":
           description: Discovery source updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DiscoverySource" }
         "400":
-          description: Validation error
+          description: Validation error (including conflicting auth, forge mismatch, or api_base_url origin mismatch with credential profile)
         "401":
           description: Unauthorized
         "403":
@@ -1479,6 +1565,14 @@ paths:
       responses:
         "202":
           description: Discovery sync requested
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, discovery_source]
+                properties:
+                  status: { type: string, enum: [queued] }
+                  discovery_source: { $ref: "#/components/schemas/DiscoverySource" }
         "400":
           description: Invalid source_id
         "401":

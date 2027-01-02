@@ -256,13 +256,73 @@ def test_github_app_config_pem_rejection_and_secret_file_guards(tmp_path: Path) 
     assert scrubbed == "leak=[REDACTED] and [REDACTED]"
 
     pattern_scrubbed = redact_secrets(
-        "jwt=eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiIxMjM tok=ghs_secretToken_123 pat=ghp_abc123",
+        "jwt=eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiIxMjM tok=ghs_secretToken_123 pat=ghp_abc123 "
+        "fg=github_pat_11ABCDEFG_xyz123 gl=glpat-abcDEF.01_23-xyz",
         (),
     )
     assert "eyJhbGciOiJSUzI1NiJ9" not in pattern_scrubbed
     assert "ghs_secretToken_123" not in pattern_scrubbed
     assert "ghp_abc123" not in pattern_scrubbed
-    assert pattern_scrubbed == "jwt=[REDACTED] tok=[REDACTED] pat=[REDACTED]"
+    assert "github_pat_11ABCDEFG_xyz123" not in pattern_scrubbed
+    assert "glpat-abcDEF.01_23-xyz" not in pattern_scrubbed
+    assert pattern_scrubbed == "jwt=[REDACTED] tok=[REDACTED] pat=[REDACTED] fg=[REDACTED] gl=[REDACTED]"
+
+    # Shared trailing-dot / port / *.ghe.com normalization & origin-match validation
+    from factory_core.security import (
+        normalize_github_api_base_url,
+        url_origin,
+        validate_api_base_origin_match,
+    )
+
+    assert normalize_github_api_base_url(None) == "https://api.github.com"
+    assert normalize_github_api_base_url("https://github.com.") == "https://api.github.com"
+    assert normalize_github_api_base_url("https://github.com:443/") == "https://api.github.com"
+    assert normalize_github_api_base_url("https://api.github.com.") == "https://api.github.com"
+    assert normalize_github_api_base_url("https://api.tenant.ghe.com.") == "https://api.tenant.ghe.com"
+    assert normalize_github_api_base_url("https://tenant.ghe.com") == "https://api.tenant.ghe.com"
+    assert normalize_github_api_base_url("https://tenant.ghe.com.") == "https://api.tenant.ghe.com"
+    assert normalize_github_api_base_url("https://ghe.example.com.") == "https://ghe.example.com/api/v3"
+    assert normalize_github_api_base_url("https://ghe.example.com:8443/") == "https://ghe.example.com:8443/api/v3"
+    assert github_api_base_url("https://github.com./acme/repo.git") == "https://api.github.com"
+    assert github_api_base_url("https://tenant.ghe.com./acme/repo.git") == "https://api.tenant.ghe.com"
+    assert github_api_base_url("https://api.tenant.ghe.com./acme/repo.git") == "https://api.tenant.ghe.com"
+    assert github_api_base_url("https://ghe.example.com./acme/repo.git") == "https://ghe.example.com/api/v3"
+
+    assert url_origin("https://GHE.Example.COM.:443/api/v3") == ("https", "ghe.example.com", 443)
+    assert url_origin("https://ghe.example.com:8443/api/v3") == ("https", "ghe.example.com", 8443)
+    validate_api_base_origin_match(
+        forge="github",
+        source_api_base_url="https://github.com.",
+        profile_api_base_url="https://api.github.com",
+    )
+    validate_api_base_origin_match(
+        forge="github",
+        source_api_base_url="https://tenant.ghe.com",
+        profile_api_base_url="https://api.tenant.ghe.com.",
+    )
+    validate_api_base_origin_match(
+        forge="gitlab",
+        source_api_base_url="https://gitlab.example.com.",
+        profile_api_base_url="https://gitlab.example.com:443/api/v4",
+    )
+    with pytest.raises(ValueError, match="origin"):
+        validate_api_base_origin_match(
+            forge="github",
+            source_api_base_url="https://evil.example.com/api/v3",
+            profile_api_base_url="https://ghe.example.com/api/v3",
+        )
+    with pytest.raises(ValueError, match="origin"):
+        validate_api_base_origin_match(
+            forge="github",
+            source_api_base_url="https://evil.example.com/api/v3",
+            profile_api_base_url="https://api.github.com",
+        )
+    with pytest.raises(ValueError, match="origin"):
+        validate_api_base_origin_match(
+            forge="gitlab",
+            source_api_base_url="https://gitlab-a.example.com/api/v4",
+            profile_api_base_url="https://gitlab-b.example.com/api/v4",
+        )
 
 
 def test_forge_credential_profile_validation_exclusivity_and_dto_mapper(tmp_path: Path) -> None:

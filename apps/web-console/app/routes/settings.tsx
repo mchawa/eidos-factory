@@ -113,6 +113,7 @@ export async function loader({ request }: Route.LoaderArgs) {
   });
 
   try {
+    let credentialsError: string | null = null;
     const [settings, auditPage, discoveryPage, credentialsPage] = await Promise.all([
       client.getSettings(),
       client.listAuditEvents({
@@ -123,9 +124,13 @@ export async function loader({ request }: Route.LoaderArgs) {
         offset,
       }),
       client.listDiscoverySources({ limit: 200, offset: 0 }),
-      client.listCredentials({ limit: 200, offset: 0 }).catch((err) => {
+      client.listCredentials({ limit: 500, offset: 0 }).catch((err) => {
         rethrowIfAuthError(err, request);
-        return { items: [] as ForgeCredentialRecord[], total: 0, limit: 200, offset: 0 };
+        credentialsError =
+          err instanceof ApiIndexError
+            ? err.message
+            : "Failed to load forge credential profiles.";
+        return { items: [] as ForgeCredentialRecord[], total: 0, limit: 500, offset: 0 };
       }),
     ]);
 
@@ -137,6 +142,7 @@ export async function loader({ request }: Route.LoaderArgs) {
       discoveryTotal: discoveryPage.total,
       credentials: credentialsPage.items,
       credentialsTotal: credentialsPage.total,
+      credentialsError,
       page,
       pageSize: AUDIT_PAGE_SIZE,
       filters: { actor, action: actionFilter, targetType },
@@ -1595,6 +1601,12 @@ function EditDiscoverySourceSheet({
                   required
                 >
                   <option value="">Select a {source.forge} credential profile…</option>
+                  {source.credential_profile_id != null &&
+                    !matchingProfiles.some((p) => p.id === source.credential_profile_id) && (
+                      <option value={String(source.credential_profile_id)}>
+                        {source.credential_profile_name ?? `#${source.credential_profile_id}`}
+                      </option>
+                    )}
                   {matchingProfiles.map((profile) => (
                     <option key={profile.id} value={String(profile.id)}>
                       {profile.name} ({profile.auth_kind === "github_app" ? "GitHub App" : "PAT"})
@@ -1770,6 +1782,7 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
     discoveryTotal = discoverySources.length,
     credentials = [],
     credentialsTotal = credentials.length,
+    credentialsError = null,
     page,
     pageSize,
     filters,
@@ -1893,7 +1906,7 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
             onClick={() => switchTab("credentials")}
           >
             <KeyRound />
-            Credentials ({formatNumber(credentialsTotal)})
+            {credentialsError ? "Credentials (!)" : `Credentials (${formatNumber(credentialsTotal)})`}
           </Button>
           <Button
             id="settings-tab-discovery"
@@ -2372,11 +2385,22 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
             </Button>
           </CardHeader>
 
+          {credentialsError && (
+            <div className="px-4 pt-3">
+              <Alert id="credentials-load-error" variant="danger" role="alert">
+                <AlertTriangle />
+                <AlertDescription>{credentialsError}</AlertDescription>
+              </Alert>
+            </div>
+          )}
+
           <TableContainer tabIndex={0} role="region" aria-labelledby={credentialsHeadingId}>
             {credentials.length === 0 ? (
               <Empty>
                 <EmptyDescription>
-                  No reusable forge credential profiles configured yet.
+                  {credentialsError
+                    ? "Unable to load credential profiles. Resolve the error above and reload the page."
+                    : "No reusable forge credential profiles configured yet."}
                 </EmptyDescription>
               </Empty>
             ) : (

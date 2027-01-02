@@ -345,6 +345,235 @@ def test_forge_credentials_crud_isolation_exclusivity_and_restrict(tmp_path: Pat
         assert patched_prof.json()["name"] == "acme-gh-app-file"
         assert patched_prof.json()["github_app_private_key_env"] is None
 
+        # Partial PATCH preserving omitted fields (renaming keeps github_app_* intact)
+        renamed_prof = client.patch(
+            f"/v1/admin/credentials/{gh_prof_id}",
+            json={"name": "acme-gh-app-renamed"},
+            headers=admin_headers,
+        )
+        assert renamed_prof.status_code == 200, renamed_prof.text
+        assert renamed_prof.json()["github_app_id"] == 101
+        assert renamed_prof.json()["github_app_installation_id"] == 202
+        assert (
+            renamed_prof.json()["github_app_private_key_file"]
+            == "/var/run/secrets/eidos-factory/github-app/private-key.pem"
+        )
+        # Invalid partial transition (setting token_env on github_app profile without switching auth_kind) -> 400
+        bad_partial = client.patch(
+            f"/v1/admin/credentials/{gh_prof_id}",
+            json={"token_env": "GITHUB_TOKEN"},
+            headers=admin_headers,
+        )
+        assert bad_partial.status_code == 400
+
+        # INT64_MAX + 1 rejected with 400
+        too_big = 1 << 63
+        for bad_int_payload in (
+            {
+                "name": "big-app-id",
+                "forge": "github",
+                "auth_kind": "github_app",
+                "github_app_id": too_big,
+                "github_app_installation_id": 1,
+                "github_app_private_key_env": "GH_APP_KEY",
+            },
+            {
+                "name": "big-install-id",
+                "forge": "github",
+                "auth_kind": "github_app",
+                "github_app_id": 1,
+                "github_app_installation_id": too_big,
+                "github_app_private_key_env": "GH_APP_KEY",
+            },
+        ):
+            assert client.post("/v1/admin/credentials", json=bad_int_payload, headers=admin_headers).status_code == 400
+        assert (
+            client.post(
+                "/v1/admin/repos",
+                json={"forge": "github", "slug": "acme/big-prof", "credential_profile_id": too_big},
+                headers=admin_headers,
+            ).status_code
+            == 400
+        )
+
+        # PATCH /v1/admin/repos/{id} conflict (omitting token_env: null, or explicit conflict) and forge mismatch -> 400
+        assert (
+            client.patch(
+                f"/v1/admin/repos/{repo_id}",
+                json={"credential_profile_id": gh_prof_id},  # repo currently has token_env="GITHUB_TOKEN"
+                headers=admin_headers,
+            ).status_code
+            == 400
+        )
+        assert (
+            client.patch(
+                f"/v1/admin/repos/{repo_id}",
+                json={"credential_profile_id": gh_prof_id, "github_app_id": 99},
+                headers=admin_headers,
+            ).status_code
+            == 400
+        )
+        assert (
+            client.patch(
+                f"/v1/admin/repos/{repo_id}",
+                json={"credential_profile_id": gl_prof_id, "token_env": None},
+                headers=admin_headers,
+            ).status_code
+            == 400
+        )
+        assert (
+            client.patch(
+                f"/v1/admin/repos/{repo_id}",
+                json={"credential_profile_id": gh_prof_id, "token_env": "GITHUB_TOKEN"},
+                headers=admin_headers,
+            ).status_code
+            == 400
+        )
+
+        # PATCH /v1/admin/discovery-sources/{id} invalid/denylisted/PEM webhook_token_env -> 400
+        for bad_wh_env in ("DATABASE_URL", "UNAPPROVED_TOKEN", pem, "not-valid-env"):
+            resp_bad_wh = client.patch(
+                f"/v1/admin/discovery-sources/{disc_id}",
+                json={"webhook_token_env": bad_wh_env},
+                headers=admin_headers,
+            )
+            assert resp_bad_wh.status_code == 400, (bad_wh_env, resp_bad_wh.status_code, resp_bad_wh.text)
+
+        # Cross-host origin mismatch on POST & PATCH /v1/admin/discovery-sources -> 400; equivalent origins succeed
+        ghe_prof_resp = client.post(
+            "/v1/admin/credentials",
+            json={
+                "name": "acme-ghe-app",
+                "forge": "github",
+                "auth_kind": "github_app",
+                "api_base_url": "https://api.tenant.ghe.com.",
+                "github_app_id": 303,
+                "github_app_installation_id": 404,
+                "github_app_private_key_env": "GH_APP_KEY",
+            },
+            headers=admin_headers,
+        )
+        assert ghe_prof_resp.status_code == 201, ghe_prof_resp.text
+        ghe_prof_id = ghe_prof_resp.json()["id"]
+
+        assert (
+            client.post(
+                "/v1/admin/discovery-sources",
+                json={
+                    "forge": "github",
+                    "org_or_group": "evil-org",
+                    "api_base_url": "https://evil.example.com/api/v3",
+                    "credential_profile_id": ghe_prof_id,
+                },
+                headers=admin_headers,
+            ).status_code
+            == 400
+        )
+        equiv_src_resp = client.post(
+            "/v1/admin/discovery-sources",
+            json={
+                "forge": "github",
+                "org_or_group": "tenant-org",
+                "api_base_url": "https://tenant.ghe.com",
+                "credential_profile_id": ghe_prof_id,
+            },
+            headers=admin_headers,
+        )
+        assert equiv_src_resp.status_code == 201, equiv_src_resp.text
+        equiv_src_id = equiv_src_resp.json()["id"]
+        assert (
+            client.patch(
+                f"/v1/admin/discovery-sources/{equiv_src_id}",
+                json={"api_base_url": "https://other.example.com/api/v3"},
+                headers=admin_headers,
+            ).status_code
+            == 400
+        )
+        # GitLab origin mismatch rejected
+        gl_custom_resp = client.post(
+            "/v1/admin/credentials",
+            json={
+                "name": "acme-gl-custom",
+                "forge": "gitlab",
+                "auth_kind": "pat",
+                "api_base_url": "https://gitlab-a.example.com/api/v4",
+                "token_env": "GITLAB_TOKEN",
+            },
+            headers=admin_headers,
+        )
+        assert gl_custom_resp.status_code == 201, gl_custom_resp.text
+        assert (
+            client.post(
+                "/v1/admin/discovery-sources",
+                json={
+                    "forge": "gitlab",
+                    "org_or_group": "gl-group",
+                    "api_base_url": "https://gitlab-b.example.com/api/v4",
+                    "credential_profile_id": gl_custom_resp.json()["id"],
+                },
+                headers=admin_headers,
+            ).status_code
+            == 400
+        )
+        assert client.delete(f"/v1/admin/discovery-sources/{equiv_src_id}", headers=admin_headers).status_code == 200
+        assert client.delete(f"/v1/admin/credentials/{ghe_prof_id}", headers=admin_headers).status_code == 200
+        assert (
+            client.delete(f"/v1/admin/credentials/{gl_custom_resp.json()['id']}", headers=admin_headers).status_code
+            == 200
+        )
+
+        # POST /v1/admin/repos/bulk preserves existing auth when all 6 auth fields omitted, and clears on explicit null
+        bulk_create_prof = client.post(
+            "/v1/admin/repos/bulk",
+            json={
+                "repos": [
+                    {
+                        "forge": "github",
+                        "slug": "acme/bulk-keep-auth",
+                        "credential_profile_id": gh_prof_id,
+                    }
+                ]
+            },
+            headers=admin_headers,
+        )
+        assert bulk_create_prof.status_code == 200, bulk_create_prof.text
+        bulk_repo_id = bulk_create_prof.json()["items"][0]["id"]
+        bulk_update_no_auth = client.post(
+            "/v1/admin/repos/bulk",
+            json={
+                "repos": [
+                    {
+                        "forge": "github",
+                        "slug": "acme/bulk-keep-auth",
+                        "default_branch": "release",
+                    }
+                ]
+            },
+            headers=admin_headers,
+        )
+        assert bulk_update_no_auth.status_code == 200, bulk_update_no_auth.text
+        kept = client.get(f"/v1/admin/repos/{bulk_repo_id}", headers=admin_headers).json()
+        assert kept["default_branch"] == "release"
+        assert kept["credential_profile_id"] == gh_prof_id
+
+        bulk_clear_auth = client.post(
+            "/v1/admin/repos/bulk",
+            json={
+                "repos": [
+                    {
+                        "forge": "github",
+                        "slug": "acme/bulk-keep-auth",
+                        "credential_profile_id": None,
+                    }
+                ]
+            },
+            headers=admin_headers,
+        )
+        assert bulk_clear_auth.status_code == 200, bulk_clear_auth.text
+        cleared = client.get(f"/v1/admin/repos/{bulk_repo_id}", headers=admin_headers).json()
+        assert cleared["credential_profile_id"] is None
+        assert cleared["auth_mode"] == "none"
+
         # Now delete succeeds
         del_ok = client.delete(f"/v1/admin/credentials/{gh_prof_id}", headers=admin_headers)
         assert del_ok.status_code == 200

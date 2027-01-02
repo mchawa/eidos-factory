@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime
+from pathlib import Path
 from typing import Any, cast
 
 from sqlalchemy import case, delete, desc, func, or_, select, text, update
@@ -80,7 +81,7 @@ from factory_core.db.types import (
     validate_token_policy,
     validate_topic_filter,
 )
-from factory_core.security import validate_tracked_branches
+from factory_core.security import validate_forge_credential_profile, validate_tracked_branches
 
 
 def _is_undefined_table_error(exc: ProgrammingError) -> bool:
@@ -382,7 +383,7 @@ class PostgresApiIndexRepository:
         return results[0]
 
     async def bulk_upsert_repos(self, items: Sequence[RepoUpsertInput]) -> list[tuple[RepoRecord, bool]]:
-        deduped: dict[tuple[str, str], tuple[dict[str, Any], bool]] = {}
+        deduped: dict[tuple[str, str], tuple[dict[str, Any], bool, bool]] = {}
         now = _utc_now()
         for item in items:
             valid_forge = validate_forge(item.forge)
@@ -424,6 +425,7 @@ class PostgresApiIndexRepository:
                     "updated_at": now,
                 },
                 preserve_tracked,
+                bool(item.update_auth),
             )
         if not deduped:
             return []
@@ -434,7 +436,7 @@ class PostgresApiIndexRepository:
                 profile_ids = sorted(
                     {
                         int(payload["credential_profile_id"])
-                        for payload, _ in deduped.values()
+                        for payload, _, _ in deduped.values()
                         if payload["credential_profile_id"] is not None
                     }
                 )
@@ -451,7 +453,7 @@ class PostgresApiIndexRepository:
                     missing = [pid for pid in profile_ids if pid not in profile_forge_by_id]
                     if missing:
                         raise ValueError(f"Credential profile {missing[0]} not found.")
-                for payload, preserve_tracked in deduped.values():
+                for payload, preserve_tracked, update_auth in deduped.values():
                     pid = payload["credential_profile_id"]
                     if pid is not None and profile_forge_by_id[int(pid)] != payload["forge"]:
                         raise ValueError(
@@ -473,27 +475,33 @@ class PostgresApiIndexRepository:
                         if preserve_tracked
                         else stmt.excluded.tracked_branches
                     )
+                    update_cols: dict[str, Any] = {
+                        "default_branch": stmt.excluded.default_branch,
+                        "tracked_branches": tracked_update_expr,
+                        "clone_url": stmt.excluded.clone_url,
+                        "webhook_secret_env": stmt.excluded.webhook_secret_env,
+                        "enabled": stmt.excluded.enabled,
+                        "index_enabled": stmt.excluded.index_enabled,
+                        "portal_enabled": stmt.excluded.portal_enabled,
+                        "history_depth": stmt.excluded.history_depth,
+                        "max_snapshots": stmt.excluded.max_snapshots,
+                        "poll_interval_seconds": stmt.excluded.poll_interval_seconds,
+                        "updated_at": stmt.excluded.updated_at,
+                    }
+                    if update_auth:
+                        update_cols.update(
+                            {
+                                "token_env": stmt.excluded.token_env,
+                                "github_app_id": stmt.excluded.github_app_id,
+                                "github_app_installation_id": stmt.excluded.github_app_installation_id,
+                                "github_app_private_key_env": stmt.excluded.github_app_private_key_env,
+                                "github_app_private_key_file": stmt.excluded.github_app_private_key_file,
+                                "credential_profile_id": stmt.excluded.credential_profile_id,
+                            }
+                        )
                     stmt = stmt.on_conflict_do_update(
                         constraint="repos_forge_slug_key",
-                        set_={
-                            "default_branch": stmt.excluded.default_branch,
-                            "tracked_branches": tracked_update_expr,
-                            "clone_url": stmt.excluded.clone_url,
-                            "token_env": stmt.excluded.token_env,
-                            "webhook_secret_env": stmt.excluded.webhook_secret_env,
-                            "github_app_id": stmt.excluded.github_app_id,
-                            "github_app_installation_id": stmt.excluded.github_app_installation_id,
-                            "github_app_private_key_env": stmt.excluded.github_app_private_key_env,
-                            "github_app_private_key_file": stmt.excluded.github_app_private_key_file,
-                            "credential_profile_id": stmt.excluded.credential_profile_id,
-                            "enabled": stmt.excluded.enabled,
-                            "index_enabled": stmt.excluded.index_enabled,
-                            "portal_enabled": stmt.excluded.portal_enabled,
-                            "history_depth": stmt.excluded.history_depth,
-                            "max_snapshots": stmt.excluded.max_snapshots,
-                            "poll_interval_seconds": stmt.excluded.poll_interval_seconds,
-                            "updated_at": stmt.excluded.updated_at,
-                        },
+                        set_=update_cols,
                     ).returning(Repo, text("(xmax = 0) AS created"))
                     row_tuple = (await session.execute(stmt)).one()
                     model, created = row_tuple[0], bool(row_tuple[1])
@@ -1481,7 +1489,12 @@ class PostgresApiIndexRepository:
         clear_github_app_private_key_env: bool = False,
         github_app_private_key_file: str | None = None,
         clear_github_app_private_key_file: bool = False,
+        allowed_envs: Collection[str] | None = None,
+        allowed_secret_file_dirs: Sequence[str | Path] | None = None,
+        allow_private_host: bool = False,
+        allow_loopback: bool = False,
     ) -> ForgeCredentialRecord:
+        merged_name = name
         try:
             async with self._open_session() as session, session.begin():
                 row = (
@@ -1491,40 +1504,70 @@ class PostgresApiIndexRepository:
                 ).scalar_one_or_none()
                 if row is None:
                     raise KeyError(f"Credential profile {credential_id} not found.")
-                if name is not None:
-                    row.name = validate_credential_name(name)
-                if auth_kind is not None:
-                    row.auth_kind = validate_credential_auth_kind(auth_kind)
-                if clear_api_base_url:
-                    row.api_base_url = None
-                elif api_base_url is not None:
-                    row.api_base_url = api_base_url
-                if clear_token_env:
-                    row.token_env = None
-                elif token_env is not None:
-                    row.token_env = token_env
-                if clear_github_app_id:
-                    row.github_app_id = None
-                elif github_app_id is not None:
-                    row.github_app_id = github_app_id
-                if clear_github_app_installation_id:
-                    row.github_app_installation_id = None
-                elif github_app_installation_id is not None:
-                    row.github_app_installation_id = github_app_installation_id
-                if clear_github_app_private_key_env:
-                    row.github_app_private_key_env = None
-                elif github_app_private_key_env is not None:
-                    row.github_app_private_key_env = github_app_private_key_env
-                if clear_github_app_private_key_file:
-                    row.github_app_private_key_file = None
-                elif github_app_private_key_file is not None:
-                    row.github_app_private_key_file = github_app_private_key_file
+                merged_name = row.name if name is None else validate_credential_name(name)
+                merged_auth_kind = row.auth_kind if auth_kind is None else validate_credential_auth_kind(auth_kind)
+                merged_api_base = (
+                    None if clear_api_base_url else (api_base_url if api_base_url is not None else row.api_base_url)
+                )
+                merged_token_env = None if clear_token_env else (token_env if token_env is not None else row.token_env)
+                merged_app_id = (
+                    None if clear_github_app_id else (github_app_id if github_app_id is not None else row.github_app_id)
+                )
+                merged_install_id = (
+                    None
+                    if clear_github_app_installation_id
+                    else (
+                        github_app_installation_id
+                        if github_app_installation_id is not None
+                        else row.github_app_installation_id
+                    )
+                )
+                merged_key_env = (
+                    None
+                    if clear_github_app_private_key_env
+                    else (
+                        github_app_private_key_env
+                        if github_app_private_key_env is not None
+                        else row.github_app_private_key_env
+                    )
+                )
+                merged_key_file = (
+                    None
+                    if clear_github_app_private_key_file
+                    else (
+                        github_app_private_key_file
+                        if github_app_private_key_file is not None
+                        else row.github_app_private_key_file
+                    )
+                )
+                norm_api_base, norm_token_env, app_cfg = validate_forge_credential_profile(
+                    forge=row.forge,
+                    auth_kind=merged_auth_kind,
+                    api_base_url=merged_api_base,
+                    token_env=merged_token_env,
+                    app_id=merged_app_id,
+                    installation_id=merged_install_id,
+                    private_key_env=merged_key_env,
+                    private_key_file=merged_key_file,
+                    allowed_envs=allowed_envs,
+                    allowed_secret_file_dirs=allowed_secret_file_dirs,
+                    allow_private_host=allow_private_host,
+                    allow_loopback=allow_loopback,
+                )
+                row.name = merged_name
+                row.auth_kind = merged_auth_kind
+                row.api_base_url = norm_api_base
+                row.token_env = norm_token_env
+                row.github_app_id = app_cfg.app_id if app_cfg is not None else None
+                row.github_app_installation_id = app_cfg.installation_id if app_cfg is not None else None
+                row.github_app_private_key_env = app_cfg.private_key_env if app_cfg is not None else None
+                row.github_app_private_key_file = app_cfg.private_key_file if app_cfg is not None else None
                 row.updated_at = _utc_now()
                 await session.flush()
                 return forge_credential_to_record(row)
         except IntegrityError as exc:
             if _is_unique_violation(exc):
-                raise ValueError(f"Credential profile name '{name}' already exists.") from exc
+                raise ValueError(f"Credential profile name '{merged_name}' already exists.") from exc
             if _is_check_violation(exc):
                 cname = _integrity_constraint_name(exc)
                 suffix = f" ({cname})" if cname else ""

@@ -185,9 +185,9 @@ export async function loader({ request }: Route.LoaderArgs) {
         offset,
       }),
       client.getSettings().catch((): ServerSettingsRecord | null => null),
-      client.listCredentials({ limit: 200, offset: 0 }).catch((err) => {
+      client.listCredentials({ limit: 500, offset: 0 }).catch((err) => {
         rethrowIfAuthError(err, request);
-        return { items: [] as ForgeCredentialRecord[], total: 0, limit: 200, offset: 0 };
+        return { items: [] as ForgeCredentialRecord[], total: 0, limit: 500, offset: 0 };
       }),
     ]);
 
@@ -811,6 +811,13 @@ function RepoEditorSheet({
                     required
                   >
                     <option value="">Select a {forge} credential profile…</option>
+                    {repo?.credential_profile_id != null &&
+                      repo.forge === forge &&
+                      !matchingProfiles.some((p) => p.id === repo.credential_profile_id) && (
+                        <option value={String(repo.credential_profile_id)}>
+                          {repo.credential_profile_name ?? `#${repo.credential_profile_id}`}
+                        </option>
+                      )}
                     {matchingProfiles.map((profile) => (
                       <option key={profile.id} value={String(profile.id)}>
                         {profile.name} ({profile.auth_kind === "github_app" ? "GitHub App" : "PAT"})

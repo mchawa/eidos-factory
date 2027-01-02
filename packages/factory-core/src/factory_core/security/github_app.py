@@ -342,13 +342,76 @@ def resolve_secret_file(
     return normalize_pem_text(decoded, source_label=f"file '{validated}'")
 
 
+def url_origin(url: str) -> tuple[str, str, int | None]:
+    """Return normalized ``(scheme, hostname_without_trailing_dot, effective_port)`` for origin checks."""
+    parsed = urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    return (scheme, host, port)
+
+
+def normalize_github_api_base_url(api_base_url: str | None) -> str:
+    """Normalize a GitHub REST API or host URL (trailing dots/slashes, github.com, *.ghe.com, and GHES /api/v3)."""
+    if api_base_url is None or not api_base_url.strip():
+        return "https://api.github.com"
+    cleaned = api_base_url.strip().rstrip("/")
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if not scheme or not hostname:
+        raise ValueError(f"Invalid GitHub API base URL: {api_base_url!r}")
+    port = parsed.port
+    host_part = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
+    if port is not None and not ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)):
+        host_part = f"{host_part}:{port}"
+    norm_path = parsed.path.rstrip("/")
+    if scheme == "https" and (port is None or port == 443):
+        if hostname == "github.com":
+            return "https://api.github.com"
+        if hostname == "api.github.com" and not norm_path:
+            return "https://api.github.com"
+    if hostname.endswith(".ghe.com") and hostname != "ghe.com":
+        if hostname.startswith("api."):
+            return f"{scheme}://{host_part}{norm_path}"
+        if hostname.count(".") == 2 and (not norm_path or norm_path == "/api/v3"):
+            return f"{scheme}://api.{host_part}"
+    if not norm_path:
+        return f"{scheme}://{host_part}/api/v3"
+    return f"{scheme}://{host_part}{norm_path}"
+
+
+def validate_api_base_origin_match(
+    *,
+    forge: str,
+    source_api_base_url: str | None,
+    profile_api_base_url: str | None,
+) -> None:
+    """Reject cross-origin mismatch whenever BOTH source and credential profile specify api_base_url."""
+    src_clean = source_api_base_url.strip() if source_api_base_url else ""
+    prof_clean = profile_api_base_url.strip() if profile_api_base_url else ""
+    if not src_clean or not prof_clean:
+        return
+    clean_forge = forge.strip().lower()
+    if clean_forge == "github":
+        src_norm = normalize_github_api_base_url(src_clean)
+        prof_norm = normalize_github_api_base_url(prof_clean)
+    else:
+        src_norm = src_clean.rstrip("/")
+        prof_norm = prof_clean.rstrip("/")
+    if url_origin(src_norm) != url_origin(prof_norm):
+        raise ValueError("Discovery source 'api_base_url' origin does not match credential profile 'api_base_url'.")
+
+
 def github_api_base_url(
     clone_url: str | None,
     *,
     allow_private_host: bool = False,
     allow_loopback: bool = False,
 ) -> str:
-    """Derive the SSRF-validated GitHub REST API base URL (api.github.com or GHES /api/v3) from clone_url."""
+    """Derive the SSRF-validated GitHub REST API base URL (api.github.com, api.*.ghe.com, or GHES /api/v3)."""
     if clone_url is None or not clone_url.strip():
         return "https://api.github.com"
     validated = validate_clone_url(
@@ -360,14 +423,12 @@ def github_api_base_url(
     )
     parsed = urlsplit(validated)
     hostname = (parsed.hostname or "").lower().rstrip(".")
-    if hostname == "github.com":
-        return "https://api.github.com"
     scheme = parsed.scheme.lower()
     host_part = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
     port = parsed.port
     if port is not None and not ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)):
         host_part = f"{host_part}:{port}"
-    return f"{scheme}://{host_part}/api/v3"
+    return normalize_github_api_base_url(f"{scheme}://{host_part}")
 
 
 def validate_forge_credential_profile(
@@ -488,10 +549,13 @@ __all__ = [
     "MIN_RSA_KEY_BITS",
     "GitHubAppAuthConfig",
     "github_api_base_url",
+    "normalize_github_api_base_url",
     "normalize_pem_text",
     "parse_allowed_secret_file_dirs",
     "resolve_pem_secret_env",
     "resolve_secret_file",
+    "url_origin",
+    "validate_api_base_origin_match",
     "validate_auth_profile_exclusivity",
     "validate_forge_credential_profile",
     "validate_github_app_config",

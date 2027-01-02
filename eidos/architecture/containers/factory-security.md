@@ -48,6 +48,7 @@ Core-tier pure-stdlib shared security library (`packages/factory-core/src/factor
 - `contains_pem_material`
 - `default_clone_url_for_repo`
 - `github_api_base_url`
+- `normalize_github_api_base_url`
 - `normalize_pem_text`
 - `parse_allowed_secret_envs`
 - `parse_allowed_secret_file_dirs`
@@ -56,6 +57,8 @@ Core-tier pure-stdlib shared security library (`packages/factory-core/src/factor
 - `resolve_pem_secret_env`
 - `resolve_secret_env`
 - `resolve_secret_file`
+- `url_origin`
+- `validate_api_base_origin_match`
 - `validate_auth_profile_exclusivity`
 - `validate_branch_name`
 - `validate_clone_url`

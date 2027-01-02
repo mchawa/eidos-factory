@@ -69,6 +69,7 @@ from factory_core.db.types import (
 from factory_core.security import (
     default_clone_url_for_repo,
     match_branch_pattern,
+    validate_api_base_origin_match,
     validate_auth_profile_exclusivity,
     validate_clone_url,
     validate_forge_credential_profile,
@@ -187,6 +188,17 @@ def _repo_model_to_upsert_input(
         max_snapshots=model.max_snapshots,
         poll_interval_seconds=model.poll_interval_seconds,
     )
+    update_auth = bool(
+        model.model_fields_set
+        & {
+            "credential_profile_id",
+            "token_env",
+            "github_app_id",
+            "github_app_installation_id",
+            "github_app_private_key_env",
+            "github_app_private_key_file",
+        }
+    )
     return (
         RepoUpsertInput(
             forge=forge,
@@ -207,6 +219,7 @@ def _repo_model_to_upsert_input(
             github_app_private_key_env=github_app_cfg.private_key_env if github_app_cfg is not None else None,
             github_app_private_key_file=github_app_cfg.private_key_file if github_app_cfg is not None else None,
             credential_profile_id=model.credential_profile_id,
+            update_auth=update_auth,
         ),
         model.trigger_rebuild,
     )
@@ -1489,85 +1502,69 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             return error_response(format_validation_error(exc), status_code=400)
 
         fields_set = update_req.model_fields_set
-        try:
-            if update_req.forge is not None and update_req.forge != existing.forge:
-                raise ValueError("Credential profile 'forge' cannot be modified after creation.")
+        if update_req.forge is not None and update_req.forge != existing.forge:
+            return error_response("Credential profile 'forge' cannot be modified after creation.", status_code=400)
 
-            effective_auth_kind = update_req.auth_kind if update_req.auth_kind is not None else existing.auth_kind
-            effective_api_base = (
-                (
-                    None
-                    if update_req.api_base_url is None or not update_req.api_base_url.strip()
-                    else update_req.api_base_url
-                )
-                if "api_base_url" in fields_set
-                else existing.api_base_url
-            )
-            effective_token_env = (
-                (None if update_req.token_env is None or not update_req.token_env.strip() else update_req.token_env)
-                if "token_env" in fields_set
-                else existing.token_env
-            )
-            effective_app_id = update_req.github_app_id if "github_app_id" in fields_set else existing.github_app_id
-            effective_install_id = (
-                update_req.github_app_installation_id
-                if "github_app_installation_id" in fields_set
-                else existing.github_app_installation_id
-            )
-            effective_key_env = (
-                (
-                    None
-                    if update_req.github_app_private_key_env is None
-                    or not update_req.github_app_private_key_env.strip()
-                    else update_req.github_app_private_key_env
-                )
-                if "github_app_private_key_env" in fields_set
-                else existing.github_app_private_key_env
-            )
-            effective_key_file = (
-                (
-                    None
-                    if update_req.github_app_private_key_file is None
-                    or not update_req.github_app_private_key_file.strip()
-                    else update_req.github_app_private_key_file
-                )
-                if "github_app_private_key_file" in fields_set
-                else existing.github_app_private_key_file
-            )
-            norm_api_base, norm_token_env, app_cfg = validate_forge_credential_profile(
-                forge=existing.forge,
-                auth_kind=effective_auth_kind,
-                api_base_url=effective_api_base,
-                token_env=effective_token_env,
-                app_id=effective_app_id,
-                installation_id=effective_install_id,
-                private_key_env=effective_key_env,
-                private_key_file=effective_key_file,
-                allowed_envs=runtime.allowed_secret_envs,
-                allowed_secret_file_dirs=runtime.allowed_secret_file_dirs,
-                allow_private_host=runtime.allow_private_clone_hosts,
-                allow_loopback=runtime.allow_loopback_clone_hosts,
-            )
-        except ValueError as exc:
-            return error_response(str(exc), status_code=400)
+        api_base_url: str | None = None
+        clear_api_base_url = False
+        if "api_base_url" in fields_set:
+            if update_req.api_base_url is None or not update_req.api_base_url.strip():
+                clear_api_base_url = True
+            else:
+                api_base_url = update_req.api_base_url
+
+        token_env: str | None = None
+        clear_token_env = False
+        if "token_env" in fields_set:
+            if update_req.token_env is None or not update_req.token_env.strip():
+                clear_token_env = True
+            else:
+                token_env = update_req.token_env
+
+        github_app_id = update_req.github_app_id
+        clear_github_app_id = "github_app_id" in fields_set and update_req.github_app_id is None
+        github_app_installation_id = update_req.github_app_installation_id
+        clear_github_app_installation_id = (
+            "github_app_installation_id" in fields_set and update_req.github_app_installation_id is None
+        )
+
+        github_app_private_key_env: str | None = None
+        clear_github_app_private_key_env = False
+        if "github_app_private_key_env" in fields_set:
+            if update_req.github_app_private_key_env is None or not update_req.github_app_private_key_env.strip():
+                clear_github_app_private_key_env = True
+            else:
+                github_app_private_key_env = update_req.github_app_private_key_env
+
+        github_app_private_key_file: str | None = None
+        clear_github_app_private_key_file = False
+        if "github_app_private_key_file" in fields_set:
+            if update_req.github_app_private_key_file is None or not update_req.github_app_private_key_file.strip():
+                clear_github_app_private_key_file = True
+            else:
+                github_app_private_key_file = update_req.github_app_private_key_file
 
         try:
             updated = await runtime.store.update_forge_credential(
                 parsed_cred_id,
                 name=update_req.name,
-                auth_kind=cast(CredentialAuthKind, effective_auth_kind),
-                api_base_url=norm_api_base,
-                clear_api_base_url=norm_api_base is None,
-                token_env=norm_token_env,
-                clear_token_env=norm_token_env is None,
-                github_app_id=app_cfg.app_id if app_cfg is not None else None,
-                clear_github_app_id=app_cfg is None,
-                github_app_installation_id=app_cfg.installation_id if app_cfg is not None else None,
-                clear_github_app_installation_id=app_cfg is None,
-                github_app_private_key_env=app_cfg.private_key_env if app_cfg is not None else None,
-                clear_github_app_private_key_env=app_cfg is None or app_cfg.private_key_env is None,
-                github_app_private_key_file=app_cfg.private_key_file if app_cfg is not None else None,
-                clear_github_app_private_key_file=app_cfg is None or app_cfg.private_key_file is None,
+                auth_kind=cast(CredentialAuthKind, update_req.auth_kind) if update_req.auth_kind is not None else None,
+                api_base_url=api_base_url,
+                clear_api_base_url=clear_api_base_url,
+                token_env=token_env,
+                clear_token_env=clear_token_env,
+                github_app_id=github_app_id,
+                clear_github_app_id=clear_github_app_id,
+                github_app_installation_id=github_app_installation_id,
+                clear_github_app_installation_id=clear_github_app_installation_id,
+                github_app_private_key_env=github_app_private_key_env,
+                clear_github_app_private_key_env=clear_github_app_private_key_env,
+                github_app_private_key_file=github_app_private_key_file,
+                clear_github_app_private_key_file=clear_github_app_private_key_file,
+                allowed_envs=runtime.allowed_secret_envs,
+                allowed_secret_file_dirs=runtime.allowed_secret_file_dirs,
+                allow_private_host=runtime.allow_private_clone_hosts,
+                allow_loopback=runtime.allow_loopback_clone_hosts,
             )
         except KeyError:
             return error_response(f"Credential profile {parsed_cred_id} not found.", status_code=404)
@@ -1727,6 +1724,14 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 credential_profile_id=create_req.credential_profile_id,
                 token_env=token_env,
             )
+            if create_req.credential_profile_id is not None and api_base_url is not None:
+                linked_profile = await runtime.store.get_forge_credential(create_req.credential_profile_id)
+                if linked_profile is not None and linked_profile.forge == create_req.forge:
+                    validate_api_base_origin_match(
+                        forge=create_req.forge,
+                        source_api_base_url=api_base_url,
+                        profile_api_base_url=linked_profile.api_base_url,
+                    )
         except ValidationError as exc:
             return error_response(format_validation_error(exc), status_code=400)
         except ValueError as exc:
@@ -1885,7 +1890,7 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                         allowed_envs=runtime.allowed_secret_envs,
                     )
 
-            if fields_set & {"credential_profile_id", "token_env"}:
+            if fields_set & {"credential_profile_id", "token_env", "api_base_url"}:
                 effective_profile_id = (
                     None
                     if clear_credential_profile_id
@@ -1901,6 +1906,19 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                     credential_profile_id=effective_profile_id,
                     token_env=effective_token_env,
                 )
+                effective_api_base = (
+                    None
+                    if clear_api_base_url
+                    else (api_base_url if api_base_url is not None else existing.api_base_url)
+                )
+                if effective_profile_id is not None and effective_api_base is not None:
+                    linked_profile = await runtime.store.get_forge_credential(effective_profile_id)
+                    if linked_profile is not None and linked_profile.forge == existing.forge:
+                        validate_api_base_origin_match(
+                            forge=existing.forge,
+                            source_api_base_url=effective_api_base,
+                            profile_api_base_url=linked_profile.api_base_url,
+                        )
         except ValueError as exc:
             return error_response(str(exc), status_code=400)
 

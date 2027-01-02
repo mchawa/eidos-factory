@@ -421,6 +421,48 @@ def test_live_postgres_api_index_migrations_and_isolated_repo_lifecycle(monkeypa
                     github_app_private_key_env="GH_APP_KEY",
                     github_app_private_key_file="/var/run/secrets/eidos-factory/github-app/key.pem",
                 )
+            from sqlalchemy.exc import IntegrityError
+
+            async with engine.connect() as chk_conn:
+                for sql_stmt, params in (
+                    (
+                        "INSERT INTO forge_credentials (name, forge, auth_kind, token_env) "
+                        "VALUES (:name, 'github', 'pat', 'GITHUB_TOKEN')",
+                        {"name": "   "},
+                    ),
+                    (
+                        "INSERT INTO forge_credentials (name, forge, auth_kind, token_env) "
+                        "VALUES ('raw-blank-tok', 'github', 'pat', :tok)",
+                        {"tok": "   "},
+                    ),
+                    (
+                        "INSERT INTO forge_credentials "
+                        "(name, forge, auth_kind, github_app_id, github_app_installation_id, github_app_private_key_env) "
+                        "VALUES ('raw-blank-key-env', 'github', 'github_app', 1, 2, '   ')",
+                        {},
+                    ),
+                    (
+                        "INSERT INTO forge_credentials "
+                        "(name, forge, auth_kind, github_app_id, github_app_installation_id, github_app_private_key_file) "
+                        "VALUES ('raw-blank-key-file', 'github', 'github_app', 1, 2, '   ')",
+                        {},
+                    ),
+                    (
+                        "INSERT INTO forge_credentials "
+                        "(name, forge, auth_kind, github_app_id, github_app_installation_id, github_app_private_key_env) "
+                        "VALUES ('raw-zero-app-id', 'github', 'github_app', 0, 2, 'GH_APP_KEY')",
+                        {},
+                    ),
+                    (
+                        "INSERT INTO forge_credentials "
+                        "(name, forge, auth_kind, github_app_id, github_app_installation_id, github_app_private_key_env) "
+                        "VALUES ('raw-zero-install-id', 'github', 'github_app', 1, 0, 'GH_APP_KEY')",
+                        {},
+                    ),
+                ):
+                    with pytest.raises(IntegrityError):
+                        await chk_conn.execute(text(sql_stmt), params)
+                    await chk_conn.rollback()
 
             prof_repo = await repo.create_repo(
                 forge="github",
@@ -464,7 +506,101 @@ def test_live_postgres_api_index_migrations_and_isolated_repo_lifecycle(monkeypa
 
             assert await repo.delete_repo(app_env_repo.id) is True
             assert await repo.delete_repo(created.id) is True
+
+            # Populated 0006 -> 0005 -> 0006 downgrade/upgrade check preserves existing repos & discovery_sources rows
+            pop_cred = await repo.create_forge_credential(
+                name="populated-roundtrip",
+                forge="github",
+                auth_kind="pat",
+                token_env="GITHUB_TOKEN",
+            )
+            pop_repo = await repo.create_repo(
+                forge="github",
+                slug="isolated/roundtrip-repo",
+                credential_profile_id=pop_cred.id,
+            )
+            pop_disc = await repo.create_discovery_source(
+                forge="github",
+                org_or_group="roundtrip-org",
+                credential_profile_id=pop_cred.id,
+                webhook_token_env="GH_WH_TOKEN",
+            )
         finally:
             await engine.dispose()
+
+        await asyncio.to_thread(run_downgrade, "0005", database_url=_TEST_DB_URL)
+        engine_0005 = create_async_db_engine(_TEST_DB_URL)
+        try:
+            async with engine_0005.connect() as conn:
+                ver_0005 = (await conn.execute(text("SELECT version_num FROM alembic_version_api_index"))).scalar_one()
+                assert ver_0005 == "0005"
+                assert (await conn.execute(text("SELECT to_regclass('public.forge_credentials')"))).scalar() is None
+                repo_cols_0005 = {
+                    row[0]
+                    for row in (
+                        await conn.execute(
+                            text(
+                                "SELECT column_name FROM information_schema.columns "
+                                "WHERE table_schema = 'public' AND table_name = 'repos'"
+                            )
+                        )
+                    ).all()
+                }
+                assert "credential_profile_id" not in repo_cols_0005
+                disc_cols_0005 = {
+                    row[0]
+                    for row in (
+                        await conn.execute(
+                            text(
+                                "SELECT column_name FROM information_schema.columns "
+                                "WHERE table_schema = 'public' AND table_name = 'discovery_sources'"
+                            )
+                        )
+                    ).all()
+                }
+                assert "credential_profile_id" not in disc_cols_0005
+                assert "webhook_token_env" not in disc_cols_0005
+                assert (
+                    await conn.execute(
+                        text("SELECT slug FROM repos WHERE id = :rid"),
+                        {"rid": pop_repo.id},
+                    )
+                ).scalar_one() == "isolated/roundtrip-repo"
+                assert (
+                    await conn.execute(
+                        text("SELECT org_or_group FROM discovery_sources WHERE id = :sid"),
+                        {"sid": pop_disc.id},
+                    )
+                ).scalar_one() == "roundtrip-org"
+        finally:
+            await engine_0005.dispose()
+
+        await asyncio.to_thread(run_upgrade, "head", database_url=_TEST_DB_URL)
+        engine_0006 = create_async_db_engine(_TEST_DB_URL)
+        try:
+            async with engine_0006.connect() as conn:
+                ver_0006 = (await conn.execute(text("SELECT version_num FROM alembic_version_api_index"))).scalar_one()
+                assert ver_0006 == "0006"
+                assert (
+                    await conn.execute(text("SELECT to_regclass('public.forge_credentials')"))
+                ).scalar() == "forge_credentials"
+                assert (
+                    await conn.execute(
+                        text("SELECT credential_profile_id FROM repos WHERE id = :rid"),
+                        {"rid": pop_repo.id},
+                    )
+                ).scalar_one() is None
+                disc_row = (
+                    await conn.execute(
+                        text("SELECT credential_profile_id, webhook_token_env FROM discovery_sources WHERE id = :sid"),
+                        {"sid": pop_disc.id},
+                    )
+                ).one()
+                assert disc_row[0] is None and disc_row[1] is None
+            repo_after = PostgresApiIndexRepository(engine_0006)
+            assert await repo_after.delete_repo(pop_repo.id) is True
+            assert await repo_after.delete_discovery_source(pop_disc.id) is True
+        finally:
+            await engine_0006.dispose()
 
     asyncio.run(_exercise())

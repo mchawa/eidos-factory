@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from factory_core.db.types import (
@@ -353,7 +354,7 @@ class InMemoryApiIndexRepository:
             default_branch=norm_default,
             tracked_branches=next_tracked,
             clone_url=item.clone_url,
-            token_env=item.token_env,
+            token_env=item.token_env if item.update_auth else existing.token_env,
             webhook_secret_env=item.webhook_secret_env,
             enabled=item.enabled,
             index_enabled=item.index_enabled,
@@ -361,11 +362,17 @@ class InMemoryApiIndexRepository:
             history_depth=item.history_depth,
             max_snapshots=item.max_snapshots,
             poll_interval_seconds=item.poll_interval_seconds,
-            github_app_id=item.github_app_id,
-            github_app_installation_id=item.github_app_installation_id,
-            github_app_private_key_env=item.github_app_private_key_env,
-            github_app_private_key_file=item.github_app_private_key_file,
-            credential_profile_id=item.credential_profile_id,
+            github_app_id=item.github_app_id if item.update_auth else existing.github_app_id,
+            github_app_installation_id=(
+                item.github_app_installation_id if item.update_auth else existing.github_app_installation_id
+            ),
+            github_app_private_key_env=(
+                item.github_app_private_key_env if item.update_auth else existing.github_app_private_key_env
+            ),
+            github_app_private_key_file=(
+                item.github_app_private_key_file if item.update_auth else existing.github_app_private_key_file
+            ),
+            credential_profile_id=item.credential_profile_id if item.update_auth else existing.credential_profile_id,
             updated_at=self._now(),
         )
         self._repos[existing_id] = updated
@@ -1183,7 +1190,13 @@ class InMemoryApiIndexRepository:
         clear_github_app_private_key_env: bool = False,
         github_app_private_key_file: str | None = None,
         clear_github_app_private_key_file: bool = False,
+        allowed_envs: Collection[str] | None = None,
+        allowed_secret_file_dirs: Sequence[str | Path] | None = None,
+        allow_private_host: bool = False,
+        allow_loopback: bool = False,
     ) -> ForgeCredentialRecord:
+        from factory_core.security import validate_forge_credential_profile
+
         existing = self._credentials.get(credential_id)
         if existing is None:
             raise KeyError(f"Credential profile {credential_id} not found.")
@@ -1191,46 +1204,64 @@ class InMemoryApiIndexRepository:
         if next_name != existing.name and next_name in self._credentials_by_name:
             raise ValueError(f"Credential profile name '{next_name}' already exists.")
         next_kind = existing.auth_kind if auth_kind is None else validate_credential_auth_kind(auth_kind)
+        merged_api_base = (
+            None if clear_api_base_url else (api_base_url if api_base_url is not None else existing.api_base_url)
+        )
+        merged_token_env = None if clear_token_env else (token_env if token_env is not None else existing.token_env)
+        merged_app_id = (
+            None if clear_github_app_id else (github_app_id if github_app_id is not None else existing.github_app_id)
+        )
+        merged_install_id = (
+            None
+            if clear_github_app_installation_id
+            else (
+                github_app_installation_id
+                if github_app_installation_id is not None
+                else existing.github_app_installation_id
+            )
+        )
+        merged_key_env = (
+            None
+            if clear_github_app_private_key_env
+            else (
+                github_app_private_key_env
+                if github_app_private_key_env is not None
+                else existing.github_app_private_key_env
+            )
+        )
+        merged_key_file = (
+            None
+            if clear_github_app_private_key_file
+            else (
+                github_app_private_key_file
+                if github_app_private_key_file is not None
+                else existing.github_app_private_key_file
+            )
+        )
+        norm_api_base, norm_token_env, app_cfg = validate_forge_credential_profile(
+            forge=existing.forge,
+            auth_kind=next_kind,
+            api_base_url=merged_api_base,
+            token_env=merged_token_env,
+            app_id=merged_app_id,
+            installation_id=merged_install_id,
+            private_key_env=merged_key_env,
+            private_key_file=merged_key_file,
+            allowed_envs=allowed_envs,
+            allowed_secret_file_dirs=allowed_secret_file_dirs,
+            allow_private_host=allow_private_host,
+            allow_loopback=allow_loopback,
+        )
         updated = replace(
             existing,
             name=next_name,
             auth_kind=next_kind,
-            api_base_url=(
-                None if clear_api_base_url else (api_base_url if api_base_url is not None else existing.api_base_url)
-            ),
-            token_env=None if clear_token_env else (token_env if token_env is not None else existing.token_env),
-            github_app_id=(
-                None
-                if clear_github_app_id
-                else (github_app_id if github_app_id is not None else existing.github_app_id)
-            ),
-            github_app_installation_id=(
-                None
-                if clear_github_app_installation_id
-                else (
-                    github_app_installation_id
-                    if github_app_installation_id is not None
-                    else existing.github_app_installation_id
-                )
-            ),
-            github_app_private_key_env=(
-                None
-                if clear_github_app_private_key_env
-                else (
-                    github_app_private_key_env
-                    if github_app_private_key_env is not None
-                    else existing.github_app_private_key_env
-                )
-            ),
-            github_app_private_key_file=(
-                None
-                if clear_github_app_private_key_file
-                else (
-                    github_app_private_key_file
-                    if github_app_private_key_file is not None
-                    else existing.github_app_private_key_file
-                )
-            ),
+            api_base_url=norm_api_base,
+            token_env=norm_token_env,
+            github_app_id=app_cfg.app_id if app_cfg is not None else None,
+            github_app_installation_id=app_cfg.installation_id if app_cfg is not None else None,
+            github_app_private_key_env=app_cfg.private_key_env if app_cfg is not None else None,
+            github_app_private_key_file=app_cfg.private_key_file if app_cfg is not None else None,
             updated_at=self._now(),
         )
         if next_name != existing.name:

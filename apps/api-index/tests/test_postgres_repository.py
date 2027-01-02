@@ -990,6 +990,37 @@ def test_live_postgres_api_index_repository_roundtrip() -> None:
             patched_r0 = await repo.update_repo(r0.id, tracked_branches=["main", "release/*", "hotfix/*"])
             assert patched_r0.tracked_branches == ("main", "release/*", "hotfix/*")
 
+            # bulk_upsert_repos with update_auth=False preserves existing auth columns
+            preserved_auth = await repo.bulk_upsert_repos(
+                [
+                    RepoUpsertInput(
+                        forge="github",
+                        slug="api-live/gh-app-file",
+                        default_branch="develop",
+                        update_auth=False,
+                    )
+                ]
+            )
+            assert preserved_auth[0][0].default_branch == "develop"
+            assert preserved_auth[0][0].github_app_id == 303
+            assert preserved_auth[0][0].github_app_private_key_env == "GH_APP_KEY_2"
+
+            # update_forge_credential merges onto locked row and validates merged state atomically
+            pg_cred = await repo.create_forge_credential(
+                name="pg-merge-test",
+                forge="github",
+                auth_kind="github_app",
+                github_app_id=101,
+                github_app_installation_id=202,
+                github_app_private_key_env="GH_APP_KEY",
+            )
+            renamed_pg_cred = await repo.update_forge_credential(pg_cred.id, name="pg-merge-renamed")
+            assert renamed_pg_cred.github_app_id == 101
+            assert renamed_pg_cred.github_app_private_key_env == "GH_APP_KEY"
+            with pytest.raises(ValueError):
+                await repo.update_forge_credential(pg_cred.id, token_env="GITHUB_TOKEN")
+            assert await repo.delete_forge_credential(pg_cred.id) is True
+
             # Verify worker-table read paths (portal metadata, branch snapshots, pinned-SHA tie-break, batched active_jobs) if migrated
             async with engine.begin() as conn:
                 has_snapshots = (await conn.execute(text("SELECT to_regclass('public.snapshots')"))).scalar()

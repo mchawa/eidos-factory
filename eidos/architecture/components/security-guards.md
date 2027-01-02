@@ -29,6 +29,7 @@ Implements fail-closed SSRF clone URL validation (`validate_clone_url`, covering
 - `github_api_base_url`
 - `match_branch_pattern`
 - `match_tracked_branches`
+- `normalize_github_api_base_url`
 - `normalize_pem_text`
 - `parse_allowed_secret_envs`
 - `parse_allowed_secret_file_dirs`
@@ -37,6 +38,8 @@ Implements fail-closed SSRF clone URL validation (`validate_clone_url`, covering
 - `resolve_pem_secret_env`
 - `resolve_secret_env`
 - `resolve_secret_file`
+- `url_origin`
+- `validate_api_base_origin_match`
 - `validate_auth_profile_exclusivity`
 - `validate_branch_name`
 - `validate_branch_pattern`

@@ -730,6 +730,7 @@ class RepoUpsertInput:
     github_app_private_key_env: str | None = None
     github_app_private_key_file: str | None = None
     credential_profile_id: int | None = None
+    update_auth: bool = True
 
 
 @dataclass(frozen=True, slots=True)

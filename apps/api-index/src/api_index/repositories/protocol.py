@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Protocol
 
 from factory_core.db.types import (
@@ -400,8 +401,12 @@ class ApiIndexRepository(Protocol):
         clear_github_app_private_key_env: bool = False,
         github_app_private_key_file: str | None = None,
         clear_github_app_private_key_file: bool = False,
+        allowed_envs: Collection[str] | None = None,
+        allowed_secret_file_dirs: Sequence[str | Path] | None = None,
+        allow_private_host: bool = False,
+        allow_loopback: bool = False,
     ) -> ForgeCredentialRecord:
-        """Partially update a forge credential profile by ID, raising KeyError if not found."""
+        """Atomically merge, validate, and update a forge credential profile under row lock (KeyError if missing)."""
         ...
 
     async def delete_forge_credential(self, credential_id: int) -> bool:
