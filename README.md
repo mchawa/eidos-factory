@@ -1,6 +1,6 @@
 # eidos-factory
 
-Open-source (MIT), horizontally scalable multi-repository [Eidos](https://github.com/mchawa/eidos) remote index snapshot and warm Harrier ONNX embedding platform designed for **100+ repositories**.
+Open-source (MIT), horizontally scalable multi-repository [Eidos](https://github.com/mchawa/eidos) remote index snapshot and warm embedding platform (default local Harrier ONNX pool or OpenAI-compatible HTTP upstream) designed for **100+ repositories**.
 
 This repository is governed by Eidos living specifications under [`eidos/`](eidos/) and follows modern Python 3.14 (`uv`, `ruff`, `ty`, `pytest`, `prek`) and React Router v8 SSR (`pnpm`, Tailwind v4, shadcn/ui, Vitest) conventions.
 
@@ -9,14 +9,14 @@ This repository is governed by Eidos living specifications under [`eidos/`](eido
 Four focused, stateless, horizontally scalable services backed by **PostgreSQL 18** and **S3-compatible object storage (Apache-2.0 RustFS, AWS S3, GCS, or Cloudflare R2)**:
 
 - **`apps/api-index` (`:8081`)** — Stateless client, webhook, embed-proxy, and admin HTTP API. Serves immutable SQLite index snapshots (direct streaming or optional `302` presigned S3 redirects with `ETag`/`304`), proxies `POST /v1/embed`, verifies GitHub/GitLab push webhooks, and exposes `/v1/admin/*` for the Web Console. Contains **zero `git`, zero `eidos` CLI, and zero ONNX weights**.
-- **`apps/svc-embed` (`:8082`)** — 100% PostgreSQL-free stateless warm Harrier ONNX embedding pool. Runs `K` persistent `python -m svc_embed.services.harrier` worker subprocesses (`onnxruntime`, `tokenizers`, `numpy` directly in `apps/svc-embed`, zero `eidos` CLI wrapper) authenticated via `EMBED_INTERNAL_TOKEN`, with bounded backpressure queues, crash respawn, and optional startup model-cache sync from RustFS/S3.
+- **`apps/svc-embed` (`:8082`)** — 100% PostgreSQL-free stateless warm embedding service supporting two backends behind the same internal HTTP contract (`EMBED_INTERNAL_TOKEN`): the default local Harrier ONNX pool (`EMBED_BACKEND=harrier`, running `K` persistent `python -m svc_embed.services.harrier` subprocesses with `onnxruntime`, `tokenizers`, and `numpy` directly in `apps/svc-embed`, bounded backpressure queues, crash respawn, and optional startup model-cache sync from RustFS/S3) or a model-agnostic OpenAI-compatible HTTP upstream (`EMBED_BACKEND=openai_compat` over plain `httpx` + `orjson` with zero LLM SDKs for OpenAI, Azure OpenAI, Gemini, Ollama, vLLM, or TEI, skipping local ONNX and S3 model sync).
 - **`apps/worker-indexer` (`:8083` ops/metrics)** — Stateless background Git + Eidos indexer and leader-elected repository poller. Claims coalesced jobs from PostgreSQL via `FOR UPDATE SKIP LOCKED`, seeds incremental builds from prior snapshots, runs `git` + plain `eidos-ai==1.4.0` (zero local ONNX weights; offloads embeddings to `svc-embed`), publishes content-addressed `.zst`/`.gz` snapshots to RustFS/S3, and runs retention pruning + grace-aged orphan GC.
 - **`apps/web-console` (`:3000`)** — React Router v8 SSR Operator Web Console talking directly to `api-index` `/v1/admin/*` over server-side AEAD-encrypted `HttpOnly; SameSite=Strict` session cookies. Manages 100+ repositories (including bulk JSON/YAML import), indexing jobs, repo-scoped SHA-256 API tokens, global settings, live storage/embed health, and audit logs.
 
 ## Core Principles
 
 - **Open-source stack (MIT / Apache-2.0 / BSD-3-Clause)** — PostgreSQL 18, RustFS (Apache-2.0), Python 3.14 (`FastAPI`, `Pydantic v2`, `SQLModel`, `Alembic`, `SQLAlchemy[asyncio]`, `Psycopg v3`, `orjson`, `fastyaml-rs`, `httpx`), and React Router v8 SSR.
-- **Zero LLM SDKs & isolated ONNX runtime** — enforced by `POL-ZERO-LLM-SDKS` (`INV-POL-ZERO-LLM-SDKS`); zero LLM SDKs anywhere and Harrier ONNX deps (`onnxruntime`, `tokenizers`, `numpy`) stay isolated strictly inside `apps/svc-embed`.
+- **Zero LLM SDKs & isolated ONNX runtime** — enforced by `POL-ZERO-LLM-SDKS` (`INV-POL-ZERO-LLM-SDKS`); zero LLM SDKs anywhere (even `EMBED_BACKEND=openai_compat` uses plain `httpx` + `orjson` + stdlib), and Harrier ONNX deps (`onnxruntime`, `tokenizers`, `numpy`) stay isolated strictly inside `apps/svc-embed`.
 - **Zero cross-service imports** — enforced by `INV-ARCH-NO-CROSS-SERVICE-IMPORTS`; `api_index`, `svc_embed`, and `worker_indexer` share only `packages/factory-core/`, and `svc_embed` never imports `factory_core.db`.
 - **Repo-scoped SHA-256 API tokens** — DB-managed `api_tokens` + `api_token_repos` (`read`|`admin`, `all_repos`|`selected_repos`, expiration, revocation, per-token rate limiting) plus bootstrap `ADMIN_API_TOKEN`.
 - **Client-side local query execution** — developers pull immutable `index.db` snapshots once per commit and run `eidos context`, `eidos index`, and `blast-radius` locally with millisecond latency; `api-index` never executes remote context or blast-radius queries server-side.
@@ -36,7 +36,7 @@ eidos-factory/
 │                               # observability (Prometheus + JSON logs) & docs/
 ├── apps/
 │   ├── api-index/              # Stateless HTTP API (:8081): openapi.yaml, alembic/{alembic.ini,migrations/}, scripts/{migrate.sh,makemigrations.sh}, src/api_index/{config,api,services,repositories,db}/, config/.env.example, tests/, docs/, Dockerfile
-│   ├── svc-embed/              # DB-free warm Harrier ONNX pool (:8082): openapi.yaml, scripts/, src/svc_embed/{config,api,services}/, config/.env.example, tests/, docs/, Dockerfile
+│   ├── svc-embed/              # DB-free warm embedding service (:8082; Harrier ONNX or OpenAI-compat HTTP): openapi.yaml, scripts/, src/svc_embed/{config,api,services}/, config/.env.example, tests/, docs/, Dockerfile
 │   ├── worker-indexer/         # Stateless Git + Eidos indexer & poller (:8083): alembic/{alembic.ini,migrations/}, scripts/{migrate.sh,makemigrations.sh}, src/worker_indexer/{config,api,services,repositories,db}/, config/.env.example, tests/, docs/, Dockerfile
 │   └── web-console/            # React Router v8 SSR Operator Web Console (:3000): scripts/, app/{config,routes,components,lib}/, config/.env.example, tests/, docs/, Dockerfile
 ├── deploy/
@@ -117,12 +117,18 @@ kubectl apply -k deploy/k8s/overlays/external-s3
 Once repositories are indexed, developers configure `eidos/eidos.yaml` and export a repo-scoped read token:
 
 ```yaml
-index:
-  remote:
-    url: https://index.example.com
+version: 1
+
+context:
+  index:
+    remote_url: https://index.example.com
     repo_id: 42
     token_env: EIDOS_INDEX_REMOTE_TOKEN
     encoding: zstd
+    auto_seed: false
+  semantic:
+    remote_embed_url: null
+    remote_embed_docs: false
 ```
 
 ```bash

@@ -4,16 +4,32 @@ This page defines the exact wire contract between developer workstations / CI pi
 
 ## 1. Developer Configuration (`eidos/eidos.yaml`)
 
-Each repository configured with remote snapshots declares its server endpoint, repository ID, and token env-var reference in `eidos/eidos.yaml` (never commit raw tokens):
+Each repository configured with remote snapshots and/or remote semantic embeddings declares its server endpoint, repository ID, and token env-var reference under `context.index` and `context.semantic` in `eidos/eidos.yaml` (never commit raw tokens):
 
 ```yaml
-index:
-  remote:
-    url: https://index.example.com
+version: 1
+
+context:
+  index:
+    remote_url: https://index.example.com
     repo_id: 42
     token_env: EIDOS_INDEX_REMOTE_TOKEN
-    encoding: zstd   # or gzip
+    encoding: zstd            # zstd (default) | gzip
+    auto_seed: false          # set true to auto-pull when local index.db is absent
+  semantic:
+    remote_embed_url: null    # optional override; defaults to {context.index.remote_url}/v1/embed
+    remote_embed_docs: false  # set true to embed docs remotely during `eidos index semantic sync`
 ```
+
+| Key | Default | Purpose |
+| :--- | :--- | :--- |
+| `context.index.remote_url` | `null` | Base `http://` or `https://` URL of `api-index` (no embedded credentials, query string, or fragment) |
+| `context.index.repo_id` | `null` | Numeric repository ID assigned by `eidos-factory` |
+| `context.index.token_env` | `EIDOS_INDEX_REMOTE_TOKEN` | Environment variable name holding the repo-scoped Bearer token (`^[A-Z_][A-Z0-9_]*$`) |
+| `context.index.encoding` | `zstd` | Preferred snapshot wire compression (`zstd` or `gzip`) |
+| `context.index.auto_seed` | `false` | Whether `eidos` automatically pulls a remote snapshot when local `index.db` is missing |
+| `context.semantic.remote_embed_url` | `null` | Explicit `POST /v1/embed` URL override (when `null`, derived from `{context.index.remote_url}/v1/embed`; overridden by `EIDOS_SEMANTIC_REMOTE_EMBED_URL`) |
+| `context.semantic.remote_embed_docs` | `false` | Enable remote document embedding during `eidos index semantic sync` (overridden by `EIDOS_SEMANTIC_REMOTE_EMBED_DOCS`) |
 
 Developers export their repo-scoped read token issued in the Web Console (`/tokens`):
 
@@ -144,13 +160,14 @@ Allows developer workstations without local ONNX weights to embed semantic searc
     "embeddings_b64": ["<base64-float32-little-endian>"]
   }
   ```
+  `model_id` and `embedding_dim` reflect the active `svc-embed` backend (`onnx-community/harrier-oss-v1-0.6b-ONNX` / `1024` for default `EMBED_BACKEND=harrier`, or the configured `EMBED_UPSTREAM_MODEL` and output dimension when running `EMBED_BACKEND=openai_compat`; configure `EMBED_UPSTREAM_DIMENSIONS=1024` or a `1024`-dim model for drop-in compatibility with `mchawa/eidos` `EMBEDDING_SCHEMA_VERSION=1`).
 - Graceful degradation: returns `503 Service Unavailable` (with `Retry-After`) when embeddings are disabled or `svc-embed` is overloaded/warming up; clients fall back cleanly to BM25 + AST graph search.
 
 ---
 
 ## 3. Companion Follow-Up Guide for `mchawa/eidos`
 
-Dockerfiles and CI currently pin **`eidos-ai==1.4.0`** for `worker-indexer`. `svc-embed` runs Harrier ONNX directly via `onnxruntime`, `tokenizers`, and `numpy` (zero `embed-worker` CLI needed in `mchawa/eidos`). `worker-indexer` already implements fail-open behavior so `eidos-factory` operates cleanly today and unlocks full remote doc embeddings immediately once the companion `mchawa/eidos` release lands.
+Dockerfiles and CI currently pin **`eidos-ai==1.4.0`** for `worker-indexer`. `svc-embed` runs either Harrier ONNX directly via `onnxruntime`, `tokenizers`, and `numpy` (`EMBED_BACKEND=harrier`) or any OpenAI-compatible HTTP `/v1/embeddings` upstream via `httpx` + `orjson` (`EMBED_BACKEND=openai_compat`, zero `embed-worker` CLI needed in `mchawa/eidos`). `worker-indexer` already implements fail-open behavior so `eidos-factory` operates cleanly today and unlocks full remote doc embeddings immediately once the companion `mchawa/eidos` release lands.
 
 ### Follow-Up A: Remote HTTP Embedding in `eidos index semantic sync` (`worker-indexer`)
 
@@ -168,7 +185,7 @@ When `mchawa/eidos` honors these env vars, `eidos index semantic sync --json` ba
 
 ### Follow-Up B: Developer CLI Snapshot Pull & Remote Query Embeddings
 
-Planned `mchawa/eidos` client commands consuming `CTR-API-INDEX`:
+Companion `mchawa/eidos` client commands consuming `CTR-API-INDEX`:
 
-- `eidos index pull` — reads `index.remote` from `eidos/eidos.yaml`, resolves `merge_base` locally, requests `GET /v1/repos/{repo_id}/index-snapshot?sha=<merge_base>&schema_version=<ver>&encoding=zstd` with `If-None-Match` (falling back via `available_snapshots` from the `404` body or `GET /v1/repos` using the closest merge-base selection algorithm above when the requested SHA/schema misses), follows `302` redirects without forwarding `Authorization`, verifies `X-Eidos-Snapshot-Wire-Sha256` and `X-Eidos-Snapshot-Sha256`, atomically replaces `eidos/.cache/index.db`, and runs fast incremental `eidos index sync` for uncommitted local edits.
-- `eidos index search --semantic` — when `index.remote` is configured and no local ONNX runtime is installed, embeds the query via `POST {url}/v1/embed` (`is_query: true`) and scores against vectors inside the pulled local `index.db`.
+- `eidos index pull` — reads `context.index.{remote_url,repo_id,token_env,encoding,auto_seed}` from `eidos/eidos.yaml`, resolves `merge_base` locally, requests `GET /v1/repos/{repo_id}/index-snapshot?sha=<merge_base>&schema_version=<ver>&encoding=zstd` with `If-None-Match` (falling back via `available_snapshots` from the `404` body or `GET /v1/repos` using the closest merge-base selection algorithm above when the requested SHA/schema misses), follows `302` redirects without forwarding `Authorization`, verifies `X-Eidos-Snapshot-Wire-Sha256` and `X-Eidos-Snapshot-Sha256`, atomically replaces `eidos/.cache/index.db`, and runs fast incremental `eidos index sync` for uncommitted local edits.
+- `eidos index search --semantic` — when `context.semantic.remote_embed_url` or `context.index.remote_url` is configured and no local ONNX runtime is installed, embeds the query via `POST {remote_embed_url}` (`is_query: true`, defaulting to `{context.index.remote_url}/v1/embed`) and scores against vectors inside the pulled local `index.db` (failing open to BM25 + AST graph search if the remote embed endpoint is unavailable).

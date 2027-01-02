@@ -60,23 +60,35 @@
 
 ## `svc-embed` (`:8082`, DB-Free)
 
-| Variable | Default | Purpose |
-| :--- | :--- | :--- |
-| `EMBED_INTERNAL_TOKEN` | — (required) | Shared internal Bearer token required on `POST /v1/embed` (fail-closed `401` if unset) |
-| `EMBED_ENABLED` | `true` | Set `false` to run without ONNX workers (skips model sync; `/readyz` returns `200`, `POST /v1/embed` returns `503`) |
-| `EMBED_WORKERS` | `2` | Number of persistent warm `python -m svc_embed.services.harrier` worker subprocesses |
-| `EMBED_MAX_QUEUE_DEPTH` | `32` | Bounded pending request queue depth; overflow fails fast with `503` + `Retry-After: 1` |
-| `EMBED_STARTUP_TIMEOUT_SECONDS` | `120` | Startup/model-load timeout per worker subprocess |
-| `EMBED_REQUEST_TIMEOUT_SECONDS` | `30` | Per-batch inference timeout (`504` + worker respawn; kept lower than `api-index`'s `35s` `EMBED_PROXY_TIMEOUT_SECONDS`) |
-| `EMBED_MODEL_SYNC_RETRY_SECONDS` | `5` | Background retry interval when `svc-embed` is awaiting initial `model-manifest.json` seeding or RustFS readiness |
-| `EIDOS_SEMANTIC_MODEL_DIR` | `/models` | Writable directory storing Harrier ONNX model artifacts |
-| `EIDOS_SEMANTIC_VARIANT` | `quantized` | Model variant passed to `svc_embed.services.harrier` and `model_seed` (verified against `model-manifest.json`) |
-| `HF_HUB_OFFLINE` | `1` (Compose/K8s) | When `1`, runs air-gapped and requires SHA-256 verification against `model-manifest.json` if `EMBED_MODEL_S3_PREFIX` is set |
-| `EMBED_MODEL_S3_PREFIX` | `""` (Compose) / `models/harrier-oss-v1-0.6b/quantized` (K8s base) | S3/RustFS object prefix seeded by `python -m svc_embed.services.model_seed` and synced into `EIDOS_SEMANTIC_MODEL_DIR` on startup |
-| `EMBED_SEED_LOCAL_DIR` | *(unset)* | Optional pre-staged local directory for `model_seed` offline imports (equivalent to `--local-dir`) |
-| `EMBED_SEED_STAGING_DIR` | temp dir (`/staging` in K8s/Compose) | Working directory for direct HTTPS Harrier ONNX downloads during `model_seed` |
-| `EMBED_SEED_STORAGE_WAIT_SECONDS` | `120` | Max seconds `model_seed` retries `ensure_bucket()` while RustFS/S3 finishes booting (`0` fails immediately; equivalent to `--storage-wait-seconds`) |
-| `LOG_LEVEL` | `INFO` | Structured JSON log level |
+`svc-embed` supports two backends selected via `EMBED_BACKEND`: **`harrier`** (default local warm Harrier ONNX worker pool) and **`openai_compat`** (model-agnostic OpenAI-compatible HTTP `/v1/embeddings` upstream using `httpx` + `orjson`, zero LLM SDKs). When `EMBED_BACKEND=openai_compat`, RustFS/S3 model-cache sync, `/models`, and `model-seed` are skipped completely.
+
+| Variable | Default | Mode | Purpose |
+| :--- | :--- | :--- | :--- |
+| `EMBED_INTERNAL_TOKEN` | — (required) | All | Shared internal Bearer token required on `POST /v1/embed` (fail-closed `401` if unset) |
+| `EMBED_BACKEND` | `harrier` | All | Embedding backend: `harrier` (local warm Harrier ONNX worker pool) or `openai_compat` (OpenAI-compatible HTTP `/v1/embeddings` upstream) |
+| `EMBED_ENABLED` | `true` | All | Set `false` to disable embeddings (skips model sync and upstream init; `/readyz` returns `200`, `POST /v1/embed` returns `503`) |
+| `EMBED_WORKERS` | `2` | All | Number of persistent warm `python -m svc_embed.services.harrier` subprocesses (also the default for `EMBED_UPSTREAM_MAX_CONCURRENCY`) |
+| `EMBED_MAX_QUEUE_DEPTH` | `32` | All | Bounded pending request queue depth; overflow fails fast with `503` + `Retry-After: 1` |
+| `EMBED_REQUEST_TIMEOUT_SECONDS` | `30` | All | Per-batch inference/HTTP timeout (`504`; kept lower than `api-index`'s `35s` `EMBED_PROXY_TIMEOUT_SECONDS`) |
+| `EMBED_UPSTREAM_URL` | `""` (required when `openai_compat` enabled) | `openai_compat` | Full `http://` or `https://` `/v1/embeddings` URL (allows query params such as Azure `?api-version=...`; rejects control chars, whitespace, `#` fragments, backslashes, and embedded credentials) |
+| `EMBED_UPSTREAM_MODEL` | `""` (required when `openai_compat` enabled) | `openai_compat` | Upstream model identifier sent in JSON `"model"` and reported stably as `model_id` across `/readyz` and `/v1/embed` |
+| `EMBED_UPSTREAM_API_KEY` | `""` | `openai_compat` | Optional upstream API key (printable ASCII `0x21..0x7E`; leave empty for unauthenticated Ollama/vLLM/TEI; redacted from logs, errors, and `repr`; scoped strictly to `svc-embed`) |
+| `EMBED_UPSTREAM_API_KEY_HEADER` | `Authorization` | `openai_compat` | HTTP header name carrying `EMBED_UPSTREAM_API_KEY` (`Authorization` sends `Bearer <key>`; other valid tokens such as `api-key` send raw `<key>`) |
+| `EMBED_UPSTREAM_DIMENSIONS` | `""` (unset) | `openai_compat` | Optional positive integer sent as `"dimensions"` in the upstream JSON body, validated against responses, and reported immediately on `/readyz` |
+| `EMBED_UPSTREAM_ENCODING_FORMAT` | `float` | `openai_compat` | Upstream `"encoding_format"` JSON field: `float` (default), `base64`, or `none` (omits `encoding_format` for strict proxies) |
+| `EMBED_UPSTREAM_MAX_CONCURRENCY` | `EMBED_WORKERS` (`2`) | `openai_compat` | Optional positive integer bounding concurrent in-flight upstream HTTP requests |
+| `EMBED_QUERY_PREFIX` | `""` | `openai_compat` | Optional raw prefix prepended to `is_query=true` inputs (preserves trailing spaces, e.g. `"query: "`) |
+| `EMBED_DOC_PREFIX` | `""` | `openai_compat` | Optional raw prefix prepended to `is_query=false` inputs (preserves trailing spaces, e.g. `"passage: "`) |
+| `EMBED_STARTUP_TIMEOUT_SECONDS` | `120` | `harrier` | Startup/model-load timeout per worker subprocess |
+| `EMBED_MODEL_SYNC_RETRY_SECONDS` | `5` | `harrier` | Background retry interval when `svc-embed` is awaiting initial `model-manifest.json` seeding or RustFS readiness |
+| `EIDOS_SEMANTIC_MODEL_DIR` | `/models` | `harrier` | Writable directory storing Harrier ONNX model artifacts |
+| `EIDOS_SEMANTIC_VARIANT` | `quantized` | `harrier` | Model variant passed to `svc_embed.services.harrier` and `model_seed` (verified against `model-manifest.json`) |
+| `HF_HUB_OFFLINE` | `1` (Compose/K8s) | `harrier` | When `1`, runs air-gapped and requires SHA-256 verification against `model-manifest.json` if `EMBED_MODEL_S3_PREFIX` is set |
+| `EMBED_MODEL_S3_PREFIX` | `""` (Compose) / `models/harrier-oss-v1-0.6b/quantized` (K8s base) | `harrier` | S3/RustFS object prefix seeded by `python -m svc_embed.services.model_seed` and synced into `EIDOS_SEMANTIC_MODEL_DIR` on startup (skipped in `openai_compat` mode) |
+| `EMBED_SEED_LOCAL_DIR` | *(unset)* | `harrier` (`model-seed`) | Optional pre-staged local directory for `model_seed` offline imports (equivalent to `--local-dir`) |
+| `EMBED_SEED_STAGING_DIR` | temp dir (`/staging` in K8s/Compose) | `harrier` (`model-seed`) | Working directory for direct HTTPS Harrier ONNX downloads during `model_seed` |
+| `EMBED_SEED_STORAGE_WAIT_SECONDS` | `120` | `harrier` (`model-seed`) | Max seconds `model_seed` retries `ensure_bucket()` while RustFS/S3 finishes booting (`0` fails immediately; equivalent to `--storage-wait-seconds`) |
+| `LOG_LEVEL` | `INFO` | All | Structured JSON log level |
 
 ## `worker-indexer` (`:8083`)
 

@@ -1,4 +1,4 @@
-"""DB-free stateless warm Harrier ONNX embedding worker pool HTTP service (CNT-SVC-EMBED)."""
+"""DB-free stateless embedding service supporting Harrier ONNX and OpenAI-compatible HTTP backends (CNT-SVC-EMBED)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,15 @@ from svc_embed.api import (
     build_svc_embed_app,
     serve_svc_embed,
 )
-from svc_embed.config import SvcEmbedSettings, load_svc_embed_settings
+from svc_embed.config import (
+    DEFAULT_EMBED_BACKEND,
+    DEFAULT_UPSTREAM_API_KEY_HEADER,
+    DEFAULT_UPSTREAM_ENCODING_FORMAT,
+    EmbedBackendType,
+    SvcEmbedSettings,
+    UpstreamEncodingFormat,
+    load_svc_embed_settings,
+)
 from svc_embed.services import (
     DEFAULT_EMBED_WORKERS,
     DEFAULT_MAX_EMBED_BATCH_SIZE,
@@ -21,12 +29,14 @@ from svc_embed.services import (
     DEFAULT_MAX_QUEUE_DEPTH,
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
     DEFAULT_STARTUP_TIMEOUT_SECONDS,
+    DEFAULT_UPSTREAM_MAX_RESPONSE_BYTES,
     HARRIER_ARTIFACT_MANIFEST,
     HARRIER_EMBEDDING_DIM,
     HARRIER_HF_REVISION,
     HARRIER_MODEL_ID,
     MODEL_MANIFEST_FILENAME,
     MODEL_MANIFEST_SCHEMA_VERSION,
+    EmbedBatchResult,
     EmbeddingPoolError,
     EmbeddingPoolOverloadedError,
     EmbeddingWorkerPool,
@@ -38,6 +48,8 @@ from svc_embed.services import (
     ModelSeedError,
     ModelSeedResult,
     ModelSyncResult,
+    OpenAICompatEmbedBackend,
+    create_openai_compat_backend_from_env,
     create_pool_from_env,
     download_harrier_artifacts,
     format_harrier_query,
@@ -46,6 +58,7 @@ from svc_embed.services import (
 )
 
 __all__ = [
+    "DEFAULT_EMBED_BACKEND",
     "DEFAULT_EMBED_WORKERS",
     "DEFAULT_MAX_EMBED_BATCH_SIZE",
     "DEFAULT_MAX_EMBED_BODY_BYTES",
@@ -53,6 +66,9 @@ __all__ = [
     "DEFAULT_MAX_QUEUE_DEPTH",
     "DEFAULT_REQUEST_TIMEOUT_SECONDS",
     "DEFAULT_STARTUP_TIMEOUT_SECONDS",
+    "DEFAULT_UPSTREAM_API_KEY_HEADER",
+    "DEFAULT_UPSTREAM_ENCODING_FORMAT",
+    "DEFAULT_UPSTREAM_MAX_RESPONSE_BYTES",
     "HARRIER_ARTIFACT_MANIFEST",
     "HARRIER_EMBEDDING_DIM",
     "HARRIER_HF_REVISION",
@@ -61,6 +77,8 @@ __all__ = [
     "MODEL_MANIFEST_FILENAME",
     "MODEL_MANIFEST_SCHEMA_VERSION",
     "SERVICE_NAME",
+    "EmbedBackendType",
+    "EmbedBatchResult",
     "EmbedRequest",
     "EmbedResponse",
     "EmbeddingPoolError",
@@ -75,9 +93,12 @@ __all__ = [
     "ModelSeedError",
     "ModelSeedResult",
     "ModelSyncResult",
+    "OpenAICompatEmbedBackend",
     "ReadyResponse",
     "SvcEmbedSettings",
+    "UpstreamEncodingFormat",
     "build_svc_embed_app",
+    "create_openai_compat_backend_from_env",
     "create_pool_from_env",
     "download_harrier_artifacts",
     "format_harrier_query",

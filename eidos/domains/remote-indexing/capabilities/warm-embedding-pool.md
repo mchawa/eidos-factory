@@ -1,10 +1,10 @@
 ---
 type: product/capability
 id: CAP-WARM-EMBEDDING-POOL
-title: "DB-Free Warm Harrier ONNX Embedding Pool"
+title: "DB-Free Warm Embedding Pool (Harrier ONNX & OpenAI-Compatible)"
 domain: DOM-REMOTE-INDEXING
 status: active
-version: "1.1.0"
+version: "1.2.0"
 
 business:
   personas:
@@ -39,14 +39,18 @@ technical:
     - id: INV-EMBED-MODEL-SEED-INTEGRITY
       rule: "model_seed must idempotently populate EMBED_MODEL_S3_PREFIX using atomic payload-first, model-manifest.json-last ordering (never publishing a manifest on partial upload), and sync_model_cache_from_store must validate manifest path safety, symlinks, presence, sizes, and SHA-256 checksums via temp-file replacement—failing closed without warming workers or passing /readyz on corrupted, partial, or (under HF_HUB_OFFLINE=1) unmanifested uploads."
       test_binding: "apps/svc-embed/tests/test_model_seed.py::test_model_seed_atomic_idempotent_and_integrity_verification"
+    - id: INV-EMBED-OPENAI-COMPAT-CONTRACT
+      rule: "When EMBED_BACKEND=openai_compat, svc-embed must skip S3/RustFS model-cache sync, validate EMBED_UPSTREAM_URL (blocking non-HTTP(S), control chars, whitespace, fragments, backslashes, and embedded credentials while permitting Azure query strings) and printable ASCII API keys/header tokens, enforce follow_redirects=False and bounded response reads (16 MiB cap), preserve raw EMBED_QUERY_PREFIX/EMBED_DOC_PREFIX whitespace, decode float-list and base64 float32 responses sorted by unique 0..N-1 indices with finiteness/dimension checks and L2 normalization, maintain stable model_id and additive ReadyResponse.backend across /readyz and POST /v1/embed, enforce bounded concurrency and pending queue backpressure (503 + Retry-After), redact API keys from repr/errors/logs, and use zero LLM SDKs (httpx + orjson + stdlib only)."
+      test_binding: "apps/svc-embed/tests/test_openai_compat.py::test_openai_compat_backend_contract_security_and_asgi"
 ---
-# Capability: DB-Free Warm Harrier ONNX Embedding Pool
+# Capability: DB-Free Warm Embedding Pool (Harrier ONNX & OpenAI-Compatible)
 
 ## Job To Be Done (JTBD)
-Serve low-latency Harrier ONNX embeddings to both external [`PER-DEVELOPER-CLIENT`](../../../personas/developer-client.md) callers (proxied and rate-limited via `CNT-API-INDEX` `POST /v1/embed`) and internal `CNT-WORKER-INDEXER` batch indexing jobs through horizontally autoscaled, 100% DB-free `CNT-SVC-EMBED` pods running a warm pool of `K` direct `python -m svc_embed.services.harrier` worker subprocesses with manifest-verified air-gapped RustFS/S3 model-cache startup sync seeded once via `python -m svc_embed.services.model_seed`.
+Serve low-latency embeddings to both external [`PER-DEVELOPER-CLIENT`](../../../personas/developer-client.md) callers (proxied and rate-limited via `CNT-API-INDEX` `POST /v1/embed`) and internal `CNT-WORKER-INDEXER` batch indexing jobs through horizontally autoscaled, 100% DB-free `CNT-SVC-EMBED` pods running either the default warm pool of `K` direct `python -m svc_embed.services.harrier` ONNX worker subprocesses (with manifest-verified air-gapped RustFS/S3 model-cache startup sync seeded once via `python -m svc_embed.services.model_seed`) or an optional model-agnostic OpenAI-compatible HTTP upstream backend (`EMBED_BACKEND=openai_compat` over `httpx` + `orjson`, requiring zero S3 model seeding and zero LLM SDKs).
 
 ## Active Invariants
 - `INV-EMBED-SVC-DB-FREE-AND-AUTH`
 - `INV-EMBED-POOL-ISOLATED-RECOVERY`
 - `INV-API-EMBED-PROXY-AUTH-RATELIMIT`
 - `INV-EMBED-MODEL-SEED-INTEGRITY`
+- `INV-EMBED-OPENAI-COMPAT-CONTRACT`

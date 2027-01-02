@@ -296,6 +296,25 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert ":?" in embed_svc["environment"]["EMBED_INTERNAL_TOKEN"]
     assert "30" in str(embed_svc["environment"]["EMBED_REQUEST_TIMEOUT_SECONDS"])
     assert "HF_HUB_OFFLINE" in embed_svc["environment"]
+    assert embed_svc["environment"]["EMBED_BACKEND"] == "${EMBED_BACKEND:-harrier}"
+    optional_openai_compat_vars = {
+        "EMBED_BACKEND",
+        "EMBED_UPSTREAM_URL",
+        "EMBED_UPSTREAM_MODEL",
+        "EMBED_UPSTREAM_API_KEY",
+        "EMBED_UPSTREAM_API_KEY_HEADER",
+        "EMBED_UPSTREAM_DIMENSIONS",
+        "EMBED_UPSTREAM_ENCODING_FORMAT",
+        "EMBED_UPSTREAM_MAX_CONCURRENCY",
+        "EMBED_QUERY_PREFIX",
+        "EMBED_DOC_PREFIX",
+    }
+    assert optional_openai_compat_vars <= set(embed_svc["environment"])
+    for opt_var in optional_openai_compat_vars:
+        assert ":?" not in str(embed_svc["environment"][opt_var]), opt_var
+    for other_svc_name, other_svc in compose_apps["services"].items():
+        if other_svc_name != "svc-embed":
+            assert "EMBED_UPSTREAM_API_KEY" not in other_svc["environment"], other_svc_name
     assert any(":/models" in vol for vol in embed_svc["volumes"])
 
     seed_svc = compose_apps["services"]["model-seed"]

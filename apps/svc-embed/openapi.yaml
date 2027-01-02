@@ -1,11 +1,13 @@
 openapi: 3.1.0
 info:
   title: Eidos Factory Warm Embedding Service API
-  version: "1.0.0"
+  version: "1.1.0"
   description: >
-    DB-free, stateless warm Harrier ONNX embedding worker pool service (CNT-SVC-EMBED, CTR-SVC-EMBED).
-    Reachable only from api-index and worker-indexer over internal service-to-service Bearer authentication
-    (EMBED_INTERNAL_TOKEN) with bounded concurrency, backpressure queuing, and direct Harrier ONNX worker subprocesses.
+    DB-free, stateless embedding service (CNT-SVC-EMBED, CTR-SVC-EMBED) supporting both the default local warm
+    Harrier ONNX worker pool (EMBED_BACKEND=harrier) and a model-agnostic OpenAI-compatible HTTP upstream backend
+    (EMBED_BACKEND=openai_compat, strictly zero LLM SDKs over httpx + orjson). Reachable only from api-index and
+    worker-indexer over internal service-to-service Bearer authentication (EMBED_INTERNAL_TOKEN) with bounded
+    concurrency and backpressure queuing.
 servers:
   - url: http://localhost:8082
 components:
@@ -29,7 +31,7 @@ components:
           type: string
     ReadyResponse:
       type: object
-      required: [status, service, enabled, ready, workers_ready, workers_total, queue_depth]
+      required: [status, service, backend, enabled, ready, workers_ready, workers_total, queue_depth]
       properties:
         status:
           type: string
@@ -37,6 +39,10 @@ components:
         service:
           type: string
           example: eidos-factory-svc-embed
+        backend:
+          type: string
+          enum: [harrier, openai_compat]
+          default: harrier
         enabled:
           type: boolean
         ready:
@@ -83,7 +89,7 @@ components:
           type: array
           items:
             type: string
-            description: Base64-encoded little-endian float32 embedding vector.
+            description: Base64-encoded L2-normalized little-endian float32 embedding vector.
     ErrorResponse:
       type: object
       required: [error]
@@ -103,16 +109,16 @@ paths:
                 $ref: "#/components/schemas/HealthResponse"
   /readyz:
     get:
-      summary: Unauthenticated readiness probe reporting warm embedding worker pool status
+      summary: Unauthenticated readiness probe reporting active embedding backend status
       responses:
         "200":
-          description: Ready (embeddings disabled or at least one warm worker ready)
+          description: Ready (embeddings disabled or active backend has at least one ready worker/concurrency slot)
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ReadyResponse"
         "503":
-          description: Not ready (embeddings enabled with zero warm workers ready, awaiting model-manifest.json seed, or model integrity verification failed)
+          description: Not ready (embeddings enabled with zero ready workers/slots, awaiting model-manifest.json seed, or model integrity verification failed)
           content:
             application/json:
               schema:
@@ -129,7 +135,7 @@ paths:
                 type: string
   /v1/embed:
     post:
-      summary: Encode 1..16 text inputs into Harrier ONNX float32 base64 embedding vectors
+      summary: Encode 1..16 text inputs into L2-normalized float32 base64 embedding vectors
       security:
         - internalBearer: []
       requestBody:
@@ -168,10 +174,10 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "503":
-          description: Embeddings disabled, awaiting model seed, model integrity verification failed, weights/runtime unavailable, worker error, or bounded pending queue overloaded
+          description: Embeddings disabled, awaiting model seed, model integrity verification failed, weights/runtime unavailable, upstream provider error/rate-limit, or bounded pending queue overloaded
           headers:
             Retry-After:
-              description: Present when rejected due to bounded pending queue overflow (value 1)
+              description: Present when rejected due to bounded pending queue overflow or upstream 429/503 rate-limiting
               schema:
                 type: string
           content:
@@ -179,7 +185,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "504":
-          description: Embedding request or queue wait timed out (worker killed and respawned)
+          description: Embedding request, queue wait, or upstream HTTP call timed out
           content:
             application/json:
               schema:

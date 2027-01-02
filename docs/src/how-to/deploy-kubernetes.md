@@ -11,12 +11,12 @@
   - `postgres.yaml` — PostgreSQL 18 `StatefulSet` (UID/GID/fsGroup `70`, `PGDATA=/var/lib/postgresql/18/docker`, 20Gi PVC).
   - `rustfs.yaml` — Apache-2.0 RustFS `StatefulSet` (UID/GID/fsGroup `10001`, ports `9000`/`9001`, 50Gi PVC).
   - `migrate-job.yaml` — two independent per-service `Job`s: `eidos-factory-migrate-api-index` (`/app/apps/api-index/scripts/migrate.sh`: `python -m api_index.db.migrate` + idempotent S3 bucket initialization) and `eidos-factory-migrate-worker-indexer` (`/app/apps/worker-indexer/scripts/migrate.sh`: `python -m worker_indexer.db.migrate`).
-  - `model-seed-job.yaml` — one-shot idempotent CPU/ONNX `Job` (`eidos-factory-model-seed`, running `python -m svc_embed.services.model_seed`) that downloads pinned Harrier ONNX weights directly over HTTPS, uploads payload artifacts first, and publishes `model-manifest.json` last into RustFS/S3.
+  - `model-seed-job.yaml` — one-shot idempotent CPU/ONNX `Job` (`eidos-factory-model-seed`, running `python -m svc_embed.services.model_seed`) that downloads pinned Harrier ONNX weights directly over HTTPS, uploads payload artifacts first, and publishes `model-manifest.json` last into RustFS/S3 (required only for default `EMBED_BACKEND=harrier`; skipped in `openai_compat` mode).
   - `api-index.yaml` — `Service` (`:8081`), `Deployment` (`replicas: 2`), `HPA` (`2..10`), `PDB` (`minAvailable: 1`).
-  - `svc-embed.yaml` — `Service` (`:8082`), `Deployment` (`replicas: 2`, **zero `DATABASE_URL`**, `HF_HUB_OFFLINE=1`), `HPA` (`2..8`), `PDB` (`minAvailable: 1`).
+  - `svc-embed.yaml` — `Service` (`:8082`), `Deployment` (`replicas: 2`, **zero `DATABASE_URL`**, `HF_HUB_OFFLINE=1`, default `EMBED_BACKEND=harrier` or optional `EMBED_BACKEND=openai_compat`), `HPA` (`2..8`), `PDB` (`minAvailable: 1`).
   - `worker-indexer.yaml` — `Service` (`:8083`), `Deployment` (`replicas: 2`), `HPA` (`2..10`), `PDB` (`minAvailable: 1`).
   - `web-console.yaml` — `Service` (`:3000`), `Deployment` (`replicas: 2`, **zero `DATABASE_URL`**), `PDB` (`minAvailable: 1`).
-  - `networkpolicy.yaml` — strict least-privilege Ingress + Egress policies for all 8 components (`svc-embed` egress is strictly DNS + RustFS `:9000` with zero internet egress; `model-seed` egress allows DNS + RustFS `:9000` + public HTTPS `:443`).
+  - `networkpolicy.yaml` — strict least-privilege Ingress + Egress policies for all 8 components (`svc-embed` egress is strictly DNS + RustFS `:9000` with zero internet egress by default; `model-seed` egress allows DNS + RustFS `:9000` + public HTTPS `:443`).
 - **`deploy/k8s/overlays/external-s3/`**:
   - Deletes the bundled `rustfs` `StatefulSet`, `Service`, and `NetworkPolicy`.
   - Patches `eidos-factory-config` for external AWS S3 / GCS / Cloudflare R2 / standalone RustFS.
@@ -86,7 +86,49 @@ Customize `deploy/k8s/overlays/external-s3/patch-configmap-external-s3.yaml` (`S
 kubectl apply -k deploy/k8s/overlays/external-s3
 ```
 
-## 4. Expose Ingress with TLS
+## 4. Optional: OpenAI-Compatible Embedding Backend (`EMBED_BACKEND=openai_compat`)
+
+To point `svc-embed` at OpenAI, Azure OpenAI, Google Gemini (OpenAI-compat), or an in-cluster Ollama / vLLM / TEI service instead of running local Harrier ONNX workers, layer a Kustomize overlay on top of `deploy/k8s/base` (or `deploy/k8s/overlays/external-s3`):
+
+1. **Skip `eidos-factory-model-seed`**: In `openai_compat` mode, `svc-embed` skips RustFS/S3 model-cache sync and `/models` completely. Delete `Job/eidos-factory-model-seed` (and `NetworkPolicy/model-seed-egress`) in your overlay—no Harrier weights need to be seeded into S3/RustFS—and you can lower `svc-embed` memory requests/limits (e.g. `256Mi`/`512Mi`).
+2. **Store `EMBED_UPSTREAM_API_KEY` strictly in `eidos-factory-embed-secrets`**: Bind it explicitly via `secretKeyRef` (never `envFrom`) on the `svc-embed` container only; never expose it to `api-index`, `worker-indexer`, or `web-console`. Leave `EMBED_UPSTREAM_API_KEY` omitted/empty for unauthenticated in-cluster Ollama/vLLM/TEI.
+3. **Configure `eidos-factory-config` and `svc-embed` env bindings**:
+   - **OpenAI**: `EMBED_BACKEND: "openai_compat"`, `EMBED_UPSTREAM_URL: "https://api.openai.com/v1/embeddings"`, `EMBED_UPSTREAM_MODEL: "text-embedding-3-small"`, `EMBED_UPSTREAM_DIMENSIONS: "1024"`, `EMBED_UPSTREAM_ENCODING_FORMAT: "base64"`.
+   - **Azure OpenAI**: `EMBED_BACKEND: "openai_compat"`, `EMBED_UPSTREAM_URL: "https://<resource>.openai.azure.com/openai/deployments/<deployment>/embeddings?api-version=2024-02-01"`, `EMBED_UPSTREAM_MODEL: "<deployment>"`, `EMBED_UPSTREAM_API_KEY_HEADER: "api-key"`, `EMBED_UPSTREAM_DIMENSIONS: "1024"`.
+   - **Gemini (OpenAI-compat)**: `EMBED_BACKEND: "openai_compat"`, `EMBED_UPSTREAM_URL: "https://generativelanguage.googleapis.com/v1beta/openai/embeddings"`, `EMBED_UPSTREAM_MODEL: "gemini-embedding-001"`, `EMBED_UPSTREAM_DIMENSIONS: "1024"`.
+   - **In-cluster Ollama / vLLM / TEI**: `EMBED_BACKEND: "openai_compat"`, `EMBED_UPSTREAM_URL: "http://vllm.ml.svc.cluster.local:8000/v1/embeddings"` (or Ollama `:11434`, TEI `:8080`), `EMBED_UPSTREAM_MODEL: "bge-m3"`, `EMBED_UPSTREAM_ENCODING_FORMAT: "none"`, optional `EMBED_QUERY_PREFIX: "query: "` and `EMBED_DOC_PREFIX: "passage: "`.
+4. **Update `svc-embed-egress` `NetworkPolicy` (Required!)**:
+
+!!! warning "Base `svc-embed-egress` Blocks Internet Egress"
+    The base `deploy/k8s/base/networkpolicy.yaml` restricts `svc-embed` strictly to CoreDNS (`53`/`5353`) and bundled RustFS (`9000`) to keep local Harrier ONNX air-gapped. If you enable `EMBED_BACKEND=openai_compat` against an **external cloud provider** (OpenAI, Azure OpenAI, Gemini) without extending `svc-embed-egress`, outbound `POST /v1/embeddings` calls will time out (`504`/`503`).
+
+Patch `NetworkPolicy/svc-embed-egress` in your overlay to allow **only** the required upstream egress while keeping PostgreSQL (`5432`) and private/CGNAT/loopback/metadata (`169.254.0.0/16`) CIDRs blocked:
+
+```yaml
+# External cloud provider (OpenAI / Azure OpenAI / Gemini) — JSON 6902 patch on NetworkPolicy/svc-embed-egress
+# (same hardened ipBlock pattern used in deploy/k8s/overlays/external-s3/patch-networkpolicy-external-s3.yaml;
+#  narrow cidr further to your egress gateway or provider IP range where possible)
+- op: add
+  path: /spec/egress/-
+  value:
+    to:
+      - ipBlock:
+          cidr: 0.0.0.0/0
+          except:
+            - 10.0.0.0/8
+            - 100.64.0.0/10
+            - 127.0.0.0/8
+            - 172.16.0.0/12
+            - 192.168.0.0/16
+            - 169.254.0.0/16
+    ports:
+      - protocol: TCP
+        port: 443
+```
+
+For an **in-cluster** Ollama / vLLM / TEI deployment, prefer a targeted `namespaceSelector` + `podSelector` rule on the model server's TCP port (e.g. `11434`, `8000`, or `8080`) instead of opening public `TCP 443`.
+
+## 5. Expose Ingress with TLS
 
 Expose only:
 

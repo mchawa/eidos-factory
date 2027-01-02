@@ -19,6 +19,9 @@ c4_context:
     - name: "S3-Compatible Object Storage (RustFS / S3 / GCS / R2)"
       role: "Immutable content-addressed .zst/.gz SQLite snapshot store and optional Harrier ONNX model cache"
       protocol: "HTTPS / S3 SigV4 Path-Style"
+    - name: "OpenAI-Compatible Embedding Endpoint (Optional)"
+      role: "Optional external or self-hosted /v1/embeddings HTTP provider (OpenAI, Azure OpenAI, Gemini, Ollama, vLLM, TEI) invoked by svc-embed over httpx + orjson when EMBED_BACKEND=openai_compat (zero LLM SDKs)"
+      protocol: "HTTP(S) / JSON"
 
 import_boundaries:
   tier_rules:
@@ -68,17 +71,19 @@ decisions:
 C4Context
   title System Context for Eidos Factory (C4 Level 1)
   Person(operator, "Factory Operator", "Manages 100+ repos, bulk imports, indexing jobs, scoped tokens, and settings")
-  Person(developer, "Developer / CI Client", "Pulls immutable per-SHA index snapshots and queries warm Harrier embeddings")
-  System(factory, "Eidos Factory", "Stateless multi-repo index snapshot & warm Harrier ONNX embedding platform")
+  Person(developer, "Developer / CI Client", "Pulls immutable per-SHA index snapshots and queries warm embeddings")
+  System(factory, "Eidos Factory", "Stateless multi-repo index snapshot & warm embedding platform")
   System_Ext(eidos, "Eidos CLI", "Deterministic AST/spec SQLite indexing and static portal build in worker-indexer")
   System_Ext(forge, "GitHub / GitLab", "Git repository host and authenticated push webhook sender")
-  System_Ext(s3, "RustFS / S3 Object Storage", "Immutable content-addressed .zst/.gz snapshot store and optional model cache")
+  System_Ext(s3, "RustFS / S3 Object Storage", "Immutable content-addressed .zst/.gz snapshot store and optional Harrier model cache")
+  System_Ext(openai_embed, "OpenAI-Compatible Provider", "Optional /v1/embeddings HTTP upstream when EMBED_BACKEND=openai_compat")
 
   Rel(operator, factory, "Configures repos, tokens, jobs, and settings via Web Console")
   Rel(developer, factory, "Downloads snapshots and requests embeddings with scoped read tokens")
   Rel(factory, eidos, "Runs incremental indexing and portal builds in worker-indexer")
   Rel(forge, factory, "Delivers signed push webhooks; serves shallow Git mirrors")
   Rel(factory, s3, "Streams immutable snapshots and syncs optional Harrier model cache")
+  Rel(factory, openai_embed, "Optional zero-SDK httpx /v1/embeddings calls from svc-embed")
 ```
 
 ## 2. Container Overview (C4 Level 2)

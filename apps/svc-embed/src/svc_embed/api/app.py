@@ -28,10 +28,12 @@ from svc_embed.config.settings import (
     DEFAULT_MODEL_SYNC_RETRY_SECONDS,
     INTERNAL_TOKEN_ENV,
     SERVICE_NAME,
+    EmbedBackendType,
     _parse_float_env,
     load_svc_embed_settings,
 )
 from svc_embed.services.model_sync import ModelSyncResult, sync_model_cache_from_store
+from svc_embed.services.openai_compat import OpenAICompatEmbedBackend
 from svc_embed.services.pool import (
     EmbeddingPoolError,
     EmbeddingWorkerPool,
@@ -108,9 +110,14 @@ def _format_validation_error(exc: ValidationError | RequestValidationError) -> s
     return f"{loc}: {msg}" if loc else msg
 
 
-def _compute_model_sync_status(*, enabled: bool, sync_result: ModelSyncResult | None) -> float:
-    """Map model sync state to numeric gauge value (1=healthy/disabled, 0=awaiting_seed/retry, -1=integrity_error)."""
-    if not enabled:
+def _compute_model_sync_status(
+    *,
+    enabled: bool,
+    sync_result: ModelSyncResult | None,
+    skip_sync: bool = False,
+) -> float:
+    """Map model sync state to numeric gauge value (1=healthy/disabled/skipped, 0=awaiting_seed/retry, -1=integrity_error)."""
+    if not enabled or skip_sync:
         return 1.0
     if sync_result is None:
         return 0.0
@@ -123,7 +130,7 @@ def _compute_model_sync_status(*, enabled: bool, sync_result: ModelSyncResult | 
 
 def build_svc_embed_app(
     *,
-    pool: EmbeddingWorkerPool | None = None,
+    pool: EmbeddingWorkerPool | OpenAICompatEmbedBackend | None = None,
     internal_token: str | None = None,
     host_env: Mapping[str, str] | None = None,
     metrics: MetricsRegistry | None = None,
@@ -191,14 +198,25 @@ def build_svc_embed_app(
         "Model cache sync status (1=synced or disabled, 0=awaiting_seed or transient retry, -1=integrity_error).",
     )
 
+    resolved_pool: EmbeddingWorkerPool | OpenAICompatEmbedBackend
     if pool is None:
-        resolved_pool = create_pool_from_env(
-            env_source,
-            on_restart=worker_restarts_total.inc,
-            on_queue_depth_change=queue_depth_gauge.set,
-            on_queue_rejected=queue_rejected_total.inc,
-            on_ready_workers_change=workers_ready_gauge.set,
-        )
+        settings = load_svc_embed_settings(env_source)
+        if settings.backend == "openai_compat":
+            resolved_pool = OpenAICompatEmbedBackend.from_settings(
+                settings,
+                on_restart=worker_restarts_total.inc,
+                on_queue_depth_change=queue_depth_gauge.set,
+                on_queue_rejected=queue_rejected_total.inc,
+                on_ready_workers_change=workers_ready_gauge.set,
+            )
+        else:
+            resolved_pool = create_pool_from_env(
+                env_source,
+                on_restart=worker_restarts_total.inc,
+                on_queue_depth_change=queue_depth_gauge.set,
+                on_queue_rejected=queue_rejected_total.inc,
+                on_ready_workers_change=workers_ready_gauge.set,
+            )
     else:
         resolved_pool = pool
         resolved_pool.attach_callbacks(
@@ -208,11 +226,25 @@ def build_svc_embed_app(
             on_ready_workers_change=workers_ready_gauge.set,
         )
 
+    backend_name: EmbedBackendType = (
+        "openai_compat" if isinstance(resolved_pool, OpenAICompatEmbedBackend) else "harrier"
+    )
     workers_total_gauge.set(resolved_pool.num_workers)
     workers_ready_gauge.set(resolved_pool.workers_ready)
     queue_depth_gauge.set(resolved_pool.queue_depth)
-    model_sync_status_gauge.set(_compute_model_sync_status(enabled=resolved_pool.enabled, sync_result=None))
-    resolved_expected_variant = resolved_pool.variant or env_source.get("EIDOS_SEMANTIC_VARIANT", "").strip() or None
+    skip_model_sync = isinstance(resolved_pool, OpenAICompatEmbedBackend)
+    model_sync_status_gauge.set(
+        _compute_model_sync_status(
+            enabled=resolved_pool.enabled,
+            sync_result=None,
+            skip_sync=skip_model_sync,
+        )
+    )
+    resolved_expected_variant = (
+        None
+        if skip_model_sync
+        else (resolved_pool.variant or env_source.get("EIDOS_SEMANTIC_VARIANT", "").strip() or None)
+    )
 
     def _resolve_expected_token() -> str:
         if internal_token is not None:
@@ -222,7 +254,7 @@ def build_svc_embed_app(
     @contextlib.asynccontextmanager
     async def _lifespan(fastapi_app: FastAPI) -> AsyncGenerator[None]:
         sync_retry_task: asyncio.Task[None] | None = None
-        if not resolved_pool.enabled:
+        if not resolved_pool.enabled or isinstance(resolved_pool, OpenAICompatEmbedBackend):
             fastapi_app.state.model_sync_result = ModelSyncResult(attempted=False, succeeded=True)
             model_sync_status_gauge.set(1.0)
             if warm_on_startup:
@@ -327,6 +359,7 @@ def build_svc_embed_app(
             return ReadyResponse(
                 status="not_ready",
                 service=SERVICE_NAME,
+                backend=backend_name,
                 enabled=bool(status_info["enabled"]),
                 ready=False,
                 workers_ready=0,
@@ -344,6 +377,7 @@ def build_svc_embed_app(
         return ReadyResponse(
             status="ready" if is_ready else "not_ready",
             service=SERVICE_NAME,
+            backend=backend_name,
             enabled=bool(status_info["enabled"]),
             ready=is_ready,
             workers_ready=int(status_info["workers_ready"]),
@@ -359,7 +393,11 @@ def build_svc_embed_app(
         workers_total_gauge.set(resolved_pool.num_workers)
         queue_depth_gauge.set(resolved_pool.queue_depth)
         model_sync_status_gauge.set(
-            _compute_model_sync_status(enabled=resolved_pool.enabled, sync_result=app.state.model_sync_result)
+            _compute_model_sync_status(
+                enabled=resolved_pool.enabled,
+                sync_result=app.state.model_sync_result,
+                skip_sync=skip_model_sync,
+            )
         )
         return PlainTextResponse(registry.render_prometheus(), media_type=CONTENT_TYPE_PROMETHEUS)
 
@@ -430,7 +468,7 @@ def build_svc_embed_app(
 
 
 def serve_svc_embed(*, host: str = "127.0.0.1", port: int = 8082) -> None:
-    """Start the DB-free warm Harrier ONNX embedding pool HTTP server."""
+    """Start the DB-free svc-embed HTTP server."""
     settings = load_svc_embed_settings()
     configure_json_logging(SERVICE_NAME, level=settings.log_level)
     app = build_svc_embed_app()

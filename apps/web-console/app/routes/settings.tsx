@@ -1984,7 +1984,7 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
               />
             </div>
             <div className="flex flex-wrap items-center gap-1.5 mono text-xs text-foreground">
-              <span>{overview?.embed_service?.model_id ?? "Harrier ONNX"}</span>
+              <span>{overview?.embed_service?.model_id ?? "Embedding service"}</span>
               {typeof overview?.embed_service?.workers_ready === "number" && (
                 <Badge variant="neutral">
                   {overview.embed_service.workers_ready}/
@@ -2000,7 +2000,7 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
               className="mono truncate text-xs text-muted-foreground"
               title={overview?.embed_service?.error ?? undefined}
             >
-              {overview?.embed_service?.error ?? "Isolated Harrier ONNX pool"}
+              {overview?.embed_service?.error ?? "Isolated embedding pool"}
             </span>
           </CardContent>
         </Card>
@@ -2059,7 +2059,7 @@ export default function ServerSettingsPage({ loaderData }: Route.ComponentProps)
                     className="mt-0.5 accent-primary"
                   />
                   <span className="flex flex-col gap-0.5">
-                    <span>Enable Harrier ONNX Embeddings</span>
+                    <span>Enable Semantic Embeddings</span>
                     <span className="font-normal text-muted-foreground">
                       Enables semantic embedding sync during snapshot builds via{" "}
                       <code className="mono">svc-embed</code>.

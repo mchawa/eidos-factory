@@ -6,7 +6,12 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from svc_embed.config.settings import DEFAULT_MAX_EMBED_BATCH_SIZE, DEFAULT_MAX_EMBED_TEXT_CHARS
+from svc_embed.config.settings import (
+    DEFAULT_EMBED_BACKEND,
+    DEFAULT_MAX_EMBED_BATCH_SIZE,
+    DEFAULT_MAX_EMBED_TEXT_CHARS,
+    EmbedBackendType,
+)
 
 
 class HealthResponse(BaseModel):
@@ -26,6 +31,7 @@ class ReadyResponse(BaseModel):
 
     status: Literal["ready", "not_ready"]
     service: str
+    backend: EmbedBackendType = DEFAULT_EMBED_BACKEND
     enabled: bool
     ready: bool
     workers_ready: int = Field(ge=0)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from svc_embed.config.settings import (
+    DEFAULT_EMBED_BACKEND,
     DEFAULT_EMBED_WORKERS,
     DEFAULT_LOG_LEVEL,
     DEFAULT_MAX_EMBED_BATCH_SIZE,
@@ -13,13 +14,18 @@ from svc_embed.config.settings import (
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
     DEFAULT_SEMANTIC_VARIANT,
     DEFAULT_STARTUP_TIMEOUT_SECONDS,
+    DEFAULT_UPSTREAM_API_KEY_HEADER,
+    DEFAULT_UPSTREAM_ENCODING_FORMAT,
     INTERNAL_TOKEN_ENV,
     SERVICE_NAME,
+    EmbedBackendType,
     SvcEmbedSettings,
+    UpstreamEncodingFormat,
     load_svc_embed_settings,
 )
 
 __all__ = [
+    "DEFAULT_EMBED_BACKEND",
     "DEFAULT_EMBED_WORKERS",
     "DEFAULT_LOG_LEVEL",
     "DEFAULT_MAX_EMBED_BATCH_SIZE",
@@ -30,8 +36,12 @@ __all__ = [
     "DEFAULT_REQUEST_TIMEOUT_SECONDS",
     "DEFAULT_SEMANTIC_VARIANT",
     "DEFAULT_STARTUP_TIMEOUT_SECONDS",
+    "DEFAULT_UPSTREAM_API_KEY_HEADER",
+    "DEFAULT_UPSTREAM_ENCODING_FORMAT",
     "INTERNAL_TOKEN_ENV",
     "SERVICE_NAME",
+    "EmbedBackendType",
     "SvcEmbedSettings",
+    "UpstreamEncodingFormat",
     "load_svc_embed_settings",
 ]

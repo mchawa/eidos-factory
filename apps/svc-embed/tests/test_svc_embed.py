@@ -189,7 +189,7 @@ def test_svc_embed_internal_auth_bounds_and_503_degradation(tmp_path: Path) -> N
     assert isinstance(raw_spec, dict)
     spec = cast(dict[str, Any], raw_spec)
     assert spec["openapi"] == "3.1.0"
-    assert spec["info"]["version"] == "1.0.0"
+    assert spec["info"]["version"] == "1.1.0"
     assert set(spec["paths"].keys()) == {"/healthz", "/readyz", "/metrics", "/v1/embed"}
     assert "get" in spec["paths"]["/healthz"]
     assert "get" in spec["paths"]["/readyz"]
@@ -273,6 +273,7 @@ def test_svc_embed_internal_auth_bounds_and_503_degradation(tmp_path: Path) -> N
                 rz_cold = await client.get("/readyz")
                 assert rz_cold.status_code == 503
                 cold_body = rz_cold.json()
+                assert cold_body["backend"] == "harrier"
                 assert cold_body["enabled"] is True
                 assert cold_body["ready"] is False
                 assert cold_body["workers_ready"] == 0
@@ -285,6 +286,7 @@ def test_svc_embed_internal_auth_bounds_and_503_degradation(tmp_path: Path) -> N
                 rz_warm = await client.get("/readyz")
                 assert rz_warm.status_code == 200
                 warm_body = rz_warm.json()
+                assert warm_body["backend"] == "harrier"
                 assert warm_body["enabled"] is True
                 assert warm_body["ready"] is True
                 assert warm_body["workers_ready"] == 2
