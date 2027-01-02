@@ -567,8 +567,9 @@ def test_cancel_during_worktree_enter_offloads_cleanup_off_event_loop(tmp_path: 
             requested_sha: str | None = None,
             branch: str | None = None,
             history_depth: int = 500,
+            credential_profile: object = None,
         ) -> Generator[CheckedOutWorktree]:
-            del repo, requested_sha, branch, history_depth
+            del repo, requested_sha, branch, history_depth, credential_profile
             enter_started.set()
             assert allow_enter_finish.wait(timeout=5.0)
             try:

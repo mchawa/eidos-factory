@@ -77,7 +77,9 @@ import { formatBytes, formatNumber, formatRelativeAge, shortHash } from "~/lib/f
 import { requireAdminSession } from "~/lib/session.server";
 import type {
   AdminRepoItem,
+  ForgeCredentialRecord,
   IndexJobRecord,
+  RepoAuthMode,
   RepoForge,
   RepoSnapshotsResponse,
   ServerSettingsRecord,
@@ -90,6 +92,7 @@ import {
   validateEnvVarRef,
   validateHttpsCloneUrl,
   validateRepoSlug,
+  validateSecretFileRef,
 } from "~/lib/validation";
 
 const DEFAULT_PUBLIC_API_URL = "http://localhost:8081";
@@ -176,7 +179,7 @@ export async function loader({ request }: Route.LoaderArgs) {
   });
 
   try {
-    const [reposPage, settings] = await Promise.all([
+    const [reposPage, settings, credentialsPage] = await Promise.all([
       client.listRepos({
         q: q || undefined,
         forge: forge || undefined,
@@ -185,11 +188,16 @@ export async function loader({ request }: Route.LoaderArgs) {
         offset,
       }),
       client.getSettings().catch((): ServerSettingsRecord | null => null),
+      client.listCredentials({ limit: 500, offset: 0 }).catch((err) => {
+        rethrowIfAuthError(err, request);
+        return { items: [] as ForgeCredentialRecord[], total: 0, limit: 500, offset: 0 };
+      }),
     ]);
 
     return {
       repos: reposPage.items,
       total: reposPage.total,
+      credentials: credentialsPage.items,
       page,
       pageSize: PAGE_SIZE,
       filters: { q, forge, enabled: enabledParam },
@@ -278,9 +286,98 @@ export async function action({ request }: Route.ActionArgs) {
         return Response.json({ error: cloneUrlRes.error }, { status: 400 });
       }
 
+      const hasAuthMode = formData.has("auth_mode");
       const hasTokenEnvField = formData.has("token_env");
       let tokenEnvValue: string | null = null;
-      if (!isEdit || hasTokenEnvField) {
+      let credentialProfileId: number | null = null;
+      let githubAppId: number | null = null;
+      let githubAppInstallationId: number | null = null;
+      let githubAppPrivateKeyEnv: string | null = null;
+      let githubAppPrivateKeyFile: string | null = null;
+
+      if (hasAuthMode) {
+        const authModeRaw = String(formData.get("auth_mode") ?? "").trim().toLowerCase();
+        if (authModeRaw === "profile") {
+          if (forge === "bare_git") {
+            return Response.json(
+              { error: "Credential profiles are only supported for github or gitlab repositories." },
+              { status: 400 },
+            );
+          }
+          credentialProfileId = parseIntStrict(formData.get("credential_profile_id"), {
+            min: 1,
+            max: Number.MAX_SAFE_INTEGER,
+          });
+          if (credentialProfileId === null) {
+            return Response.json(
+              { error: "Select a reusable credential profile matching this forge." },
+              { status: 400 },
+            );
+          }
+        } else if (authModeRaw === "pat") {
+          const tokenEnvRes = validateEnvVarRef(
+            String(formData.get("token_env") ?? ""),
+            "token_env",
+          );
+          if (!tokenEnvRes.ok) {
+            return Response.json({ error: tokenEnvRes.error }, { status: 400 });
+          }
+          tokenEnvValue = tokenEnvRes.value;
+        } else if (authModeRaw === "github_app") {
+          if (forge !== "github") {
+            return Response.json(
+              { error: "GitHub App authentication is only supported for forge='github'." },
+              { status: 400 },
+            );
+          }
+          githubAppId = parseIntStrict(formData.get("github_app_id"), {
+            min: 1,
+            max: Number.MAX_SAFE_INTEGER,
+          });
+          if (githubAppId === null) {
+            return Response.json(
+              { error: "github_app_id must be a positive integer." },
+              { status: 400 },
+            );
+          }
+          githubAppInstallationId = parseIntStrict(formData.get("github_app_installation_id"), {
+            min: 1,
+            max: Number.MAX_SAFE_INTEGER,
+          });
+          if (githubAppInstallationId === null) {
+            return Response.json(
+              { error: "github_app_installation_id must be a positive integer." },
+              { status: 400 },
+            );
+          }
+          const keySource = String(formData.get("key_source") ?? "").trim().toLowerCase();
+          const rawKeyEnv =
+            keySource === "file" ? "" : String(formData.get("github_app_private_key_env") ?? "");
+          const rawKeyFile =
+            keySource === "env" ? "" : String(formData.get("github_app_private_key_file") ?? "");
+          const keyEnvRes = validateEnvVarRef(rawKeyEnv, "github_app_private_key_env");
+          if (!keyEnvRes.ok) {
+            return Response.json({ error: keyEnvRes.error }, { status: 400 });
+          }
+          const keyFileRes = validateSecretFileRef(rawKeyFile, "github_app_private_key_file");
+          if (!keyFileRes.ok) {
+            return Response.json({ error: keyFileRes.error }, { status: 400 });
+          }
+          if (Boolean(keyEnvRes.value) === Boolean(keyFileRes.value)) {
+            return Response.json(
+              {
+                error:
+                  "Specify exactly one of github_app_private_key_env or github_app_private_key_file.",
+              },
+              { status: 400 },
+            );
+          }
+          githubAppPrivateKeyEnv = keyEnvRes.value;
+          githubAppPrivateKeyFile = keyFileRes.value;
+        } else if (authModeRaw !== "none") {
+          return Response.json({ error: `Unsupported auth_mode '${authModeRaw}'.` }, { status: 400 });
+        }
+      } else if (!isEdit || hasTokenEnvField) {
         const tokenEnvRes = validateEnvVarRef(
           String(formData.get("token_env") ?? ""),
           "token_env",
@@ -349,6 +446,19 @@ export async function action({ request }: Route.ActionArgs) {
         );
       }
 
+      const authPayload = hasAuthMode
+        ? {
+            credential_profile_id: credentialProfileId,
+            token_env: tokenEnvValue,
+            github_app_id: githubAppId,
+            github_app_installation_id: githubAppInstallationId,
+            github_app_private_key_env: githubAppPrivateKeyEnv,
+            github_app_private_key_file: githubAppPrivateKeyFile,
+          }
+        : hasTokenEnvField
+          ? { token_env: tokenEnvValue }
+          : {};
+
       if (isEdit) {
         const rid = parseIntStrict(idRaw, { min: 1 });
         if (rid === null) {
@@ -359,7 +469,7 @@ export async function action({ request }: Route.ActionArgs) {
           default_branch: branchRes.value,
           ...(trackedRaw !== null ? { tracked_branches: trackedRes.value } : {}),
           clone_url: cloneUrlRes.value,
-          ...(hasTokenEnvField ? { token_env: tokenEnvValue } : {}),
+          ...authPayload,
           webhook_secret_env: webhookEnvRes.value,
           enabled,
           index_enabled: indexEnabled,
@@ -386,7 +496,7 @@ export async function action({ request }: Route.ActionArgs) {
         default_branch: branchRes.value,
         tracked_branches: trackedRes.value,
         clone_url: cloneUrlRes.value,
-        token_env: tokenEnvValue,
+        ...(hasAuthMode ? authPayload : { token_env: tokenEnvValue }),
         webhook_secret_env: webhookEnvRes.value,
         enabled,
         index_enabled: indexEnabled,
@@ -452,10 +562,12 @@ export async function action({ request }: Route.ActionArgs) {
 
 function RepoEditorSheet({
   repo,
+  credentials,
   onSuccess,
   onClose,
 }: {
   repo: AdminRepoItem | null;
+  credentials: ForgeCredentialRecord[];
   onSuccess: (message: string) => void;
   onClose: () => void;
 }) {
@@ -469,18 +581,41 @@ function RepoEditorSheet({
   const isSingleDefaultTracked =
     initialTrackedList.length === 1 && initialTrackedList[0] === initialDefaultBranch;
 
-  const isGitHubAppRepo = Boolean(repo && repo.github_app_id != null);
-  const initialTokenEnv = repo ? (repo.token_env ?? "") : "GITHUB_TOKEN";
+  const initialAuthMode: RepoAuthMode =
+    repo?.credential_profile_id != null
+      ? "profile"
+      : repo?.github_app_id != null
+        ? "github_app"
+        : repo?.token_env
+          ? "pat"
+          : isEdit
+            ? "none"
+            : "pat";
+  const initialKeySource: "env" | "file" = repo?.github_app_private_key_file ? "file" : "env";
+
   const [forge, setForge] = useState<RepoForge>(repo?.forge ?? "github");
+  const [authMode, setAuthMode] = useState<RepoAuthMode>(initialAuthMode);
+  const [credentialProfileId, setCredentialProfileId] = useState<string>(
+    repo?.credential_profile_id != null ? String(repo.credential_profile_id) : "",
+  );
   const [defaultBranch, setDefaultBranch] = useState(initialDefaultBranch);
   const [trackedBranches, setTrackedBranches] = useState(initialTrackedList.join(", "));
   const [trackedEdited, setTrackedEdited] = useState(false);
-  const [tokenEnv, setTokenEnv] = useState(initialTokenEnv);
+  const [tokenEnv, setTokenEnv] = useState(repo ? (repo.token_env ?? "") : "GITHUB_TOKEN");
+  const [appId, setAppId] = useState(
+    repo?.github_app_id != null ? String(repo.github_app_id) : "",
+  );
+  const [installId, setInstallId] = useState(
+    repo?.github_app_installation_id != null ? String(repo.github_app_installation_id) : "",
+  );
+  const [keySource, setKeySource] = useState<"env" | "file">(initialKeySource);
+  const [keyEnv, setKeyEnv] = useState(repo?.github_app_private_key_env ?? "");
+  const [keyFile, setKeyFile] = useState(repo?.github_app_private_key_file ?? "");
   const [webhookSecretEnv, setWebhookSecretEnv] = useState(
     repo ? (repo.webhook_secret_env ?? "") : "GITHUB_WEBHOOK_SECRET",
   );
-  const tokenEnvChanged = tokenEnv.trim() !== initialTokenEnv.trim();
 
+  const matchingProfiles = credentials.filter((c) => c.forge === forge);
   const busy = fetcher.state !== "idle";
 
   useEffect(() => {
@@ -499,37 +634,14 @@ function RepoEditorSheet({
             {isEdit ? `Edit Repository: ${repo.slug}` : "Add Indexed Repository"}
           </SheetTitle>
           <SheetDescription>
-            Store HTTPS clone URLs and uppercase environment variable references only — never raw
-            tokens or webhook secrets.
+            Store HTTPS clone URLs, reusable credential profile IDs, uppercase environment variable
+            names, or allowed mounted secret-file paths — never raw tokens or PEM keys.
           </SheetDescription>
         </SheetHeader>
         <SheetBody>
           {fetcher.data?.error && (
             <Alert variant="danger" role="alert">
               <AlertDescription>{fetcher.data.error}</AlertDescription>
-            </Alert>
-          )}
-          {isGitHubAppRepo && repo && (
-            <Alert id="repo-github-app-notice" variant="info" role="status">
-              <Shield aria-hidden="true" />
-              <AlertDescription>
-                <span>
-                  Authenticated via{" "}
-                  <strong className="mono font-semibold">
-                    GitHub App #{repo.github_app_id}
-                    {repo.github_app_installation_id != null
-                      ? ` (inst #${repo.github_app_installation_id})`
-                      : ""}
-                  </strong>
-                  {repo.github_app_private_key_env
-                    ? ` (key env: ${repo.github_app_private_key_env})`
-                    : repo.github_app_private_key_file
-                      ? ` (key file: ${repo.github_app_private_key_file})`
-                      : ""}
-                  . Manage GitHub App settings via Bulk Import or the Admin API;{" "}
-                  <code className="mono">token_env</code> is omitted unless explicitly changed.
-                </span>
-              </AlertDescription>
             </Alert>
           )}
           <fetcher.Form method="post" action="/?index" className="flex flex-col gap-4">
@@ -560,6 +672,17 @@ function RepoEditorSheet({
                     onChange={(e) => {
                       const next = e.target.value as RepoForge;
                       setForge(next);
+                      if (next === "bare_git" && authMode === "profile") {
+                        setAuthMode("pat");
+                        setCredentialProfileId("");
+                      } else if (next !== "github" && authMode === "github_app") {
+                        setAuthMode("pat");
+                      } else if (credentialProfileId) {
+                        const stillValid = credentials.some(
+                          (c) => String(c.id) === credentialProfileId && c.forge === next,
+                        );
+                        if (!stillValid) setCredentialProfileId("");
+                      }
                       if (!isEdit) {
                         if (next === "gitlab") {
                           setTokenEnv("GITLAB_TOKEN");
@@ -645,18 +768,22 @@ function RepoEditorSheet({
               </Field>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <Field>
-                  <FieldLabel htmlFor="repo-token-env">Git Token Env Var</FieldLabel>
-                  <Input
-                    id="repo-token-env"
-                    name={!isEdit || tokenEnvChanged ? "token_env" : undefined}
-                    className="font-mono text-xs"
-                    autoCorrect="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                    value={tokenEnv}
-                    onChange={(e) => setTokenEnv(e.target.value)}
-                    placeholder={isGitHubAppRepo ? "Managed by GitHub App" : "GITHUB_TOKEN"}
-                  />
+                  <FieldLabel htmlFor="repo-auth-mode">Authentication Mode</FieldLabel>
+                  <NativeSelect
+                    id="repo-auth-mode"
+                    name="auth_mode"
+                    value={authMode}
+                    onChange={(e) => setAuthMode(e.target.value as RepoAuthMode)}
+                  >
+                    <option value="none">None (public repository)</option>
+                    {forge !== "bare_git" && (
+                      <option value="profile">Credential Profile (reusable)</option>
+                    )}
+                    <option value="pat">Inline PAT (token_env)</option>
+                    {forge === "github" && (
+                      <option value="github_app">Inline GitHub App</option>
+                    )}
+                  </NativeSelect>
                 </Field>
                 <Field>
                   <FieldLabel htmlFor="repo-webhook-env">Webhook Secret Env Var</FieldLabel>
@@ -673,6 +800,133 @@ function RepoEditorSheet({
                   />
                 </Field>
               </div>
+
+              {authMode === "profile" && (
+                <Field>
+                  <FieldLabel htmlFor="repo-credential-profile-id">
+                    Credential Profile ({forge})
+                  </FieldLabel>
+                  <NativeSelect
+                    id="repo-credential-profile-id"
+                    name="credential_profile_id"
+                    value={credentialProfileId}
+                    onChange={(e) => setCredentialProfileId(e.target.value)}
+                    required
+                  >
+                    <option value="">Select a {forge} credential profile…</option>
+                    {repo?.credential_profile_id != null &&
+                      repo.forge === forge &&
+                      !matchingProfiles.some((p) => p.id === repo.credential_profile_id) && (
+                        <option value={String(repo.credential_profile_id)}>
+                          {repo.credential_profile_name ?? `#${repo.credential_profile_id}`}
+                        </option>
+                      )}
+                    {matchingProfiles.map((profile) => (
+                      <option key={profile.id} value={String(profile.id)}>
+                        {profile.name} ({profile.auth_kind === "github_app" ? "GitHub App" : "PAT"})
+                      </option>
+                    ))}
+                  </NativeSelect>
+                  <FieldDescription>
+                    Manage reusable profiles in{" "}
+                    <Link to="/settings?tab=credentials" className="font-medium hover:underline">
+                      Settings → Credentials
+                    </Link>
+                    . Conflicting inline fields are cleared automatically on save.
+                  </FieldDescription>
+                </Field>
+              )}
+
+              {authMode === "pat" && (
+                <Field>
+                  <FieldLabel htmlFor="repo-token-env">Git Token Env Var</FieldLabel>
+                  <Input
+                    id="repo-token-env"
+                    name="token_env"
+                    className="font-mono text-xs"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    value={tokenEnv}
+                    onChange={(e) => setTokenEnv(e.target.value)}
+                    placeholder={forge === "gitlab" ? "GITLAB_TOKEN" : "GITHUB_TOKEN"}
+                  />
+                </Field>
+              )}
+
+              {authMode === "github_app" && forge === "github" && (
+                <div className="flex flex-col gap-3 rounded-sm border border-border bg-secondary/40 p-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <Field>
+                      <FieldLabel htmlFor="repo-gh-app-id">GitHub App ID</FieldLabel>
+                      <Input
+                        id="repo-gh-app-id"
+                        name="github_app_id"
+                        type="number"
+                        min={1}
+                        className="font-mono text-xs"
+                        value={appId}
+                        onChange={(e) => setAppId(e.target.value)}
+                        required
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="repo-gh-inst-id">Installation ID</FieldLabel>
+                      <Input
+                        id="repo-gh-inst-id"
+                        name="github_app_installation_id"
+                        type="number"
+                        min={1}
+                        className="font-mono text-xs"
+                        value={installId}
+                        onChange={(e) => setInstallId(e.target.value)}
+                        required
+                      />
+                    </Field>
+                  </div>
+                  <Field>
+                    <FieldLabel htmlFor="repo-gh-key-source">Private Key Reference Type</FieldLabel>
+                    <NativeSelect
+                      id="repo-gh-key-source"
+                      name="key_source"
+                      value={keySource}
+                      onChange={(e) => setKeySource(e.target.value as "env" | "file")}
+                    >
+                      <option value="env">Environment variable (PEM)</option>
+                      <option value="file">Mounted secret file path</option>
+                    </NativeSelect>
+                  </Field>
+                  {keySource === "env" ? (
+                    <Field>
+                      <FieldLabel htmlFor="repo-gh-key-env">Private Key Env Var</FieldLabel>
+                      <Input
+                        id="repo-gh-key-env"
+                        name="github_app_private_key_env"
+                        className="font-mono text-xs"
+                        spellCheck={false}
+                        value={keyEnv}
+                        onChange={(e) => setKeyEnv(e.target.value)}
+                        placeholder="GITHUB_APP_PRIVATE_KEY"
+                        required
+                      />
+                    </Field>
+                  ) : (
+                    <Field>
+                      <FieldLabel htmlFor="repo-gh-key-file">Private Key Secret File Path</FieldLabel>
+                      <Input
+                        id="repo-gh-key-file"
+                        name="github_app_private_key_file"
+                        className="font-mono text-xs"
+                        spellCheck={false}
+                        value={keyFile}
+                        onChange={(e) => setKeyFile(e.target.value)}
+                        placeholder="/run/secrets/eidos-factory/github-app.pem"
+                        required
+                      />
+                    </Field>
+                  )}
+                </div>
+              )}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <Field>
                   <FieldLabel htmlFor="repo-history-depth">History Depth</FieldLabel>
@@ -1244,7 +1498,7 @@ function RepoPortalHistorySheet({
 }
 
 export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) {
-  const { repos, total, page, pageSize, filters, settings, serverNowMs } = loaderData;
+  const { repos, total, credentials = [], page, pageSize, filters, settings, serverNowMs } = loaderData;
   const { overview } = useOutletContext<ConsoleOutletContext>();
   const [, setSearchParams] = useSearchParams();
   const rebuildFetcher = useFetcher<ReposActionResult>();
@@ -1695,7 +1949,14 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-col gap-0.5 font-mono text-[11.5px] text-ink-secondary">
-                          {repo.github_app_id != null ? (
+                          {repo.credential_profile_id != null ? (
+                            <Badge variant="info" className="w-fit font-mono text-[11px]">
+                              Profile: {repo.credential_profile_name ?? `#${repo.credential_profile_id}`}
+                              {repo.credential_profile_auth_kind
+                                ? ` (${repo.credential_profile_auth_kind === "github_app" ? "GitHub App" : "PAT"})`
+                                : ""}
+                            </Badge>
+                          ) : repo.github_app_id != null ? (
                             <>
                               <Badge variant="info" className="w-fit font-mono text-[11px]">
                                 GitHub App #{repo.github_app_id}
@@ -2142,6 +2403,7 @@ export default function ReposOverviewPage({ loaderData }: Route.ComponentProps) 
         <RepoEditorSheet
           key={repoDialog === "new" ? "new" : repoDialog.id}
           repo={repoDialog === "new" ? null : repoDialog}
+          credentials={credentials}
           onSuccess={(message) => setBanner({ kind: "success", text: message })}
           onClose={() => setRepoDialog(null)}
         />

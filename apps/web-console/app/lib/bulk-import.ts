@@ -383,6 +383,14 @@ function validateRepoEntry(entry: unknown, index: number): { ok: true; repo: Rep
     return { ok: true, value: parsed };
   };
 
+  const credProfileRes = parseOptionalInt(
+    obj.credential_profile_id,
+    "credential_profile_id",
+    1,
+    Number.MAX_SAFE_INTEGER,
+  );
+  if (!credProfileRes.ok) return credProfileRes;
+
   const appIdRes = parseOptionalInt(obj.github_app_id, "github_app_id", 1, Number.MAX_SAFE_INTEGER);
   if (!appIdRes.ok) return appIdRes;
   const appInstIdRes = parseOptionalInt(
@@ -412,6 +420,20 @@ function validateRepoEntry(entry: unknown, index: number): { ok: true; repo: Rep
     appInstIdRes.value !== null ||
     appKeyEnvRes.value !== null ||
     appKeyFileRes.value !== null;
+  if (credProfileRes.value !== null) {
+    if (forge === "bare_git") {
+      return {
+        ok: false,
+        error: `${prefix} (${slugRes.value}): credential_profile_id is only supported for github or gitlab repositories.`,
+      };
+    }
+    if (tokenEnvRes.value !== null || hasGitHubApp) {
+      return {
+        ok: false,
+        error: `${prefix} (${slugRes.value}): configure either 'credential_profile_id' or inline credentials ('token_env' / 'github_app_*'), not both.`,
+      };
+    }
+  }
   if (hasGitHubApp) {
     if (forge !== "github") {
       return {
@@ -491,6 +513,7 @@ function validateRepoEntry(entry: unknown, index: number): { ok: true; repo: Rep
       default_branch: branchRes.value,
       ...(trackedBranches !== undefined ? { tracked_branches: trackedBranches } : {}),
       clone_url: cloneUrlRes.value,
+      ...(credProfileRes.value !== null ? { credential_profile_id: credProfileRes.value } : {}),
       token_env: tokenEnvRes.value,
       webhook_secret_env: webhookEnvRes.value,
       ...(hasGitHubApp

@@ -1057,7 +1057,7 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
     expect(await screen.findByText("Updated discovery source github:acme-eng.")).toBeInTheDocument();
   }, 15_000);
 
-  it("renders GitHub App badge in repo table, shows read-only notice in RepoEditorSheet, and omits unchanged token_env on edit", async () => {
+  it("renders GitHub App badge in repo table, exposes interactive 4-mode auth editor, and preserves legacy FormData fallback", async () => {
     const user = userEvent.setup();
     const submitted: Array<Record<string, string>> = [];
     const githubAppRepo: AdminRepoItem = {
@@ -1070,6 +1070,17 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
       github_app_installation_id: 202,
       github_app_private_key_env: null,
       github_app_private_key_file: "/var/run/secrets/eidos-factory/github-app/private-key.pem",
+      auth_mode: "github_app",
+    };
+    const profileRepo: AdminRepoItem = {
+      ...SAMPLE_REPOS[0]!,
+      id: 10,
+      slug: "acme/profile-repo",
+      token_env: null,
+      credential_profile_id: 7,
+      credential_profile_name: "acme-gh-app",
+      credential_profile_auth_kind: "github_app",
+      auth_mode: "profile",
     };
 
     const AppStub = createRoutesStub([
@@ -1089,8 +1100,26 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
             Component: ReposOverviewPage,
             HydrateFallback: () => null,
             loader: () => ({
-              repos: [githubAppRepo],
-              total: 1,
+              repos: [githubAppRepo, profileRepo],
+              credentials: [
+                {
+                  id: 7,
+                  name: "acme-gh-app",
+                  forge: "github",
+                  auth_kind: "github_app",
+                  api_base_url: null,
+                  token_env: null,
+                  github_app_id: 500,
+                  github_app_installation_id: 600,
+                  github_app_private_key_env: "GH_APP_KEY",
+                  github_app_private_key_file: null,
+                  repos_count: 1,
+                  discovery_sources_count: 0,
+                  created_at: "2027-01-01T00:00:00Z",
+                  updated_at: "2027-01-01T00:00:00Z",
+                },
+              ],
+              total: 2,
               page: 1,
               pageSize: 50,
               filters: { q: "", forge: "", enabled: "" },
@@ -1115,24 +1144,70 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
     expect(
       screen.getByText("key file: /var/run/secrets/eidos-factory/github-app/private-key.pem"),
     ).toBeInTheDocument();
+    expect(screen.getByText("Profile: acme-gh-app (GitHub App)")).toBeInTheDocument();
     expect(screen.queryByText("token: —")).not.toBeInTheDocument();
 
-    // Open edit drawer and verify read-only GitHub App info notice + omitted token_env on save
+    // Open edit drawer and verify 4-mode auth editor is pre-selected to inline github_app with existing refs
     await user.click(screen.getByRole("button", { name: "Edit repository acme/app-auth-repo" }));
     const editDialog = await screen.findByRole("dialog");
-    expect(within(editDialog).getByText(/Authenticated via/i)).toBeInTheDocument();
-    expect(within(editDialog).getByText("GitHub App #101 (inst #202)")).toBeInTheDocument();
-    expect(within(editDialog).getByText(/token_env/i)).toBeInTheDocument();
+    const authSelect = within(editDialog).getByLabelText("Authentication Mode") as HTMLSelectElement;
+    expect(authSelect.value).toBe("github_app");
+    expect((within(editDialog).getByLabelText("GitHub App ID") as HTMLInputElement).value).toBe("101");
+    expect((within(editDialog).getByLabelText("Installation ID") as HTMLInputElement).value).toBe("202");
 
+    // Switch to reusable Credential Profile and save
+    await user.selectOptions(authSelect, "profile");
+    const profSelect = within(editDialog).getByLabelText("Credential Profile (github)") as HTMLSelectElement;
+    await user.selectOptions(profSelect, "7");
     await user.click(within(editDialog).getByRole("button", { name: "Save Repository" }));
     await waitFor(() => {
       expect(submitted).toHaveLength(1);
     });
     expect(submitted[0]?.intent).toBe("save_repo");
     expect(submitted[0]?.repo_id).toBe("9");
-    expect("token_env" in (submitted[0] ?? {})).toBe(false);
+    expect(submitted[0]?.auth_mode).toBe("profile");
+    expect(submitted[0]?.credential_profile_id).toBe("7");
 
-    // Server action also omits token_env from upstream PATCH JSON when absent from FormData
+    // Server action clears conflicting inline fields when auth_mode='profile'
+    await withAdminCookie(async (cookie) => {
+      let patchBody: Record<string, unknown> | null = null;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        if (String(input).includes("/v1/admin/repos/9") && init?.method === "PATCH") {
+          patchBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return Response.json(profileRepo);
+        }
+        return Response.json({});
+      });
+      const fd = new FormData();
+      fd.set("intent", "save_repo");
+      fd.set("repo_id", "9");
+      fd.set("forge", "github");
+      fd.set("default_branch", "main");
+      fd.set("auth_mode", "profile");
+      fd.set("credential_profile_id", "7");
+      fd.set("enabled", "on");
+      fd.set("index_enabled", "on");
+      const res = await reposAction({
+        request: new Request("http://console.local/", {
+          method: "POST",
+          headers: { Cookie: cookie },
+          body: fd,
+        }),
+        params: {},
+        context: {},
+      } as never);
+      expect(res).toMatchObject({ ok: true });
+      expect(patchBody).toMatchObject({
+        credential_profile_id: 7,
+        token_env: null,
+        github_app_id: null,
+        github_app_installation_id: null,
+        github_app_private_key_env: null,
+        github_app_private_key_file: null,
+      });
+    });
+
+    // Legacy FormData callers omitting auth_mode still omit token_env from upstream PATCH JSON
     await withAdminCookie(async (cookie) => {
       let patchBody: Record<string, unknown> | null = null;
       vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -1787,6 +1862,329 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
         ),
       ).toBe(true);
     });
+  });
+
+  it("manages reusable forge credential profiles on /settings?tab=credentials, surfaces 409 delete conflict, and links discovery webhook_token_env", async () => {
+    const sampleCred = {
+      id: 7,
+      name: "acme-gh-app",
+      forge: "github" as const,
+      auth_kind: "github_app" as const,
+      api_base_url: "https://api.github.com",
+      token_env: null,
+      github_app_id: 101,
+      github_app_installation_id: 202,
+      github_app_private_key_env: "GH_APP_KEY",
+      github_app_private_key_file: null,
+      repos_count: 2,
+      discovery_sources_count: 1,
+      created_at: "2027-01-01T00:00:00Z",
+      updated_at: "2027-01-01T00:00:00Z",
+    };
+
+    await withAdminCookie(async (cookie) => {
+      const seenBodies: Array<{ url: string; method: string; body: unknown }> = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        seenBodies.push({ url, method, body });
+        if (url.includes("/v1/admin/credentials/7") && method === "DELETE") {
+          return Response.json(
+            { error: "Credential profile 7 is in use by 2 repo(s) and 1 discovery source(s)." },
+            { status: 409 },
+          );
+        }
+        if (url.includes("/v1/admin/credentials/7") && method === "PATCH") {
+          return Response.json({ ...sampleCred, name: "acme-gh-app-v2" });
+        }
+        if (url.includes("/v1/admin/credentials") && method === "POST") {
+          return Response.json(sampleCred, { status: 201 });
+        }
+        if (url.includes("/v1/admin/credentials")) {
+          return Response.json({ items: [sampleCred], total: 1, limit: 200, offset: 0 });
+        }
+        if (url.includes("/v1/admin/discovery-sources") && method === "POST") {
+          return Response.json({
+            ...SAMPLE_DISCOVERY_SOURCE,
+            token_env: null,
+            credential_profile_id: 7,
+            credential_profile_name: "acme-gh-app",
+            webhook_token_env: "GH_WH_TOKEN",
+            auth_mode: "profile",
+          });
+        }
+        if (url.includes("/v1/admin/discovery-sources")) {
+          return Response.json({ items: [], total: 0 });
+        }
+        if (url.includes("/v1/admin/settings")) {
+          return Response.json(SAMPLE_SETTINGS);
+        }
+        if (url.includes("/v1/admin/overview")) {
+          return Response.json(SAMPLE_OVERVIEW);
+        }
+        return Response.json({ items: [], total: 0 });
+      });
+
+      const loaded = await settingsLoader({
+        request: new Request("http://console.local/settings?tab=credentials", {
+          headers: { Cookie: cookie },
+        }),
+        params: {},
+        context: {},
+      } as never);
+      expect(loaded.credentials).toHaveLength(1);
+      expect(loaded.credentials[0]?.name).toBe("acme-gh-app");
+
+      // create_credential (GitHub App env)
+      const createFd = new FormData();
+      createFd.set("intent", "create_credential");
+      createFd.set("name", "acme-gh-app");
+      createFd.set("forge", "github");
+      createFd.set("auth_kind", "github_app");
+      createFd.set("api_base_url", "https://api.github.com");
+      createFd.set("github_app_id", "101");
+      createFd.set("github_app_installation_id", "202");
+      createFd.set("key_source_kind", "env");
+      createFd.set("github_app_private_key_env", "GH_APP_KEY");
+      expect(
+        await settingsAction({
+          request: new Request("http://console.local/settings", {
+            method: "POST",
+            headers: { Cookie: cookie },
+            body: createFd,
+          }),
+          params: {},
+          context: {},
+        } as never),
+      ).toMatchObject({ ok: true, intent: "create_credential" });
+
+      // delete_credential returns 409 conflict cleanly without throwing
+      const delFd = new FormData();
+      delFd.set("intent", "delete_credential");
+      delFd.set("credential_id", "7");
+      const delRes = (await settingsAction({
+        request: new Request("http://console.local/settings", {
+          method: "POST",
+          headers: { Cookie: cookie },
+          body: delFd,
+        }),
+        params: {},
+        context: {},
+      } as never)) as Response;
+      expect(delRes.status).toBe(409);
+
+      // create_discovery_source with profile + webhook_token_env clears inline token_env
+      const discFd = new FormData();
+      discFd.set("intent", "create_discovery_source");
+      discFd.set("forge", "github");
+      discFd.set("org_or_group", "acme-eng");
+      discFd.set("auth_mode", "profile");
+      discFd.set("credential_profile_id", "7");
+      discFd.set("webhook_token_env", "GH_WH_TOKEN");
+      discFd.set("webhook_secret_env", "GITHUB_WEBHOOK_SECRET");
+      discFd.set("sync_interval_seconds", "3600");
+      expect(
+        await settingsAction({
+          request: new Request("http://console.local/settings", {
+            method: "POST",
+            headers: { Cookie: cookie },
+            body: discFd,
+          }),
+          params: {},
+          context: {},
+        } as never),
+      ).toMatchObject({ ok: true, intent: "create_discovery_source" });
+      const discPost = seenBodies.find(
+        (b) => b.url.includes("/v1/admin/discovery-sources") && b.method === "POST",
+      );
+      expect(discPost?.body).toMatchObject({
+        credential_profile_id: 7,
+        token_env: null,
+        webhook_token_env: "GH_WH_TOKEN",
+      });
+    });
+
+    // Render /settings?tab=credentials and assert profile row & usage counts appear
+    const Stub = createRoutesStub([
+      {
+        path: "/",
+        Component: ConsoleLayout,
+        HydrateFallback: () => null,
+        loader: () => ({
+          actor: "ops@acme",
+          expiresAt: "2026-12-31T00:00:00Z",
+          overview: SAMPLE_OVERVIEW,
+          backendError: null,
+        }),
+        children: [
+          {
+            path: "settings",
+            Component: ServerSettingsPage,
+            HydrateFallback: () => null,
+            loader: () => ({
+              settings: SAMPLE_SETTINGS,
+              overview: SAMPLE_OVERVIEW,
+              audit: [],
+              auditTotal: 0,
+              page: 1,
+              pageSize: 50,
+              filters: { actor: "", action: "", target_type: "" },
+              credentials: [sampleCred],
+              credentialsTotal: 1,
+              discoverySources: [
+                {
+                  ...SAMPLE_DISCOVERY_SOURCE,
+                  token_env: null,
+                  credential_profile_id: 7,
+                  credential_profile_name: "acme-gh-app",
+                  credential_profile_auth_kind: "github_app" as const,
+                  webhook_token_env: "GH_WH_TOKEN",
+                  auth_mode: "profile" as const,
+                },
+              ],
+              discoveryTotal: 1,
+              serverNowMs: Date.parse("2027-01-01T00:00:00Z"),
+            }),
+          },
+        ],
+      },
+    ]);
+    render(<Stub initialEntries={["/settings?tab=credentials"]} />);
+    const credNameCell = await screen.findByText("acme-gh-app");
+    expect(credNameCell).toBeInTheDocument();
+    const credRow = credNameCell.closest("tr");
+    expect(credRow).not.toBeNull();
+    expect(within(credRow!).getByText(/2 repos/i)).toBeInTheDocument();
+    expect(within(credRow!).getByText(/1 source/i)).toBeInTheDocument();
+  });
+
+  it("surfaces listCredentials errors on /settings?tab=credentials and renders fallback options when profile is absent", async () => {
+    const user = userEvent.setup();
+    await withAdminCookie(async (cookie) => {
+      const seenUrls: string[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        seenUrls.push(url);
+        if (url.includes("/v1/admin/credentials")) {
+          return Response.json({ error: "backend credentials unavailable" }, { status: 500 });
+        }
+        if (url.includes("/v1/admin/discovery-sources")) {
+          return Response.json({ items: [], total: 0 });
+        }
+        if (url.includes("/v1/admin/settings")) {
+          return Response.json(SAMPLE_SETTINGS);
+        }
+        if (url.includes("/v1/admin/overview")) {
+          return Response.json(SAMPLE_OVERVIEW);
+        }
+        return Response.json({ items: [], total: 0 });
+      });
+
+      const loaded = await settingsLoader({
+        request: new Request("http://console.local/settings?tab=credentials", {
+          headers: { Cookie: cookie },
+        }),
+        params: {},
+        context: {},
+      } as never);
+      expect(loaded.credentials).toEqual([]);
+      expect(loaded.credentialsError).toContain("backend credentials unavailable");
+      expect(seenUrls.some((u) => u.includes("/v1/admin/credentials") && u.includes("limit=500"))).toBe(true);
+    });
+
+    const SettingsErrStub = createRoutesStub([
+      {
+        path: "/",
+        Component: ConsoleLayout,
+        HydrateFallback: () => null,
+        loader: () => ({
+          actor: "ops@acme",
+          expiresAt: "2026-12-31T00:00:00Z",
+          overview: SAMPLE_OVERVIEW,
+          backendError: null,
+        }),
+        children: [
+          {
+            index: true,
+            Component: ReposOverviewPage,
+            HydrateFallback: () => null,
+            loader: () => ({
+              repos: [
+                {
+                  ...SAMPLE_REPOS[0]!,
+                  forge: "github" as const,
+                  token_env: null,
+                  credential_profile_id: 99,
+                  credential_profile_name: null,
+                  credential_profile_auth_kind: "pat" as const,
+                  auth_mode: "profile" as const,
+                },
+              ],
+              total: 1,
+              page: 1,
+              pageSize: 50,
+              filters: { q: "", forge: "", enabled: "" },
+              settings: SAMPLE_SETTINGS,
+              credentials: [],
+              serverNowMs: Date.parse("2027-01-01T00:00:00Z"),
+            }),
+          },
+          {
+            path: "settings",
+            Component: ServerSettingsPage,
+            HydrateFallback: () => null,
+            loader: () => ({
+              settings: SAMPLE_SETTINGS,
+              overview: SAMPLE_OVERVIEW,
+              audit: [],
+              auditTotal: 0,
+              page: 1,
+              pageSize: 50,
+              filters: { actor: "", action: "", targetType: "" },
+              credentials: [],
+              credentialsTotal: 0,
+              credentialsError: "backend credentials unavailable",
+              discoverySources: [
+                {
+                  ...SAMPLE_DISCOVERY_SOURCE,
+                  token_env: null,
+                  credential_profile_id: 42,
+                  credential_profile_name: "missing-named-profile",
+                  credential_profile_auth_kind: "github_app" as const,
+                  auth_mode: "profile" as const,
+                },
+              ],
+              discoveryTotal: 1,
+              serverNowMs: Date.parse("2027-01-01T00:00:00Z"),
+            }),
+          },
+        ],
+      },
+    ]);
+
+    const { unmount } = render(<SettingsErrStub initialEntries={["/settings?tab=credentials"]} />);
+    expect(await screen.findByText(/Credentials \(!\)/)).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("backend credentials unavailable");
+    expect(screen.getByText(/Unable to load credential profiles/i)).toBeInTheDocument();
+    unmount();
+
+    const { unmount: unmountDisc } = render(<SettingsErrStub initialEntries={["/settings?tab=discovery"]} />);
+    const editSourceBtn = await screen.findByRole("button", {
+      name: `Edit discovery source ${SAMPLE_DISCOVERY_SOURCE.org_or_group}`,
+    });
+    await user.click(editSourceBtn);
+    const discSelect = await screen.findByLabelText(/Credential Profile \(github\)/i);
+    expect(within(discSelect).getByRole("option", { name: /missing-named-profile/i })).toHaveValue("42");
+    unmountDisc();
+
+    render(<SettingsErrStub initialEntries={["/"]} />);
+    const editRepoBtn = await screen.findByRole("button", {
+      name: `Edit repository ${SAMPLE_REPOS[0]!.slug}`,
+    });
+    await user.click(editRepoBtn);
+    const repoSelect = await screen.findByLabelText(/Credential Profile \(github\)/i);
+    expect(within(repoSelect).getByRole("option", { name: /#99/ })).toHaveValue("99");
   });
 
   it("test_portal_branch_links_snapshots_route_and_history_sheet", async () => {

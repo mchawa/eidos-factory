@@ -8,12 +8,13 @@ import logging
 import math
 import random
 import re
-from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Protocol
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 import httpx
 
@@ -22,17 +23,24 @@ from factory_core.db.types import (
     MAX_DISCOVERY_REGEX_TARGET_LEN,
     DiscoveryForgeKind,
     DiscoverySourceRecord,
+    ForgeCredentialRecord,
     compile_safe_regex,
     truncate_error_message,
 )
 from factory_core.security import (
+    GitHubAppAuthConfig,
     default_clone_url_for_repo,
-    redact_secret,
+    normalize_github_api_base_url,
     resolve_secret_env,
+    url_origin,
+    validate_api_base_origin_match,
+    validate_auth_profile_exclusivity,
     validate_branch_name,
     validate_clone_url,
+    validate_forge_credential_profile,
     validate_repo_slug,
 )
+from factory_core.security import redact_secrets as redact_secret_values
 from worker_indexer.api.health import IndexerMetrics
 from worker_indexer.config.settings import (
     DEFAULT_DISCOVERY_BASE_BACKOFF_SECONDS,
@@ -43,6 +51,7 @@ from worker_indexer.config.settings import (
     DEFAULT_DISCOVERY_TICK_SECONDS,
 )
 from worker_indexer.repositories import WorkerIndexerRepository
+from worker_indexer.services.github_app import GitHubAppTokenManager
 
 _logger = logging.getLogger(__name__)
 
@@ -120,6 +129,19 @@ class DiscoveryCycleResult:
     results: tuple[DiscoverySyncResult, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class ResolvedRequestAuth:
+    """Per-request auth headers, secret values to redact, and optional cached-token invalidation callback."""
+
+    headers: Mapping[str, str]
+    redact_secrets: tuple[str, ...]
+    from_cache: bool = False
+    invalidate: Callable[[], None] | None = None
+
+
+RequestAuthProvider = Callable[[], Awaitable[ResolvedRequestAuth]]
+
+
 class ForgeAuthHeaderProvider(Protocol):
     """Extensible auth-header hook (defaults to env-var PATs; allows future GitHub App installation tokens)."""
 
@@ -137,6 +159,7 @@ class ForgeDiscoveryClient(Protocol):
         *,
         headers: Mapping[str, str],
         redact_secrets: tuple[str, ...],
+        auth_headers_provider: RequestAuthProvider | None = None,
     ) -> list[DiscoveredRepo]: ...
 
     async def has_eidos_dir(
@@ -146,6 +169,7 @@ class ForgeDiscoveryClient(Protocol):
         *,
         headers: Mapping[str, str],
         redact_secrets: tuple[str, ...],
+        auth_headers_provider: RequestAuthProvider | None = None,
     ) -> bool: ...
 
     async def ensure_push_webhook(
@@ -157,27 +181,18 @@ class ForgeDiscoveryClient(Protocol):
         webhook_secret: str,
         headers: Mapping[str, str],
         redact_secrets: tuple[str, ...],
+        auth_headers_provider: RequestAuthProvider | None = None,
     ) -> str:
         """Ensure push webhook exists and is active; return 'verified', 'created', or 'updated'."""
         ...
 
 
 def _redact_all(text: str, secrets: tuple[str, ...]) -> str:
-    out = text
-    for secret in secrets:
-        if secret:
-            out = redact_secret(out, secret)
-    return out
+    return redact_secret_values(text, secrets)
 
 
 def _origin_tuple(url: str) -> tuple[str, str, int | None]:
-    parsed = urlsplit(url)
-    host = (parsed.hostname or "").lower()
-    scheme = parsed.scheme.lower()
-    port = parsed.port
-    if port is None:
-        port = 443 if scheme == "https" else 80 if scheme == "http" else None
-    return (scheme, host, port)
+    return url_origin(url)
 
 
 def _parse_json_response(
@@ -249,18 +264,7 @@ def _extract_next_github_link(link_header: str | None) -> str | None:
 
 
 def _resolve_github_api_base(api_base_url: str | None) -> str:
-    if not api_base_url or not api_base_url.strip():
-        return GITHUB_DEFAULT_API_BASE
-    cleaned = api_base_url.strip().rstrip("/")
-    parsed = urlsplit(cleaned)
-    hostname = (parsed.hostname or "").lower()
-    if hostname == "github.com":
-        return GITHUB_DEFAULT_API_BASE
-    if hostname == "api.github.com" or (hostname.startswith("api.") and hostname.endswith(".ghe.com")):
-        return cleaned
-    if not parsed.path or parsed.path == "/":
-        return f"{cleaned}/api/v3"
-    return cleaned
+    return normalize_github_api_base_url(api_base_url)
 
 
 def _resolve_gitlab_api_base(api_base_url: str | None) -> str:
@@ -278,6 +282,9 @@ async def _request_with_retry(
     url: str,
     *,
     headers: Mapping[str, str],
+    auth_provider: RequestAuthProvider | None = None,
+    header_builder: Callable[[Mapping[str, str]], dict[str, str]] | None = None,
+    on_secrets: Callable[[tuple[str, ...]], None] | None = None,
     json_body: dict[str, object] | None = None,
     params: Mapping[str, str | int] | None = None,
     expected_origin: tuple[str, str, int | None],
@@ -291,12 +298,26 @@ async def _request_with_retry(
         raise ForgeDiscoveryError("Refusing cross-origin forge API request.")
 
     attempt = 0
+    auth_refreshed = False
     while True:
+        resolved_auth: ResolvedRequestAuth | None = None
+        if auth_provider is not None:
+            resolved_auth = await auth_provider()
+            if on_secrets is not None and resolved_auth.redact_secrets:
+                on_secrets(resolved_auth.redact_secrets)
+            req_headers = (
+                header_builder(resolved_auth.headers) if header_builder is not None else dict(resolved_auth.headers)
+            )
+            cur_secrets = (*redact_secrets, *resolved_auth.redact_secrets)
+        else:
+            req_headers = header_builder(headers) if header_builder is not None else dict(headers)
+            cur_secrets = redact_secrets
+
         try:
             response = await client.request(
                 method,
                 url,
-                headers=headers,
+                headers=req_headers,
                 json=json_body,
                 params=params,
                 follow_redirects=False,
@@ -304,11 +325,22 @@ async def _request_with_retry(
         except httpx.TransportError as exc:
             if attempt >= max_retries:
                 raise ForgeDiscoveryError(
-                    _redact_all(f"Forge API transport error for {method} {url}: {exc}", redact_secrets)
+                    _redact_all(f"Forge API transport error for {method} {url}: {exc}", cur_secrets)
                 ) from exc
             delay = min(max_retry_sleep_seconds, float(2**attempt))
             attempt += 1
             await sleep_fn(delay)
+            continue
+
+        if (
+            response.status_code == 401
+            and resolved_auth is not None
+            and resolved_auth.from_cache
+            and resolved_auth.invalidate is not None
+            and not auth_refreshed
+        ):
+            auth_refreshed = True
+            resolved_auth.invalidate()
             continue
 
         if _is_rate_limited(response):
@@ -317,7 +349,7 @@ async def _request_with_retry(
                 raise ForgeRateLimitError(
                     _redact_all(
                         f"Forge API rate limit exceeded (HTTP {response.status_code}); retry after {int(retry_after)}s.",
-                        redact_secrets,
+                        cur_secrets,
                     ),
                     retry_after_seconds=retry_after,
                 )
@@ -325,7 +357,7 @@ async def _request_with_retry(
                 raise ForgeRateLimitError(
                     _redact_all(
                         f"Forge API rate limit exceeded after {attempt + 1} attempts (HTTP {response.status_code}).",
-                        redact_secrets,
+                        cur_secrets,
                     ),
                     retry_after_seconds=retry_after,
                 )
@@ -337,7 +369,7 @@ async def _request_with_retry(
         if 500 <= response.status_code < 600:
             if attempt >= max_retries:
                 raise ForgeDiscoveryError(
-                    _redact_all(f"Forge API returned HTTP {response.status_code} for {method} {url}.", redact_secrets)
+                    _redact_all(f"Forge API returned HTTP {response.status_code} for {method} {url}.", cur_secrets)
                 )
             delay = min(max_retry_sleep_seconds, float(2**attempt))
             attempt += 1
@@ -347,8 +379,23 @@ async def _request_with_retry(
         return response
 
 
+def _make_secret_collector(initial: tuple[str, ...]) -> tuple[list[str], Callable[[tuple[str, ...]], None]]:
+    collected: list[str] = list(initial)
+    seen: set[str] = set(initial)
+
+    def _add(items: tuple[str, ...]) -> None:
+        for item in items:
+            if item and item not in seen:
+                seen.add(item)
+                collected.append(item)
+
+    return collected, _add
+
+
 class GitHubDiscoveryClient:
     """Paginated GitHub REST v3 discovery client with rate-limit retry and same-origin Link enforcement."""
+
+    supports_auth_provider: bool = True
 
     def __init__(
         self,
@@ -380,10 +427,11 @@ class GitHubDiscoveryClient:
         *,
         headers: Mapping[str, str],
         redact_secrets: tuple[str, ...],
+        auth_headers_provider: RequestAuthProvider | None = None,
     ) -> list[DiscoveredRepo]:
         api_base = _resolve_github_api_base(source.api_base_url)
         expected_origin = _origin_tuple(api_base)
-        req_headers = self._base_headers(headers)
+        collected_secrets, add_secrets = _make_secret_collector(redact_secrets)
         next_url: str | None = f"{api_base}/orgs/{quote(source.org_or_group, safe='')}/repos?per_page=100&type=all"
         seen_urls: set[str] = set()
         results: list[DiscoveredRepo] = []
@@ -399,25 +447,29 @@ class GitHubDiscoveryClient:
                 self._http,
                 "GET",
                 next_url,
-                headers=req_headers,
+                headers=headers,
+                auth_provider=auth_headers_provider,
+                header_builder=self._base_headers,
+                on_secrets=add_secrets,
                 expected_origin=expected_origin,
-                redact_secrets=redact_secrets,
+                redact_secrets=tuple(collected_secrets),
                 clock=self._clock,
                 sleep_fn=self._sleep,
                 max_retries=self._max_retries,
                 max_retry_sleep_seconds=self._max_retry_sleep_seconds,
             )
+            cur_secrets = tuple(collected_secrets)
             if resp.status_code != 200:
                 raise ForgeDiscoveryError(
                     _redact_all(
                         f"GitHub org listing failed with HTTP {resp.status_code} for '{source.org_or_group}'.",
-                        redact_secrets,
+                        cur_secrets,
                     )
                 )
             payload = _parse_json_response(
                 resp,
                 context=f"GitHub org listing for '{source.org_or_group}'",
-                redact_secrets=redact_secrets,
+                redact_secrets=cur_secrets,
             )
             if not isinstance(payload, list):
                 raise ForgeDiscoveryError("Unexpected non-list response from GitHub org repos endpoint.")
@@ -474,28 +526,34 @@ class GitHubDiscoveryClient:
         *,
         headers: Mapping[str, str],
         redact_secrets: tuple[str, ...],
+        auth_headers_provider: RequestAuthProvider | None = None,
     ) -> bool:
         api_base = _resolve_github_api_base(source.api_base_url)
         expected_origin = _origin_tuple(api_base)
+        collected_secrets, add_secrets = _make_secret_collector(redact_secrets)
         url = f"{api_base}/repos/{repo.slug}/contents/eidos"
         resp = await _request_with_retry(
             self._http,
             "GET",
             url,
-            headers=self._base_headers(headers),
+            headers=headers,
+            auth_provider=auth_headers_provider,
+            header_builder=self._base_headers,
+            on_secrets=add_secrets,
             params={"ref": repo.default_branch},
             expected_origin=expected_origin,
-            redact_secrets=redact_secrets,
+            redact_secrets=tuple(collected_secrets),
             clock=self._clock,
             sleep_fn=self._sleep,
             max_retries=self._max_retries,
             max_retry_sleep_seconds=self._max_retry_sleep_seconds,
         )
+        cur_secrets = tuple(collected_secrets)
         if resp.status_code == 200:
             body = _parse_json_response(
                 resp,
                 context=f"GitHub eidos/ check for '{repo.slug}'",
-                redact_secrets=redact_secrets,
+                redact_secrets=cur_secrets,
             )
             return isinstance(body, list)
         if resp.status_code == 404:
@@ -503,7 +561,7 @@ class GitHubDiscoveryClient:
         raise ForgeDiscoveryError(
             _redact_all(
                 f"GitHub eidos/ check failed with HTTP {resp.status_code} for '{repo.slug}'.",
-                redact_secrets,
+                cur_secrets,
             )
         )
 
@@ -516,36 +574,40 @@ class GitHubDiscoveryClient:
         webhook_secret: str,
         headers: Mapping[str, str],
         redact_secrets: tuple[str, ...],
+        auth_headers_provider: RequestAuthProvider | None = None,
     ) -> str:
         api_base = _resolve_github_api_base(source.api_base_url)
         expected_origin = _origin_tuple(api_base)
-        all_secrets = (*redact_secrets, webhook_secret)
-        req_headers = self._base_headers(headers)
+        collected_secrets, add_secrets = _make_secret_collector((*redact_secrets, webhook_secret))
         list_url = f"{api_base}/repos/{repo.slug}/hooks"
         resp = await _request_with_retry(
             self._http,
             "GET",
             list_url,
-            headers=req_headers,
+            headers=headers,
+            auth_provider=auth_headers_provider,
+            header_builder=self._base_headers,
+            on_secrets=add_secrets,
             params={"per_page": 100},
             expected_origin=expected_origin,
-            redact_secrets=all_secrets,
+            redact_secrets=tuple(collected_secrets),
             clock=self._clock,
             sleep_fn=self._sleep,
             max_retries=self._max_retries,
             max_retry_sleep_seconds=self._max_retry_sleep_seconds,
         )
+        cur_secrets = tuple(collected_secrets)
         if resp.status_code != 200:
             raise ForgeDiscoveryError(
                 _redact_all(
                     f"GitHub webhook list failed with HTTP {resp.status_code} for '{repo.slug}'.",
-                    all_secrets,
+                    cur_secrets,
                 )
             )
         hooks = _parse_json_response(
             resp,
             context=f"GitHub webhook list for '{repo.slug}'",
-            redact_secrets=all_secrets,
+            redact_secrets=cur_secrets,
         )
         if isinstance(hooks, list):
             for hook in hooks:
@@ -572,7 +634,10 @@ class GitHubDiscoveryClient:
                     self._http,
                     "PATCH",
                     f"{list_url}/{hook_id}",
-                    headers=req_headers,
+                    headers=headers,
+                    auth_provider=auth_headers_provider,
+                    header_builder=self._base_headers,
+                    on_secrets=add_secrets,
                     json_body={
                         "active": True,
                         "events": merged_events,
@@ -584,7 +649,7 @@ class GitHubDiscoveryClient:
                         },
                     },
                     expected_origin=expected_origin,
-                    redact_secrets=all_secrets,
+                    redact_secrets=tuple(collected_secrets),
                     clock=self._clock,
                     sleep_fn=self._sleep,
                     max_retries=self._max_retries,
@@ -594,7 +659,7 @@ class GitHubDiscoveryClient:
                     raise ForgeDiscoveryError(
                         _redact_all(
                             f"GitHub webhook update failed with HTTP {patch_resp.status_code} for '{repo.slug}'.",
-                            all_secrets,
+                            tuple(collected_secrets),
                         )
                     )
                 return "updated"
@@ -603,7 +668,10 @@ class GitHubDiscoveryClient:
             self._http,
             "POST",
             list_url,
-            headers=req_headers,
+            headers=headers,
+            auth_provider=auth_headers_provider,
+            header_builder=self._base_headers,
+            on_secrets=add_secrets,
             json_body={
                 "name": "web",
                 "active": True,
@@ -616,7 +684,7 @@ class GitHubDiscoveryClient:
                 },
             },
             expected_origin=expected_origin,
-            redact_secrets=all_secrets,
+            redact_secrets=tuple(collected_secrets),
             clock=self._clock,
             sleep_fn=self._sleep,
             max_retries=0,
@@ -626,7 +694,7 @@ class GitHubDiscoveryClient:
             raise ForgeDiscoveryError(
                 _redact_all(
                     f"GitHub webhook creation failed with HTTP {create_resp.status_code} for '{repo.slug}'.",
-                    all_secrets,
+                    tuple(collected_secrets),
                 )
             )
         return "created"
@@ -634,6 +702,8 @@ class GitHubDiscoveryClient:
 
 class GitLabDiscoveryClient:
     """Paginated GitLab REST v4 discovery client supporting nested subgroups and push hook provisioning."""
+
+    supports_auth_provider: bool = True
 
     def __init__(
         self,
@@ -658,9 +728,11 @@ class GitLabDiscoveryClient:
         *,
         headers: Mapping[str, str],
         redact_secrets: tuple[str, ...],
+        auth_headers_provider: RequestAuthProvider | None = None,
     ) -> list[DiscoveredRepo]:
         api_base = _resolve_gitlab_api_base(source.api_base_url)
         expected_origin = _origin_tuple(api_base)
+        collected_secrets, add_secrets = _make_secret_collector(redact_secrets)
         encoded_group = quote(source.org_or_group, safe="")
         base_url = f"{api_base}/api/v4/groups/{encoded_group}/projects"
         page = 1
@@ -672,6 +744,8 @@ class GitLabDiscoveryClient:
                 "GET",
                 base_url,
                 headers=headers,
+                auth_provider=auth_headers_provider,
+                on_secrets=add_secrets,
                 params={
                     "include_subgroups": "true",
                     "with_shared": "false",
@@ -679,23 +753,24 @@ class GitLabDiscoveryClient:
                     "page": page,
                 },
                 expected_origin=expected_origin,
-                redact_secrets=redact_secrets,
+                redact_secrets=tuple(collected_secrets),
                 clock=self._clock,
                 sleep_fn=self._sleep,
                 max_retries=self._max_retries,
                 max_retry_sleep_seconds=self._max_retry_sleep_seconds,
             )
+            cur_secrets = tuple(collected_secrets)
             if resp.status_code != 200:
                 raise ForgeDiscoveryError(
                     _redact_all(
                         f"GitLab group listing failed with HTTP {resp.status_code} for '{source.org_or_group}'.",
-                        redact_secrets,
+                        cur_secrets,
                     )
                 )
             payload = _parse_json_response(
                 resp,
                 context=f"GitLab group listing for '{source.org_or_group}'",
-                redact_secrets=redact_secrets,
+                redact_secrets=cur_secrets,
             )
             if not isinstance(payload, list):
                 raise ForgeDiscoveryError("Unexpected non-list response from GitLab group projects endpoint.")
@@ -772,28 +847,33 @@ class GitLabDiscoveryClient:
         *,
         headers: Mapping[str, str],
         redact_secrets: tuple[str, ...],
+        auth_headers_provider: RequestAuthProvider | None = None,
     ) -> bool:
         api_base = _resolve_gitlab_api_base(source.api_base_url)
         expected_origin = _origin_tuple(api_base)
+        collected_secrets, add_secrets = _make_secret_collector(redact_secrets)
         url = f"{api_base}/api/v4/projects/{self._project_ref(repo)}/repository/tree"
         resp = await _request_with_retry(
             self._http,
             "GET",
             url,
             headers=headers,
+            auth_provider=auth_headers_provider,
+            on_secrets=add_secrets,
             params={"path": "eidos", "ref": repo.default_branch, "per_page": 1},
             expected_origin=expected_origin,
-            redact_secrets=redact_secrets,
+            redact_secrets=tuple(collected_secrets),
             clock=self._clock,
             sleep_fn=self._sleep,
             max_retries=self._max_retries,
             max_retry_sleep_seconds=self._max_retry_sleep_seconds,
         )
+        cur_secrets = tuple(collected_secrets)
         if resp.status_code == 200:
             body = _parse_json_response(
                 resp,
                 context=f"GitLab eidos/ check for '{repo.slug}'",
-                redact_secrets=redact_secrets,
+                redact_secrets=cur_secrets,
             )
             return isinstance(body, list) and len(body) > 0
         if resp.status_code == 404:
@@ -801,7 +881,7 @@ class GitLabDiscoveryClient:
         raise ForgeDiscoveryError(
             _redact_all(
                 f"GitLab eidos/ check failed with HTTP {resp.status_code} for '{repo.slug}'.",
-                redact_secrets,
+                cur_secrets,
             )
         )
 
@@ -814,35 +894,39 @@ class GitLabDiscoveryClient:
         webhook_secret: str,
         headers: Mapping[str, str],
         redact_secrets: tuple[str, ...],
+        auth_headers_provider: RequestAuthProvider | None = None,
     ) -> str:
         api_base = _resolve_gitlab_api_base(source.api_base_url)
         expected_origin = _origin_tuple(api_base)
-        all_secrets = (*redact_secrets, webhook_secret)
+        collected_secrets, add_secrets = _make_secret_collector((*redact_secrets, webhook_secret))
         hooks_url = f"{api_base}/api/v4/projects/{self._project_ref(repo)}/hooks"
         resp = await _request_with_retry(
             self._http,
             "GET",
             hooks_url,
             headers=headers,
+            auth_provider=auth_headers_provider,
+            on_secrets=add_secrets,
             params={"per_page": 100},
             expected_origin=expected_origin,
-            redact_secrets=all_secrets,
+            redact_secrets=tuple(collected_secrets),
             clock=self._clock,
             sleep_fn=self._sleep,
             max_retries=self._max_retries,
             max_retry_sleep_seconds=self._max_retry_sleep_seconds,
         )
+        cur_secrets = tuple(collected_secrets)
         if resp.status_code != 200:
             raise ForgeDiscoveryError(
                 _redact_all(
                     f"GitLab webhook list failed with HTTP {resp.status_code} for '{repo.slug}'.",
-                    all_secrets,
+                    cur_secrets,
                 )
             )
         hooks = _parse_json_response(
             resp,
             context=f"GitLab webhook list for '{repo.slug}'",
-            redact_secrets=all_secrets,
+            redact_secrets=cur_secrets,
         )
         if isinstance(hooks, list):
             for hook in hooks:
@@ -860,6 +944,8 @@ class GitLabDiscoveryClient:
                     "PUT",
                     f"{hooks_url}/{hook_id}",
                     headers=headers,
+                    auth_provider=auth_headers_provider,
+                    on_secrets=add_secrets,
                     json_body={
                         "url": webhook_url,
                         "token": webhook_secret,
@@ -867,7 +953,7 @@ class GitLabDiscoveryClient:
                         "enable_ssl_verification": True,
                     },
                     expected_origin=expected_origin,
-                    redact_secrets=all_secrets,
+                    redact_secrets=tuple(collected_secrets),
                     clock=self._clock,
                     sleep_fn=self._sleep,
                     max_retries=self._max_retries,
@@ -877,7 +963,7 @@ class GitLabDiscoveryClient:
                     raise ForgeDiscoveryError(
                         _redact_all(
                             f"GitLab webhook update failed with HTTP {update_resp.status_code} for '{repo.slug}'.",
-                            all_secrets,
+                            tuple(collected_secrets),
                         )
                     )
                 return "updated"
@@ -887,6 +973,8 @@ class GitLabDiscoveryClient:
             "POST",
             hooks_url,
             headers=headers,
+            auth_provider=auth_headers_provider,
+            on_secrets=add_secrets,
             json_body={
                 "url": webhook_url,
                 "token": webhook_secret,
@@ -894,7 +982,7 @@ class GitLabDiscoveryClient:
                 "enable_ssl_verification": True,
             },
             expected_origin=expected_origin,
-            redact_secrets=all_secrets,
+            redact_secrets=tuple(collected_secrets),
             clock=self._clock,
             sleep_fn=self._sleep,
             max_retries=0,
@@ -904,7 +992,7 @@ class GitLabDiscoveryClient:
             raise ForgeDiscoveryError(
                 _redact_all(
                     f"GitLab webhook creation failed with HTTP {create_resp.status_code} for '{repo.slug}'.",
-                    all_secrets,
+                    tuple(collected_secrets),
                 )
             )
         return "created"
@@ -922,7 +1010,9 @@ class DiscoveryRunner:
         github_client: ForgeDiscoveryClient | None = None,
         gitlab_client: ForgeDiscoveryClient | None = None,
         auth_header_provider: ForgeAuthHeaderProvider | None = None,
+        github_app_token_manager: GitHubAppTokenManager | None = None,
         allowed_secret_envs: frozenset[str] | None = None,
+        allowed_secret_file_dirs: Sequence[str | Path] | None = None,
         host_env: Mapping[str, str] | None = None,
         allow_private_clone_hosts: bool = False,
         allow_loopback_clone_hosts: bool = False,
@@ -973,10 +1063,14 @@ class DiscoveryRunner:
                 sleep_fn=self._sleep,
             )
         self._auth_header_provider = auth_header_provider
+        self._github_app_token_manager = github_app_token_manager
+        self._owns_token_manager = False
         self._allowed_secret_envs = allowed_secret_envs
+        self._allowed_secret_file_dirs = allowed_secret_file_dirs
         self._host_env = host_env
         self._allow_private_clone_hosts = bool(allow_private_clone_hosts)
         self._allow_loopback_clone_hosts = bool(allow_loopback_clone_hosts)
+        self._http_timeout_seconds = max(1.0, float(http_timeout_seconds))
         self.discovery_concurrency = int(discovery_concurrency)
         self.base_backoff_seconds = max(1, int(base_backoff_seconds))
         self.max_backoff_seconds = max(self.base_backoff_seconds, int(max_backoff_seconds))
@@ -987,6 +1081,21 @@ class DiscoveryRunner:
     async def aclose(self) -> None:
         if self._owns_http and self._http is not None:
             await self._http.aclose()
+        if self._owns_token_manager and self._github_app_token_manager is not None:
+            self._github_app_token_manager.close()
+
+    def _get_token_manager(self) -> GitHubAppTokenManager:
+        if self._github_app_token_manager is None:
+            self._github_app_token_manager = GitHubAppTokenManager(
+                allowed_secret_envs=self._allowed_secret_envs,
+                allowed_secret_file_dirs=self._allowed_secret_file_dirs,
+                host_env=self._host_env,
+                timeout_seconds=self._http_timeout_seconds,
+                allow_private_host=self._allow_private_clone_hosts,
+                allow_loopback=self._allow_loopback_clone_hosts,
+            )
+            self._owns_token_manager = True
+        return self._github_app_token_manager
 
     def _now(self) -> datetime:
         now = self._clock()
@@ -1015,6 +1124,23 @@ class DiscoveryRunner:
     def _client_for(self, forge: DiscoveryForgeKind) -> ForgeDiscoveryClient:
         return self._github_client if forge == "github" else self._gitlab_client
 
+    async def _resolve_credential_profile(self, source: DiscoverySourceRecord) -> ForgeCredentialRecord | None:
+        if source.credential_profile_id is None:
+            return None
+        profile = await self.state_store.get_forge_credential(source.credential_profile_id)
+        if profile is None:
+            raise ForgeDiscoveryError(
+                f"Credential profile {source.credential_profile_id} referenced by discovery source "
+                f"{source.id} was not found."
+            )
+        validate_auth_profile_exclusivity(
+            forge=source.forge,
+            credential_profile_id=source.credential_profile_id,
+            credential_profile_forge=profile.forge,
+            token_env=source.token_env,
+        )
+        return profile
+
     async def _resolve_auth_headers(self, source: DiscoverySourceRecord) -> tuple[dict[str, str], tuple[str, ...]]:
         if self._auth_header_provider is not None:
             return await self._auth_header_provider(source)
@@ -1028,6 +1154,82 @@ class DiscoveryRunner:
         if source.forge == "github":
             return {"Authorization": f"Bearer {token}"}, (token,)
         return {"PRIVATE-TOKEN": token}, (token,)
+
+    async def _resolve_source_auth(
+        self,
+        source: DiscoverySourceRecord,
+        *,
+        credential_profile: ForgeCredentialRecord | None,
+        effective_api_base: str | None,
+        defer_app_token_mint: bool = False,
+    ) -> tuple[dict[str, str], tuple[str, ...], GitHubAppAuthConfig | None, str | None, bool]:
+        if self._auth_header_provider is not None:
+            headers, secrets = await self._auth_header_provider(source)
+            return headers, secrets, None, None, False
+        if credential_profile is not None:
+            norm_api_base, norm_token_env, app_cfg = validate_forge_credential_profile(
+                forge=credential_profile.forge,
+                auth_kind=credential_profile.auth_kind,
+                api_base_url=credential_profile.api_base_url,
+                token_env=credential_profile.token_env,
+                app_id=credential_profile.github_app_id,
+                installation_id=credential_profile.github_app_installation_id,
+                private_key_env=credential_profile.github_app_private_key_env,
+                private_key_file=credential_profile.github_app_private_key_file,
+                allowed_envs=self._allowed_secret_envs,
+                allowed_secret_file_dirs=self._allowed_secret_file_dirs,
+                allow_private_host=self._allow_private_clone_hosts,
+                allow_loopback=self._allow_loopback_clone_hosts,
+            )
+            validate_api_base_origin_match(
+                forge=source.forge,
+                source_api_base_url=source.api_base_url,
+                profile_api_base_url=norm_api_base,
+            )
+            if app_cfg is not None:
+                token_api_base = _resolve_github_api_base(norm_api_base or effective_api_base)
+                if defer_app_token_mint:
+                    return {}, (), app_cfg, token_api_base, False
+                token, from_cache = await asyncio.to_thread(
+                    self._get_token_manager().get_installation_token,
+                    app_cfg,
+                    api_base_url=token_api_base,
+                )
+                return {"Authorization": f"Bearer {token}"}, (token,), app_cfg, token_api_base, from_cache
+            assert norm_token_env is not None
+            token = resolve_secret_env(
+                norm_token_env,
+                host_env=self._host_env,
+                allowed_envs=self._allowed_secret_envs,
+            )
+            if source.forge == "github":
+                return {"Authorization": f"Bearer {token}"}, (token,), None, None, False
+            return {"PRIVATE-TOKEN": token}, (token,), None, None, False
+        headers, secrets = await self._resolve_auth_headers(source)
+        return headers, secrets, None, None, False
+
+    def _resolve_webhook_auth_headers(
+        self,
+        source: DiscoverySourceRecord,
+        *,
+        fallback_headers: Mapping[str, str],
+        fallback_redact_secrets: tuple[str, ...],
+    ) -> tuple[dict[str, str] | None, tuple[str, ...], str | None]:
+        """Use least-privilege webhook_token_env strictly when set (fail closed); else reuse discovery auth."""
+        if not source.webhook_token_env:
+            return dict(fallback_headers), fallback_redact_secrets, None
+        try:
+            wh_token = resolve_secret_env(
+                source.webhook_token_env,
+                host_env=self._host_env,
+                allowed_envs=self._allowed_secret_envs,
+            )
+        except (KeyError, ValueError) as exc:
+            return None, fallback_redact_secrets, f"Webhook token env '{source.webhook_token_env}' unavailable: {exc}"
+        wh_headers = (
+            {"Authorization": f"Bearer {wh_token}"} if source.forge == "github" else {"PRIVATE-TOKEN": wh_token}
+        )
+        return wh_headers, (*fallback_redact_secrets, wh_token), None
 
     def _resolve_webhook_secret(self, source: DiscoverySourceRecord) -> tuple[str | None, str | None]:
         default_env = (
@@ -1047,24 +1249,79 @@ class DiscoveryRunner:
     async def sync_source(self, source: DiscoverySourceRecord) -> DiscoverySyncResult:
         """Synchronize one discovery source: enumerate, filter, upsert/enqueue, safe auto-disable, webhooks."""
         clear_before = source.sync_requested_at
-        redact_secrets: tuple[str, ...] = ()
+        seen_secrets, add_secrets = _make_secret_collector(())
         client = self._client_for(source.forge)
         actor = f"discovery-source:{source.id}"
+        effective_source = source
+        app_cfg: GitHubAppAuthConfig | None = None
+        token_api_base: str | None = None
+        discovery_auth_provider: RequestAuthProvider | None = None
+        headers: dict[str, str] = {}
 
         try:
-            if source.api_base_url:
-                validate_clone_url(
-                    source.api_base_url,
+            credential_profile = await self._resolve_credential_profile(source)
+            raw_effective_api_base = source.api_base_url or (
+                credential_profile.api_base_url if credential_profile is not None else None
+            )
+            effective_api_base: str | None = None
+            if raw_effective_api_base:
+                validated_api_base = validate_clone_url(
+                    raw_effective_api_base,
                     allow_local_paths=False,
                     allow_private_host=self._allow_private_clone_hosts,
                     allow_loopback=self._allow_loopback_clone_hosts,
                 )
+                effective_api_base = (
+                    _resolve_github_api_base(validated_api_base)
+                    if source.forge == "github"
+                    else _resolve_gitlab_api_base(validated_api_base)
+                )
             include_re = compile_safe_regex(source.include_regex, label="include_regex")
             exclude_re = compile_safe_regex(source.exclude_regex, label="exclude_regex")
-            headers, redact_secrets = await self._resolve_auth_headers(source)
-            enumerated = await client.list_repos(source, headers=headers, redact_secrets=redact_secrets)
+            supports_provider = bool(getattr(client, "supports_auth_provider", False))
+            headers, initial_secrets, app_cfg, token_api_base, _token_from_cache = await self._resolve_source_auth(
+                source,
+                credential_profile=credential_profile,
+                effective_api_base=effective_api_base,
+                defer_app_token_mint=supports_provider,
+            )
+            add_secrets(initial_secrets)
+            if token_api_base is not None:
+                effective_api_base = token_api_base
+            if effective_api_base != source.api_base_url:
+                effective_source = replace(source, api_base_url=effective_api_base)
+            if app_cfg is not None and token_api_base is not None:
+                mgr = self._get_token_manager()
+                pinned_app_cfg = app_cfg
+                pinned_api_base = token_api_base
+
+                async def _gh_app_auth_provider() -> ResolvedRequestAuth:
+                    tok, from_cache = await asyncio.to_thread(
+                        mgr.get_installation_token,
+                        pinned_app_cfg,
+                        api_base_url=pinned_api_base,
+                    )
+                    add_secrets((tok,))
+                    return ResolvedRequestAuth(
+                        headers={"Authorization": f"Bearer {tok}"},
+                        redact_secrets=(tok,),
+                        from_cache=from_cache,
+                        invalidate=lambda expected=tok: mgr.invalidate(
+                            pinned_app_cfg,
+                            api_base_url=pinned_api_base,
+                            expected_token=expected,
+                        ),
+                    )
+
+                discovery_auth_provider = _gh_app_auth_provider
+            enumerated = await client.list_repos(
+                effective_source,
+                headers=headers,
+                redact_secrets=tuple(seen_secrets),
+                auth_headers_provider=discovery_auth_provider,
+            )
         except ForgeRateLimitError as exc:
-            msg = truncate_error_message(_redact_all(str(exc), redact_secrets))
+            msg = truncate_error_message(_redact_all(str(exc), tuple(seen_secrets)))
             finished_at = self._now()
             next_at = self._backoff_at(source, finished_at, retry_after=exc.retry_after_seconds)
             await self.state_store.record_discovery_source_sync_result(
@@ -1088,7 +1345,7 @@ class DiscoveryRunner:
                 rate_limited=True,
             )
         except Exception as exc:
-            msg = truncate_error_message(_redact_all(str(exc) or exc.__class__.__name__, redact_secrets))
+            msg = truncate_error_message(_redact_all(str(exc) or exc.__class__.__name__, tuple(seen_secrets)))
             finished_at = self._now()
             next_at = self._backoff_at(source, finished_at)
             await self.state_store.record_discovery_source_sync_result(
@@ -1168,10 +1425,11 @@ class DiscoveryRunner:
             async def _check_eidos(repo_item: DiscoveredRepo) -> tuple[DiscoveredRepo, bool]:
                 async with semaphore:
                     exists = await client.has_eidos_dir(
-                        source,
+                        effective_source,
                         repo_item,
                         headers=headers,
-                        redact_secrets=redact_secrets,
+                        redact_secrets=tuple(seen_secrets),
+                        auth_headers_provider=discovery_auth_provider,
                     )
                     return repo_item, exists
 
@@ -1183,9 +1441,9 @@ class DiscoveryRunner:
                     rate_limited = True
                     if outcome.retry_after_seconds is not None:
                         rate_limit_retry_after = max(rate_limit_retry_after or 0.0, outcome.retry_after_seconds)
-                    check_errors.append(_redact_all(str(outcome), redact_secrets))
+                    check_errors.append(_redact_all(str(outcome), tuple(seen_secrets)))
                 elif isinstance(outcome, Exception):
-                    check_errors.append(_redact_all(f"{repo_item.slug}: {outcome}", redact_secrets))
+                    check_errors.append(_redact_all(f"{repo_item.slug}: {outcome}", tuple(seen_secrets)))
                 else:
                     checked_repo, has_eidos = outcome
                     if has_eidos:
@@ -1235,7 +1493,8 @@ class DiscoveryRunner:
                 slug=repo_item.slug,
                 default_branch=repo_item.default_branch,
                 clone_url=repo_item.clone_url,
-                token_env=source.token_env,
+                token_env=None if source.credential_profile_id is not None else source.token_env,
+                credential_profile_id=source.credential_profile_id,
                 webhook_secret_env=source.webhook_secret_env,
                 default_index_enabled=source.default_index_enabled,
             )
@@ -1269,6 +1528,7 @@ class DiscoveryRunner:
                         "forge": rec.forge,
                         "slug": rec.slug,
                         "default_branch": rec.default_branch,
+                        "credential_profile_id": rec.credential_profile_id,
                     },
                 )
             elif upsert_res.outcome == "enabled":
@@ -1363,47 +1623,63 @@ class DiscoveryRunner:
                 if secret_err or not webhook_secret:
                     webhook_errors.append(secret_err or "Webhook secret is not configured.")
                 else:
-                    webhook_target = f"{public_api_url}/webhooks/{source.forge}"
-
-                    async def _ensure_hook(repo_item: DiscoveredRepo) -> str:
-                        async with semaphore:
-                            return await client.ensure_push_webhook(
-                                source,
-                                repo_item,
-                                webhook_url=webhook_target,
-                                webhook_secret=webhook_secret,
-                                headers=headers,
-                                redact_secrets=redact_secrets,
-                            )
-
-                    hook_outcomes = await asyncio.gather(
-                        *(_ensure_hook(r) for r in registered_or_owned_repos),
-                        return_exceptions=True,
+                    wh_headers, wh_redact, wh_auth_err = self._resolve_webhook_auth_headers(
+                        source,
+                        fallback_headers=headers,
+                        fallback_redact_secrets=tuple(seen_secrets),
                     )
-                    for repo_item, hook_out in zip(registered_or_owned_repos, hook_outcomes, strict=True):
-                        if isinstance(hook_out, BaseException) and not isinstance(hook_out, Exception):
-                            raise hook_out
-                        if isinstance(hook_out, ForgeRateLimitError):
-                            webhook_rate_limited = True
-                            if hook_out.retry_after_seconds is not None:
-                                webhook_retry_after = max(webhook_retry_after or 0.0, hook_out.retry_after_seconds)
-                            webhook_errors.append(
-                                _redact_all(
-                                    f"webhook {repo_item.slug}: {hook_out}",
-                                    (*redact_secrets, webhook_secret),
-                                )
+                    add_secrets(wh_redact)
+                    wh_auth_provider = None if source.webhook_token_env else discovery_auth_provider
+                    if wh_auth_err or wh_headers is None:
+                        webhook_errors.append(
+                            _redact_all(
+                                wh_auth_err or "Webhook token is not configured.",
+                                (*seen_secrets, webhook_secret),
                             )
-                        elif isinstance(hook_out, Exception):
-                            webhook_errors.append(
-                                _redact_all(
-                                    f"webhook {repo_item.slug}: {hook_out}",
-                                    (*redact_secrets, webhook_secret),
+                        )
+                    else:
+                        webhook_target = f"{public_api_url}/webhooks/{source.forge}"
+
+                        async def _ensure_hook(repo_item: DiscoveredRepo) -> str:
+                            async with semaphore:
+                                return await client.ensure_push_webhook(
+                                    effective_source,
+                                    repo_item,
+                                    webhook_url=webhook_target,
+                                    webhook_secret=webhook_secret,
+                                    headers=wh_headers,
+                                    redact_secrets=tuple(seen_secrets),
+                                    auth_headers_provider=wh_auth_provider,
                                 )
-                            )
-                        elif hook_out == "verified":
-                            webhooks_verified += 1
-                        else:
-                            webhooks_created += 1
+
+                        hook_outcomes = await asyncio.gather(
+                            *(_ensure_hook(r) for r in registered_or_owned_repos),
+                            return_exceptions=True,
+                        )
+                        for repo_item, hook_out in zip(registered_or_owned_repos, hook_outcomes, strict=True):
+                            if isinstance(hook_out, BaseException) and not isinstance(hook_out, Exception):
+                                raise hook_out
+                            if isinstance(hook_out, ForgeRateLimitError):
+                                webhook_rate_limited = True
+                                if hook_out.retry_after_seconds is not None:
+                                    webhook_retry_after = max(webhook_retry_after or 0.0, hook_out.retry_after_seconds)
+                                webhook_errors.append(
+                                    _redact_all(
+                                        f"webhook {repo_item.slug}: {hook_out}",
+                                        (*seen_secrets, webhook_secret),
+                                    )
+                                )
+                            elif isinstance(hook_out, Exception):
+                                webhook_errors.append(
+                                    _redact_all(
+                                        f"webhook {repo_item.slug}: {hook_out}",
+                                        (*seen_secrets, webhook_secret),
+                                    )
+                                )
+                            elif hook_out == "verified":
+                                webhooks_verified += 1
+                            else:
+                                webhooks_created += 1
 
         all_warnings = check_errors + webhook_errors
         final_error = truncate_error_message("; ".join(all_warnings[:5])) if all_warnings else None
@@ -1474,7 +1750,7 @@ class DiscoveryRunner:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    msg = truncate_error_message(str(exc) or exc.__class__.__name__)
+                    msg = truncate_error_message(_redact_all(str(exc) or exc.__class__.__name__, ()))
                     _logger.exception(
                         "Discovery sync failed unexpectedly for source %d (%s:%s); continuing remaining sources.",
                         source.id,
@@ -1539,4 +1815,6 @@ __all__ = [
     "ForgeRateLimitError",
     "GitHubDiscoveryClient",
     "GitLabDiscoveryClient",
+    "RequestAuthProvider",
+    "ResolvedRequestAuth",
 ]

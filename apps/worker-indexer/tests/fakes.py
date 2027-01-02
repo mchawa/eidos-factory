@@ -12,6 +12,7 @@ from factory_core.db.types import (
     POLLER_LEADER_LOCK_KEY,
     AuditEventRecord,
     DiscoverySourceRecord,
+    ForgeCredentialRecord,
     ForgeKind,
     IndexJobRecord,
     JobStateConflictError,
@@ -53,6 +54,8 @@ class InMemoryWorkerIndexerRepository:
 
         self._job_seq: int = 0
         self._jobs: dict[int, IndexJobRecord] = {}
+
+        self._credentials: dict[int, ForgeCredentialRecord] = {}
 
         self._discovery_seq: int = 0
         self._discovery_sources: dict[int, DiscoverySourceRecord] = {}
@@ -763,6 +766,16 @@ class InMemoryWorkerIndexerRepository:
             jobs_cancelled=counts["cancelled"],
         )
 
+    def add_forge_credential(self, credential: ForgeCredentialRecord) -> ForgeCredentialRecord:
+        self._credentials[credential.id] = credential
+        return credential
+
+    async def get_forge_credential(self, credential_id: int) -> ForgeCredentialRecord | None:
+        return self._credentials.get(credential_id)
+
+    async def get_forge_credentials_by_ids(self, credential_ids: Sequence[int]) -> dict[int, ForgeCredentialRecord]:
+        return {int(cid): self._credentials[int(cid)] for cid in credential_ids if int(cid) in self._credentials}
+
     async def get_queue_health_metrics(
         self,
         *,
@@ -865,10 +878,12 @@ class InMemoryWorkerIndexerRepository:
         token_env: str | None,
         webhook_secret_env: str | None,
         default_index_enabled: bool,
+        credential_profile_id: int | None = None,
     ) -> DiscoveredRepoUpsertResult:
         valid_forge = validate_forge(forge)
         norm_slug = normalize_repo_slug(slug)
         clean_branch = default_branch.strip() or "main"
+        insert_token_env = None if credential_profile_id is not None else token_env
         key = (valid_forge, norm_slug)
         now = self._now()
         existing_id = self._repos_by_key.get(key)
@@ -881,7 +896,8 @@ class InMemoryWorkerIndexerRepository:
                 default_branch=clean_branch,
                 tracked_branches=(clean_branch,),
                 clone_url=clone_url,
-                token_env=token_env,
+                token_env=insert_token_env,
+                credential_profile_id=credential_profile_id,
                 webhook_secret_env=webhook_secret_env,
                 enabled=True,
                 index_enabled=default_index_enabled,
@@ -901,11 +917,21 @@ class InMemoryWorkerIndexerRepository:
             return DiscoveredRepoUpsertResult(repo=existing, outcome="skipped_manual")
 
         was_disabled = not existing.enabled
-        effective_token_env = existing.token_env if existing.github_app_id is not None else token_env
+        has_manual_override = existing.github_app_id is not None or existing.credential_profile_id is not None
+        if has_manual_override:
+            effective_profile_id = existing.credential_profile_id
+            effective_token_env = existing.token_env
+        elif credential_profile_id is not None:
+            effective_profile_id = credential_profile_id
+            effective_token_env = None
+        else:
+            effective_profile_id = None
+            effective_token_env = token_env
         metadata_changed = (
             existing.default_branch != clean_branch
             or existing.clone_url != clone_url
             or existing.token_env != effective_token_env
+            or existing.credential_profile_id != effective_profile_id
             or existing.webhook_secret_env != webhook_secret_env
         )
         if not was_disabled and not metadata_changed:
@@ -915,6 +941,7 @@ class InMemoryWorkerIndexerRepository:
             default_branch=clean_branch,
             clone_url=clone_url,
             token_env=effective_token_env,
+            credential_profile_id=effective_profile_id,
             webhook_secret_env=webhook_secret_env,
             enabled=True,
             updated_at=now,

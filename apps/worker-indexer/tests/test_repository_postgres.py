@@ -1577,3 +1577,100 @@ def test_multibranch_queue_coalescing_pruning_and_superseding_isolation() -> Non
         assert await store.get_latest_snapshot(repo.id, branch="release/2.x") == s_rel
 
     asyncio.run(_run())
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(
+    not _TEST_DB_URL,
+    reason="Set EIDOS_FACTORY_TEST_DATABASE_URL to run live PostgreSQL 18 integration tests.",
+)
+def test_live_postgres_worker_indexer_forge_credentials_and_discovery_propagation() -> None:
+    """Verify worker-indexer reads FORGE_CREDENTIALS_TABLE and propagates credential_profile_id without mixing PAT."""
+    from worker_indexer.db.models import FORGE_CREDENTIALS_TABLE
+
+    run_upgrade("head", database_url=_TEST_DB_URL)
+
+    async def _exercise() -> None:
+        engine = create_async_db_engine(_TEST_DB_URL)
+        try:
+            async with engine.begin() as conn:
+                cred_id = int(
+                    (
+                        await conn.execute(
+                            FORGE_CREDENTIALS_TABLE.insert()
+                            .values(
+                                name="worker-pg-gh-app",
+                                forge="github",
+                                auth_kind="github_app",
+                                api_base_url="https://api.github.com",
+                                token_env=None,
+                                github_app_id=42,
+                                github_app_installation_id=99,
+                                github_app_private_key_env="GH_APP_KEY",
+                                github_app_private_key_file=None,
+                            )
+                            .returning(FORGE_CREDENTIALS_TABLE.c.id)
+                        )
+                    ).scalar_one()
+                )
+                src_id = int(
+                    (
+                        await conn.execute(
+                            text(
+                                "INSERT INTO discovery_sources (forge, org_or_group, credential_profile_id, webhook_token_env) "
+                                "VALUES ('github', 'worker-pg-org', :cid, 'GH_WH_TOKEN') RETURNING id"
+                            ),
+                            {"cid": cred_id},
+                        )
+                    ).scalar_one()
+                )
+
+            repo_store = PostgresWorkerIndexerRepository(engine)
+            fetched = await repo_store.get_forge_credential(cred_id)
+            assert fetched is not None
+            assert fetched.name == "worker-pg-gh-app"
+            assert fetched.auth_kind == "github_app"
+            batch = await repo_store.get_forge_credentials_by_ids([cred_id, 999999])
+            assert list(batch.keys()) == [cred_id]
+
+            # Propagate credential_profile_id with token_env=None on discovered repo insert
+            res_reg = await repo_store.upsert_discovered_repo(
+                source_id=src_id,
+                forge="github",
+                slug="worker-pg-org/discovered-svc",
+                default_branch="main",
+                clone_url="https://github.com/worker-pg-org/discovered-svc.git",
+                token_env="SHOULD_BE_IGNORED",
+                webhook_secret_env="GITHUB_WEBHOOK_SECRET",
+                default_index_enabled=True,
+                credential_profile_id=cred_id,
+            )
+            assert res_reg.outcome == "registered"
+            assert res_reg.repo.credential_profile_id == cred_id
+            assert res_reg.repo.token_env is None
+
+            # Re-sync with inline PAT must preserve the repo's credential_profile_id override
+            res_keep = await repo_store.upsert_discovered_repo(
+                source_id=src_id,
+                forge="github",
+                slug="worker-pg-org/discovered-svc",
+                default_branch="main",
+                clone_url="https://github.com/worker-pg-org/discovered-svc.git",
+                token_env="OTHER_PAT",
+                webhook_secret_env="GITHUB_WEBHOOK_SECRET",
+                default_index_enabled=True,
+                credential_profile_id=None,
+            )
+            assert res_keep.outcome == "unchanged"
+            assert res_keep.repo.credential_profile_id == cred_id
+            assert res_keep.repo.token_env is None
+
+            # Clean up rows created by this test so sibling live tests stay clean
+            async with engine.begin() as conn:
+                await conn.execute(text("DELETE FROM repos WHERE id = :rid"), {"rid": res_reg.repo.id})
+                await conn.execute(text("DELETE FROM discovery_sources WHERE id = :sid"), {"sid": src_id})
+                await conn.execute(text("DELETE FROM forge_credentials WHERE id = :cid"), {"cid": cred_id})
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_exercise())

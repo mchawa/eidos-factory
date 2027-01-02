@@ -23,6 +23,7 @@ from api_index.api.app import (
     serialize_admin_repo,
     serialize_audit_event,
     serialize_discovery_source,
+    serialize_forge_credential,
     serialize_job,
     serialize_settings,
     serialize_snapshot,
@@ -32,6 +33,8 @@ from api_index.api.schemas import (
     CancelJobRequest,
     DiscoverySourceCreateRequest,
     DiscoverySourceUpdateRequest,
+    ForgeCredentialCreateRequest,
+    ForgeCredentialUpdateRequest,
     RebuildRequest,
     RepoBulkItem,
     RepoBulkRequest,
@@ -43,10 +46,15 @@ from api_index.api.schemas import (
 )
 from api_index.services.auth import AuthenticatedPrincipal, generate_api_token
 from factory_core.db.types import (
+    VALID_CREDENTIAL_AUTH_KINDS,
+    VALID_CREDENTIAL_FORGES,
     VALID_DISCOVERY_FORGES,
     VALID_FORGES,
     VALID_JOB_STATUSES,
+    CredentialAuthKind,
+    CredentialInUseError,
     DiscoveryForgeKind,
+    DiscoverySourceRecord,
     ForgeKind,
     IndexJobRecord,
     JobStateConflictError,
@@ -61,7 +69,10 @@ from factory_core.db.types import (
 from factory_core.security import (
     default_clone_url_for_repo,
     match_branch_pattern,
+    validate_api_base_origin_match,
+    validate_auth_profile_exclusivity,
     validate_clone_url,
+    validate_forge_credential_profile,
     validate_github_app_config,
     validate_secret_env_ref,
     validate_tracked_branches,
@@ -99,9 +110,19 @@ def _validate_api_base_url(url: str, *, runtime: ApiIndexRuntime) -> str:
 
 
 def _repo_auth_mode(repo: RepoRecord) -> str:
+    if repo.credential_profile_id is not None:
+        return "profile"
     if repo.github_app_id is not None:
         return "github_app"
     if repo.token_env:
+        return "pat"
+    return "none"
+
+
+def _discovery_source_auth_mode(source: DiscoverySourceRecord) -> str:
+    if source.credential_profile_id is not None:
+        return "profile"
+    if source.token_env:
         return "pat"
     return "none"
 
@@ -143,6 +164,15 @@ def _repo_model_to_upsert_input(
         label="webhook_secret_env",
         allowed_envs=runtime.allowed_secret_envs,
     )
+    validate_auth_profile_exclusivity(
+        forge=forge,
+        credential_profile_id=model.credential_profile_id,
+        token_env=token_env,
+        app_id=model.github_app_id,
+        installation_id=model.github_app_installation_id,
+        private_key_env=model.github_app_private_key_env,
+        private_key_file=model.github_app_private_key_file,
+    )
     github_app_cfg = validate_github_app_config(
         forge=forge,
         token_env=token_env,
@@ -157,6 +187,17 @@ def _repo_model_to_upsert_input(
         history_depth=model.history_depth,
         max_snapshots=model.max_snapshots,
         poll_interval_seconds=model.poll_interval_seconds,
+    )
+    update_auth = bool(
+        model.model_fields_set
+        & {
+            "credential_profile_id",
+            "token_env",
+            "github_app_id",
+            "github_app_installation_id",
+            "github_app_private_key_env",
+            "github_app_private_key_file",
+        }
     )
     return (
         RepoUpsertInput(
@@ -177,6 +218,8 @@ def _repo_model_to_upsert_input(
             github_app_installation_id=github_app_cfg.installation_id if github_app_cfg is not None else None,
             github_app_private_key_env=github_app_cfg.private_key_env if github_app_cfg is not None else None,
             github_app_private_key_file=github_app_cfg.private_key_file if github_app_cfg is not None else None,
+            credential_profile_id=model.credential_profile_id,
+            update_auth=update_auth,
         ),
         model.trigger_rebuild,
     )
@@ -197,8 +240,14 @@ async def _enrich_repo(
     else:
         active_by_repo = await runtime.store.get_active_jobs_for_repos([repo.id])
         repo_active_jobs = active_by_repo.get(repo.id, [])
+    cred_profile = (
+        await runtime.store.get_forge_credential(repo.credential_profile_id)
+        if repo.credential_profile_id is not None
+        else None
+    )
     return serialize_admin_repo(
         repo,
+        credential_profile=cred_profile,
         latest_snapshot=latest,
         branch_snapshots=branch_snaps,
         snapshot_count=counts.get(repo.id, 0),
@@ -329,14 +378,21 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         page_repos = matched[offset : offset + limit]
         if page_repos:
             page_ids = [repo.id for repo in page_repos]
+            profile_ids = sorted({r.credential_profile_id for r in page_repos if r.credential_profile_id is not None})
             branch_snaps_by_repo, counts_by_repo, active_jobs_by_repo = await asyncio.gather(
                 runtime.store.get_branch_latest_snapshots_for_repos(page_ids),
                 runtime.store.count_snapshots_for_repos(page_ids),
                 runtime.store.get_active_jobs_for_repos(page_ids),
             )
+            profiles_by_id = await runtime.store.get_forge_credentials_by_ids(profile_ids) if profile_ids else {}
             items = [
                 serialize_admin_repo(
                     repo,
+                    credential_profile=(
+                        profiles_by_id.get(repo.credential_profile_id)
+                        if repo.credential_profile_id is not None
+                        else None
+                    ),
                     latest_snapshot=next(
                         (s for s in branch_snaps_by_repo.get(repo.id, ()) if s.branch == repo.default_branch),
                         None,
@@ -391,6 +447,7 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 github_app_installation_id=item.github_app_installation_id,
                 github_app_private_key_env=item.github_app_private_key_env,
                 github_app_private_key_file=item.github_app_private_key_file,
+                credential_profile_id=item.credential_profile_id,
             )
         except ValueError as exc:
             status = 409 if "already exists" in str(exc).lower() else 400
@@ -411,6 +468,11 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 if active_job is None or exact_branch == repo.default_branch:
                     active_job = job
 
+        cred_profile = (
+            await runtime.store.get_forge_credential(repo.credential_profile_id)
+            if repo.credential_profile_id is not None
+            else None
+        )
         await runtime.store.append_audit_event(
             actor=actor,
             action="repo.create",
@@ -422,6 +484,7 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 "default_branch": repo.default_branch,
                 "tracked_branches": list(repo.tracked_branches),
                 "auth_mode": _repo_auth_mode(repo),
+                "credential_profile_id": repo.credential_profile_id,
                 "trigger_rebuild": trigger_rebuild,
                 "enqueued_branches": enqueued_branches,
                 "job_id": active_job.id if active_job is not None else None,
@@ -430,6 +493,7 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         return orjson_response(
             serialize_admin_repo(
                 repo,
+                credential_profile=cred_profile,
                 latest_snapshot=None,
                 branch_snapshots=[],
                 snapshot_count=0,
@@ -511,6 +575,13 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         created = sum(1 for _, is_new in upserted if is_new)
         updated = len(upserted) - created
 
+        upserted_profile_ids = sorted(
+            {repo.credential_profile_id for repo, _ in upserted if repo.credential_profile_id is not None}
+        )
+        profiles_by_id = (
+            await runtime.store.get_forge_credentials_by_ids(upserted_profile_ids) if upserted_profile_ids else {}
+        )
+
         jobs_enqueued = 0
         serialized_items: list[dict[str, Any]] = []
         for repo, _is_new in upserted:
@@ -531,6 +602,11 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             serialized_items.append(
                 serialize_admin_repo(
                     repo,
+                    credential_profile=(
+                        profiles_by_id.get(repo.credential_profile_id)
+                        if repo.credential_profile_id is not None
+                        else None
+                    ),
                     active_job=active_job,
                     active_jobs=enqueued_jobs if enqueued_jobs else None,
                 )
@@ -650,6 +726,11 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                         allowed_envs=runtime.allowed_secret_envs,
                     )
 
+            credential_profile_id = update_req.credential_profile_id
+            clear_credential_profile_id = (
+                "credential_profile_id" in fields_set and update_req.credential_profile_id is None
+            )
+
             tracked_branches_arg: list[str] | None = None
             clear_tracked_branches = False
             if "tracked_branches" in fields_set:
@@ -688,6 +769,7 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 fields_set
                 & {
                     "forge",
+                    "credential_profile_id",
                     "token_env",
                     "github_app_id",
                     "github_app_installation_id",
@@ -696,6 +778,13 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 }
             )
             if auth_fields_touched:
+                effective_profile_id = (
+                    None
+                    if clear_credential_profile_id
+                    else (
+                        credential_profile_id if credential_profile_id is not None else existing.credential_profile_id
+                    )
+                )
                 effective_token_env = (
                     None if clear_token_env else (token_env if token_env is not None else existing.token_env)
                 )
@@ -730,6 +819,15 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                         if github_app_private_key_file is not None
                         else existing.github_app_private_key_file
                     )
+                )
+                validate_auth_profile_exclusivity(
+                    forge=existing.forge,
+                    credential_profile_id=effective_profile_id,
+                    token_env=effective_token_env,
+                    app_id=effective_app_id,
+                    installation_id=effective_install_id,
+                    private_key_env=effective_key_env,
+                    private_key_file=effective_key_file,
                 )
                 validated_app_cfg = validate_github_app_config(
                     forge=existing.forge,
@@ -781,6 +879,8 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 clear_github_app_private_key_env=clear_github_app_private_key_env,
                 github_app_private_key_file=github_app_private_key_file,
                 clear_github_app_private_key_file=clear_github_app_private_key_file,
+                credential_profile_id=credential_profile_id,
+                clear_credential_profile_id=clear_credential_profile_id,
             )
         except KeyError:
             return error_response(f"Repository {parsed_repo_id} not found.", status_code=404)
@@ -796,6 +896,7 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 "slug": updated.slug,
                 "fields": sorted(payload.keys()),
                 "auth_mode": _repo_auth_mode(updated),
+                "credential_profile_id": updated.credential_profile_id,
             },
         )
         return orjson_response(await _enrich_repo(runtime, updated))
@@ -1234,6 +1335,298 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             }
         )
 
+    @router.get("/v1/admin/credentials")
+    async def admin_list_credentials(request: Request) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+
+        paging = parse_pagination_params(request, default_limit=50, max_limit=500)
+        if isinstance(paging, Response):
+            return paging
+        limit, offset = paging
+
+        forge_raw = (request.query_params.get("forge") or "").strip().lower()
+        forge_filter: DiscoveryForgeKind | None = None
+        if forge_raw:
+            if forge_raw not in VALID_CREDENTIAL_FORGES:
+                return error_response(
+                    f"Invalid 'forge' filter; expected one of {sorted(VALID_CREDENTIAL_FORGES)}.",
+                    status_code=400,
+                )
+            forge_filter = cast(DiscoveryForgeKind, forge_raw)
+
+        auth_kind_raw = (request.query_params.get("auth_kind") or "").strip().lower()
+        auth_kind_filter: CredentialAuthKind | None = None
+        if auth_kind_raw:
+            if auth_kind_raw not in VALID_CREDENTIAL_AUTH_KINDS:
+                return error_response(
+                    f"Invalid 'auth_kind' filter; expected one of {sorted(VALID_CREDENTIAL_AUTH_KINDS)}.",
+                    status_code=400,
+                )
+            auth_kind_filter = cast(CredentialAuthKind, auth_kind_raw)
+
+        all_creds = await runtime.store.list_forge_credentials(
+            forge=forge_filter,
+            auth_kind=auth_kind_filter,
+            limit=_LIST_FETCH_LIMIT,
+            offset=0,
+        )
+        total = len(all_creds)
+        page_creds = all_creds[offset : offset + limit]
+        usage_counts = (
+            await runtime.store.get_forge_credential_usage_counts([c.id for c in page_creds]) if page_creds else {}
+        )
+        items = [
+            serialize_forge_credential(
+                cred,
+                repos_count=usage_counts.get(cred.id, (0, 0))[0],
+                discovery_sources_count=usage_counts.get(cred.id, (0, 0))[1],
+            )
+            for cred in page_creds
+        ]
+        return orjson_response({"items": items, "total": total, "limit": limit, "offset": offset})
+
+    @router.post("/v1/admin/credentials")
+    async def admin_create_credential(request: Request) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+        principal = principal_or_err
+        actor = _actor_for_request(request, principal)
+
+        payload_or_err = await read_bounded_json(request, max_bytes=runtime.max_body_bytes)
+        if isinstance(payload_or_err, Response):
+            return payload_or_err
+
+        try:
+            create_req = ForgeCredentialCreateRequest.model_validate(payload_or_err)
+            norm_api_base, norm_token_env, app_cfg = validate_forge_credential_profile(
+                forge=create_req.forge,
+                auth_kind=create_req.auth_kind,
+                api_base_url=create_req.api_base_url,
+                token_env=create_req.token_env,
+                app_id=create_req.github_app_id,
+                installation_id=create_req.github_app_installation_id,
+                private_key_env=create_req.github_app_private_key_env,
+                private_key_file=create_req.github_app_private_key_file,
+                allowed_envs=runtime.allowed_secret_envs,
+                allowed_secret_file_dirs=runtime.allowed_secret_file_dirs,
+                allow_private_host=runtime.allow_private_clone_hosts,
+                allow_loopback=runtime.allow_loopback_clone_hosts,
+            )
+        except ValidationError as exc:
+            return error_response(format_validation_error(exc), status_code=400)
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
+
+        try:
+            cred = await runtime.store.create_forge_credential(
+                name=create_req.name,
+                forge=cast(DiscoveryForgeKind, create_req.forge),
+                auth_kind=cast(CredentialAuthKind, create_req.auth_kind),
+                api_base_url=norm_api_base,
+                token_env=norm_token_env,
+                github_app_id=app_cfg.app_id if app_cfg is not None else None,
+                github_app_installation_id=app_cfg.installation_id if app_cfg is not None else None,
+                github_app_private_key_env=app_cfg.private_key_env if app_cfg is not None else None,
+                github_app_private_key_file=app_cfg.private_key_file if app_cfg is not None else None,
+            )
+        except ValueError as exc:
+            status = 409 if "already exists" in str(exc).lower() else 400
+            return error_response(str(exc), status_code=status)
+
+        await runtime.store.append_audit_event(
+            actor=actor,
+            action="credential.create",
+            target_type="forge_credential",
+            target_id=str(cred.id),
+            details={
+                "name": cred.name,
+                "forge": cred.forge,
+                "auth_kind": cred.auth_kind,
+            },
+        )
+        return orjson_response(
+            serialize_forge_credential(cred, repos_count=0, discovery_sources_count=0),
+            status_code=201,
+        )
+
+    @router.get("/v1/admin/credentials/{credential_id}")
+    async def admin_get_credential(request: Request, credential_id: str) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+
+        cred_id_or_err = parse_positive_int(credential_id, label="credential_id")
+        if isinstance(cred_id_or_err, Response):
+            return cred_id_or_err
+
+        cred = await runtime.store.get_forge_credential(cred_id_or_err)
+        if cred is None:
+            return error_response(f"Credential profile {cred_id_or_err} not found.", status_code=404)
+        usage_counts = await runtime.store.get_forge_credential_usage_counts([cred.id])
+        repos_count, sources_count = usage_counts.get(cred.id, (0, 0))
+        return orjson_response(
+            serialize_forge_credential(
+                cred,
+                repos_count=repos_count,
+                discovery_sources_count=sources_count,
+            )
+        )
+
+    @router.patch("/v1/admin/credentials/{credential_id}")
+    async def admin_update_credential(request: Request, credential_id: str) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+        principal = principal_or_err
+        actor = _actor_for_request(request, principal)
+
+        cred_id_or_err = parse_positive_int(credential_id, label="credential_id")
+        if isinstance(cred_id_or_err, Response):
+            return cred_id_or_err
+        parsed_cred_id = cred_id_or_err
+
+        existing = await runtime.store.get_forge_credential(parsed_cred_id)
+        if existing is None:
+            return error_response(f"Credential profile {parsed_cred_id} not found.", status_code=404)
+
+        payload_or_err = await read_bounded_json(request, max_bytes=runtime.max_body_bytes)
+        if isinstance(payload_or_err, Response):
+            return payload_or_err
+
+        try:
+            update_req = ForgeCredentialUpdateRequest.model_validate(payload_or_err)
+        except ValidationError as exc:
+            return error_response(format_validation_error(exc), status_code=400)
+
+        fields_set = update_req.model_fields_set
+        if update_req.forge is not None and update_req.forge != existing.forge:
+            return error_response("Credential profile 'forge' cannot be modified after creation.", status_code=400)
+
+        api_base_url: str | None = None
+        clear_api_base_url = False
+        if "api_base_url" in fields_set:
+            if update_req.api_base_url is None or not update_req.api_base_url.strip():
+                clear_api_base_url = True
+            else:
+                api_base_url = update_req.api_base_url
+
+        token_env: str | None = None
+        clear_token_env = False
+        if "token_env" in fields_set:
+            if update_req.token_env is None or not update_req.token_env.strip():
+                clear_token_env = True
+            else:
+                token_env = update_req.token_env
+
+        github_app_id = update_req.github_app_id
+        clear_github_app_id = "github_app_id" in fields_set and update_req.github_app_id is None
+        github_app_installation_id = update_req.github_app_installation_id
+        clear_github_app_installation_id = (
+            "github_app_installation_id" in fields_set and update_req.github_app_installation_id is None
+        )
+
+        github_app_private_key_env: str | None = None
+        clear_github_app_private_key_env = False
+        if "github_app_private_key_env" in fields_set:
+            if update_req.github_app_private_key_env is None or not update_req.github_app_private_key_env.strip():
+                clear_github_app_private_key_env = True
+            else:
+                github_app_private_key_env = update_req.github_app_private_key_env
+
+        github_app_private_key_file: str | None = None
+        clear_github_app_private_key_file = False
+        if "github_app_private_key_file" in fields_set:
+            if update_req.github_app_private_key_file is None or not update_req.github_app_private_key_file.strip():
+                clear_github_app_private_key_file = True
+            else:
+                github_app_private_key_file = update_req.github_app_private_key_file
+
+        try:
+            updated = await runtime.store.update_forge_credential(
+                parsed_cred_id,
+                name=update_req.name,
+                auth_kind=cast(CredentialAuthKind, update_req.auth_kind) if update_req.auth_kind is not None else None,
+                api_base_url=api_base_url,
+                clear_api_base_url=clear_api_base_url,
+                token_env=token_env,
+                clear_token_env=clear_token_env,
+                github_app_id=github_app_id,
+                clear_github_app_id=clear_github_app_id,
+                github_app_installation_id=github_app_installation_id,
+                clear_github_app_installation_id=clear_github_app_installation_id,
+                github_app_private_key_env=github_app_private_key_env,
+                clear_github_app_private_key_env=clear_github_app_private_key_env,
+                github_app_private_key_file=github_app_private_key_file,
+                clear_github_app_private_key_file=clear_github_app_private_key_file,
+                allowed_envs=runtime.allowed_secret_envs,
+                allowed_secret_file_dirs=runtime.allowed_secret_file_dirs,
+                allow_private_host=runtime.allow_private_clone_hosts,
+                allow_loopback=runtime.allow_loopback_clone_hosts,
+            )
+        except KeyError:
+            return error_response(f"Credential profile {parsed_cred_id} not found.", status_code=404)
+        except ValueError as exc:
+            status = 409 if "already exists" in str(exc).lower() else 400
+            return error_response(str(exc), status_code=status)
+
+        usage_counts = await runtime.store.get_forge_credential_usage_counts([updated.id])
+        repos_count, sources_count = usage_counts.get(updated.id, (0, 0))
+        await runtime.store.append_audit_event(
+            actor=actor,
+            action="credential.update",
+            target_type="forge_credential",
+            target_id=str(updated.id),
+            details={
+                "name": updated.name,
+                "forge": updated.forge,
+                "auth_kind": updated.auth_kind,
+                "fields": sorted(fields_set),
+            },
+        )
+        return orjson_response(
+            serialize_forge_credential(
+                updated,
+                repos_count=repos_count,
+                discovery_sources_count=sources_count,
+            )
+        )
+
+    @router.delete("/v1/admin/credentials/{credential_id}")
+    async def admin_delete_credential(request: Request, credential_id: str) -> Response:
+        principal_or_err = await authenticate_request(request, runtime, require_admin=True)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+        principal = principal_or_err
+        actor = _actor_for_request(request, principal)
+
+        cred_id_or_err = parse_positive_int(credential_id, label="credential_id")
+        if isinstance(cred_id_or_err, Response):
+            return cred_id_or_err
+        parsed_cred_id = cred_id_or_err
+
+        existing = await runtime.store.get_forge_credential(parsed_cred_id)
+        if existing is None:
+            return error_response(f"Credential profile {parsed_cred_id} not found.", status_code=404)
+
+        try:
+            deleted = await runtime.store.delete_forge_credential(parsed_cred_id)
+        except CredentialInUseError as exc:
+            return error_response(str(exc), status_code=409)
+        if not deleted:
+            return error_response(f"Credential profile {parsed_cred_id} not found.", status_code=404)
+
+        await runtime.store.append_audit_event(
+            actor=actor,
+            action="credential.delete",
+            target_type="forge_credential",
+            target_id=str(parsed_cred_id),
+            details={"name": existing.name, "forge": existing.forge, "auth_kind": existing.auth_kind},
+        )
+        return orjson_response({"deleted": True, "credential_id": parsed_cred_id})
+
     @router.get("/v1/admin/discovery-sources")
     async def admin_list_discovery_sources(request: Request) -> Response:
         principal_or_err = await authenticate_request(request, runtime, require_admin=True)
@@ -1273,9 +1666,21 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         )
         total = len(all_sources)
         page_sources = all_sources[offset : offset + limit]
+        profile_ids = sorted({s.credential_profile_id for s in page_sources if s.credential_profile_id is not None})
+        profiles_by_id = await runtime.store.get_forge_credentials_by_ids(profile_ids) if profile_ids else {}
         return orjson_response(
             {
-                "items": [serialize_discovery_source(src) for src in page_sources],
+                "items": [
+                    serialize_discovery_source(
+                        src,
+                        credential_profile=(
+                            profiles_by_id.get(src.credential_profile_id)
+                            if src.credential_profile_id is not None
+                            else None
+                        ),
+                    )
+                    for src in page_sources
+                ],
                 "total": total,
                 "limit": limit,
                 "offset": offset,
@@ -1304,11 +1709,29 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 label="token_env",
                 allowed_envs=runtime.allowed_secret_envs,
             )
+            webhook_token_env = validate_secret_env_ref(
+                create_req.webhook_token_env,
+                label="webhook_token_env",
+                allowed_envs=runtime.allowed_secret_envs,
+            )
             webhook_secret_env = validate_secret_env_ref(
                 create_req.webhook_secret_env,
                 label="webhook_secret_env",
                 allowed_envs=runtime.allowed_secret_envs,
             )
+            validate_auth_profile_exclusivity(
+                forge=create_req.forge,
+                credential_profile_id=create_req.credential_profile_id,
+                token_env=token_env,
+            )
+            if create_req.credential_profile_id is not None and api_base_url is not None:
+                linked_profile = await runtime.store.get_forge_credential(create_req.credential_profile_id)
+                if linked_profile is not None and linked_profile.forge == create_req.forge:
+                    validate_api_base_origin_match(
+                        forge=create_req.forge,
+                        source_api_base_url=api_base_url,
+                        profile_api_base_url=linked_profile.api_base_url,
+                    )
         except ValidationError as exc:
             return error_response(format_validation_error(exc), status_code=400)
         except ValueError as exc:
@@ -1321,6 +1744,8 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 api_base_url=api_base_url,
                 token_env=token_env,
                 webhook_secret_env=webhook_secret_env,
+                credential_profile_id=create_req.credential_profile_id,
+                webhook_token_env=webhook_token_env,
                 require_eidos_dir=create_req.require_eidos_dir,
                 topic_filter=create_req.topic_filter or [],
                 include_regex=create_req.include_regex,
@@ -1331,8 +1756,14 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 enabled=create_req.enabled,
             )
         except ValueError as exc:
-            return error_response(str(exc), status_code=409)
+            status = 409 if "already exists" in str(exc).lower() else 400
+            return error_response(str(exc), status_code=status)
 
+        cred_profile = (
+            await runtime.store.get_forge_credential(source.credential_profile_id)
+            if source.credential_profile_id is not None
+            else None
+        )
         await runtime.store.append_audit_event(
             actor=actor,
             action="discovery_source.create",
@@ -1341,13 +1772,18 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
             details={
                 "forge": source.forge,
                 "org_or_group": source.org_or_group,
+                "auth_mode": _discovery_source_auth_mode(source),
+                "credential_profile_id": source.credential_profile_id,
                 "require_eidos_dir": source.require_eidos_dir,
                 "auto_provision_webhook": source.auto_provision_webhook,
                 "sync_interval_seconds": source.sync_interval_seconds,
                 "enabled": source.enabled,
             },
         )
-        return orjson_response(serialize_discovery_source(source), status_code=201)
+        return orjson_response(
+            serialize_discovery_source(source, credential_profile=cred_profile),
+            status_code=201,
+        )
 
     @router.get("/v1/admin/discovery-sources/{source_id}")
     async def admin_get_discovery_source(request: Request, source_id: str) -> Response:
@@ -1362,7 +1798,12 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         source = await runtime.store.get_discovery_source(source_id_or_err)
         if source is None:
             return error_response(f"Discovery source {source_id_or_err} not found.", status_code=404)
-        return orjson_response(serialize_discovery_source(source))
+        cred_profile = (
+            await runtime.store.get_forge_credential(source.credential_profile_id)
+            if source.credential_profile_id is not None
+            else None
+        )
+        return orjson_response(serialize_discovery_source(source, credential_profile=cred_profile))
 
     @router.patch("/v1/admin/discovery-sources/{source_id}")
     async def admin_update_discovery_source(request: Request, source_id: str) -> Response:
@@ -1420,6 +1861,23 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                         allowed_envs=runtime.allowed_secret_envs,
                     )
 
+            webhook_token_env: str | None = None
+            clear_webhook_token_env = False
+            if "webhook_token_env" in fields_set:
+                if update_req.webhook_token_env is None or not update_req.webhook_token_env.strip():
+                    clear_webhook_token_env = True
+                else:
+                    webhook_token_env = validate_secret_env_ref(
+                        update_req.webhook_token_env,
+                        label="webhook_token_env",
+                        allowed_envs=runtime.allowed_secret_envs,
+                    )
+
+            credential_profile_id = update_req.credential_profile_id
+            clear_credential_profile_id = (
+                "credential_profile_id" in fields_set and update_req.credential_profile_id is None
+            )
+
             webhook_secret_env: str | None = None
             clear_webhook_secret_env = False
             if "webhook_secret_env" in fields_set:
@@ -1431,6 +1889,36 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                         label="webhook_secret_env",
                         allowed_envs=runtime.allowed_secret_envs,
                     )
+
+            if fields_set & {"credential_profile_id", "token_env", "api_base_url"}:
+                effective_profile_id = (
+                    None
+                    if clear_credential_profile_id
+                    else (
+                        credential_profile_id if credential_profile_id is not None else existing.credential_profile_id
+                    )
+                )
+                effective_token_env = (
+                    None if clear_token_env else (token_env if token_env is not None else existing.token_env)
+                )
+                validate_auth_profile_exclusivity(
+                    forge=existing.forge,
+                    credential_profile_id=effective_profile_id,
+                    token_env=effective_token_env,
+                )
+                effective_api_base = (
+                    None
+                    if clear_api_base_url
+                    else (api_base_url if api_base_url is not None else existing.api_base_url)
+                )
+                if effective_profile_id is not None and effective_api_base is not None:
+                    linked_profile = await runtime.store.get_forge_credential(effective_profile_id)
+                    if linked_profile is not None and linked_profile.forge == existing.forge:
+                        validate_api_base_origin_match(
+                            forge=existing.forge,
+                            source_api_base_url=effective_api_base,
+                            profile_api_base_url=linked_profile.api_base_url,
+                        )
         except ValueError as exc:
             return error_response(str(exc), status_code=400)
 
@@ -1446,6 +1934,10 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
                 clear_token_env=clear_token_env,
                 webhook_secret_env=webhook_secret_env,
                 clear_webhook_secret_env=clear_webhook_secret_env,
+                credential_profile_id=credential_profile_id,
+                clear_credential_profile_id=clear_credential_profile_id,
+                webhook_token_env=webhook_token_env,
+                clear_webhook_token_env=clear_webhook_token_env,
                 require_eidos_dir=update_req.require_eidos_dir,
                 topic_filter=(update_req.topic_filter or []) if "topic_filter" in fields_set else None,
                 include_regex=update_req.include_regex,
@@ -1462,14 +1954,24 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         except ValueError as exc:
             return error_response(str(exc), status_code=400)
 
+        cred_profile = (
+            await runtime.store.get_forge_credential(updated.credential_profile_id)
+            if updated.credential_profile_id is not None
+            else None
+        )
         await runtime.store.append_audit_event(
             actor=actor,
             action="discovery_source.update",
             target_type="discovery_source",
             target_id=str(parsed_source_id),
-            details={"org_or_group": updated.org_or_group, "fields": sorted(fields_set)},
+            details={
+                "org_or_group": updated.org_or_group,
+                "fields": sorted(fields_set),
+                "auth_mode": _discovery_source_auth_mode(updated),
+                "credential_profile_id": updated.credential_profile_id,
+            },
         )
-        return orjson_response(serialize_discovery_source(updated))
+        return orjson_response(serialize_discovery_source(updated, credential_profile=cred_profile))
 
     @router.delete("/v1/admin/discovery-sources/{source_id}")
     async def admin_delete_discovery_source(request: Request, source_id: str) -> Response:
@@ -1519,6 +2021,11 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         except KeyError:
             return error_response(f"Discovery source {parsed_source_id} not found.", status_code=404)
 
+        cred_profile = (
+            await runtime.store.get_forge_credential(updated.credential_profile_id)
+            if updated.credential_profile_id is not None
+            else None
+        )
         await runtime.store.append_audit_event(
             actor=actor,
             action="discovery_source.sync_requested",
@@ -1529,7 +2036,7 @@ def build_admin_router(runtime: ApiIndexRuntime) -> APIRouter:
         return orjson_response(
             {
                 "status": "queued",
-                "discovery_source": serialize_discovery_source(updated),
+                "discovery_source": serialize_discovery_source(updated, credential_profile=cred_profile),
             },
             status_code=202,
         )

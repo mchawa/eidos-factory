@@ -98,6 +98,68 @@ describe("ApiIndexClient direct /v1/admin/* server client", () => {
     await expect(netErrClient.getSettings()).rejects.toBeInstanceOf(ApiIndexError);
   });
 
+  it("calls /v1/admin/credentials CRUD endpoints with filters and JSON payloads", async () => {
+    const calls: Array<{ url: string; method: string; body: unknown }> = [];
+    const mockFetch: typeof fetch = vi.fn(async (input, init) => {
+      calls.push({
+        url: String(input),
+        method: String(init?.method ?? "GET"),
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      if (init?.method === "GET" && String(input).includes("/v1/admin/credentials?")) {
+        return Response.json({ items: [], total: 0, limit: 50, offset: 0 });
+      }
+      if (init?.method === "DELETE") {
+        return Response.json({ deleted: true, credential_id: 4 });
+      }
+      return Response.json({
+        id: 4,
+        name: "gh-app-main",
+        forge: "github",
+        auth_kind: "github_app",
+        api_base_url: null,
+        token_env: null,
+        github_app_id: 10,
+        github_app_installation_id: 20,
+        github_app_private_key_env: "GH_APP_KEY",
+        github_app_private_key_file: null,
+        repos_count: 1,
+        discovery_sources_count: 0,
+        created_at: "2027-01-01T00:00:00Z",
+        updated_at: "2027-01-01T00:00:00Z",
+      });
+    });
+
+    const client = createApiIndexClient({
+      baseUrl: "http://api-index:8081",
+      apiToken: "eidos_ak_test",
+      fetchImpl: mockFetch,
+    });
+
+    await client.listCredentials({ forge: "github", authKind: "github_app", limit: 50, offset: 0 });
+    await client.getCredential(4);
+    await client.createCredential({
+      name: "gh-app-main",
+      forge: "github",
+      auth_kind: "github_app",
+      github_app_id: 10,
+      github_app_installation_id: 20,
+      github_app_private_key_env: "GH_APP_KEY",
+    });
+    await client.updateCredential(4, { name: "gh-app-renamed" });
+    await client.deleteCredential(4);
+
+    expect(calls[0]?.url).toBe(
+      "http://api-index:8081/v1/admin/credentials?forge=github&auth_kind=github_app&limit=50&offset=0",
+    );
+    expect(calls[1]?.url).toBe("http://api-index:8081/v1/admin/credentials/4");
+    expect(calls[2]?.method).toBe("POST");
+    expect(calls[2]?.url).toBe("http://api-index:8081/v1/admin/credentials");
+    expect(calls[3]?.method).toBe("PATCH");
+    expect(calls[3]?.body).toEqual({ name: "gh-app-renamed" });
+    expect(calls[4]?.method).toBe("DELETE");
+  });
+
   it("validates and forwards createPortalTicket({ branch, sha }) and listRepoSnapshots", async () => {
     const calls: Array<{ url: string; method: string; body: unknown }> = [];
     const client = createApiIndexClient({

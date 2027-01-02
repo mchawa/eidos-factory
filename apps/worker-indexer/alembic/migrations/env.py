@@ -11,6 +11,7 @@ run_alembic_env(
     exclude_tables=frozenset(
         {
             "server_settings",
+            "forge_credentials",
             "repos",
             "discovery_sources",
             "api_tokens",

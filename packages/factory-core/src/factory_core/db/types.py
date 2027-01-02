@@ -10,6 +10,7 @@ from typing import Any, Literal, cast
 
 ForgeKind = Literal["github", "gitlab", "bare_git"]
 DiscoveryForgeKind = Literal["github", "gitlab"]
+CredentialAuthKind = Literal["pat", "github_app"]
 TriggerSource = Literal["webhook", "poll", "admin", "bulk"]
 JobStatus = Literal["queued", "running", "succeeded", "failed", "cancelled"]
 TokenRole = Literal["read", "admin"]
@@ -17,6 +18,8 @@ TokenScopeMode = Literal["all_repos", "selected_repos"]
 
 VALID_FORGES: frozenset[str] = frozenset({"github", "gitlab", "bare_git"})
 VALID_DISCOVERY_FORGES: frozenset[str] = frozenset({"github", "gitlab"})
+VALID_CREDENTIAL_FORGES: frozenset[str] = frozenset({"github", "gitlab"})
+VALID_CREDENTIAL_AUTH_KINDS: frozenset[str] = frozenset({"pat", "github_app"})
 VALID_TRIGGER_SOURCES: frozenset[str] = frozenset({"webhook", "poll", "admin", "bulk"})
 VALID_JOB_STATUSES: frozenset[str] = frozenset({"queued", "running", "succeeded", "failed", "cancelled"})
 VALID_TOKEN_ROLES: frozenset[str] = frozenset({"read", "admin"})
@@ -34,6 +37,7 @@ _HEX_64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _GITHUB_ORG_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\Z")
 _GITLAB_GROUP_SEGMENT_RE = re.compile(r"\A[a-z0-9_][a-z0-9._-]{0,127}\Z")
 _TOPIC_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,63}\Z")
+_CREDENTIAL_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._ -]{0,119}\Z")
 _BRACE_QUANTIFIER_RE = re.compile(r"\{(\d+)(?:,(\d*))?\}")
 _MAX_ERROR_MESSAGE_LEN = 4000
 _MAX_UNBOUNDED_UNANCHORED = 1
@@ -45,6 +49,10 @@ _MAX_QUANTIFIER_BOUND = 64
 
 class JobStateConflictError(RuntimeError):
     """Raised when an index job state transition (retry/cancel) conflicts with its current status."""
+
+
+class CredentialInUseError(RuntimeError):
+    """Raised when deleting a forge_credentials profile still referenced by repos or discovery_sources."""
 
 
 def _utc_now() -> datetime:
@@ -209,6 +217,39 @@ def validate_discovery_bounds(*, sync_interval_seconds: int | None = None) -> No
         sync_interval_seconds == 0 or (60 <= sync_interval_seconds <= 86_400)
     ):
         raise ValueError("sync_interval_seconds must be 0 (manual only) or between 60 and 86400.")
+
+
+def validate_credential_forge(forge: str) -> DiscoveryForgeKind:
+    """Validate that a forge credential profile targets 'github' or 'gitlab'."""
+    if forge not in VALID_CREDENTIAL_FORGES:
+        raise ValueError(f"Unsupported credential forge '{forge}'; expected 'github' or 'gitlab'.")
+    return cast(DiscoveryForgeKind, forge)
+
+
+def validate_credential_auth_kind(auth_kind: str) -> CredentialAuthKind:
+    """Validate that a forge credential profile auth_kind is 'pat' or 'github_app'."""
+    if auth_kind not in VALID_CREDENTIAL_AUTH_KINDS:
+        raise ValueError(f"Unsupported credential auth_kind '{auth_kind}'; expected 'pat' or 'github_app'.")
+    return cast(CredentialAuthKind, auth_kind)
+
+
+def validate_credential_name(name: str) -> str:
+    """Validate and normalize a forge credential profile name (slug or short label, zero PEM/control chars)."""
+    if not isinstance(name, str):
+        raise ValueError("'name' must be a string.")
+    cleaned = name.strip()
+    if not cleaned:
+        raise ValueError("'name' must not be empty.")
+    from factory_core.security.guards import contains_pem_material
+
+    if contains_pem_material(cleaned):
+        raise ValueError("'name' must not contain raw private key or PEM material.")
+    if not _CREDENTIAL_NAME_RE.fullmatch(cleaned):
+        raise ValueError(
+            "'name' must be 1..120 characters starting with a letter or digit "
+            "(allowed: letters, digits, spaces, '.', '_', '-')."
+        )
+    return cleaned
 
 
 @dataclass(slots=True)
@@ -597,6 +638,39 @@ class RepoPollStateRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class ForgeCredentialRecord:
+    """Immutable view of a reusable forge_credentials profile row (zero raw tokens or PEMs)."""
+
+    id: int
+    name: str
+    forge: DiscoveryForgeKind
+    auth_kind: CredentialAuthKind
+    api_base_url: str | None = None
+    token_env: str | None = None
+    github_app_id: int | None = None
+    github_app_installation_id: int | None = None
+    github_app_private_key_env: str | None = None
+    github_app_private_key_file: str | None = None
+    created_at: datetime = field(default_factory=_utc_now)
+    updated_at: datetime = field(default_factory=_utc_now)
+
+
+@dataclass(frozen=True, slots=True)
+class ForgeCredentialUpsertInput:
+    """Input DTO for creating a reusable forge_credentials profile row."""
+
+    name: str
+    forge: DiscoveryForgeKind
+    auth_kind: CredentialAuthKind
+    api_base_url: str | None = None
+    token_env: str | None = None
+    github_app_id: int | None = None
+    github_app_installation_id: int | None = None
+    github_app_private_key_env: str | None = None
+    github_app_private_key_file: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class RepoRecord:
     """Immutable view of a registered repository row (with optional joined poll-state fields)."""
 
@@ -626,6 +700,7 @@ class RepoRecord:
     github_app_installation_id: int | None = None
     github_app_private_key_env: str | None = None
     github_app_private_key_file: str | None = None
+    credential_profile_id: int | None = None
 
     def __post_init__(self) -> None:
         if not self.tracked_branches:
@@ -654,6 +729,8 @@ class RepoUpsertInput:
     github_app_installation_id: int | None = None
     github_app_private_key_env: str | None = None
     github_app_private_key_file: str | None = None
+    credential_profile_id: int | None = None
+    update_auth: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -684,6 +761,8 @@ class DiscoverySourceRecord:
     sync_failure_count: int = 0
     created_at: datetime = field(default_factory=_utc_now)
     updated_at: datetime = field(default_factory=_utc_now)
+    credential_profile_id: int | None = None
+    webhook_token_env: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -703,6 +782,8 @@ class DiscoverySourceUpsertInput:
     auto_provision_webhook: bool = False
     sync_interval_seconds: int = 3600
     enabled: bool = True
+    credential_profile_id: int | None = None
+    webhook_token_env: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -883,6 +964,27 @@ def _poll_state_model_to_record(model: Any) -> RepoPollStateRecord:
     )
 
 
+def _forge_credential_model_to_record(model: Any) -> ForgeCredentialRecord:
+    raw_id = _field(model, "id")
+    assert raw_id is not None
+    raw_app_id = _field(model, "github_app_id")
+    raw_inst_id = _field(model, "github_app_installation_id")
+    return ForgeCredentialRecord(
+        id=int(raw_id),
+        name=str(_field(model, "name")),
+        forge=validate_credential_forge(str(_field(model, "forge"))),
+        auth_kind=validate_credential_auth_kind(str(_field(model, "auth_kind"))),
+        api_base_url=_field(model, "api_base_url"),
+        token_env=_field(model, "token_env"),
+        github_app_id=int(raw_app_id) if raw_app_id is not None else None,
+        github_app_installation_id=int(raw_inst_id) if raw_inst_id is not None else None,
+        github_app_private_key_env=_field(model, "github_app_private_key_env"),
+        github_app_private_key_file=_field(model, "github_app_private_key_file"),
+        created_at=ensure_utc(_field(model, "created_at")) or _utc_now(),
+        updated_at=ensure_utc(_field(model, "updated_at")) or _utc_now(),
+    )
+
+
 def _repo_model_to_record(model: Any, *, poll_state: RepoPollStateRecord | None = None) -> RepoRecord:
     raw_id = _field(model, "id")
     assert raw_id is not None
@@ -902,6 +1004,7 @@ def _repo_model_to_record(model: Any, *, poll_state: RepoPollStateRecord | None 
     )
     next_poll_at = poll_state.next_poll_at if poll_state is not None else ensure_utc(_field(model, "next_poll_at"))
     raw_portal_enabled = _field(model, "portal_enabled")
+    raw_cred_id = _field(model, "credential_profile_id")
     return RepoRecord(
         id=int(raw_id),
         forge=cast(ForgeKind, _field(model, "forge")),
@@ -935,6 +1038,7 @@ def _repo_model_to_record(model: Any, *, poll_state: RepoPollStateRecord | None 
         ),
         github_app_private_key_env=_field(model, "github_app_private_key_env"),
         github_app_private_key_file=_field(model, "github_app_private_key_file"),
+        credential_profile_id=int(raw_cred_id) if raw_cred_id is not None else None,
     )
 
 
@@ -946,6 +1050,7 @@ def _discovery_source_model_to_record(model: Any) -> DiscoverySourceRecord:
         topics = tuple(str(t).strip().lower() for t in raw_topics if str(t).strip())
     else:
         topics = ()
+    raw_cred_id = _field(model, "credential_profile_id")
     return DiscoverySourceRecord(
         id=int(raw_id),
         forge=cast(DiscoveryForgeKind, _field(model, "forge")),
@@ -971,6 +1076,8 @@ def _discovery_source_model_to_record(model: Any) -> DiscoverySourceRecord:
         sync_failure_count=int(_field(model, "sync_failure_count", 0) or 0),
         created_at=ensure_utc(_field(model, "created_at")) or _utc_now(),
         updated_at=ensure_utc(_field(model, "updated_at")) or _utc_now(),
+        credential_profile_id=int(raw_cred_id) if raw_cred_id is not None else None,
+        webhook_token_env=_field(model, "webhook_token_env"),
     )
 
 
@@ -1069,6 +1176,8 @@ __all__ = [
     "MAX_DISCOVERY_REGEX_TARGET_LEN",
     "MAX_DISCOVERY_TOPICS",
     "POLLER_LEADER_LOCK_KEY",
+    "VALID_CREDENTIAL_AUTH_KINDS",
+    "VALID_CREDENTIAL_FORGES",
     "VALID_DISCOVERY_FORGES",
     "VALID_FORGES",
     "VALID_JOB_STATUSES",
@@ -1077,9 +1186,13 @@ __all__ = [
     "VALID_TRIGGER_SOURCES",
     "ApiTokenRecord",
     "AuditEventRecord",
+    "CredentialAuthKind",
+    "CredentialInUseError",
     "DiscoveryForgeKind",
     "DiscoverySourceRecord",
     "DiscoverySourceUpsertInput",
+    "ForgeCredentialRecord",
+    "ForgeCredentialUpsertInput",
     "ForgeKind",
     "IndexJobRecord",
     "JobStateConflictError",
@@ -1098,6 +1211,9 @@ __all__ = [
     "ensure_utc",
     "normalize_repo_slug",
     "truncate_error_message",
+    "validate_credential_auth_kind",
+    "validate_credential_forge",
+    "validate_credential_name",
     "validate_discovery_bounds",
     "validate_discovery_forge",
     "validate_forge",

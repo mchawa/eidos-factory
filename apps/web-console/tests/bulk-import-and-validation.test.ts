@@ -21,6 +21,7 @@ import {
   parseTrackedBranchesInput,
   validateBranchName,
   validateBranchPattern,
+  validateCredentialName,
   validateDiscoveryApiBaseUrl,
   validateDiscoveryRegex,
   validateEnvVarRef,
@@ -428,5 +429,41 @@ describe("Validation and formatting helpers", () => {
     expect(
       formatRelativeAge("2026-12-30T12:10:00Z", Date.parse("2026-12-30T12:00:00Z")),
     ).toBe("in 10m");
+  });
+
+  it("validates credential profile names and bulk import credential_profile_id exclusivity", () => {
+    expect(validateCredentialName("  prod-gh-app_1  ")).toEqual({ ok: true, value: "prod-gh-app_1" });
+    expect(validateCredentialName("").ok).toBe(false);
+    expect(validateCredentialName("-bad").ok).toBe(false);
+    expect(validateCredentialName("a/b").ok).toBe(false);
+    const dashes = "-".repeat(5);
+    expect(validateCredentialName(`${dashes}BEGIN RSA PRIVATE KEY${dashes}`).ok).toBe(false);
+
+    const validBulk = parseBulkReposInput(
+      JSON.stringify([
+        { slug: "acme/via-profile", forge: "github", credential_profile_id: 12 },
+      ]),
+    );
+    expect(validBulk.ok).toBe(true);
+    if (validBulk.ok) {
+      expect(validBulk.payload.repos[0]?.credential_profile_id).toBe(12);
+    }
+
+    for (const badItem of [
+      { slug: "acme/bare-prof", forge: "bare_git", credential_profile_id: 12 },
+      { slug: "acme/prof-and-pat", forge: "github", credential_profile_id: 12, token_env: "GITHUB_TOKEN" },
+      {
+        slug: "acme/prof-and-app",
+        forge: "github",
+        credential_profile_id: 12,
+        github_app_id: 1,
+        github_app_installation_id: 2,
+        github_app_private_key_env: "GH_APP_KEY",
+      },
+      { slug: "acme/prof-zero", forge: "github", credential_profile_id: 0 },
+    ]) {
+      const res = parseBulkReposInput(JSON.stringify([badItem]));
+      expect(res.ok).toBe(false);
+    }
   });
 });

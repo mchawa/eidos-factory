@@ -342,13 +342,76 @@ def resolve_secret_file(
     return normalize_pem_text(decoded, source_label=f"file '{validated}'")
 
 
+def url_origin(url: str) -> tuple[str, str, int | None]:
+    """Return normalized ``(scheme, hostname_without_trailing_dot, effective_port)`` for origin checks."""
+    parsed = urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    return (scheme, host, port)
+
+
+def normalize_github_api_base_url(api_base_url: str | None) -> str:
+    """Normalize a GitHub REST API or host URL (trailing dots/slashes, github.com, *.ghe.com, and GHES /api/v3)."""
+    if api_base_url is None or not api_base_url.strip():
+        return "https://api.github.com"
+    cleaned = api_base_url.strip().rstrip("/")
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if not scheme or not hostname:
+        raise ValueError(f"Invalid GitHub API base URL: {api_base_url!r}")
+    port = parsed.port
+    host_part = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
+    if port is not None and not ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)):
+        host_part = f"{host_part}:{port}"
+    norm_path = parsed.path.rstrip("/")
+    if scheme == "https" and (port is None or port == 443):
+        if hostname == "github.com":
+            return "https://api.github.com"
+        if hostname == "api.github.com" and not norm_path:
+            return "https://api.github.com"
+    if hostname.endswith(".ghe.com") and hostname != "ghe.com":
+        if hostname.startswith("api."):
+            return f"{scheme}://{host_part}{norm_path}"
+        if hostname.count(".") == 2 and (not norm_path or norm_path == "/api/v3"):
+            return f"{scheme}://api.{host_part}"
+    if not norm_path:
+        return f"{scheme}://{host_part}/api/v3"
+    return f"{scheme}://{host_part}{norm_path}"
+
+
+def validate_api_base_origin_match(
+    *,
+    forge: str,
+    source_api_base_url: str | None,
+    profile_api_base_url: str | None,
+) -> None:
+    """Reject cross-origin mismatch whenever BOTH source and credential profile specify api_base_url."""
+    src_clean = source_api_base_url.strip() if source_api_base_url else ""
+    prof_clean = profile_api_base_url.strip() if profile_api_base_url else ""
+    if not src_clean or not prof_clean:
+        return
+    clean_forge = forge.strip().lower()
+    if clean_forge == "github":
+        src_norm = normalize_github_api_base_url(src_clean)
+        prof_norm = normalize_github_api_base_url(prof_clean)
+    else:
+        src_norm = src_clean.rstrip("/")
+        prof_norm = prof_clean.rstrip("/")
+    if url_origin(src_norm) != url_origin(prof_norm):
+        raise ValueError("Discovery source 'api_base_url' origin does not match credential profile 'api_base_url'.")
+
+
 def github_api_base_url(
     clone_url: str | None,
     *,
     allow_private_host: bool = False,
     allow_loopback: bool = False,
 ) -> str:
-    """Derive the SSRF-validated GitHub REST API base URL (api.github.com or GHES /api/v3) from clone_url."""
+    """Derive the SSRF-validated GitHub REST API base URL (api.github.com, api.*.ghe.com, or GHES /api/v3)."""
     if clone_url is None or not clone_url.strip():
         return "https://api.github.com"
     validated = validate_clone_url(
@@ -360,14 +423,123 @@ def github_api_base_url(
     )
     parsed = urlsplit(validated)
     hostname = (parsed.hostname or "").lower().rstrip(".")
-    if hostname == "github.com":
-        return "https://api.github.com"
     scheme = parsed.scheme.lower()
     host_part = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
     port = parsed.port
     if port is not None and not ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)):
         host_part = f"{host_part}:{port}"
-    return f"{scheme}://{host_part}/api/v3"
+    return normalize_github_api_base_url(f"{scheme}://{host_part}")
+
+
+def validate_forge_credential_profile(
+    *,
+    forge: str,
+    auth_kind: str,
+    api_base_url: str | None = None,
+    token_env: str | None = None,
+    app_id: int | None = None,
+    installation_id: int | None = None,
+    private_key_env: str | None = None,
+    private_key_file: str | None = None,
+    allowed_envs: Collection[str] | None = None,
+    allowed_secret_file_dirs: Sequence[str | Path] | None = None,
+    allow_private_host: bool = False,
+    allow_loopback: bool = False,
+) -> tuple[str | None, str | None, GitHubAppAuthConfig | None]:
+    """Validate a reusable forge_credentials profile and return (api_base_url, token_env, github_app_cfg)."""
+    clean_forge = forge.strip().lower()
+    if clean_forge not in ("github", "gitlab"):
+        raise ValueError(f"Unsupported credential forge {forge!r}; expected 'github' or 'gitlab'.")
+    clean_kind = auth_kind.strip().lower()
+    if clean_kind not in ("pat", "github_app"):
+        raise ValueError(f"Unsupported credential auth_kind {auth_kind!r}; expected 'pat' or 'github_app'.")
+
+    norm_api_base: str | None = None
+    if api_base_url is not None and api_base_url.strip():
+        try:
+            norm_api_base = validate_clone_url(
+                api_base_url.strip().rstrip("/"),
+                allow_local_paths=False,
+                allow_private_host=allow_private_host,
+                allow_loopback=allow_loopback,
+            )
+        except ValueError as exc:
+            raise ValueError(str(exc).replace("'clone_url'", "'api_base_url'")) from exc
+
+    norm_token_env = validate_secret_env_ref(token_env, label="token_env", allowed_envs=allowed_envs)
+    has_app_fields = any(
+        item is not None and (not isinstance(item, str) or bool(item.strip()))
+        for item in (app_id, installation_id, private_key_env, private_key_file)
+    )
+
+    if clean_kind == "pat":
+        if not norm_token_env:
+            raise ValueError("'token_env' is required when auth_kind='pat'.")
+        if has_app_fields:
+            raise ValueError("GitHub App fields must be null when auth_kind='pat'.")
+        return norm_api_base, norm_token_env, None
+
+    if clean_forge != "github":
+        raise ValueError(f"GitHub App authentication is only supported for forge='github', not {clean_forge!r}.")
+    if norm_token_env is not None:
+        raise ValueError("'token_env' must be null when auth_kind='github_app'.")
+    if not has_app_fields:
+        raise ValueError(
+            "Specify 'github_app_id', 'github_app_installation_id', and one of 'github_app_private_key_env' "
+            "or 'github_app_private_key_file' when auth_kind='github_app'."
+        )
+    app_cfg = validate_github_app_config(
+        forge=clean_forge,
+        token_env=None,
+        app_id=app_id,
+        installation_id=installation_id,
+        private_key_env=private_key_env,
+        private_key_file=private_key_file,
+        allowed_envs=allowed_envs,
+        allowed_secret_file_dirs=allowed_secret_file_dirs,
+    )
+    assert app_cfg is not None
+    return norm_api_base, None, app_cfg
+
+
+def validate_auth_profile_exclusivity(
+    *,
+    forge: str,
+    credential_profile_id: int | None = None,
+    credential_profile_forge: str | None = None,
+    token_env: str | None = None,
+    app_id: int | None = None,
+    installation_id: int | None = None,
+    private_key_env: str | None = None,
+    private_key_file: str | None = None,
+) -> None:
+    """Enforce mutual exclusivity between credential_profile_id and inline token_env / github_app_* fields."""
+    if credential_profile_id is None:
+        return
+    if (
+        isinstance(credential_profile_id, bool)
+        or not isinstance(credential_profile_id, int)
+        or credential_profile_id < 1
+        or credential_profile_id > INT64_MAX
+    ):
+        raise ValueError(f"'credential_profile_id' must be a positive 64-bit integer (1..{INT64_MAX}).")
+    clean_forge = forge.strip().lower()
+    if clean_forge not in ("github", "gitlab"):
+        raise ValueError(f"Credential profiles are only supported for forge='github' or 'gitlab', not {clean_forge!r}.")
+    if credential_profile_forge is not None and credential_profile_forge.strip().lower() != clean_forge:
+        raise ValueError(
+            f"Credential profile forge '{credential_profile_forge}' does not match target forge '{clean_forge}'."
+        )
+    has_inline_token = token_env is not None and bool(token_env.strip())
+    has_inline_app = any(
+        item is not None and (not isinstance(item, str) or bool(item.strip()))
+        for item in (app_id, installation_id, private_key_env, private_key_file)
+    )
+    if has_inline_token or has_inline_app:
+        raise ValueError(
+            "Configure either 'credential_profile_id' or inline credentials "
+            "('token_env' / 'github_app_*'), not both simultaneously."
+        )
 
 
 __all__ = [
@@ -377,10 +549,15 @@ __all__ = [
     "MIN_RSA_KEY_BITS",
     "GitHubAppAuthConfig",
     "github_api_base_url",
+    "normalize_github_api_base_url",
     "normalize_pem_text",
     "parse_allowed_secret_file_dirs",
     "resolve_pem_secret_env",
     "resolve_secret_file",
+    "url_origin",
+    "validate_api_base_origin_match",
+    "validate_auth_profile_exclusivity",
+    "validate_forge_credential_profile",
     "validate_github_app_config",
     "validate_secret_file_ref",
 ]

@@ -48,8 +48,8 @@
 | `EMBED_SERVICE_URL` | `http://svc-embed:8082` | Internal URL for `svc-embed` proxy and health checks |
 | `EMBED_INTERNAL_TOKEN` | — (required when `EMBED_SERVICE_URL` set) | Internal Bearer token sent to `svc-embed` (client tokens are never forwarded) |
 | `EMBED_PROXY_TIMEOUT_SECONDS` | `35` | Upstream embed proxy timeout (strictly greater than `svc-embed`'s `30s` `EMBED_REQUEST_TIMEOUT_SECONDS` so `504` propagates cleanly) |
-| `ALLOWED_SECRET_ENVS` | unset (uses built-in denylist) | Optional comma-separated allowlist restricting env var names accepted for repo/discovery `token_env`, `webhook_secret_env`, and `github_app_private_key_env` |
-| `ALLOWED_SECRET_FILE_DIRS` | `/var/run/secrets/eidos-factory,/run/secrets/eidos-factory,/etc/eidos-factory/secrets` | Optional comma-separated allowlist of absolute secret mount directories accepted for repo `github_app_private_key_file` |
+| `ALLOWED_SECRET_ENVS` | unset (uses built-in denylist) | Optional comma-separated allowlist restricting env var names accepted for repo/profile/discovery `token_env`, `webhook_token_env`, `webhook_secret_env`, and `github_app_private_key_env` |
+| `ALLOWED_SECRET_FILE_DIRS` | `/var/run/secrets/eidos-factory,/run/secrets/eidos-factory,/etc/eidos-factory/secrets` | Optional comma-separated allowlist of absolute secret mount directories accepted for repo or credential-profile `github_app_private_key_file` |
 | `GITHUB_WEBHOOK_SECRET` | `""` | Default GitHub HMAC-SHA256 webhook secret (referenced via repo/discovery `webhook_secret_env`) |
 | `GITLAB_WEBHOOK_TOKEN` | `""` | Default GitLab webhook token (referenced via repo/discovery `webhook_secret_env`) |
 | `API_INDEX_ALLOW_PRIVATE_CLONE_HOSTS` | `false` | Opt-in allowlist for private RFC1918/ULA hosts on `clone_url` and self-hosted discovery `api_base_url` (never relaxes cloud metadata/link-local blocks) |
@@ -84,8 +84,8 @@
 | :--- | :--- | :--- |
 | `EMBED_SERVICE_URL` | `http://svc-embed:8082` | Internal URL passed to `eidos index semantic sync` |
 | `EMBED_INTERNAL_TOKEN` | — | Internal Bearer token passed to `eidos index semantic sync` |
-| `ALLOWED_SECRET_ENVS` | unset | Optional comma-separated allowlist for repo/discovery `token_env`, `webhook_secret_env`, and `github_app_private_key_env` resolution |
-| `ALLOWED_SECRET_FILE_DIRS` | `/var/run/secrets/eidos-factory,/run/secrets/eidos-factory,/etc/eidos-factory/secrets` | Optional comma-separated allowlist of absolute secret mount directories permitted for `github_app_private_key_file` |
+| `ALLOWED_SECRET_ENVS` | unset | Optional comma-separated allowlist for repo/profile/discovery `token_env`, `webhook_token_env`, `webhook_secret_env`, and `github_app_private_key_env` resolution |
+| `ALLOWED_SECRET_FILE_DIRS` | `/var/run/secrets/eidos-factory,/run/secrets/eidos-factory,/etc/eidos-factory/secrets` | Optional comma-separated allowlist of absolute secret mount directories permitted for repo or credential-profile `github_app_private_key_file` |
 | `INDEXER_WORK_DIR` | `/work` | Ephemeral workspace holding LRU bare Git mirrors and detached worktrees |
 | `INDEXER_MAX_CONCURRENCY` | `2` | Concurrent indexing job slots per worker replica |
 | `INDEXER_MAX_MIRROR_DISK_MB` | `4096` | LRU disk budget for bare Git mirrors before oldest mirrors are evicted |
@@ -105,7 +105,7 @@
 | `INDEXER_DISCOVERY_MAX_BACKOFF_SECONDS` | `3600` | Maximum discovery error backoff ceiling |
 | `INDEXER_ALLOW_PRIVATE_CLONE_HOSTS` | `false` | Opt-in allowlist for private RFC1918/ULA hosts on Git mirrors and self-hosted discovery APIs (blocks cloud metadata/link-local) |
 | `INDEXER_ALLOW_LOOPBACK_CLONE_HOSTS` | `false` | Opt-in allowlist for loopback hosts on Git mirrors and discovery APIs (local dev/tests only) |
-| `GITHUB_TOKEN` / `GITLAB_TOKEN` | `""` | Read-only Forge PATs referenced via repo/discovery `token_env` (ephemeral `0o700` `GIT_ASKPASS` and discovery API auth); GitHub App repos use short-lived cached installation tokens instead |
+| `GITHUB_TOKEN` / `GITLAB_TOKEN` | `""` | Read-only Forge PATs referenced via repo/profile/discovery `token_env` (ephemeral `0o700` `GIT_ASKPASS` and discovery API auth); GitHub App repos and Org discovery sources use short-lived cached installation tokens instead, and `webhook_token_env` isolates optional least-privilege webhook provisioning PATs |
 | `GITHUB_WEBHOOK_SECRET` / `GITLAB_WEBHOOK_TOKEN` | `""` | Optional webhook secrets mounted on `worker-indexer` only when a discovery source enables `auto_provision_webhook=true` |
 | `LOG_LEVEL` | `INFO` | Structured JSON log level |
 

@@ -190,6 +190,22 @@ class RepoPollState(WorkerIndexerSQLModel, table=True):
 
 
 # Metadata-free Core table descriptors referencing api-index-owned tables OUTSIDE WORKER_INDEXER_METADATA.
+FORGE_CREDENTIALS_TABLE = sa.table(
+    "forge_credentials",
+    sa.column("id", BigInteger()),
+    sa.column("name", Text()),
+    sa.column("forge", Text()),
+    sa.column("auth_kind", Text()),
+    sa.column("api_base_url", Text()),
+    sa.column("token_env", Text()),
+    sa.column("github_app_id", BigInteger()),
+    sa.column("github_app_installation_id", BigInteger()),
+    sa.column("github_app_private_key_env", Text()),
+    sa.column("github_app_private_key_file", Text()),
+    sa.column("created_at", DateTime(timezone=True)),
+    sa.column("updated_at", DateTime(timezone=True)),
+)
+
 REPOS_TABLE = sa.table(
     "repos",
     sa.column("id", BigInteger()),
@@ -207,6 +223,7 @@ REPOS_TABLE = sa.table(
     sa.column("max_snapshots", Integer()),
     sa.column("poll_interval_seconds", Integer()),
     sa.column("discovery_source_id", BigInteger()),
+    sa.column("credential_profile_id", BigInteger()),
     sa.column("created_at", DateTime(timezone=True)),
     sa.column("updated_at", DateTime(timezone=True)),
     sa.column("github_app_id", BigInteger()),
@@ -222,6 +239,8 @@ DISCOVERY_SOURCES_TABLE = sa.table(
     sa.column("org_or_group", Text()),
     sa.column("api_base_url", Text()),
     sa.column("token_env", Text()),
+    sa.column("credential_profile_id", BigInteger()),
+    sa.column("webhook_token_env", Text()),
     sa.column("webhook_secret_env", Text()),
     sa.column("require_eidos_dir", Boolean()),
     sa.column("topic_filter", JSONB(astext_type=Text())),
@@ -281,6 +300,7 @@ __all__ = [
     "API_TOKENS_TABLE",
     "AUDIT_EVENTS_TABLE",
     "DISCOVERY_SOURCES_TABLE",
+    "FORGE_CREDENTIALS_TABLE",
     "REPOS_TABLE",
     "SERVER_SETTINGS_TABLE",
     "WORKER_INDEXER_METADATA",

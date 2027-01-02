@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime
+from pathlib import Path
 from typing import Any, cast
 
 from sqlalchemy import case, delete, desc, func, literal, or_, select, text, update
@@ -19,6 +20,7 @@ from api_index.db.models import (
     ApiTokenRepo,
     AuditEvent,
     DiscoverySource,
+    ForgeCredential,
     Repo,
     ServerSettings,
     index_jobs_table,
@@ -31,6 +33,7 @@ from factory_core.db.engine import (
     create_session_factory,
     discovery_source_to_record,
     enqueue_index_job_in_session,
+    forge_credential_to_record,
     job_to_record,
     poll_state_to_record,
     repo_to_record,
@@ -41,8 +44,11 @@ from factory_core.db.engine import (
 from factory_core.db.types import (
     ApiTokenRecord,
     AuditEventRecord,
+    CredentialAuthKind,
+    CredentialInUseError,
     DiscoveryForgeKind,
     DiscoverySourceRecord,
+    ForgeCredentialRecord,
     ForgeKind,
     IndexJobRecord,
     JobStateConflictError,
@@ -61,6 +67,9 @@ from factory_core.db.types import (
     ensure_utc,
     normalize_repo_slug,
     truncate_error_message,
+    validate_credential_auth_kind,
+    validate_credential_forge,
+    validate_credential_name,
     validate_discovery_bounds,
     validate_discovery_forge,
     validate_forge,
@@ -72,7 +81,7 @@ from factory_core.db.types import (
     validate_token_policy,
     validate_topic_filter,
 )
-from factory_core.security import validate_tracked_branches
+from factory_core.security import validate_forge_credential_profile, validate_tracked_branches
 
 
 def _is_undefined_table_error(exc: ProgrammingError) -> bool:
@@ -114,6 +123,15 @@ def _is_unique_violation(exc: IntegrityError) -> bool:
         return sqlstate == "23505"
     msg = str(getattr(exc, "orig", None) or exc).lower()
     return "unique" in msg or "duplicate" in msg
+
+
+def _is_foreign_key_violation(exc: IntegrityError) -> bool:
+    """Return True when PostgreSQL reports foreign_key_violation (SQLSTATE 23503)."""
+    sqlstate = _integrity_sqlstate(exc)
+    if sqlstate is not None:
+        return sqlstate == "23503"
+    msg = str(getattr(exc, "orig", None) or exc).lower()
+    return "foreign key" in msg or "foreignkeyviolation" in msg
 
 
 def _row_to_repo_record_with_poll(row: Any) -> RepoRecord:
@@ -261,6 +279,26 @@ class PostgresApiIndexRepository:
             repo_poll_state_table.c.updated_at,
         ).outerjoin(repo_poll_state_table, repo_poll_state_table.c.repo_id == col(Repo.id))
 
+    @staticmethod
+    async def _validate_profile_in_session(
+        session: Any,
+        *,
+        credential_profile_id: int | None,
+        forge: str,
+        label: str,
+    ) -> None:
+        if credential_profile_id is None:
+            return
+        prof = (
+            await session.execute(select(ForgeCredential).where(col(ForgeCredential.id) == credential_profile_id))
+        ).scalar_one_or_none()
+        if prof is None:
+            raise ValueError(f"Credential profile {credential_profile_id} not found.")
+        if prof.forge != forge:
+            raise ValueError(
+                f"Credential profile {credential_profile_id} forge '{prof.forge}' does not match {label} forge '{forge}'."
+            )
+
     async def create_repo(
         self,
         *,
@@ -281,6 +319,7 @@ class PostgresApiIndexRepository:
         github_app_installation_id: int | None = None,
         github_app_private_key_env: str | None = None,
         github_app_private_key_file: str | None = None,
+        credential_profile_id: int | None = None,
     ) -> RepoRecord:
         valid_forge = validate_forge(forge)
         norm_slug = normalize_repo_slug(slug)
@@ -294,6 +333,12 @@ class PostgresApiIndexRepository:
         now = _utc_now()
         try:
             async with self._open_session() as session, session.begin():
+                await self._validate_profile_in_session(
+                    session,
+                    credential_profile_id=credential_profile_id,
+                    forge=valid_forge,
+                    label="repository",
+                )
                 row = Repo(
                     forge=valid_forge,
                     slug=norm_slug,
@@ -306,6 +351,7 @@ class PostgresApiIndexRepository:
                     github_app_installation_id=github_app_installation_id,
                     github_app_private_key_env=github_app_private_key_env,
                     github_app_private_key_file=github_app_private_key_file,
+                    credential_profile_id=credential_profile_id,
                     enabled=enabled,
                     index_enabled=index_enabled,
                     portal_enabled=portal_enabled,
@@ -321,6 +367,8 @@ class PostgresApiIndexRepository:
         except IntegrityError as exc:
             if _is_unique_violation(exc):
                 raise ValueError(f"Repository '{valid_forge}:{norm_slug}' already exists.") from exc
+            if _is_foreign_key_violation(exc):
+                raise ValueError(f"Credential profile {credential_profile_id} not found.") from exc
             if _is_check_violation(exc):
                 cname = _integrity_constraint_name(exc)
                 suffix = f" ({cname})" if cname else ""
@@ -335,7 +383,7 @@ class PostgresApiIndexRepository:
         return results[0]
 
     async def bulk_upsert_repos(self, items: Sequence[RepoUpsertInput]) -> list[tuple[RepoRecord, bool]]:
-        deduped: dict[tuple[str, str], tuple[dict[str, Any], bool]] = {}
+        deduped: dict[tuple[str, str], tuple[dict[str, Any], bool, bool]] = {}
         now = _utc_now()
         for item in items:
             valid_forge = validate_forge(item.forge)
@@ -366,6 +414,7 @@ class PostgresApiIndexRepository:
                     "github_app_installation_id": item.github_app_installation_id,
                     "github_app_private_key_env": item.github_app_private_key_env,
                     "github_app_private_key_file": item.github_app_private_key_file,
+                    "credential_profile_id": item.credential_profile_id,
                     "enabled": item.enabled,
                     "index_enabled": item.index_enabled,
                     "portal_enabled": item.portal_enabled,
@@ -376,6 +425,7 @@ class PostgresApiIndexRepository:
                     "updated_at": now,
                 },
                 preserve_tracked,
+                bool(item.update_auth),
             )
         if not deduped:
             return []
@@ -383,7 +433,33 @@ class PostgresApiIndexRepository:
         results: list[tuple[RepoRecord, bool]] = []
         try:
             async with self._open_session() as session, session.begin():
-                for payload, preserve_tracked in deduped.values():
+                profile_ids = sorted(
+                    {
+                        int(payload["credential_profile_id"])
+                        for payload, _, _ in deduped.values()
+                        if payload["credential_profile_id"] is not None
+                    }
+                )
+                profile_forge_by_id: dict[int, str] = {}
+                if profile_ids:
+                    prof_rows = (
+                        await session.execute(
+                            select(col(ForgeCredential.id), col(ForgeCredential.forge)).where(
+                                col(ForgeCredential.id).in_(profile_ids)
+                            )
+                        )
+                    ).all()
+                    profile_forge_by_id = {int(pid): str(pforge) for pid, pforge in prof_rows}
+                    missing = [pid for pid in profile_ids if pid not in profile_forge_by_id]
+                    if missing:
+                        raise ValueError(f"Credential profile {missing[0]} not found.")
+                for payload, preserve_tracked, update_auth in deduped.values():
+                    pid = payload["credential_profile_id"]
+                    if pid is not None and profile_forge_by_id[int(pid)] != payload["forge"]:
+                        raise ValueError(
+                            f"Credential profile {pid} forge '{profile_forge_by_id[int(pid)]}' "
+                            f"does not match repository forge '{payload['forge']}'."
+                        )
                     stmt = pg_insert(Repo).values(**payload)
                     tracked_update_expr: Any = (
                         case(
@@ -399,31 +475,40 @@ class PostgresApiIndexRepository:
                         if preserve_tracked
                         else stmt.excluded.tracked_branches
                     )
+                    update_cols: dict[str, Any] = {
+                        "default_branch": stmt.excluded.default_branch,
+                        "tracked_branches": tracked_update_expr,
+                        "clone_url": stmt.excluded.clone_url,
+                        "webhook_secret_env": stmt.excluded.webhook_secret_env,
+                        "enabled": stmt.excluded.enabled,
+                        "index_enabled": stmt.excluded.index_enabled,
+                        "portal_enabled": stmt.excluded.portal_enabled,
+                        "history_depth": stmt.excluded.history_depth,
+                        "max_snapshots": stmt.excluded.max_snapshots,
+                        "poll_interval_seconds": stmt.excluded.poll_interval_seconds,
+                        "updated_at": stmt.excluded.updated_at,
+                    }
+                    if update_auth:
+                        update_cols.update(
+                            {
+                                "token_env": stmt.excluded.token_env,
+                                "github_app_id": stmt.excluded.github_app_id,
+                                "github_app_installation_id": stmt.excluded.github_app_installation_id,
+                                "github_app_private_key_env": stmt.excluded.github_app_private_key_env,
+                                "github_app_private_key_file": stmt.excluded.github_app_private_key_file,
+                                "credential_profile_id": stmt.excluded.credential_profile_id,
+                            }
+                        )
                     stmt = stmt.on_conflict_do_update(
                         constraint="repos_forge_slug_key",
-                        set_={
-                            "default_branch": stmt.excluded.default_branch,
-                            "tracked_branches": tracked_update_expr,
-                            "clone_url": stmt.excluded.clone_url,
-                            "token_env": stmt.excluded.token_env,
-                            "webhook_secret_env": stmt.excluded.webhook_secret_env,
-                            "github_app_id": stmt.excluded.github_app_id,
-                            "github_app_installation_id": stmt.excluded.github_app_installation_id,
-                            "github_app_private_key_env": stmt.excluded.github_app_private_key_env,
-                            "github_app_private_key_file": stmt.excluded.github_app_private_key_file,
-                            "enabled": stmt.excluded.enabled,
-                            "index_enabled": stmt.excluded.index_enabled,
-                            "portal_enabled": stmt.excluded.portal_enabled,
-                            "history_depth": stmt.excluded.history_depth,
-                            "max_snapshots": stmt.excluded.max_snapshots,
-                            "poll_interval_seconds": stmt.excluded.poll_interval_seconds,
-                            "updated_at": stmt.excluded.updated_at,
-                        },
+                        set_=update_cols,
                     ).returning(Repo, text("(xmax = 0) AS created"))
                     row_tuple = (await session.execute(stmt)).one()
                     model, created = row_tuple[0], bool(row_tuple[1])
                     results.append((repo_to_record(model), created))
         except IntegrityError as exc:
+            if _is_foreign_key_violation(exc):
+                raise ValueError("Referenced credential profile does not exist.") from exc
             if _is_check_violation(exc):
                 cname = _integrity_constraint_name(exc)
                 suffix = f" ({cname})" if cname else ""
@@ -553,6 +638,8 @@ class PostgresApiIndexRepository:
         clear_github_app_private_key_env: bool = False,
         github_app_private_key_file: str | None = None,
         clear_github_app_private_key_file: bool = False,
+        credential_profile_id: int | None = None,
+        clear_credential_profile_id: bool = False,
     ) -> RepoRecord:
         validate_repo_bounds(
             history_depth=None if clear_history_depth else history_depth,
@@ -566,6 +653,13 @@ class PostgresApiIndexRepository:
                 ).scalar_one_or_none()
                 if row is None:
                     raise KeyError(f"Repository {repo_id} not found.")
+                if not clear_credential_profile_id and credential_profile_id is not None:
+                    await self._validate_profile_in_session(
+                        session,
+                        credential_profile_id=credential_profile_id,
+                        forge=row.forge,
+                        label="repository",
+                    )
                 old_default = row.default_branch
                 if default_branch is not None:
                     row.default_branch = default_branch.strip() or "main"
@@ -607,6 +701,10 @@ class PostgresApiIndexRepository:
                     row.github_app_private_key_file = None
                 elif github_app_private_key_file is not None:
                     row.github_app_private_key_file = github_app_private_key_file
+                if clear_credential_profile_id:
+                    row.credential_profile_id = None
+                elif credential_profile_id is not None:
+                    row.credential_profile_id = credential_profile_id
                 if enabled is not None:
                     row.enabled = enabled
                 if index_enabled is not None:
@@ -631,6 +729,8 @@ class PostgresApiIndexRepository:
                 await session.flush()
                 return repo_to_record(row)
         except IntegrityError as exc:
+            if _is_foreign_key_violation(exc):
+                raise ValueError(f"Credential profile {credential_profile_id} not found.") from exc
             if _is_check_violation(exc):
                 cname = _integrity_constraint_name(exc)
                 suffix = f" ({cname})" if cname else ""
@@ -1277,6 +1377,267 @@ class PostgresApiIndexRepository:
             rows = (await session.execute(stmt)).scalars().all()
             return [audit_to_record(ev) for ev in rows]
 
+    # --- Forge Credential Profiles ---
+
+    async def create_forge_credential(
+        self,
+        *,
+        name: str,
+        forge: DiscoveryForgeKind,
+        auth_kind: CredentialAuthKind,
+        api_base_url: str | None = None,
+        token_env: str | None = None,
+        github_app_id: int | None = None,
+        github_app_installation_id: int | None = None,
+        github_app_private_key_env: str | None = None,
+        github_app_private_key_file: str | None = None,
+    ) -> ForgeCredentialRecord:
+        clean_name = validate_credential_name(name)
+        valid_forge = validate_credential_forge(forge)
+        valid_kind = validate_credential_auth_kind(auth_kind)
+        now = _utc_now()
+        try:
+            async with self._open_session() as session, session.begin():
+                row = ForgeCredential(
+                    name=clean_name,
+                    forge=valid_forge,
+                    auth_kind=valid_kind,
+                    api_base_url=api_base_url,
+                    token_env=token_env,
+                    github_app_id=github_app_id,
+                    github_app_installation_id=github_app_installation_id,
+                    github_app_private_key_env=github_app_private_key_env,
+                    github_app_private_key_file=github_app_private_key_file,
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(row)
+                await session.flush()
+                return forge_credential_to_record(row)
+        except IntegrityError as exc:
+            if _is_unique_violation(exc):
+                raise ValueError(f"Credential profile '{clean_name}' already exists.") from exc
+            if _is_check_violation(exc):
+                cname = _integrity_constraint_name(exc)
+                suffix = f" ({cname})" if cname else ""
+                raise ValueError(
+                    f"Invalid credential profile '{clean_name}': database check constraint violated{suffix}."
+                ) from exc
+            raise
+
+    async def get_forge_credential(self, credential_id: int) -> ForgeCredentialRecord | None:
+        async with self._open_session() as session:
+            row = (
+                await session.execute(select(ForgeCredential).where(col(ForgeCredential.id) == credential_id))
+            ).scalar_one_or_none()
+            return forge_credential_to_record(row) if row is not None else None
+
+    async def list_forge_credentials(
+        self,
+        *,
+        forge: DiscoveryForgeKind | None = None,
+        auth_kind: CredentialAuthKind | None = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[ForgeCredentialRecord]:
+        stmt = select(ForgeCredential)
+        if forge is not None:
+            stmt = stmt.where(col(ForgeCredential.forge) == validate_credential_forge(forge))
+        if auth_kind is not None:
+            stmt = stmt.where(col(ForgeCredential.auth_kind) == validate_credential_auth_kind(auth_kind))
+        stmt = stmt.order_by(col(ForgeCredential.id).asc()).offset(offset).limit(limit)
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+            return [forge_credential_to_record(row) for row in rows]
+
+    async def get_forge_credential_usage_counts(self, credential_ids: Sequence[int]) -> dict[int, tuple[int, int]]:
+        unique_ids = sorted({int(cid) for cid in credential_ids})
+        if not unique_ids:
+            return {}
+        counts_repos = {cid: 0 for cid in unique_ids}
+        counts_sources = {cid: 0 for cid in unique_ids}
+        async with self._open_session() as session:
+            repo_rows = (
+                await session.execute(
+                    select(col(Repo.credential_profile_id), func.count(col(Repo.id)))
+                    .where(col(Repo.credential_profile_id).in_(unique_ids))
+                    .group_by(col(Repo.credential_profile_id))
+                )
+            ).all()
+            for cid, cnt in repo_rows:
+                if cid is not None:
+                    counts_repos[int(cid)] = int(cnt)
+            src_rows = (
+                await session.execute(
+                    select(col(DiscoverySource.credential_profile_id), func.count(col(DiscoverySource.id)))
+                    .where(col(DiscoverySource.credential_profile_id).in_(unique_ids))
+                    .group_by(col(DiscoverySource.credential_profile_id))
+                )
+            ).all()
+            for cid, cnt in src_rows:
+                if cid is not None:
+                    counts_sources[int(cid)] = int(cnt)
+        return {cid: (counts_repos[cid], counts_sources[cid]) for cid in unique_ids}
+
+    async def get_forge_credentials_by_ids(self, credential_ids: Sequence[int]) -> dict[int, ForgeCredentialRecord]:
+        unique_ids = sorted({int(cid) for cid in credential_ids})
+        if not unique_ids:
+            return {}
+        async with self._open_session() as session:
+            rows = (
+                (await session.execute(select(ForgeCredential).where(col(ForgeCredential.id).in_(unique_ids))))
+                .scalars()
+                .all()
+            )
+            return {int(row.id): forge_credential_to_record(row) for row in rows if row.id is not None}
+
+    async def update_forge_credential(
+        self,
+        credential_id: int,
+        *,
+        name: str | None = None,
+        auth_kind: CredentialAuthKind | None = None,
+        api_base_url: str | None = None,
+        clear_api_base_url: bool = False,
+        token_env: str | None = None,
+        clear_token_env: bool = False,
+        github_app_id: int | None = None,
+        clear_github_app_id: bool = False,
+        github_app_installation_id: int | None = None,
+        clear_github_app_installation_id: bool = False,
+        github_app_private_key_env: str | None = None,
+        clear_github_app_private_key_env: bool = False,
+        github_app_private_key_file: str | None = None,
+        clear_github_app_private_key_file: bool = False,
+        allowed_envs: Collection[str] | None = None,
+        allowed_secret_file_dirs: Sequence[str | Path] | None = None,
+        allow_private_host: bool = False,
+        allow_loopback: bool = False,
+    ) -> ForgeCredentialRecord:
+        merged_name = name
+        try:
+            async with self._open_session() as session, session.begin():
+                row = (
+                    await session.execute(
+                        select(ForgeCredential).where(col(ForgeCredential.id) == credential_id).with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if row is None:
+                    raise KeyError(f"Credential profile {credential_id} not found.")
+                merged_name = row.name if name is None else validate_credential_name(name)
+                merged_auth_kind = row.auth_kind if auth_kind is None else validate_credential_auth_kind(auth_kind)
+                merged_api_base = (
+                    None if clear_api_base_url else (api_base_url if api_base_url is not None else row.api_base_url)
+                )
+                merged_token_env = None if clear_token_env else (token_env if token_env is not None else row.token_env)
+                merged_app_id = (
+                    None if clear_github_app_id else (github_app_id if github_app_id is not None else row.github_app_id)
+                )
+                merged_install_id = (
+                    None
+                    if clear_github_app_installation_id
+                    else (
+                        github_app_installation_id
+                        if github_app_installation_id is not None
+                        else row.github_app_installation_id
+                    )
+                )
+                merged_key_env = (
+                    None
+                    if clear_github_app_private_key_env
+                    else (
+                        github_app_private_key_env
+                        if github_app_private_key_env is not None
+                        else row.github_app_private_key_env
+                    )
+                )
+                merged_key_file = (
+                    None
+                    if clear_github_app_private_key_file
+                    else (
+                        github_app_private_key_file
+                        if github_app_private_key_file is not None
+                        else row.github_app_private_key_file
+                    )
+                )
+                norm_api_base, norm_token_env, app_cfg = validate_forge_credential_profile(
+                    forge=row.forge,
+                    auth_kind=merged_auth_kind,
+                    api_base_url=merged_api_base,
+                    token_env=merged_token_env,
+                    app_id=merged_app_id,
+                    installation_id=merged_install_id,
+                    private_key_env=merged_key_env,
+                    private_key_file=merged_key_file,
+                    allowed_envs=allowed_envs,
+                    allowed_secret_file_dirs=allowed_secret_file_dirs,
+                    allow_private_host=allow_private_host,
+                    allow_loopback=allow_loopback,
+                )
+                row.name = merged_name
+                row.auth_kind = merged_auth_kind
+                row.api_base_url = norm_api_base
+                row.token_env = norm_token_env
+                row.github_app_id = app_cfg.app_id if app_cfg is not None else None
+                row.github_app_installation_id = app_cfg.installation_id if app_cfg is not None else None
+                row.github_app_private_key_env = app_cfg.private_key_env if app_cfg is not None else None
+                row.github_app_private_key_file = app_cfg.private_key_file if app_cfg is not None else None
+                row.updated_at = _utc_now()
+                await session.flush()
+                return forge_credential_to_record(row)
+        except IntegrityError as exc:
+            if _is_unique_violation(exc):
+                raise ValueError(f"Credential profile name '{merged_name}' already exists.") from exc
+            if _is_check_violation(exc):
+                cname = _integrity_constraint_name(exc)
+                suffix = f" ({cname})" if cname else ""
+                raise ValueError(
+                    f"Invalid credential profile {credential_id}: database check constraint violated{suffix}."
+                ) from exc
+            raise
+
+    async def delete_forge_credential(self, credential_id: int) -> bool:
+        try:
+            async with self._open_session() as session, session.begin():
+                row = (
+                    await session.execute(
+                        select(ForgeCredential).where(col(ForgeCredential.id) == credential_id).with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if row is None:
+                    return False
+                repos_cnt = int(
+                    (
+                        await session.execute(
+                            select(func.count(col(Repo.id))).where(col(Repo.credential_profile_id) == credential_id)
+                        )
+                    ).scalar_one()
+                    or 0
+                )
+                sources_cnt = int(
+                    (
+                        await session.execute(
+                            select(func.count(col(DiscoverySource.id))).where(
+                                col(DiscoverySource.credential_profile_id) == credential_id
+                            )
+                        )
+                    ).scalar_one()
+                    or 0
+                )
+                if repos_cnt > 0 or sources_cnt > 0:
+                    raise CredentialInUseError(
+                        f"Credential profile {credential_id} is in use by {repos_cnt} repo(s) "
+                        f"and {sources_cnt} discovery source(s); reassign them before deleting."
+                    )
+                await session.execute(delete(ForgeCredential).where(col(ForgeCredential.id) == credential_id))
+                return True
+        except IntegrityError as exc:
+            if _is_foreign_key_violation(exc):
+                raise CredentialInUseError(
+                    f"Credential profile {credential_id} is still referenced by repositories or discovery sources."
+                ) from exc
+            raise
+
     # --- Discovery Sources ---
 
     async def create_discovery_source(
@@ -1286,6 +1647,8 @@ class PostgresApiIndexRepository:
         org_or_group: str,
         api_base_url: str | None = None,
         token_env: str | None = None,
+        credential_profile_id: int | None = None,
+        webhook_token_env: str | None = None,
         webhook_secret_env: str | None = None,
         require_eidos_dir: bool = True,
         topic_filter: Sequence[str] = (),
@@ -1305,11 +1668,19 @@ class PostgresApiIndexRepository:
         now = _utc_now()
         try:
             async with self._open_session() as session, session.begin():
+                await self._validate_profile_in_session(
+                    session,
+                    credential_profile_id=credential_profile_id,
+                    forge=valid_forge,
+                    label="discovery source",
+                )
                 row = DiscoverySource(
                     forge=valid_forge,
                     org_or_group=norm_org,
                     api_base_url=api_base_url,
                     token_env=token_env,
+                    credential_profile_id=credential_profile_id,
+                    webhook_token_env=webhook_token_env,
                     webhook_secret_env=webhook_secret_env,
                     require_eidos_dir=require_eidos_dir,
                     topic_filter=topics,
@@ -1327,7 +1698,17 @@ class PostgresApiIndexRepository:
                 await session.flush()
                 return discovery_source_to_record(row)
         except IntegrityError as exc:
-            raise ValueError(f"Discovery source '{valid_forge}:{norm_org}' already exists.") from exc
+            if _is_unique_violation(exc):
+                raise ValueError(f"Discovery source '{valid_forge}:{norm_org}' already exists.") from exc
+            if _is_foreign_key_violation(exc):
+                raise ValueError(f"Credential profile {credential_profile_id} not found.") from exc
+            if _is_check_violation(exc):
+                cname = _integrity_constraint_name(exc)
+                suffix = f" ({cname})" if cname else ""
+                raise ValueError(
+                    f"Invalid discovery source '{valid_forge}:{norm_org}': database check constraint violated{suffix}."
+                ) from exc
+            raise
 
     async def get_discovery_source(self, source_id: int) -> DiscoverySourceRecord | None:
         async with self._open_session() as session:
@@ -1362,6 +1743,10 @@ class PostgresApiIndexRepository:
         clear_api_base_url: bool = False,
         token_env: str | None = None,
         clear_token_env: bool = False,
+        credential_profile_id: int | None = None,
+        clear_credential_profile_id: bool = False,
+        webhook_token_env: str | None = None,
+        clear_webhook_token_env: bool = False,
         webhook_secret_env: str | None = None,
         clear_webhook_secret_env: bool = False,
         require_eidos_dir: bool | None = None,
@@ -1379,52 +1764,78 @@ class PostgresApiIndexRepository:
         topics_list = list(validate_topic_filter(list(topic_filter))) if topic_filter is not None else None
         clean_inc = None if clear_include_regex else validate_safe_regex(include_regex, label="include_regex")
         clean_exc = None if clear_exclude_regex else validate_safe_regex(exclude_regex, label="exclude_regex")
-        async with self._open_session() as session, session.begin():
-            row = (
-                await session.execute(
-                    select(DiscoverySource).where(col(DiscoverySource.id) == source_id).with_for_update()
-                )
-            ).scalar_one_or_none()
-            if row is None:
-                raise KeyError(f"Discovery source {source_id} not found.")
-            if clear_api_base_url:
-                row.api_base_url = None
-            elif api_base_url is not None:
-                row.api_base_url = api_base_url
-            if clear_token_env:
-                row.token_env = None
-            elif token_env is not None:
-                row.token_env = token_env
-            if clear_webhook_secret_env:
-                row.webhook_secret_env = None
-            elif webhook_secret_env is not None:
-                row.webhook_secret_env = webhook_secret_env
-            if require_eidos_dir is not None:
-                row.require_eidos_dir = require_eidos_dir
-            if topics_list is not None:
-                row.topic_filter = topics_list
-            if clear_include_regex:
-                row.include_regex = None
-            elif include_regex is not None:
-                row.include_regex = clean_inc
-            if clear_exclude_regex:
-                row.exclude_regex = None
-            elif exclude_regex is not None:
-                row.exclude_regex = clean_exc
-            if default_index_enabled is not None:
-                row.default_index_enabled = default_index_enabled
-            if auto_provision_webhook is not None:
-                row.auto_provision_webhook = auto_provision_webhook
-            if sync_interval_seconds is not None:
-                row.sync_interval_seconds = sync_interval_seconds
-            if enabled is not None:
-                row.enabled = enabled
-            now = _utc_now()
-            if row.enabled and row.sync_interval_seconds > 0 and row.next_sync_at is None:
-                row.next_sync_at = now
-            row.updated_at = now
-            await session.flush()
-            return discovery_source_to_record(row)
+        try:
+            async with self._open_session() as session, session.begin():
+                row = (
+                    await session.execute(
+                        select(DiscoverySource).where(col(DiscoverySource.id) == source_id).with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if row is None:
+                    raise KeyError(f"Discovery source {source_id} not found.")
+                if not clear_credential_profile_id and credential_profile_id is not None:
+                    await self._validate_profile_in_session(
+                        session,
+                        credential_profile_id=credential_profile_id,
+                        forge=row.forge,
+                        label="discovery source",
+                    )
+                if clear_api_base_url:
+                    row.api_base_url = None
+                elif api_base_url is not None:
+                    row.api_base_url = api_base_url
+                if clear_token_env:
+                    row.token_env = None
+                elif token_env is not None:
+                    row.token_env = token_env
+                if clear_credential_profile_id:
+                    row.credential_profile_id = None
+                elif credential_profile_id is not None:
+                    row.credential_profile_id = credential_profile_id
+                if clear_webhook_token_env:
+                    row.webhook_token_env = None
+                elif webhook_token_env is not None:
+                    row.webhook_token_env = webhook_token_env
+                if clear_webhook_secret_env:
+                    row.webhook_secret_env = None
+                elif webhook_secret_env is not None:
+                    row.webhook_secret_env = webhook_secret_env
+                if require_eidos_dir is not None:
+                    row.require_eidos_dir = require_eidos_dir
+                if topics_list is not None:
+                    row.topic_filter = topics_list
+                if clear_include_regex:
+                    row.include_regex = None
+                elif include_regex is not None:
+                    row.include_regex = clean_inc
+                if clear_exclude_regex:
+                    row.exclude_regex = None
+                elif exclude_regex is not None:
+                    row.exclude_regex = clean_exc
+                if default_index_enabled is not None:
+                    row.default_index_enabled = default_index_enabled
+                if auto_provision_webhook is not None:
+                    row.auto_provision_webhook = auto_provision_webhook
+                if sync_interval_seconds is not None:
+                    row.sync_interval_seconds = sync_interval_seconds
+                if enabled is not None:
+                    row.enabled = enabled
+                now = _utc_now()
+                if row.enabled and row.sync_interval_seconds > 0 and row.next_sync_at is None:
+                    row.next_sync_at = now
+                row.updated_at = now
+                await session.flush()
+                return discovery_source_to_record(row)
+        except IntegrityError as exc:
+            if _is_foreign_key_violation(exc):
+                raise ValueError(f"Credential profile {credential_profile_id} not found.") from exc
+            if _is_check_violation(exc):
+                cname = _integrity_constraint_name(exc)
+                suffix = f" ({cname})" if cname else ""
+                raise ValueError(
+                    f"Invalid discovery source {source_id}: database check constraint violated{suffix}."
+                ) from exc
+            raise
 
     async def delete_discovery_source(self, source_id: int) -> bool:
         async with self._open_session() as session, session.begin():

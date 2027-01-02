@@ -1,4 +1,6 @@
 # Independent per-service PostgreSQL 18 migration Jobs (zero cross-service FKs; safe to run in any order).
+# Rollout note: `eidos-factory-migrate-api-index` (0006) must finish before rolling out `worker-indexer`
+# pods that read `forge_credentials`, `repos.credential_profile_id`, `discovery_sources.credential_profile_id`, or `discovery_sources.webhook_token_env`.
 # Both Jobs carry `app.kubernetes.io/component: migration` for least-privilege NetworkPolicy matching.
 apiVersion: batch/v1
 kind: Job

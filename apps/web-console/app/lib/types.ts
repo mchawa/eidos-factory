@@ -2,6 +2,52 @@ export type RepoForge = "github" | "gitlab" | "bare_git";
 
 export type DiscoveryForge = "github" | "gitlab";
 
+export type CredentialForge = "github" | "gitlab";
+
+export type CredentialAuthKind = "pat" | "github_app";
+
+export type RepoAuthMode = "none" | "pat" | "github_app" | "profile";
+
+export interface ForgeCredentialRecord {
+  id: number;
+  name: string;
+  forge: CredentialForge;
+  auth_kind: CredentialAuthKind;
+  api_base_url: string | null;
+  token_env: string | null;
+  github_app_id: number | null;
+  github_app_installation_id: number | null;
+  github_app_private_key_env: string | null;
+  github_app_private_key_file: string | null;
+  repos_count: number;
+  discovery_sources_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateForgeCredentialInput {
+  name: string;
+  forge: CredentialForge;
+  auth_kind: CredentialAuthKind;
+  api_base_url?: string | null;
+  token_env?: string | null;
+  github_app_id?: number | null;
+  github_app_installation_id?: number | null;
+  github_app_private_key_env?: string | null;
+  github_app_private_key_file?: string | null;
+}
+
+export interface UpdateForgeCredentialInput {
+  name?: string;
+  auth_kind?: CredentialAuthKind;
+  api_base_url?: string | null;
+  token_env?: string | null;
+  github_app_id?: number | null;
+  github_app_installation_id?: number | null;
+  github_app_private_key_env?: string | null;
+  github_app_private_key_file?: string | null;
+}
+
 export type IndexJobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 
 export type IndexJobTriggerSource = "webhook" | "poll" | "admin" | "bulk";
@@ -99,6 +145,10 @@ export interface AdminRepoItem {
   default_branch: string;
   tracked_branches?: string[];
   clone_url: string | null;
+  auth_mode?: RepoAuthMode;
+  credential_profile_id?: number | null;
+  credential_profile_name?: string | null;
+  credential_profile_auth_kind?: CredentialAuthKind | null;
   token_env: string | null;
   webhook_secret_env: string | null;
   github_app_id?: number | null;
@@ -203,6 +253,7 @@ export interface RepoCreateInput {
   default_branch?: string;
   tracked_branches?: string[];
   clone_url?: string | null;
+  credential_profile_id?: number | null;
   token_env?: string | null;
   webhook_secret_env?: string | null;
   github_app_id?: number | null;
@@ -223,6 +274,7 @@ export interface RepoUpdateInput {
   default_branch?: string;
   tracked_branches?: string[];
   clone_url?: string | null;
+  credential_profile_id?: number | null;
   token_env?: string | null;
   webhook_secret_env?: string | null;
   github_app_id?: number | null;
@@ -302,7 +354,12 @@ export interface DiscoverySourceRecord {
   forge: DiscoveryForge;
   org_or_group: string;
   api_base_url: string | null;
+  auth_mode?: "none" | "pat" | "profile";
+  credential_profile_id?: number | null;
+  credential_profile_name?: string | null;
+  credential_profile_auth_kind?: CredentialAuthKind | null;
   token_env: string | null;
+  webhook_token_env?: string | null;
   webhook_secret_env: string | null;
   require_eidos_dir: boolean;
   topic_filter: string[];
@@ -328,7 +385,9 @@ export interface CreateDiscoverySourceInput {
   forge: DiscoveryForge;
   org_or_group: string;
   api_base_url?: string | null;
+  credential_profile_id?: number | null;
   token_env?: string | null;
+  webhook_token_env?: string | null;
   webhook_secret_env?: string | null;
   require_eidos_dir?: boolean;
   topic_filter?: string[];
@@ -342,7 +401,9 @@ export interface CreateDiscoverySourceInput {
 
 export interface UpdateDiscoverySourceInput {
   api_base_url?: string | null;
+  credential_profile_id?: number | null;
   token_env?: string | null;
+  webhook_token_env?: string | null;
   webhook_secret_env?: string | null;
   require_eidos_dir?: boolean;
   topic_filter?: string[];

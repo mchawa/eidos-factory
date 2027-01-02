@@ -245,13 +245,18 @@ def test_mirror_lru_eviction_and_leader_elected_poller(tmp_path: Path) -> None:
         max_seen_concurrency = 0
         orig_ls_remote_heads = cache.ls_remote_heads
 
-        def _instrumented_ls_remote_heads(repo: RepoRecord, *, timeout: int = 30) -> dict[str, str]:
+        def _instrumented_ls_remote_heads(
+            repo: RepoRecord,
+            *,
+            timeout: int = 30,
+            credential_profile: Any = None,
+        ) -> dict[str, str]:
             nonlocal active_calls, max_seen_concurrency
             active_calls += 1
             max_seen_concurrency = max(max_seen_concurrency, active_calls)
             try:
                 time.sleep(0.03)
-                return orig_ls_remote_heads(repo, timeout=timeout)
+                return orig_ls_remote_heads(repo, timeout=timeout, credential_profile=credential_profile)
             finally:
                 active_calls -= 1
 
@@ -691,3 +696,164 @@ def test_poller_branch_cap_zero_match_glob_stale_pruning_and_batch_lookup(tmp_pa
             RepoPoller(state_store=base_store, mirror_cache=cache, max_matched_branches_per_repo=0)
 
     asyncio.run(_run())
+
+
+def test_mirror_cache_and_poller_credential_profiles(tmp_path: Path) -> None:
+    """Verify MirrorCache, IncrementalSnapshotBuilder, and RepoPoller resolve credential profiles and fail closed."""
+    import subprocess
+
+    from factory_core.db.types import ForgeCredentialRecord
+    from factory_core.storage import FilesystemSnapshotStore
+    from worker_indexer.services.builder import IncrementalSnapshotBuilder, SnapshotBuildError
+    from worker_indexer.services.github_app import GitHubAppTokenManager
+    from worker_indexer.services.mirror_cache import MirrorCacheError
+
+    key_path = tmp_path / "app.pem"
+    subprocess.run(
+        ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(key_path)],
+        check=True,
+        capture_output=True,
+    )
+    pem_text = key_path.read_text(encoding="utf-8")
+
+    # 1. MirrorCache normalizes GHES profile api_base_url (appends /api/v3) & rejects mismatched/missing profiles
+    now = datetime(2027, 1, 2, 0, 0, 0, tzinfo=UTC)
+    called_urls: list[str] = []
+
+    def _tok_handler(request: httpx.Request) -> httpx.Response:
+        called_urls.append(str(request.url))
+        return httpx.Response(
+            201,
+            json={
+                "token": "ghs_profile_tok_999",
+                "expires_at": (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+            },
+        )
+
+    import httpx
+
+    env = {"GH_APP_KEY": pem_text, "GL_PAT": "glpat_ok_123"}
+    tok_mgr = GitHubAppTokenManager(
+        http_client=httpx.Client(transport=httpx.MockTransport(_tok_handler)),
+        allowed_secret_envs=frozenset(env.keys()),
+        host_env=env,
+        clock=lambda: now,
+    )
+    try:
+        cache = MirrorCache(
+            tmp_path / "work",
+            allowed_secret_envs=frozenset(env.keys()),
+            host_env=env,
+            github_app_token_manager=tok_mgr,
+        )
+        gh_prof = ForgeCredentialRecord(
+            id=1,
+            name="ghe-app",
+            forge="github",
+            auth_kind="github_app",
+            api_base_url="https://ghe.acme.example",
+            github_app_id=55,
+            github_app_installation_id=66,
+            github_app_private_key_env="GH_APP_KEY",
+        )
+        gl_prof = ForgeCredentialRecord(
+            id=2,
+            name="gl-pat",
+            forge="gitlab",
+            auth_kind="pat",
+            token_env="GL_PAT",
+        )
+        gh_repo = RepoRecord(
+            id=10,
+            forge="github",
+            slug="acme/ghe-repo",
+            default_branch="main",
+            clone_url="https://ghe.acme.example/acme/ghe-repo.git",
+            token_env=None,
+            webhook_secret_env=None,
+            enabled=True,
+            index_enabled=True,
+            history_depth=None,
+            max_snapshots=None,
+            poll_interval_seconds=None,
+            credential_profile_id=1,
+        )
+        token, app_cfg, api_base, from_cache = cache._resolve_repo_credentials(
+            gh_repo,
+            remote_fetch=True,
+            is_local_source=False,
+            credential_profile=gh_prof,
+        )
+        assert token == "ghs_profile_tok_999"
+        assert app_cfg is not None and app_cfg.app_id == 55
+        assert api_base == "https://ghe.acme.example/api/v3"
+        assert from_cache is False
+
+        # Missing profile and mismatched forge fail closed
+        with pytest.raises(MirrorCacheError, match="could not be resolved"):
+            cache._resolve_repo_credentials(
+                gh_repo,
+                remote_fetch=True,
+                is_local_source=False,
+                credential_profile=None,
+            )
+        from dataclasses import replace as _replace
+
+        gh_repo_mismatch = _replace(gh_repo, credential_profile_id=gl_prof.id)
+        with pytest.raises(MirrorCacheError, match="does not match"):
+            cache._resolve_repo_credentials(
+                gh_repo_mismatch,
+                remote_fetch=True,
+                is_local_source=False,
+                credential_profile=gl_prof,
+            )
+
+        async def _run() -> None:
+            store = _new_fake_store(clock=lambda: now)
+            store.add_forge_credential(gl_prof)
+            repo_missing = await store.create_repo(
+                forge="github",
+                slug="acme/missing-prof",
+                clone_url="https://github.com/acme/missing-prof.git",
+            )
+            # Attach dangling credential_profile_id directly in fake store
+            from dataclasses import replace
+
+            store._repos[repo_missing.id] = replace(repo_missing, credential_profile_id=404)
+
+            repo_mismatch = await store.create_repo(
+                forge="github",
+                slug="acme/mismatch-prof",
+                clone_url="https://github.com/acme/mismatch-prof.git",
+            )
+            store._repos[repo_mismatch.id] = replace(repo_mismatch, credential_profile_id=gl_prof.id)
+
+            # RepoPoller batch-loads profiles and records poll failures with backoff on missing/mismatched profiles
+            poller = RepoPoller(
+                state_store=store,
+                mirror_cache=cache,
+                jitter_fraction=0.0,
+                clock=lambda: now,
+            )
+            res = await poller.poll_once()
+            assert set(res.failed_repo_ids) == {repo_missing.id, repo_mismatch.id}
+            missing_after = await store.get_repo(repo_missing.id)
+            mismatch_after = await store.get_repo(repo_mismatch.id)
+            assert missing_after is not None and missing_after.poll_failure_count == 1
+            assert mismatch_after is not None and mismatch_after.poll_failure_count == 1
+
+            # IncrementalSnapshotBuilder fails closed on missing profile too
+            builder = IncrementalSnapshotBuilder(
+                state_store=store,
+                snapshot_store=FilesystemSnapshotStore(tmp_path / "snaps"),
+                mirror_cache=cache,
+            )
+            with pytest.raises(SnapshotBuildError, match="404"):
+                await builder.build_artifacts(
+                    missing_after,
+                    export_dir=tmp_path / "exp",
+                )
+
+        asyncio.run(_run())
+    finally:
+        tok_mgr.close()

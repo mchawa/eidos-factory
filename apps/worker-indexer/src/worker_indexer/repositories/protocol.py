@@ -11,6 +11,7 @@ from typing import Any, Literal, Protocol
 from factory_core.db.types import (
     POLLER_LEADER_LOCK_KEY,
     DiscoverySourceRecord,
+    ForgeCredentialRecord,
     ForgeKind,
     IndexJobRecord,
     QueueStats,
@@ -184,6 +185,15 @@ class WorkerIndexerRepository(Protocol):
         """Return aggregate repository, snapshot, active token, and job status counts."""
         ...
 
+    # --- Forge Credential Profiles (Read-Only) ---
+    async def get_forge_credential(self, credential_id: int) -> ForgeCredentialRecord | None:
+        """Fetch a reusable forge_credentials profile by primary key."""
+        ...
+
+    async def get_forge_credentials_by_ids(self, credential_ids: Sequence[int]) -> dict[int, ForgeCredentialRecord]:
+        """Batch-fetch forge_credentials profiles keyed by ID."""
+        ...
+
     async def get_queue_health_metrics(
         self,
         *,
@@ -219,6 +229,7 @@ class WorkerIndexerRepository(Protocol):
         token_env: str | None,
         webhook_secret_env: str | None,
         default_index_enabled: bool,
+        credential_profile_id: int | None = None,
     ) -> DiscoveredRepoUpsertResult:
         """Insert a new discovered repo or update/re-enable a repo owned by source_id (never hijacks manual repos)."""
         ...
