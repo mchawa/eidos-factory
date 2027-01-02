@@ -11,8 +11,8 @@ c4_context:
     - "eidos/personas/developer-client.md"
   external_systems:
     - name: "Eidos CLI (eidos-ai)"
-      role: "Deterministic spec/AST SQLite indexing inside worker-indexer and isolated Harrier ONNX stdio embedding workers inside svc-embed (/opt/eidos)"
-      protocol: "CLI Subprocess / JSON-Lines"
+      role: "Deterministic spec/AST SQLite indexing and static portal build inside worker-indexer (/opt/eidos)"
+      protocol: "CLI Subprocess / JSON"
     - name: "Git Forge (GitHub / GitLab)"
       role: "Source repository hosting and authenticated push webhook origin (X-Hub-Signature-256 / X-Gitlab-Token)"
       protocol: "HTTPS / Webhook"
@@ -40,12 +40,14 @@ decisions:
       - option: "Share code by importing api_index modules directly from worker_indexer"
         reason_rejected: "Couples container images and breaks strict service build isolation."
   - id: DEC-ARCH-ISOLATED-EMBED-POOL
-    title: "Isolate Harrier ONNX Runtime Inside DB-Free svc-embed /opt/eidos Subprocess Pool"
-    decision: "Install eidos-ai[semantic]==1.4.0 exclusively under /opt/eidos in apps/svc-embed/Dockerfile and manage a bounded pool of K persistent eidos index embed-worker stdio JSON-lines subprocesses (4 MiB StreamReader, bounded stderr drain, crash respawn, bounded queue backpressure, separate startup/request timeouts) protected by EMBED_INTERNAL_TOKEN and Kubernetes NetworkPolicy."
-    rationale: "Keeps Python workspace manifests and uv.lock 100% free of ONNX/ML SDKs (POL-ZERO-LLM-SDKS), prevents cold model-load latency on queries, and isolates heavy ONNX memory from api-index and worker-indexer."
+    title: "Run Direct Harrier ONNX Runtime Inside DB-Free svc-embed Worker Subprocesses"
+    decision: "Declare onnxruntime, tokenizers, and numpy strictly in apps/svc-embed/pyproject.toml, run a bounded pool of K persistent python -m svc_embed.services.harrier stdio JSON-lines subprocesses (4 MiB StreamReader, bounded stderr drain, crash respawn, bounded queue backpressure, separate startup/request timeouts), and download pinned Harrier artifacts directly over httpx in model_seed with zero eidos-ai CLI wrapper, protected by EMBED_INTERNAL_TOKEN and Kubernetes NetworkPolicy."
+    rationale: "Removes the unnecessary eidos index embed-worker CLI dependency while keeping factory-core, api-index, worker-indexer, and web-console completely free of ML/ONNX/HF dependencies (POL-ZERO-LLM-SDKS), preventing cold model-load latency on queries, and preserving native crash containment and killable 504 timeouts."
     rejected_alternatives:
-      - option: "Add onnxruntime and huggingface-hub directly to pyproject.toml"
-        reason_rejected: "Violates POL-ZERO-LLM-SDKS and bloats every service image."
+      - option: "Install eidos-ai[semantic] under /opt/eidos and wrap eidos index embed-worker"
+        reason_rejected: "Couples svc-embed to an unreleased eidos CLI subcommand and workaround staging even though svc-embed can load the pinned ONNX model directly."
+      - option: "Load ONNX in-process inside FastAPI request threads"
+        reason_rejected: "Loses native crash isolation for ONNX Runtime segfaults/OOMs and prevents killing hung inference batches on 504 timeouts."
       - option: "Embed Harrier ONNX weights directly inside worker-indexer pods"
         reason_rejected: "Duplicates multi-hundred-MB model memory across every background Git indexing pod."
   - id: DEC-ARCH-INCREMENTAL-SNAPSHOT-PIPELINE
@@ -68,13 +70,13 @@ C4Context
   Person(operator, "Factory Operator", "Manages 100+ repos, bulk imports, indexing jobs, scoped tokens, and settings")
   Person(developer, "Developer / CI Client", "Pulls immutable per-SHA index snapshots and queries warm Harrier embeddings")
   System(factory, "Eidos Factory", "Stateless multi-repo index snapshot & warm Harrier ONNX embedding platform")
-  System_Ext(eidos, "Eidos CLI", "Deterministic AST/spec SQLite indexing and isolated Harrier ONNX embed-worker")
+  System_Ext(eidos, "Eidos CLI", "Deterministic AST/spec SQLite indexing and static portal build in worker-indexer")
   System_Ext(forge, "GitHub / GitLab", "Git repository host and authenticated push webhook sender")
   System_Ext(s3, "RustFS / S3 Object Storage", "Immutable content-addressed .zst/.gz snapshot store and optional model cache")
 
   Rel(operator, factory, "Configures repos, tokens, jobs, and settings via Web Console")
   Rel(developer, factory, "Downloads snapshots and requests embeddings with scoped read tokens")
-  Rel(factory, eidos, "Runs incremental indexing in worker-indexer and ONNX workers in svc-embed")
+  Rel(factory, eidos, "Runs incremental indexing and portal builds in worker-indexer")
   Rel(forge, factory, "Delivers signed push webhooks; serves shallow Git mirrors")
   Rel(factory, s3, "Streams immutable snapshots and syncs optional Harrier model cache")
 ```

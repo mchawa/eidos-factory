@@ -11,7 +11,7 @@
   - `postgres.yaml` — PostgreSQL 18 `StatefulSet` (UID/GID/fsGroup `70`, `PGDATA=/var/lib/postgresql/18/docker`, 20Gi PVC).
   - `rustfs.yaml` — Apache-2.0 RustFS `StatefulSet` (UID/GID/fsGroup `10001`, ports `9000`/`9001`, 50Gi PVC).
   - `migrate-job.yaml` — two independent per-service `Job`s: `eidos-factory-migrate-api-index` (`/app/apps/api-index/scripts/migrate.sh`: `python -m api_index.db.migrate` + idempotent S3 bucket initialization) and `eidos-factory-migrate-worker-indexer` (`/app/apps/worker-indexer/scripts/migrate.sh`: `python -m worker_indexer.db.migrate`).
-  - `model-seed-job.yaml` — one-shot idempotent CPU/ONNX `Job` (`eidos-factory-model-seed`, running `python -m svc_embed.services.model_seed`) that downloads pinned Harrier ONNX weights via `/opt/eidos` (`eidos index semantic setup`), uploads payload artifacts first, and publishes `model-manifest.json` last into RustFS/S3.
+  - `model-seed-job.yaml` — one-shot idempotent CPU/ONNX `Job` (`eidos-factory-model-seed`, running `python -m svc_embed.services.model_seed`) that downloads pinned Harrier ONNX weights directly over HTTPS, uploads payload artifacts first, and publishes `model-manifest.json` last into RustFS/S3.
   - `api-index.yaml` — `Service` (`:8081`), `Deployment` (`replicas: 2`), `HPA` (`2..10`), `PDB` (`minAvailable: 1`).
   - `svc-embed.yaml` — `Service` (`:8082`), `Deployment` (`replicas: 2`, **zero `DATABASE_URL`**, `HF_HUB_OFFLINE=1`), `HPA` (`2..8`), `PDB` (`minAvailable: 1`).
   - `worker-indexer.yaml` — `Service` (`:8083`), `Deployment` (`replicas: 2`), `HPA` (`2..10`), `PDB` (`minAvailable: 1`).

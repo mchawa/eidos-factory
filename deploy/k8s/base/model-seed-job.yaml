@@ -1,5 +1,5 @@
 # One-shot idempotent Harrier ONNX model seeding Job (CPU/ONNX-only).
-# Downloads pinned weights via /opt/eidos (`eidos index semantic setup`), writes a SHA-256 manifest LAST
+# Downloads pinned Harrier ONNX weights directly over HTTPS, writes a SHA-256 manifest LAST
 # (atomic payload-first ordering), and exits 0 so `svc-embed` pods can run fully air-gapped (HF_HUB_OFFLINE=1)
 # by syncing verified weights from RustFS/S3 over internal LAN.
 # Carries `app.kubernetes.io/component: model-seed` for least-privilege NetworkPolicy matching.

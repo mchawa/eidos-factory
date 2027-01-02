@@ -9,14 +9,14 @@ This repository is governed by Eidos living specifications under [`eidos/`](eido
 Four focused, stateless, horizontally scalable services backed by **PostgreSQL 18** and **S3-compatible object storage (Apache-2.0 RustFS, AWS S3, GCS, or Cloudflare R2)**:
 
 - **`apps/api-index` (`:8081`)** — Stateless client, webhook, embed-proxy, and admin HTTP API. Serves immutable SQLite index snapshots (direct streaming or optional `302` presigned S3 redirects with `ETag`/`304`), proxies `POST /v1/embed`, verifies GitHub/GitLab push webhooks, and exposes `/v1/admin/*` for the Web Console. Contains **zero `git`, zero `eidos` CLI, and zero ONNX weights**.
-- **`apps/svc-embed` (`:8082`)** — 100% PostgreSQL-free stateless warm Harrier ONNX embedding pool. Runs `K` persistent isolated `/opt/eidos` (`eidos-ai[semantic]==1.4.0`) worker subprocesses authenticated via `EMBED_INTERNAL_TOKEN`, with bounded backpressure queues, crash respawn, and optional startup model-cache sync from RustFS/S3.
+- **`apps/svc-embed` (`:8082`)** — 100% PostgreSQL-free stateless warm Harrier ONNX embedding pool. Runs `K` persistent `python -m svc_embed.services.harrier` worker subprocesses (`onnxruntime`, `tokenizers`, `numpy` directly in `apps/svc-embed`, zero `eidos` CLI wrapper) authenticated via `EMBED_INTERNAL_TOKEN`, with bounded backpressure queues, crash respawn, and optional startup model-cache sync from RustFS/S3.
 - **`apps/worker-indexer` (`:8083` ops/metrics)** — Stateless background Git + Eidos indexer and leader-elected repository poller. Claims coalesced jobs from PostgreSQL via `FOR UPDATE SKIP LOCKED`, seeds incremental builds from prior snapshots, runs `git` + plain `eidos-ai==1.4.0` (zero local ONNX weights; offloads embeddings to `svc-embed`), publishes content-addressed `.zst`/`.gz` snapshots to RustFS/S3, and runs retention pruning + grace-aged orphan GC.
 - **`apps/web-console` (`:3000`)** — React Router v8 SSR Operator Web Console talking directly to `api-index` `/v1/admin/*` over server-side AEAD-encrypted `HttpOnly; SameSite=Strict` session cookies. Manages 100+ repositories (including bulk JSON/YAML import), indexing jobs, repo-scoped SHA-256 API tokens, global settings, live storage/embed health, and audit logs.
 
 ## Core Principles
 
 - **Open-source stack (MIT / Apache-2.0 / BSD-3-Clause)** — PostgreSQL 18, RustFS (Apache-2.0), Python 3.14 (`FastAPI`, `Pydantic v2`, `SQLModel`, `Alembic`, `SQLAlchemy[asyncio]`, `Psycopg v3`, `orjson`, `fastyaml-rs`, `httpx`), and React Router v8 SSR.
-- **Zero LLM or ML/ONNX SDKs in workspace manifests** — enforced by `POL-ZERO-LLM-SDKS` (`INV-POL-ZERO-LLM-SDKS`); Harrier ONNX stays isolated inside `/opt/eidos` in `apps/svc-embed/Dockerfile`.
+- **Zero LLM SDKs & isolated ONNX runtime** — enforced by `POL-ZERO-LLM-SDKS` (`INV-POL-ZERO-LLM-SDKS`); zero LLM SDKs anywhere and Harrier ONNX deps (`onnxruntime`, `tokenizers`, `numpy`) stay isolated strictly inside `apps/svc-embed`.
 - **Zero cross-service imports** — enforced by `INV-ARCH-NO-CROSS-SERVICE-IMPORTS`; `api_index`, `svc_embed`, and `worker_indexer` share only `packages/factory-core/`, and `svc_embed` never imports `factory_core.db`.
 - **Repo-scoped SHA-256 API tokens** — DB-managed `api_tokens` + `api_token_repos` (`read`|`admin`, `all_repos`|`selected_repos`, expiration, revocation, per-token rate limiting) plus bootstrap `ADMIN_API_TOKEN`.
 - **Client-side local query execution** — developers pull immutable `index.db` snapshots once per commit and run `eidos context`, `eidos index`, and `blast-radius` locally with millisecond latency; `api-index` never executes remote context or blast-radius queries server-side.
@@ -129,7 +129,7 @@ index:
 export EIDOS_INDEX_REMOTE_TOKEN="eidos_rk_..."
 ```
 
-See the full **[Client Contract & `mchawa/eidos` Integration Guide](docs/src/how-to/client-integration.md)** for the exact snapshot pull (`GET /v1/repos/{repo_id}/index-snapshot`), warm embedding (`POST /v1/embed`), and companion `mchawa/eidos` CLI follow-up contracts (`embed-worker` stdio protocol and remote semantic sync flags).
+See the full **[Client Contract & `mchawa/eidos` Integration Guide](docs/src/how-to/client-integration.md)** for the exact snapshot pull (`GET /v1/repos/{repo_id}/index-snapshot`), warm embedding (`POST /v1/embed`), and companion `mchawa/eidos` CLI follow-up contracts (remote semantic sync flags and snapshot pull).
 
 ## Documentation & Living Specifications
 

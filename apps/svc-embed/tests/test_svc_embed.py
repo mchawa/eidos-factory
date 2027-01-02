@@ -517,7 +517,7 @@ def test_embed_pool_concurrency_env_isolation_and_crash_respawn(tmp_path: Path) 
         assert "PATH" in minimal
         assert minimal["EIDOS_SEMANTIC_MODEL_DIR"] == str(tmp_path / "models")
         assert minimal["EIDOS_SEMANTIC_VARIANT"] == "quantized"
-        assert minimal["EIDOS_NO_UPDATE_CHECK"] == "1"
+        assert "EIDOS_NO_UPDATE_CHECK" not in minimal
         assert minimal["HF_HUB_OFFLINE"] == "1"
         for secret_key in (
             "EMBED_INTERNAL_TOKEN",
@@ -542,7 +542,7 @@ def test_embed_pool_concurrency_env_isolation_and_crash_respawn(tmp_path: Path) 
             child_keys = set(env_res["model_id"].removeprefix("env:").split(","))
             assert "EIDOS_SEMANTIC_MODEL_DIR" in child_keys
             assert "EIDOS_SEMANTIC_VARIANT" in child_keys
-            assert "EIDOS_NO_UPDATE_CHECK" in child_keys
+            assert "EIDOS_NO_UPDATE_CHECK" not in child_keys
             for secret_key in ("EMBED_INTERNAL_TOKEN", "S3_SECRET_ACCESS_KEY", "ADMIN_API_TOKEN", "GITHUB_TOKEN"):
                 assert secret_key not in child_keys
         finally:
@@ -771,14 +771,13 @@ def test_worker_protocol_edge_cases_and_queue_shutdown(tmp_path: Path) -> None:
 
     # Default argv builder (when worker_argv is None).
     default_pool = EmbeddingWorkerPool(
-        eidos_binary="/opt/eidos/bin/eidos",
         model_dir=tmp_path / "models",
         variant="quantized",
     )
     assert default_pool._build_worker_argv() == [
-        "/opt/eidos/bin/eidos",
-        "index",
-        "embed-worker",
+        sys.executable,
+        "-m",
+        "svc_embed.services.harrier",
         "--model-dir",
         str((tmp_path / "models").resolve()),
         "--variant",

@@ -2,9 +2,9 @@
 
 Every boundary in `eidos-factory` follows fail-closed least-privilege defaults verified by automated `INV-*` tests.
 
-## 1. Zero LLM or ML/ONNX SDKs in Workspace (`POL-ZERO-LLM-SDKS`)
+## 1. Zero LLM SDKs & Isolated ONNX Runtime (`POL-ZERO-LLM-SDKS`)
 
-`tests/test_policy_zero_llm_sdks.py` enforces across every Python `pyproject.toml`, `apps/web-console/package.json`, `uv.lock`, and `src/` AST that zero LLM SDKs and zero ML/ONNX packages (`huggingface-hub`, `onnxruntime`, `transformers`, `tokenizers`, `torch`, etc.) enter the application workspace. Harrier ONNX runs strictly inside the isolated `/opt/eidos` tool venv in `apps/svc-embed/Dockerfile`.
+`tests/test_policy_zero_llm_sdks.py` enforces across every Python `pyproject.toml`, `apps/web-console/package.json`, `uv.lock`, and `src/` AST that zero LLM SDKs exist anywhere in the workspace, and that ML/ONNX/HF packages (`onnxruntime`, `tokenizers`, and transitive `huggingface-hub`, plus `numpy`) stay strictly isolated inside `apps/svc-embed` (never reachable from `factory-core`, `api-index`, `worker-indexer`, or `web-console`). Harrier ONNX inference runs inside secret-stripped `python -m svc_embed.services.harrier` worker subprocesses with zero `eidos-ai` CLI wrapper.
 
 ## 2. Repo-Scoped SHA-256 API Tokens
 

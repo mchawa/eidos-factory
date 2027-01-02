@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from svc_embed.config.settings import (
-    DEFAULT_EIDOS_BINARY,
     DEFAULT_EMBED_WORKERS,
     DEFAULT_LOG_LEVEL,
     DEFAULT_MAX_EMBED_BATCH_SIZE,
@@ -21,7 +20,6 @@ from svc_embed.config.settings import (
 )
 
 __all__ = [
-    "DEFAULT_EIDOS_BINARY",
     "DEFAULT_EMBED_WORKERS",
     "DEFAULT_LOG_LEVEL",
     "DEFAULT_MAX_EMBED_BATCH_SIZE",

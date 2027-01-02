@@ -1,15 +1,15 @@
 ---
 type: product/policy
 id: POL-ZERO-LLM-SDKS
-title: "Zero LLM & ML/ONNX SDK Dependencies in Workspace"
+title: "Zero LLM SDKs & Isolated ONNX Runtime Policy"
 status: active
 category: architectural
 severity: blocking
 invariants:
   - id: INV-POL-ZERO-LLM-SDKS
-    rule: "Workspace pyproject.toml manifests, apps/web-console/package.json, uv.lock, and packages/*/src/ plus apps/*/src/ AST imports must contain zero LLM or ML/ONNX SDK dependencies (including openai, anthropic, huggingface-hub, onnxruntime, transformers, and tokenizers); Harrier ONNX runtime lives strictly inside the isolated /opt/eidos tool venv in apps/svc-embed/Dockerfile."
+    rule: "Workspace pyproject.toml manifests, apps/web-console/package.json, uv.lock, and packages/*/src/ plus apps/*/src/ AST imports must contain zero LLM SDK dependencies (including openai, anthropic, langchain, litellm, and AI gateway SDKs), and ML/ONNX/HF dependencies must stay strictly isolated to apps/svc-embed (direct onnxruntime, tokenizers, and numpy, plus transitive huggingface-hub), with zero ML/ONNX/HF packages reachable from factory-core, api-index, worker-indexer, or web-console."
     test_binding: "tests/test_policy_zero_llm_sdks.py::test_pyproject_contains_zero_llm_sdk_dependencies"
 ---
-# Policy: Zero LLM & ML/ONNX SDK Dependencies in Workspace
+# Policy: Zero LLM SDKs & Isolated ONNX Runtime Policy
 
-Inspired by Eidos's `POL-ZERO-AI-CALL-DEPENDENCY`, `eidos-factory` stays completely free of generative LLM SDKs, AI gateway frameworks, and heavy ML/ONNX Python dependencies across all workspace `pyproject.toml` files, `apps/web-console/package.json`, `uv.lock`, and source AST imports. Deterministic Harrier ONNX embeddings execute strictly inside the isolated `/opt/eidos` tool virtual environment installed in `apps/svc-embed/Dockerfile` (`eidos-ai[semantic]==1.4.0`), driven over a secret-stripped stdio JSON-lines worker pool by `svc-embed`.
+Inspired by Eidos's `POL-ZERO-AI-CALL-DEPENDENCY`, `eidos-factory` stays completely free of generative LLM SDKs and AI gateway frameworks across all workspace `pyproject.toml` files, `apps/web-console/package.json`, `uv.lock`, and source AST imports. Deterministic Harrier ONNX inference runs directly inside `apps/svc-embed` (`onnxruntime`, `tokenizers`, and `numpy` declared strictly in `apps/svc-embed/pyproject.toml`, with transitive `huggingface-hub` never imported directly or reachable from any other service), driven over a secret-stripped stdio JSON-lines worker pool (`python -m svc_embed.services.harrier`). `factory-core`, `api-index`, `worker-indexer`, and `web-console` remain 100% free of ML, ONNX, and Hugging Face packages.
