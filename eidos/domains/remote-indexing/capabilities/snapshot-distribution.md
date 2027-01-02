@@ -4,7 +4,7 @@ id: CAP-SNAPSHOT-DISTRIBUTION
 title: "Stateless Snapshot Distribution & Scoped Token Auth"
 domain: DOM-REMOTE-INDEXING
 status: active
-version: "1.1.0"
+version: "1.2.0"
 
 business:
   personas:
@@ -52,6 +52,9 @@ technical:
     - id: INV-API-PORTAL-SECURITY-ISOLATION
       rule: "api-index portal endpoints (/v1/repos/{repo_id}/portal*, /v1/portal/{ticket}*) must enforce repo authorization or constant-time HMAC-signed expiring tickets with live repo/portal_enabled revocation checks, reject raw/encoded path traversal (400) and disallowed MIME extensions (404), set private immutable Cache-Control on hashed assets and no-store on HTML/data, emit X-Content-Type-Options: nosniff, Referrer-Policy: no-referrer, HTML Content-Security-Policy starting with sandbox allow-scripts (never allow-same-origin, allow-forms, allow-top-navigation, or allow-popups), and strict sandbox CSP (no allow-scripts or allow-same-origin) plus X-Frame-Options: DENY on image/svg+xml."
       test_binding: "apps/api-index/tests/test_portal.py::test_portal_auth_traversal_headers_tickets_and_isolation"
+    - id: INV-API-PORTAL-BRANCH-HISTORY-PINNING
+      rule: "POST /v1/repos/{repo_id}/portal/ticket and GET /v1/repos/{repo_id}/portal* must validate optional branch and sha ('latest' or hex), default omitted/latest branch strictly to repo.default_branch and prefer default_branch on pinned-SHA ties when branch is omitted, preserve validated query params on trailing-slash 302 redirects, pin minted tickets strictly to their signed (repo_id, portal_prefix, commit_sha, expires_at) ignoring query overrides and blocking cross-branch/commit access, and GET /v1/repos/{repo_id}/snapshots must enforce repo scope before lookup (403), support branch/has_portal/limit(1..100) filtering newest-first with Cache-Control: no-store, and omit portal_prefix and object-storage keys."
+      test_binding: "apps/api-index/tests/test_portal.py::test_portal_branch_history_and_ticket_pinning_isolation"
     - id: INV-API-WEBHOOK-COALESCED-ENQUEUE
       rule: "POST /webhooks/github and POST /webhooks/gitlab on api-index must enforce 1 MiB body caps (413), enforce secret-env denylist and ALLOWED_SECRET_ENVS, authenticate forge signatures (401), ignore tags/deletions/untracked branches (200), and coalesce pushes matching repo.tracked_branches into PostgreSQL index_jobs per (repo_id, branch) (202)."
       test_binding: "apps/api-index/tests/test_webhooks.py::test_github_and_gitlab_push_webhooks_verify_and_coalesce_jobs"
@@ -72,5 +75,6 @@ Allow [`PER-DEVELOPER-CLIENT`](../../../personas/developer-client.md) workstatio
 - `INV-SECURITY-BRANCH-PATTERN-GLOB`
 - `INV-API-SNAPSHOT-READ-ONLY-SCOPED`
 - `INV-API-PORTAL-SECURITY-ISOLATION`
+- `INV-API-PORTAL-BRANCH-HISTORY-PINNING`
 - `INV-API-WEBHOOK-COALESCED-ENQUEUE`
 - `INV-DB-API-INDEX-MIGRATIONS`

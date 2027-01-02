@@ -171,6 +171,24 @@ export function validateBranchName(raw: string): { ok: true; value: string } | {
   return { ok: true, value: trimmed };
 }
 
+const SNAPSHOT_SHA_RE = /^(?:latest|[0-9a-fA-F]{7,64})$/;
+
+export function validateSnapshotSha(
+  raw: string | null | undefined,
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) {
+    return { ok: true, value: null };
+  }
+  if (!SNAPSHOT_SHA_RE.test(trimmed)) {
+    return {
+      ok: false,
+      error: "Invalid 'sha' parameter; expected 'latest' or a 7..64 character hexadecimal commit SHA.",
+    };
+  }
+  return { ok: true, value: trimmed.toLowerCase() };
+}
+
 export const MAX_TRACKED_BRANCHES = 50;
 
 export function validateBranchPattern(

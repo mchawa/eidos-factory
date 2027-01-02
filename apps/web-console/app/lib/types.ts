@@ -40,12 +40,34 @@ export interface SnapshotRecord {
   gzip_bytes: number;
   has_embeddings: boolean;
   embedding_warning: string | null;
+  has_portal?: boolean;
   portal_prefix?: string | null;
   portal_built_at?: string | null;
   portal_warning?: string | null;
   is_latest: boolean;
   built_at: string;
   build_duration_ms: number;
+}
+
+export interface RepoSnapshotHistoryItem {
+  id: number;
+  branch: string;
+  commit_sha: string;
+  is_latest: boolean;
+  schema_version: string;
+  embedding_schema_version: string;
+  has_embeddings: boolean;
+  built_at: string;
+  has_portal: boolean;
+  portal_built_at: string | null;
+  portal_warning: string | null;
+}
+
+export interface RepoSnapshotsResponse {
+  repo_id: number;
+  default_branch: string;
+  items: RepoSnapshotHistoryItem[];
+  limit: number;
 }
 
 export interface IndexJobRecord {
@@ -241,8 +263,10 @@ export interface RebuildRepoResult {
 export interface PortalTicketResult {
   ticket: string;
   repo_id: number;
+  branch?: string;
   commit_sha: string;
   portal_prefix: string;
+  portal_built_at?: string | null;
   expires_at: string;
   portal_path: string;
 }

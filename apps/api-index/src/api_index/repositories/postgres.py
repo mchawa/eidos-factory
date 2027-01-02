@@ -749,13 +749,32 @@ class PostgresApiIndexRepository:
             row = (await session.execute(stmt)).mappings().one_or_none()
             return snapshot_to_record(row) if row is not None else None
 
-    async def list_snapshots(self, repo_id: int, *, limit: int = 50) -> list[SnapshotRecord]:
-        stmt = (
-            select(snapshots_table)
-            .where(snapshots_table.c.repo_id == repo_id)
-            .order_by(desc(snapshots_table.c.built_at), desc(snapshots_table.c.id))
-            .limit(limit)
-        )
+    async def list_snapshots(
+        self,
+        repo_id: int,
+        *,
+        branch: str | None = None,
+        has_portal: bool | None = None,
+        limit: int = 50,
+    ) -> list[SnapshotRecord]:
+        clean_branch = branch.strip() if isinstance(branch, str) and branch.strip() else None
+        clamped_limit = max(1, min(100, int(limit)))
+        stmt = select(snapshots_table).where(snapshots_table.c.repo_id == repo_id)
+        if clean_branch is not None:
+            stmt = stmt.where(snapshots_table.c.branch == clean_branch)
+        if has_portal is True:
+            stmt = stmt.where(
+                snapshots_table.c.portal_prefix.is_not(None),
+                func.btrim(snapshots_table.c.portal_prefix) != "",
+            )
+        elif has_portal is False:
+            stmt = stmt.where(
+                or_(
+                    snapshots_table.c.portal_prefix.is_(None),
+                    func.btrim(snapshots_table.c.portal_prefix) == "",
+                )
+            )
+        stmt = stmt.order_by(desc(snapshots_table.c.built_at), desc(snapshots_table.c.id)).limit(clamped_limit)
         async with self._open_session() as session:
             rows = (await session.execute(stmt)).mappings().all()
             return [snapshot_to_record(s) for s in rows]

@@ -115,6 +115,14 @@ When pulling on a feature branch or ephemeral CI runner, clients avoid blindly f
 | Stale branch (`merge_base = B`, older than `C`) | `C` (oldest compatible retained) |
 | Shallow `--depth 1` clone | `latest` (or newest compatible) |
 
+### Browse Retained Snapshots & Per-Branch Portals
+
+Clients and UIs can list retained snapshots across branches without exposing internal object-storage keys or `portal_prefix`:
+
+- `GET /v1/repos/{repo_id}/snapshots?branch=<name>&has_portal=true|false&limit=<1..100>` (`readOrAdminBearer`, default `limit=25`, `Cache-Control: no-store`) — enforces repo scope before lookup (`403`, `404` on missing/disabled repo) and returns `repo_id`, `default_branch`, `limit`, and newest-first `items` (`id`, `branch`, `commit_sha`, `is_latest`, `schema_version`, `embedding_schema_version`, `has_embeddings`, `built_at`, `has_portal`, `portal_built_at`, `portal_warning`).
+- `POST /v1/repos/{repo_id}/portal/ticket` — accepts optional `{"branch": "<name>", "sha": "latest|<hex>"}`. When `sha` is omitted or `"latest"`, `branch` defaults strictly to `repo.default_branch`; when `sha` is pinned and `branch` is omitted, `repo.default_branch` wins ties. Returns `branch`, `commit_sha`, and `portal_built_at` alongside the signed ticket strictly pinned to `(repo_id, portal_prefix, expires_at)`.
+- `GET /v1/repos/{repo_id}/portal` / `GET /v1/repos/{repo_id}/portal/{asset_path}` — accept optional `?branch=<name>&sha=<latest|hex>` (preserving validated query parameters on trailing-slash `302` redirects). For interactive browser browsing, prefer minting a ticket (`/v1/portal/{ticket}/`) so relative `./assets/*` URLs stay pinned to the exact branch and commit bundle without repeating query parameters.
+
 ### Warm Query Embeddings — `POST /v1/embed`
 
 Allows developer workstations without local ONNX weights to embed semantic search queries through `api-index` -> `svc-embed`:

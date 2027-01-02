@@ -183,8 +183,15 @@ class ApiIndexRepository(Protocol):
         """Fetch a snapshot for repo_id matching commit_sha (optionally scoped to branch)."""
         ...
 
-    async def list_snapshots(self, repo_id: int, *, limit: int = 50) -> list[SnapshotRecord]:
-        """List published snapshots for repo_id ordered newest-first."""
+    async def list_snapshots(
+        self,
+        repo_id: int,
+        *,
+        branch: str | None = None,
+        has_portal: bool | None = None,
+        limit: int = 50,
+    ) -> list[SnapshotRecord]:
+        """List published snapshots for repo_id ordered newest-first with optional branch/portal filters."""
         ...
 
     async def count_indexed_repos(self) -> int:

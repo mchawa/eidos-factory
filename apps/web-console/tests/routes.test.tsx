@@ -30,6 +30,10 @@ import {
   action as repoPortalOpenAction,
   loader as repoPortalOpenLoader,
 } from "../app/routes/repo-portal-open";
+import {
+  action as repoSnapshotsAction,
+  loader as repoSnapshotsLoader,
+} from "../app/routes/repo-snapshots";
 import ReposOverviewPage, {
   action as reposAction,
   loader as reposLoader,
@@ -1783,5 +1787,290 @@ describe("Web Console direct api-index routes & workflows (INV-WEB-CONSOLE-ROUTE
         ),
       ).toBe(true);
     });
+  });
+
+  it("test_portal_branch_links_snapshots_route_and_history_sheet", async () => {
+    // INV-WEB-CONSOLE-PORTAL-HISTORY-AND-BRANCH-LINKS
+    const cookieHeader = createSessionCookie(
+      { token: TEST_ADMIN_TOKEN, actor: "ops-history" },
+      { CONSOLE_SESSION_SECRET: VALID_SECRET },
+    ).split(";")[0]!;
+    const pinnedTicket = "v1.eyJ2IjoxLCJyIjoxfQ.cGlubmVkX3NpZw";
+    const relSha = "fedcba9876543210fedcba9876543210fedcba98";
+    const mainOldSha = "1111111122222222333333334444444455555555";
+
+    const origFetch = globalThis.fetch;
+    const origSecret = process.env.CONSOLE_SESSION_SECRET;
+    const origApiUrl = process.env.API_INDEX_URL;
+    process.env.CONSOLE_SESSION_SECRET = VALID_SECRET;
+    process.env.API_INDEX_URL = "http://api-index.test:8081";
+
+    const upstreamCalls: Array<{ url: string; method: string; body: unknown }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = String(init?.method ?? "GET");
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        upstreamCalls.push({ url, method, body });
+        if (url.endsWith("/v1/repos/1/portal/ticket")) {
+          return Response.json({
+            ticket: pinnedTicket,
+            repo_id: 1,
+            branch: body?.branch ?? "main",
+            commit_sha: body?.sha ?? relSha,
+            portal_prefix: `portals/repo-1/${body?.sha ?? relSha}`,
+            portal_built_at: "2026-12-30T11:55:00Z",
+            expires_at: "2027-01-01T18:00:00Z",
+            portal_path: `/v1/portal/${pinnedTicket}/`,
+          });
+        }
+        if (url.includes("/v1/repos/1/snapshots")) {
+          return Response.json({
+            repo_id: 1,
+            default_branch: "main",
+            limit: 25,
+            items: [
+              {
+                id: 30,
+                branch: "release/2.x",
+                commit_sha: relSha,
+                is_latest: true,
+                schema_version: "4",
+                embedding_schema_version: "harrier-v1",
+                has_embeddings: true,
+                built_at: "2026-12-30T11:55:00Z",
+                has_portal: true,
+                portal_built_at: "2026-12-30T11:55:00Z",
+                portal_warning: null,
+              },
+            ],
+          });
+        }
+        return Response.json({ error: "not found" }, { status: 404 });
+      }),
+    );
+
+    const makeArgs = (url: string, params: Record<string, string | undefined>, init?: RequestInit) => ({
+      request: new Request(url, init),
+      params,
+      context: {} as never,
+      url: new URL(url),
+      pattern: "",
+    });
+
+    try {
+      // 1. /repos/:repoId/portal validates ?branch=&sha= and forwards them into createPortalTicket
+      for (const badUrl of [
+        "http://console.test:3000/repos/1/portal?branch=caf%C3%A9",
+        "http://console.test:3000/repos/1/portal?sha=not-hex",
+      ]) {
+        const badRes = await repoPortalOpenLoader(
+          makeArgs(badUrl, { repoId: "1" }, { headers: { Cookie: cookieHeader } }),
+        );
+        expect(badRes.status).toBe(400);
+        expect(badRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+        expect(badRes.headers.get("Cache-Control")).toBe("no-store");
+        expect(badRes.headers.get("Referrer-Policy")).toBe("no-referrer");
+      }
+
+      const openPinned = await repoPortalOpenLoader(
+        makeArgs(
+          `http://console.test:3000/repos/1/portal?branch=release%2F2.x&sha=${relSha}`,
+          { repoId: "1" },
+          { headers: { Cookie: cookieHeader } },
+        ),
+      );
+      expect(openPinned.status).toBe(302);
+      expect(openPinned.headers.get("Location")).toBe(`/portal/${pinnedTicket}/`);
+      expect(upstreamCalls[0]).toEqual({
+        url: "http://api-index.test:8081/v1/repos/1/portal/ticket",
+        method: "POST",
+        body: { branch: "release/2.x", sha: relSha },
+      });
+
+      // 2. /repos/:repoId/snapshots enforces auth, returns 405 on action(), validates params, proxies no-store JSON
+      await expect(
+        repoSnapshotsLoader(makeArgs("http://console.test:3000/repos/1/snapshots", { repoId: "1" })),
+      ).rejects.toSatisfy((res: unknown) => res instanceof Response && res.status === 302);
+
+      const snap405 = await repoSnapshotsAction();
+      expect(snap405.status).toBe(405);
+      expect(snap405.headers.get("Allow")).toBe("GET, HEAD");
+      expect(snap405.headers.get("X-Content-Type-Options")).toBe("nosniff");
+
+      for (const badSnapUrl of [
+        "http://console.test:3000/repos/abc/snapshots",
+        "http://console.test:3000/repos/1/snapshots?branch=..%2Fbad",
+        "http://console.test:3000/repos/1/snapshots?has_portal=maybe",
+        "http://console.test:3000/repos/1/snapshots?limit=200",
+      ]) {
+        const res = await repoSnapshotsLoader(
+          makeArgs(badSnapUrl, { repoId: badSnapUrl.includes("/abc/") ? "abc" : "1" }, {
+            headers: { Cookie: cookieHeader },
+          }),
+        );
+        expect(res.status).toBe(400);
+        expect(res.headers.get("Cache-Control")).toBe("no-store");
+      }
+
+      const snapOk = await repoSnapshotsLoader(
+        makeArgs(
+          "http://console.test:3000/repos/1/snapshots?branch=release%2F2.x&has_portal=true&limit=25",
+          { repoId: "1" },
+          { headers: { Cookie: cookieHeader } },
+        ),
+      );
+      expect(snapOk.status).toBe(200);
+      expect(snapOk.headers.get("Cache-Control")).toBe("no-store");
+      expect(snapOk.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(await snapOk.json()).toMatchObject({
+        repo_id: 1,
+        items: [{ branch: "release/2.x", commit_sha: relSha, has_portal: true }],
+      });
+
+      // 3. UI: per-branch Open Portal link on non-default row + on-demand Portal History sheet with filters
+      const multiRepo: AdminRepoItem = {
+        ...SAMPLE_REPOS[0]!,
+        tracked_branches: ["main", "release/*"],
+        branch_snapshots: [
+          { ...SAMPLE_REPOS[0]!.latest_snapshot!, has_portal: true },
+          {
+            ...SAMPLE_REPOS[0]!.latest_snapshot!,
+            id: 22,
+            branch: "release/2.x",
+            commit_sha: relSha,
+            has_portal: true,
+            portal_prefix: `portals/repo-1/${relSha}`,
+          },
+        ],
+      };
+      const historyCalls: string[] = [];
+      const historyItems = [
+        {
+          id: 22,
+          branch: "release/2.x",
+          commit_sha: relSha,
+          is_latest: true,
+          schema_version: "4",
+          embedding_schema_version: "harrier-v1",
+          has_embeddings: true,
+          built_at: "2026-12-30T11:55:00Z",
+          has_portal: true,
+          portal_built_at: "2026-12-30T11:55:00Z",
+          portal_warning: null,
+        },
+        {
+          id: 21,
+          branch: "main",
+          commit_sha: mainOldSha,
+          is_latest: false,
+          schema_version: "4",
+          embedding_schema_version: "",
+          has_embeddings: false,
+          built_at: "2026-12-30T10:00:00Z",
+          has_portal: false,
+          portal_built_at: null,
+          portal_warning: "portal build failed (exit 2)",
+        },
+      ];
+
+      const HistoryStub = createRoutesStub([
+        {
+          path: "/",
+          Component: ConsoleLayout,
+          HydrateFallback: () => null,
+          loader: () => ({ actor: "ops-history", overview: SAMPLE_OVERVIEW }),
+          children: [
+            {
+              index: true,
+              Component: ReposOverviewPage,
+              loader: () => ({
+                repos: [multiRepo],
+                total: 1,
+                page: 1,
+                pageSize: 50,
+                filters: { q: "", forge: "", enabled: "" },
+                settings: SAMPLE_SETTINGS,
+                serverNowMs: Date.parse("2026-12-30T12:00:00Z"),
+              }),
+            },
+          ],
+        },
+        {
+          path: "/repos/:repoId/snapshots",
+          loader: ({ request }) => {
+            historyCalls.push(request.url);
+            const u = new URL(request.url);
+            const branch = u.searchParams.get("branch");
+            const hasPortal = u.searchParams.get("has_portal");
+            const filtered = historyItems.filter((item) => {
+              if (branch && item.branch !== branch) return false;
+              if (hasPortal === "true" && !item.has_portal) return false;
+              return true;
+            });
+            return Response.json({
+              repo_id: 1,
+              default_branch: "main",
+              items: filtered,
+              limit: 50,
+            });
+          },
+        },
+      ]);
+
+      const user = userEvent.setup();
+      render(<HistoryStub initialEntries={["/"]} />);
+
+      // Zero extra snapshot history calls on initial `/` render
+      expect(historyCalls).toHaveLength(0);
+
+      const branchPortalLink = await screen.findByRole("link", {
+        name: "Open portal for acme/payments branch release/2.x",
+      });
+      expect(branchPortalLink).toHaveAttribute(
+        "href",
+        `/repos/1/portal?branch=release%2F2.x&sha=${relSha}`,
+      );
+      expect(branchPortalLink).toHaveAttribute("target", "_blank");
+      expect(branchPortalLink).toHaveAttribute("rel", "noopener noreferrer");
+
+      // Open Portal History sheet on demand
+      await user.click(screen.getByRole("button", { name: "Portal history for acme/payments" }));
+      const dialog = await screen.findByRole("dialog");
+      expect(await within(dialog).findByText("portal: live")).toBeInTheDocument();
+      expect(within(dialog).getByText("portal: warning")).toBeInTheDocument();
+      expect(within(dialog).getByText("portal build failed (exit 2)")).toBeInTheDocument();
+
+      const pinnedLink = within(dialog).getByRole("link", {
+        name: "Open Portal for release/2.x @ fedcba98",
+      });
+      expect(pinnedLink).toHaveAttribute(
+        "href",
+        `/repos/1/portal?branch=release%2F2.x&sha=${relSha}`,
+      );
+
+      // Filter by Portals only -> sends has_portal=true and hides warning-only row
+      await user.click(within(dialog).getByLabelText("Portals only"));
+      await waitFor(() => {
+        expect(historyCalls.some((u) => u.includes("has_portal=true"))).toBe(true);
+        expect(within(dialog).queryByText("portal build failed (exit 2)")).not.toBeInTheDocument();
+      });
+
+      // Filter by branch release/2.x -> sends branch=release%2F2.x
+      await user.selectOptions(
+        within(dialog).getByLabelText("Filter snapshots by branch"),
+        "release/2.x",
+      );
+      await waitFor(() => {
+        expect(historyCalls.some((u) => u.includes("branch=release%2F2.x"))).toBe(true);
+      });
+    } finally {
+      globalThis.fetch = origFetch;
+      if (origSecret === undefined) delete process.env.CONSOLE_SESSION_SECRET;
+      else process.env.CONSOLE_SESSION_SECRET = origSecret;
+      if (origApiUrl === undefined) delete process.env.API_INDEX_URL;
+      else process.env.API_INDEX_URL = origApiUrl;
+    }
   });
 });

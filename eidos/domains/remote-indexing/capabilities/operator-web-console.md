@@ -4,7 +4,7 @@ id: CAP-OPERATOR-WEB-CONSOLE
 title: "Operator Web Console, Admin API & Deployment Isolation"
 domain: DOM-REMOTE-INDEXING
 status: active
-version: "1.1.0"
+version: "1.2.0"
 
 business:
   personas:
@@ -53,6 +53,9 @@ technical:
     - id: INV-WEB-CONSOLE-PORTAL-PROXY-ISOLATION
       rule: "apps/web-console /repos/:repoId/portal must require an authenticated admin session and redirect to /portal/:ticket/ without exposing bearer tokens, and /portal/:ticket/* must strip Cookie/Authorization/Set-Cookie, reject non-GET and encoded traversal, rewrite HTML Content-Security-Policy with sandbox allow-scripts (never allow-same-origin/forms/top-navigation/popups), enforce strict sandbox CSP (no allow-scripts/allow-same-origin) plus X-Frame-Options: DENY on image/svg+xml, and show Open Portal links, portal_warning, and portal_enabled toggles."
       test_binding: "apps/web-console/tests/routes.test.tsx::test_portal_open_proxy_isolation_and_ui_controls"
+    - id: INV-WEB-CONSOLE-PORTAL-HISTORY-AND-BRANCH-LINKS
+      rule: "apps/web-console /repos/:repoId/portal must validate optional ?branch= and ?sha= (returning nosniff/no-store 400 on invalid inputs) and forward them into createPortalTicket; /repos/:repoId/snapshots must require an admin session, return 405 on writes, and proxy GET /v1/repos/{repo_id}/snapshots on demand with Cache-Control: no-store; and / must show per-branch Open Portal links on non-default branch rows plus an on-demand Portal History sheet with branch filtering and commit-pinned portal links."
+      test_binding: "apps/web-console/tests/routes.test.tsx::test_portal_branch_links_snapshots_route_and_history_sheet"
     - id: INV-DEPLOY-COMPOSE-KUSTOMIZE-ISOLATION
       rule: "Dockerfiles, split Docker Compose stacks (docker-compose.infra.yml with PostgreSQL 18 and RustFS UID 10001 :9000/:9001 plus docker-compose.apps.yml with migrate-api-index, migrate-worker-indexer, and 4 stateless services on shared eidos-factory network and zero cross-file depends_on), app-root openapi.yaml contracts, per-service apps/{api-index,worker-indexer}/alembic/{alembic.ini,migrations/} (zero raw .sql files), executable apps/{api-index,worker-indexer}/scripts/{migrate.sh,makemigrations.sh} plus apps/{svc-embed,web-console}/scripts/.gitkeep, per-service config/.env.example templates, and Kustomize manifests (Deployments, HPA, PDB, NetworkPolicies, split migrate Jobs, RustFS StatefulSet, and external-s3 overlay) must invoke /app/apps/{api-index,worker-indexer}/scripts/migrate.sh for migrations and python -m {api_index,svc_embed,worker_indexer} for runtimes, enforce non-root UIDs, read-only root filesystems, pinned eidos-ai==1.4.0 / eidos-ai[semantic]==1.4.0 in /opt/eidos, zero DATABASE_URL or [db] extra on svc-embed and web-console, and strict NetworkPolicy isolation."
       test_binding: "tests/test_deploy_manifests.py::test_compose_and_kustomize_manifests_valid_and_isolated"
@@ -68,4 +71,5 @@ Equip [`PER-FACTORY-OPERATOR`](../../../personas/factory-operator.md) with a fas
 - `INV-WEB-CONSOLE-SESSION-NO-TOKEN-LEAK`
 - `INV-WEB-CONSOLE-ROUTES-AND-WORKFLOWS`
 - `INV-WEB-CONSOLE-PORTAL-PROXY-ISOLATION`
+- `INV-WEB-CONSOLE-PORTAL-HISTORY-AND-BRANCH-LINKS`
 - `INV-DEPLOY-COMPOSE-KUSTOMIZE-ISOLATION`

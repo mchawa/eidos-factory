@@ -356,6 +356,7 @@ class PortalTicketRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     sha: StrictStr | None = None
+    branch: StrictStr | None = None
 
     @field_validator("sha")
     @classmethod
@@ -365,9 +366,18 @@ class PortalTicketRequest(BaseModel):
         cleaned = value.strip().lower()
         if not cleaned:
             return None
+        if cleaned == "latest":
+            return "latest"
         if not _COMMIT_SHA_RE.fullmatch(cleaned):
-            raise ValueError("'sha' must be a 7..64 character hexadecimal commit SHA.")
+            raise ValueError("'sha' must be 'latest' or a 7..64 character hexadecimal commit SHA.")
         return cleaned
+
+    @field_validator("branch")
+    @classmethod
+    def _validate_branch(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        return validate_branch_name(value)
 
 
 class SettingsUpdateRequest(BaseModel):

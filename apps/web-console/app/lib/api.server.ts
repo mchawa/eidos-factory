@@ -1,5 +1,6 @@
 import { resolveApiIndexUrl } from "~/config/env.server";
 import { redirectToLoginClearingSession, sanitizeActor } from "./session.server";
+import { parseIntStrict, validateBranchName, validateSnapshotSha } from "./validation";
 import type {
   AdminOverviewPayload,
   AdminRepoItem,
@@ -17,6 +18,7 @@ import type {
   RebuildRepoInput,
   RebuildRepoResult,
   RepoCreateInput,
+  RepoSnapshotsResponse,
   RepoUpdateInput,
   ServerSettingsRecord,
   TriggerDiscoverySyncResult,
@@ -216,12 +218,63 @@ export class ApiIndexClient {
 
   createPortalTicket(
     repoId: number,
-    input: { sha?: string | null } = {},
+    input: { sha?: string | null; branch?: string | null } = {},
   ): Promise<PortalTicketResult> {
+    const body: { sha?: string; branch?: string } = {};
+    if (typeof input.branch === "string" && input.branch.trim()) {
+      const branchRes = validateBranchName(input.branch);
+      if (!branchRes.ok) {
+        throw new ApiIndexError(branchRes.error, 400);
+      }
+      body.branch = branchRes.value;
+    }
+    if (typeof input.sha === "string" && input.sha.trim()) {
+      const shaRes = validateSnapshotSha(input.sha);
+      if (!shaRes.ok) {
+        throw new ApiIndexError(shaRes.error, 400);
+      }
+      if (shaRes.value) {
+        body.sha = shaRes.value;
+      }
+    }
     return this.requestJson<PortalTicketResult>(`/v1/repos/${repoId}/portal/ticket`, {
       method: "POST",
-      body: JSON.stringify(input),
+      body: JSON.stringify(body),
     });
+  }
+
+  listRepoSnapshots(
+    repoId: number,
+    params: {
+      branch?: string;
+      has_portal?: boolean;
+      limit?: number;
+    } = {},
+  ): Promise<RepoSnapshotsResponse> {
+    const safeRepoId = parseIntStrict(repoId, { min: 1 });
+    if (safeRepoId === null) {
+      throw new ApiIndexError("Invalid repository ID.", 400);
+    }
+    const qs = new URLSearchParams();
+    if (typeof params.branch === "string" && params.branch.trim()) {
+      const branchRes = validateBranchName(params.branch);
+      if (!branchRes.ok) {
+        throw new ApiIndexError(branchRes.error, 400);
+      }
+      qs.set("branch", branchRes.value);
+    }
+    if (params.has_portal !== undefined) {
+      qs.set("has_portal", String(params.has_portal));
+    }
+    if (params.limit !== undefined) {
+      const safeLimit = parseIntStrict(params.limit, { min: 1, max: 100 });
+      if (safeLimit === null) {
+        throw new ApiIndexError("'limit' must be an integer between 1 and 100.", 400);
+      }
+      qs.set("limit", String(safeLimit));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return this.requestJson<RepoSnapshotsResponse>(`/v1/repos/${safeRepoId}/snapshots${suffix}`);
   }
 
   async listJobs(

@@ -6,6 +6,7 @@ import contextlib
 import re
 from collections.abc import AsyncIterator, Collection, Sequence
 from typing import Any
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import RedirectResponse, StreamingResponse
@@ -16,6 +17,7 @@ from api_index.api.app import (
     authenticate_request,
     enforce_token_rate_limit,
     error_response,
+    format_iso,
     get_effective_settings,
     orjson_response,
     parse_pagination_params,
@@ -23,6 +25,7 @@ from api_index.api.app import (
     read_bounded_json,
     serialize_client_repo,
     serialize_retained_snapshot,
+    serialize_snapshot_history_item,
 )
 from api_index.api.schemas import (
     MAX_EMBED_TEXT_CHARS,
@@ -191,6 +194,59 @@ async def _retained_snapshot_summaries(
         excl_sha, excl_sv = exclude_commit_schema
         retained = [snap for snap in retained if (snap.commit_sha.lower(), snap.schema_version) != (excl_sha, excl_sv)]
     return [serialize_retained_snapshot(snap) for snap in retained]
+
+
+def _parse_portal_ref_params(request: Request) -> tuple[str | None, str | None, Response | None]:
+    """Validate optional branch and sha query parameters for portal routes."""
+    raw_branch = request.query_params.get("branch")
+    explicit_branch: str | None = None
+    if raw_branch is not None and raw_branch.strip():
+        try:
+            explicit_branch = validate_branch_name(raw_branch.strip())
+        except ValueError as exc:
+            return None, None, error_response(f"Invalid 'branch' query parameter: {exc}", status_code=400)
+
+    raw_sha = request.query_params.get("sha")
+    sha: str | None = None
+    if raw_sha is not None and raw_sha.strip():
+        cleaned_sha = raw_sha.strip()
+        if not _SNAPSHOT_SHA_QUERY_RE.fullmatch(cleaned_sha):
+            return (
+                None,
+                None,
+                error_response(
+                    "Invalid 'sha' query parameter; expected 'latest' or a hex commit SHA.",
+                    status_code=400,
+                ),
+            )
+        sha = cleaned_sha.lower()
+    return explicit_branch, sha, None
+
+
+def _parse_optional_bool_param(request: Request, name: str) -> tuple[bool | None, Response | None]:
+    """Parse an optional boolean query parameter accepting 'true' or 'false' (case-insensitive)."""
+    raw = request.query_params.get(name)
+    if raw is None or not raw.strip():
+        return None, None
+    lowered = raw.strip().lower()
+    if lowered == "true":
+        return True, None
+    if lowered == "false":
+        return False, None
+    return None, error_response(f"Invalid '{name}' query parameter; expected 'true' or 'false'.", status_code=400)
+
+
+async def _resolve_portal_snapshot(
+    runtime: ApiIndexRuntime,
+    repo: RepoRecord,
+    *,
+    branch: str | None,
+    sha: str | None,
+) -> SnapshotRecord | None:
+    if sha is None or sha == "latest":
+        target_branch = branch or repo.default_branch
+        return await runtime.store.get_latest_snapshot(repo.id, branch=target_branch)
+    return await runtime.store.get_snapshot_by_sha(repo.id, sha, branch=branch)
 
 
 def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
@@ -417,6 +473,61 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
             headers=headers_200,
         )
 
+    @router.get("/v1/repos/{repo_id}/snapshots")
+    async def list_repo_snapshots(request: Request, repo_id: str) -> Response:
+        principal_or_err = await authenticate_request(request, runtime)
+        if isinstance(principal_or_err, Response):
+            return principal_or_err
+        principal = principal_or_err
+
+        repo_id_or_err = parse_positive_int(repo_id, label="repo_id")
+        if isinstance(repo_id_or_err, Response):
+            return repo_id_or_err
+        parsed_repo_id = repo_id_or_err
+
+        # Enforce repository scope BEFORE looking up repo/snapshots to prevent existence oracles.
+        try:
+            principal.require_repo_access(parsed_repo_id)
+        except AuthError as exc:
+            return error_response(exc.message, status_code=exc.status_code)
+
+        raw_branch = request.query_params.get("branch")
+        explicit_branch: str | None = None
+        if raw_branch is not None and raw_branch.strip():
+            try:
+                explicit_branch = validate_branch_name(raw_branch.strip())
+            except ValueError as exc:
+                return error_response(f"Invalid 'branch' query parameter: {exc}", status_code=400)
+
+        has_portal, bool_err = _parse_optional_bool_param(request, "has_portal")
+        if bool_err is not None:
+            return bool_err
+
+        paging = parse_pagination_params(request, default_limit=25, max_limit=100)
+        if isinstance(paging, Response):
+            return paging
+        limit, _offset = paging
+
+        repo = await runtime.store.get_repo(parsed_repo_id)
+        if repo is None or not repo.enabled:
+            return error_response("Repository not found.", status_code=404, headers={"Cache-Control": "no-store"})
+
+        snapshots = await runtime.store.list_snapshots(
+            parsed_repo_id,
+            branch=explicit_branch,
+            has_portal=has_portal,
+            limit=limit,
+        )
+        return orjson_response(
+            {
+                "repo_id": repo.id,
+                "default_branch": repo.default_branch,
+                "items": [serialize_snapshot_history_item(snap) for snap in snapshots],
+                "limit": limit,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
     @router.post("/v1/repos/{repo_id}/portal/ticket")
     async def create_portal_ticket(request: Request, repo_id: str) -> Response:
         principal_or_err = await authenticate_request(request, runtime)
@@ -444,18 +555,27 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
 
         repo = await runtime.store.get_repo(parsed_repo_id)
         if repo is None or not repo.enabled:
-            return error_response("Repository not found.", status_code=404)
+            return error_response("Repository not found.", status_code=404, headers={"Cache-Control": "no-store"})
         settings = await get_effective_settings(runtime.store)
         if not effective_portal_enabled(repo, settings):
-            return error_response("Portal hosting is disabled for this repository.", status_code=404)
+            return error_response(
+                "Portal hosting is disabled for this repository.",
+                status_code=404,
+                headers={"Cache-Control": "no-store"},
+            )
 
-        snapshot = (
-            await runtime.store.get_latest_snapshot(parsed_repo_id)
-            if ticket_req.sha is None
-            else await runtime.store.get_snapshot_by_sha(parsed_repo_id, ticket_req.sha)
+        snapshot = await _resolve_portal_snapshot(
+            runtime,
+            repo,
+            branch=ticket_req.branch,
+            sha=ticket_req.sha,
         )
-        if snapshot is None or not snapshot.portal_prefix:
-            return error_response("Portal bundle is not available for this repository.", status_code=404)
+        if snapshot is None or not snapshot.portal_prefix or not snapshot.portal_prefix.strip():
+            return error_response(
+                "Portal bundle is not available for this repository.",
+                status_code=404,
+                headers={"Cache-Control": "no-store"},
+            )
 
         ticket, expires_at = runtime.get_portal_signer().sign(
             repo_id=repo.id,
@@ -466,8 +586,10 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
             {
                 "ticket": ticket,
                 "repo_id": repo.id,
+                "branch": snapshot.branch,
                 "commit_sha": snapshot.commit_sha,
                 "portal_prefix": snapshot.portal_prefix,
+                "portal_built_at": format_iso(snapshot.portal_built_at),
                 "expires_at": expires_at.isoformat(),
                 "portal_path": f"/v1/portal/{ticket}/",
             },
@@ -491,15 +613,29 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
         except AuthError as exc:
             return error_response(exc.message, status_code=exc.status_code)
 
+        explicit_branch, sha, ref_err = _parse_portal_ref_params(request)
+        if ref_err is not None:
+            return ref_err
+
         repo = await runtime.store.get_repo(parsed_repo_id)
         if repo is None or not repo.enabled:
-            return error_response("Repository not found.", status_code=404)
+            return error_response("Repository not found.", status_code=404, headers={"Cache-Control": "no-store"})
         settings = await get_effective_settings(runtime.store)
         if not effective_portal_enabled(repo, settings):
-            return error_response("Portal hosting is disabled for this repository.", status_code=404)
+            return error_response(
+                "Portal hosting is disabled for this repository.",
+                status_code=404,
+                headers={"Cache-Control": "no-store"},
+            )
 
+        query_params: dict[str, str] = {}
+        if explicit_branch is not None:
+            query_params["branch"] = explicit_branch
+        if sha is not None:
+            query_params["sha"] = sha
+        suffix = f"?{urlencode(query_params)}" if query_params else ""
         return RedirectResponse(
-            url=f"/v1/repos/{parsed_repo_id}/portal/",
+            url=f"/v1/repos/{parsed_repo_id}/portal/{suffix}",
             status_code=302,
             headers={"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"},
         )
@@ -521,20 +657,37 @@ def build_client_router(runtime: ApiIndexRuntime) -> APIRouter:
         except AuthError as exc:
             return error_response(exc.message, status_code=exc.status_code)
 
+        explicit_branch, sha, ref_err = _parse_portal_ref_params(request)
+        if ref_err is not None:
+            return ref_err
+
         raw_err = check_raw_portal_path(request, marker="/portal/")
         if raw_err is not None:
             return error_response(raw_err, status_code=400)
 
         repo = await runtime.store.get_repo(parsed_repo_id)
         if repo is None or not repo.enabled:
-            return error_response("Repository not found.", status_code=404)
+            return error_response("Repository not found.", status_code=404, headers={"Cache-Control": "no-store"})
         settings = await get_effective_settings(runtime.store)
         if not effective_portal_enabled(repo, settings):
-            return error_response("Portal hosting is disabled for this repository.", status_code=404)
+            return error_response(
+                "Portal hosting is disabled for this repository.",
+                status_code=404,
+                headers={"Cache-Control": "no-store"},
+            )
 
-        snapshot = await runtime.store.get_latest_snapshot(parsed_repo_id)
-        if snapshot is None or not snapshot.portal_prefix:
-            return error_response("Portal bundle is not available for this repository.", status_code=404)
+        snapshot = await _resolve_portal_snapshot(
+            runtime,
+            repo,
+            branch=explicit_branch,
+            sha=sha,
+        )
+        if snapshot is None or not snapshot.portal_prefix or not snapshot.portal_prefix.strip():
+            return error_response(
+                "Portal bundle is not available for this repository.",
+                status_code=404,
+                headers={"Cache-Control": "no-store"},
+            )
 
         return await _stream_portal_asset(
             request,
