@@ -1,6 +1,6 @@
 # Stateless background indexing worker image for eidos-factory (CNT-WORKER-INDEXER, health/metrics port 8083).
 # Contains git + plain eidos-ai==1.4.0 in an isolated /opt/eidos tool venv with zero ONNX/ML weights or LLM SDKs.
-FROM python:3.14-slim-bookworm
+FROM python:3.15-slim-bookworm
 
 ARG UV_VERSION=0.13.13
 
