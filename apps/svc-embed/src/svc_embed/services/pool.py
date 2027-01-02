@@ -1,4 +1,4 @@
-"""Warm Harrier ONNX embedding worker pool backed by isolated /opt/eidos stdio JSON-lines subprocesses."""
+"""Warm Harrier ONNX embedding worker pool backed by direct ``svc_embed.services.harrier`` subprocesses."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import secrets
+import sys
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -72,7 +73,6 @@ def _minimal_embed_env(
     """Build a minimal allowlisted subprocess environment stripping tokens, S3 credentials, and DB secrets."""
     source = os.environ if host_env is None else host_env
     env = {key: source[key] for key in _ALLOWLISTED_ENV_KEYS if key in source}
-    env["EIDOS_NO_UPDATE_CHECK"] = "1"
     offline_flag = source.get("HF_HUB_OFFLINE", "").strip()
     if offline_flag in ("0", "1"):
         env["HF_HUB_OFFLINE"] = offline_flag
@@ -85,7 +85,7 @@ def _minimal_embed_env(
 
 @dataclass
 class _WorkerSlot:
-    """State for one persistent stdio JSON-lines embed-worker subprocess."""
+    """State for one persistent stdio JSON-lines Harrier ONNX worker subprocess."""
 
     slot_id: int
     proc: asyncio.subprocess.Process | None = None
@@ -117,7 +117,7 @@ class _LoopState:
 
 
 class EmbeddingWorkerPool:
-    """Manages K warm persistent stdio JSON-lines `eidos index embed-worker` subprocesses with bounded queuing."""
+    """Manages K warm persistent stdio JSON-lines ``svc_embed.services.harrier`` subprocesses with bounded queuing."""
 
     def __init__(
         self,
@@ -125,7 +125,6 @@ class EmbeddingWorkerPool:
         enabled: bool = True,
         num_workers: int = DEFAULT_EMBED_WORKERS,
         max_queue_depth: int = DEFAULT_MAX_QUEUE_DEPTH,
-        eidos_binary: str = "eidos",
         model_dir: str | Path | None = None,
         variant: str | None = None,
         max_batch_size: int = DEFAULT_MAX_EMBED_BATCH_SIZE,
@@ -155,7 +154,6 @@ class EmbeddingWorkerPool:
         self.enabled = bool(enabled)
         self.num_workers = int(num_workers)
         self.max_queue_depth = int(max_queue_depth)
-        self.eidos_binary = eidos_binary
         self.model_dir = Path(model_dir).resolve() if model_dir is not None else None
         self.variant = variant.strip() if isinstance(variant, str) and variant.strip() else None
         self.max_batch_size = int(max_batch_size)
@@ -261,7 +259,7 @@ class EmbeddingWorkerPool:
     def _build_worker_argv(self) -> list[str]:
         if self._worker_argv is not None:
             return list(self._worker_argv)
-        argv = [self.eidos_binary, "index", "embed-worker"]
+        argv = [sys.executable, "-m", "svc_embed.services.harrier"]
         if self.model_dir is not None:
             argv.extend(["--model-dir", str(self.model_dir)])
         if self.variant:
@@ -863,7 +861,6 @@ def create_pool_from_env(
         enabled=settings.enabled,
         num_workers=settings.num_workers,
         max_queue_depth=settings.max_queue_depth,
-        eidos_binary=settings.eidos_binary,
         model_dir=settings.model_dir,
         variant=settings.variant,
         max_batch_size=settings.max_batch_size,

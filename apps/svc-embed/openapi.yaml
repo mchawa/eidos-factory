@@ -5,7 +5,7 @@ info:
   description: >
     DB-free, stateless warm Harrier ONNX embedding worker pool service (CNT-SVC-EMBED, CTR-SVC-EMBED).
     Reachable only from api-index and worker-indexer over internal service-to-service Bearer authentication
-    (EMBED_INTERNAL_TOKEN) with bounded concurrency, backpressure queuing, and isolated /opt/eidos workers.
+    (EMBED_INTERNAL_TOKEN) with bounded concurrency, backpressure queuing, and direct Harrier ONNX worker subprocesses.
 servers:
   - url: http://localhost:8082
 components:
@@ -74,7 +74,7 @@ components:
       properties:
         model_id:
           type: string
-          example: microsoft/harrier-oss-v1-270m
+          example: onnx-community/harrier-oss-v1-0.6b-ONNX
         embedding_dim:
           type: integer
           minimum: 1

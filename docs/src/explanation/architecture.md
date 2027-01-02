@@ -27,7 +27,7 @@ flowchart LR
 | Service | Tier | Runtime Stack | Database Access | External Binaries | Scales On |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `api-index` (`:8081`) | `service` | FastAPI + Pydantic v2 + `orjson` + `httpx` | PostgreSQL 18 (`SQLModel` + `Psycopg v3`) | None (zero `git`, zero `eidos`, zero ONNX) | HTTP read/admin QPS |
-| `svc-embed` (`:8082`) | `service` | FastAPI + Pydantic v2 + `orjson` | **None (100% DB-free)** | `/opt/eidos` (`eidos-ai[semantic]==1.4.0`) | Embedding CPU & queue depth |
+| `svc-embed` (`:8082`) | `service` | FastAPI + Pydantic v2 + `orjson` + `onnxruntime` + `tokenizers` + `numpy` | **None (100% DB-free)** | None (direct ONNX, zero `eidos` CLI) | Embedding CPU & queue depth |
 | `worker-indexer` (`:8083`) | `service` | Python 3.14 + FastAPI ops + Pydantic v2 + `orjson` | PostgreSQL 18 (`SQLModel` + `Psycopg v3`) | `git` + `/opt/eidos` (plain `eidos-ai==1.4.0`, zero ONNX) | Repo count & push rate |
 | `web-console` (`:3000`) | `presentation` | Node 22 + React Router v8 SSR | **None** | None | Operator UI traffic |
 

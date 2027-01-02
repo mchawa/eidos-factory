@@ -139,7 +139,7 @@ Allows developer workstations without local ONNX weights to embed semantic searc
 - Response JSON (`200 OK`):
   ```json
   {
-    "model_id": "microsoft/harrier-oss-v1-0.6b",
+    "model_id": "onnx-community/harrier-oss-v1-0.6b-ONNX",
     "embedding_dim": 1024,
     "embeddings_b64": ["<base64-float32-little-endian>"]
   }
@@ -150,33 +150,9 @@ Allows developer workstations without local ONNX weights to embed semantic searc
 
 ## 3. Companion Follow-Up Guide for `mchawa/eidos`
 
-Dockerfiles and CI currently pin **`eidos-ai==1.4.0`**. Both `svc-embed` and `worker-indexer` already implement clean contract boundaries and fail-open behavior so `eidos-factory` operates cleanly today and unlocks full warm remote embeddings immediately once the companion `mchawa/eidos` release lands.
+Dockerfiles and CI currently pin **`eidos-ai==1.4.0`** for `worker-indexer`. `svc-embed` runs Harrier ONNX directly via `onnxruntime`, `tokenizers`, and `numpy` (zero `embed-worker` CLI needed in `mchawa/eidos`). `worker-indexer` already implements fail-open behavior so `eidos-factory` operates cleanly today and unlocks full remote doc embeddings immediately once the companion `mchawa/eidos` release lands.
 
-### Follow-Up A: Persistent Stdio Embed Worker (`svc-embed`)
-
-`apps/svc-embed` manages `K` persistent worker subprocesses invoking:
-
-```bash
-eidos index embed-worker --model-dir <EIDOS_SEMANTIC_MODEL_DIR> [--variant <EIDOS_SEMANTIC_VARIANT>]
-```
-
-Expected stdio JSON-lines protocol (one compact JSON object per line, `<= 4 MiB` per line, diagnostics on `stderr`):
-
-1. **Startup Ready Line** (written once to `stdout` after Harrier ONNX loads):
-   ```json
-   {"ready": true, "model_id": "microsoft/harrier-oss-v1-0.6b", "embedding_dim": 1024}
-   ```
-2. **Per-Request Line** (written by `svc-embed` to `stdin`):
-   ```json
-   {"id": "req-1", "texts": ["..."], "is_query": true}
-   ```
-3. **Per-Response Line** (written by worker to `stdout`):
-   ```json
-   {"id": "req-1", "model_id": "microsoft/harrier-oss-v1-0.6b", "embedding_dim": 1024, "embeddings_b64": ["..."]}
-   ```
-   Or on error: `{"id": "req-1", "error": "reason"}`.
-
-### Follow-Up B: Remote HTTP Embedding in `eidos index semantic sync` (`worker-indexer`)
+### Follow-Up A: Remote HTTP Embedding in `eidos index semantic sync` (`worker-indexer`)
 
 `apps/worker-indexer` runs plain `eidos-ai==1.4.0` with **zero local ONNX weights** and `HF_HUB_OFFLINE=1` + `EIDOS_NO_UPDATE_CHECK=1`. When `server_settings.enable_embeddings=true` and `EMBED_SERVICE_URL` is configured, it invokes `eidos index semantic sync --json` with:
 
@@ -190,7 +166,7 @@ Expected stdio JSON-lines protocol (one compact JSON object per line, `<= 4 MiB`
 
 When `mchawa/eidos` honors these env vars, `eidos index semantic sync --json` batches changed chunks (`is_query: false`, up to 16 per request) against `POST {EIDOS_SEMANTIC_REMOTE_EMBED_URL}` with `Authorization: Bearer ${EIDOS_INDEX_REMOTE_TOKEN}` and writes vectors directly into `eidos/.cache/index.db`. Until that release is pinned, `worker-indexer` records a non-fatal `embedding_warning` and still publishes the complete AST/BM25 snapshot.
 
-### Follow-Up C: Developer CLI Snapshot Pull & Remote Query Embeddings
+### Follow-Up B: Developer CLI Snapshot Pull & Remote Query Embeddings
 
 Planned `mchawa/eidos` client commands consuming `CTR-API-INDEX`:
 

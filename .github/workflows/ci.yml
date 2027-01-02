@@ -254,7 +254,11 @@ jobs:
             -f deploy/compose/docker-compose.apps.yml exec -T svc-embed \
             sh -eu -c '
               test "$(id -u)" = "1000"
-              eidos --version
+              if command -v eidos >/dev/null 2>&1; then
+                echo "unexpected eidos binary in svc-embed" >&2
+                exit 1
+              fi
+              python -c "import onnxruntime, tokenizers, numpy"
               if [ -n "${DATABASE_URL:-}" ]; then
                 echo "unexpected DATABASE_URL in svc-embed" >&2
                 exit 1

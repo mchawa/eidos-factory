@@ -3,7 +3,7 @@ type: agent/memory
 id: MEM-EIDOS-1-4-0-SEMANTIC-SETUP-LACKS-0A18
 title: eidos 1.4.0 semantic setup lacks --model-dir and ignores EIDOS_SEMANTIC_MODEL_DIR
 category: reference
-status: active
+status: archived
 summary: Use eidos index semantic setup --model <variant> --path <eidos_dir> --json and read model_dir from JSON output.
 targets:
   entities:
@@ -22,3 +22,7 @@ In eidos-ai==1.4.0, 'eidos index semantic setup' does not accept --model-dir and
 ## Why
 
 Issue #5 originally suggested 'eidos index semantic setup --model-dir'; inspecting eidos-ai==1.4.0 revealed only --model/-m, --force/-f, --path/-p, and --json exist, and resolve_semantic_model_dir walks up to any enclosing Git root.
+
+## Archive Note
+
+Retired: svc-embed now downloads Harrier ONNX artifacts directly over httpx in model_seed.py without calling eidos index semantic setup.

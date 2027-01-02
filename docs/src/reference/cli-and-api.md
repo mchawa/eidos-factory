@@ -101,7 +101,7 @@ Built with **FastAPI**, **Pydantic v2**, and **`orjson`** (100% DB-free). Canoni
 | `POST /v1/embed` | `Bearer ${EMBED_INTERNAL_TOKEN}` | Embed `1..16` texts (`<= 16384` chars each, `256 KiB` cap) via warm Harrier ONNX pool; returns `503` + `Retry-After` if disabled/overloaded, `504` on request timeout |
 | `GET /healthz` | None | Process liveness (`200`) |
 | `GET /readyz` | None | `200` if `EMBED_ENABLED=false` or `workers_ready >= 1`; `503` otherwise |
-| `GET /metrics` | None | Prometheus metrics (requests, latency, queue depth, worker restarts, ready workers) |
+| `GET /metrics` | None | Prometheus metrics (requests, latency, queue depth, worker restarts, ready workers, `svc_embed_model_sync_status` `1=synced/disabled`, `0=awaiting_seed/retry`, `-1=integrity_error`) |
 
 ---
 
@@ -111,4 +111,4 @@ Built with **FastAPI**, **Pydantic v2**, and **`orjson`** (configured via Pydant
 
 - `GET /healthz` — process liveness (`200`)
 - `GET /readyz` — `200` when PostgreSQL 18 and `SnapshotStore` are healthy; `503` otherwise
-- `GET /metrics` — Prometheus metrics (jobs claimed/succeeded/failed/retried, build duration histogram, incremental seed hits, poller runs, capped-branch drops `indexer_poller_branches_capped_total`, org/group discovery cycles/sources/repo mutations, orphan GC deletions)
+- `GET /metrics` — Prometheus metrics (jobs claimed/succeeded/failed/retried, cluster queue depth `indexer_jobs_queued`, oldest runnable job age `indexer_oldest_queued_job_age_seconds`, stale repo count `indexer_repos_stale_total`, build duration histogram, incremental seed hits, poller runs, capped-branch drops `indexer_poller_branches_capped_total`, org/group discovery cycles/sources/repo mutations, orphan GC deletions)

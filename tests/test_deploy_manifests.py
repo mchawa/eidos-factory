@@ -58,7 +58,7 @@ def _strip_dockerfile_comments(text: str) -> str:
 @pytest.mark.invariant
 def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     """Verify INV-DEPLOY-COMPOSE-KUSTOMIZE-ISOLATION across Dockerfiles, Compose, Kustomize base + external-s3 overlay, and environment.json."""
-    # 1. Python service Dockerfiles: Python 3.14, uv==0.13.13, UID 1000:1000, python -m <pkg>, isolated /opt/eidos eidos-ai==1.4.0 policy.
+    # 1. Python service Dockerfiles: Python 3.14, uv==0.13.13, UID 1000:1000, python -m <pkg>, direct ONNX on svc-embed and plain eidos-ai==1.4.0 in /opt/eidos on worker-indexer.
     python_dockerfiles = {
         "apps/api-index/Dockerfile": ("eidos-factory-api-index", 8081, "api_index"),
         "apps/svc-embed/Dockerfile": ("eidos-factory-svc-embed", 8082, "svc_embed"),
@@ -84,13 +84,12 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert "COPY apps/api-index/scripts apps/api-index/scripts" in api_df
     assert "COPY apps/api-index/openapi.yaml apps/api-index/openapi.yaml" in api_df
 
-    # svc-embed Dockerfile: installs eidos-ai[semantic]==1.4.0 in /opt/eidos AFTER USER 1000:1000; pre-creates /staging; copies openapi.yaml, ZERO alembic.
+    # svc-embed Dockerfile: direct ONNX runtime in app venv (ZERO eidos-ai / /opt/eidos wrapper); pre-creates /staging; copies openapi.yaml, ZERO alembic.
     embed_df = _strip_dockerfile_comments((REPO_ROOT / "apps/svc-embed/Dockerfile").read_text(encoding="utf-8"))
-    embed_install = re.search(r'uv tool install\s+"?eidos-ai\[semantic\]==1\.4\.0"?', embed_df)
-    assert embed_install is not None
-    assert "/opt/eidos/bin" in embed_df
+    assert "eidos-ai" not in embed_df
+    assert "eidos-ai[semantic]" not in embed_df
+    assert "/opt/eidos" not in embed_df
     assert "/staging" in embed_df
-    assert embed_df.index("USER 1000:1000") < embed_install.start()
     assert "COPY apps/svc-embed/openapi.yaml apps/svc-embed/openapi.yaml" in embed_df
     assert "alembic" not in embed_df.lower()
 
@@ -175,9 +174,13 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     ):
         assert not (REPO_ROOT / retired_rel).exists(), f"Retired deploy path still exists: {retired_rel}"
 
-    # 3. Validate all YAML manifests under deploy/ parse cleanly.
+    # 3. Validate all static YAML manifests under deploy/ parse cleanly (Helm Go templates are tested in test_helm_chart.py).
     deploy_dir = REPO_ROOT / "deploy"
-    yaml_files = sorted(deploy_dir.rglob("*.yaml")) + sorted(deploy_dir.rglob("*.yml"))
+    yaml_files = [
+        p
+        for p in (sorted(deploy_dir.rglob("*.yaml")) + sorted(deploy_dir.rglob("*.yml")))
+        if "templates" not in p.relative_to(deploy_dir).parts
+    ]
     assert yaml_files
 
     parsed: dict[str, list[dict[Any, Any]]] = {}
@@ -832,13 +835,17 @@ def test_compose_and_kustomize_manifests_valid_and_isolated() -> None:
     assert ext_np_val["ports"] == [{"protocol": "TCP", "port": 443}]
     assert "169.254.0.0/16" in ext_np_val["to"][0]["ipBlock"]["except"]
 
-    # 8. .agents/environment.json is POSIX /bin/sh-safe (no pipefail), pins uv 0.13.13 and eidos-ai==1.4.0.
+    # 8. .agents/environment.json is POSIX /bin/sh-safe (no pipefail), pins uv 0.13.13, eidos-ai==1.4.0, and SHA-256 k8s tools.
     env_json = orjson.loads((REPO_ROOT / ".agents/environment.json").read_bytes())
     install_cmd = env_json["install"]
     assert "set -eu;" in install_cmd
     assert "pipefail" not in install_cmd
     assert "uv/0.13.13/install.sh" in install_cmd
     assert "eidos-ai==1.4.0" in install_cmd
+    assert "helm-v4.3.3-linux-${arch}.tar.gz" in install_cmd
+    assert "release/v1.38.0/bin/linux/${arch}/kubectl" in install_cmd
+    assert "download/v0.8.0/kubeconform-linux-${arch}.tar.gz" in install_cmd
+    assert "sha256sum -c -" in install_cmd
     sh_check = subprocess.run(["/bin/sh", "-n", "-c", install_cmd], capture_output=True, text=True, check=False)
     assert sh_check.returncode == 0, sh_check.stderr
 
@@ -886,13 +893,20 @@ def test_devcontainer_config_and_post_create_valid() -> None:
     assert dc_cfg["remoteUser"] == "ubuntu"
     assert dc_cfg["updateRemoteUserUID"] is True
     assert dc_cfg["containerEnv"]["UV_LINK_MODE"] == "copy"
+    assert dc_cfg["initializeCommand"] == 'mkdir -p "${localEnv:HOME}/.gemini"'
+    assert "onCreateCommand" not in dc_cfg
     assert dc_cfg["postCreateCommand"] == "bash .devcontainer/post-create.sh"
     assert set(dc_cfg["forwardPorts"]) == {3000, 5173, 8000, 8081, 8082, 8083, 9000, 9001, 5432}
     assert set(dc_cfg["portsAttributes"]) == {str(p) for p in dc_cfg["forwardPorts"]}
-    assert any("source=eidos-factory-gemini-config," in m for m in dc_cfg["mounts"])
+    assert "source=${localEnv:HOME}/.gemini,target=/home/ubuntu/.gemini,type=bind" in dc_cfg["mounts"]
     assert dc_cfg["features"]["ghcr.io/devcontainers/features/node:latest"] == {
         "version": "22",
         "pnpmVersion": "12.21.0",
+    }
+    assert dc_cfg["features"]["ghcr.io/devcontainers/features/kubectl-helm-minikube:latest"] == {
+        "version": "1.38.0",
+        "helm": "4.3.3",
+        "minikube": "none",
     }
 
     declared_features = set(dc_cfg["features"])
@@ -910,6 +924,18 @@ def test_devcontainer_config_and_post_create_valid() -> None:
     assert "uv python install --default 3.14" in post_text
     assert "uv sync --locked --all-groups" in post_text
     assert "eidos-ai==1.4.0" in post_text
+    assert 'KUBECONFORM_VERSION="v0.8.0"' in post_text
+    assert "sha256sum -c -" in post_text
+    env_install = orjson.loads((REPO_ROOT / ".agents/environment.json").read_bytes())["install"]
+    for kc_sha in (
+        "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883",
+        "1f53fc8e81258197a35e8603054162a5af1de8c5af13746c71ab680d9534ed87",
+    ):
+        assert kc_sha in post_text
+        assert kc_sha in env_install
+    assert "kubectl version --client" in post_text
+    assert "helm version --short" in post_text
+    assert "kubeconform -v" in post_text
     assert "(cd apps/web-console && pnpm install --frozen-lockfile)" in post_text
     assert 'COMPANION_EIDOS_DIR=".companion_repos/eidos"' in post_text
     assert 'COMPANION_EIDOS_URL="https://github.com/mchawa/eidos.git"' in post_text
@@ -968,6 +994,12 @@ def test_ci_compose_smoke_and_ghcr_release_workflows_valid() -> None:
     assert "http://127.0.0.1:8082/readyz" in combined_smoke
     assert "http://127.0.0.1:8083/readyz" in combined_smoke
     assert "http://127.0.0.1:3000/healthz" in combined_smoke
+    assert "unexpected eidos binary in svc-embed" in combined_smoke
+    assert "import onnxruntime, tokenizers, numpy" in combined_smoke
+    svc_embed_smoke_block = combined_smoke.split("exec -T svc-embed", maxsplit=1)[1].split(
+        "exec -T worker-indexer", maxsplit=1
+    )[0]
+    assert "eidos --version" not in svc_embed_smoke_block
     assert any("logs --no-color" in step.get("run", "") for step in smoke_steps if step.get("if") == "failure()")
     assert any(
         "docker-compose.apps.yml down -v --remove-orphans" in step.get("run", "")

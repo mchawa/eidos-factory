@@ -494,7 +494,10 @@ def test_model_manifest_and_path_traversal_guards(tmp_path: Path) -> None:
             store=_ErrorGetStore(store_root),
             env={"HF_HUB_OFFLINE": "1"},
         )
-        assert res_dl_err.integrity_error is True
+        assert res_dl_err.succeeded is False
+        assert res_dl_err.integrity_error is False
+        assert res_dl_err.awaiting_seed is True
+        assert "Transient model sync error" in (res_dl_err.warning or "")
         assert (out_err_dir / "config.json").read_bytes() == b"preserved-existing"
         assert not list(out_err_dir.rglob(".verify-*"))
 
@@ -546,113 +549,96 @@ def test_model_manifest_and_path_traversal_guards(tmp_path: Path) -> None:
     asyncio.run(_run())
 
 
-def test_model_seed_eidos_cli_staging_and_edge_cases(
+def test_model_seed_direct_download_staging_and_edge_cases(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Cover fake eidos CLI invocation, secret-stripped env, re-seed triggers, validation errors, and CLI main()."""
-    # Fake eidos CLI script verifying argv, secret stripping, and JSON output parsing.
-    fake_eidos = tmp_path / "fake_eidos.py"
-    captured_args = tmp_path / "captured.json"
-    fake_eidos.write_text(
-        f"""#!/usr/bin/env python3
-import os, pathlib, sys, time, orjson
-argv = sys.argv[1:]
-mode = os.environ.get("FAKE_EIDOS_MODE", "ok")
-pathlib.Path({str(captured_args)!r}).write_bytes(orjson.dumps({{
-    "argv": argv,
-    "env_keys": sorted(os.environ.keys()),
-}}))
-if mode == "fail":
-    sys.stderr.write("download exploded\\n")
-    raise SystemExit(2)
-if mode == "bad_json":
-    sys.stdout.write("not-json\\n")
-    raise SystemExit(0)
-if mode == "non_dict":
-    sys.stdout.write("[]\\n")
-    raise SystemExit(0)
-if mode == "missing_dir":
-    sys.stdout.write(orjson.dumps({{"model_dir": "/nonexistent/missing-model-dir"}}).decode() + "\\n")
-    raise SystemExit(0)
-if mode == "timeout":
-    time.sleep(5)
-eidos_dir = pathlib.Path(argv[argv.index("--path") + 1])
-model_dir = eidos_dir / ".cache" / "models" / "harrier-oss-v1-0.6b"
-(model_dir / "onnx").mkdir(parents=True, exist_ok=True)
-(model_dir / "config.json").write_bytes(b'{{"ok":true}}')
-(model_dir / "tokenizer.json").write_bytes(b'{{"vocab":{{}}}}')
-(model_dir / "tokenizer_config.json").write_bytes(b'{{}}')
-(model_dir / "onnx" / "model_quantized.onnx").write_bytes(b"graph")
-(model_dir / "onnx" / "model_quantized.onnx_data").write_bytes(b"weights")
-payload = {{"model_id": "onnx-community/harrier-oss-v1-0.6b-ONNX", "revision": "rev-pinned"}}
-if mode != "fallback_dir":
-    payload["model_dir"] = str(model_dir)
-sys.stdout.write(orjson.dumps(payload).decode() + "\\n")
-""",
-        encoding="utf-8",
-    )
-    fake_eidos.chmod(0o755)
+    """Cover direct httpx Harrier artifact download, re-seed triggers, validation errors, and CLI main()."""
+    from svc_embed.services.harrier import HARRIER_MODEL_ID, HarrierArtifactError
 
     async def _run() -> None:
         store_root = tmp_path / "cli-store"
         store = FilesystemSnapshotStore(store_root)
         prefix = "models/harrier-cli"
-        dirty_env = {
-            "PATH": os.environ.get("PATH", "/usr/bin"),
-            "HOME": str(tmp_path),
-            "HTTPS_PROXY": "http://proxy.internal:3128",
-            "S3_SECRET_ACCESS_KEY": "secret-s3",
-            "EMBED_INTERNAL_TOKEN": "secret-embed",
-            "ADMIN_API_TOKEN": "secret-admin",
-            "GITHUB_TOKEN": "secret-gh",
-        }
+        download_calls: list[dict[str, Any]] = []
 
-        # Staging dir provided + secret stripping verified.
+        def _fake_download(
+            target_dir: Path,
+            *,
+            variant: str = "quantized",
+            force: bool = False,
+            base_url: str | None = None,
+            timeout_seconds: float = 1800.0,
+        ) -> tuple[Path, str, str | None, frozenset[str]]:
+            download_calls.append(
+                {
+                    "target_dir": target_dir,
+                    "variant": variant,
+                    "force": force,
+                    "base_url": base_url,
+                    "timeout_seconds": timeout_seconds,
+                }
+            )
+            mode = os.environ.get("FAKE_DL_MODE", "ok")
+            if mode == "fail":
+                raise HarrierArtifactError("download exploded")
+            model_dir = Path(target_dir).resolve()
+            (model_dir / "onnx").mkdir(parents=True, exist_ok=True)
+            onnx_name = {
+                "quantized": "onnx/model_quantized.onnx",
+                "fp16": "onnx/model_fp16.onnx",
+                "fp32": "onnx/model.onnx",
+            }[variant]
+            rel_files = {
+                "config.json": b'{"ok":true}',
+                "tokenizer.json": b'{"vocab":{}}',
+                "tokenizer_config.json": b"{}",
+                onnx_name: b"graph",
+                f"{onnx_name}_data": b"weights",
+            }
+            for rel, content in rel_files.items():
+                dest = model_dir / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(content)
+            # Plant stale files to confirm allowed_rel_paths filtering works.
+            (model_dir / "onnx" / "model_quantized.pruned.onnx").write_bytes(b"pruned-junk")
+            return model_dir, HARRIER_MODEL_ID, "rev-pinned", frozenset(rel_files.keys())
+
+        monkeypatch.setattr("svc_embed.services.model_seed.download_harrier_artifacts", _fake_download)
+
+        # Staging dir provided + variant subdirectory isolation + allowed_rel_paths filtering.
         res = await seed_model_to_store(
             s3_prefix=prefix,
             variant="quantized",
             staging_dir=tmp_path / "staging",
-            eidos_binary=str(fake_eidos),
+            base_url="https://mirror.example/harrier",
             store=store,
-            env=dirty_env,
         )
         assert res.action == "seeded"
         assert res.manifest.revision == "rev-pinned"
-        cap = orjson.loads(captured_args.read_bytes())
-        assert cap["argv"][:5] == ["index", "semantic", "setup", "--model", "quantized"]
-        assert "--json" in cap["argv"]
-        env_keys = set(cap["env_keys"])
-        assert "EIDOS_NO_UPDATE_CHECK" in env_keys
-        assert "HTTPS_PROXY" in env_keys
-        for secret in ("S3_SECRET_ACCESS_KEY", "EMBED_INTERNAL_TOKEN", "ADMIN_API_TOKEN", "GITHUB_TOKEN"):
-            assert secret not in env_keys
+        assert res.manifest.model_id == HARRIER_MODEL_ID
+        assert {entry.path for entry in res.manifest.files} == {
+            "config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "onnx/model_quantized.onnx",
+            "onnx/model_quantized.onnx_data",
+        }
+        assert download_calls[-1]["target_dir"] == (tmp_path / "staging").resolve() / "quantized"
+        assert download_calls[-1]["base_url"] == "https://mirror.example/harrier"
 
-        # Auto TemporaryDirectory + fallback model_dir path + --force flag.
-        fallback_wrapper = tmp_path / "eidos_fallback_dir.sh"
-        fallback_wrapper.write_text(
-            f'#!/bin/sh\nFAKE_EIDOS_MODE=fallback_dir exec {sys.executable} {fake_eidos} "$@"\n',
-            encoding="utf-8",
-        )
-        fallback_wrapper.chmod(0o755)
+        # Auto TemporaryDirectory + --force flag.
         res_tmp = await seed_model_to_store(
             s3_prefix=prefix,
             variant="quantized",
-            eidos_binary=str(fallback_wrapper),
             force=True,
             store=store,
-            env=dirty_env,
         )
         assert res_tmp.action == "seeded"
-        cap_force = orjson.loads(captured_args.read_bytes())
-        assert "--force" in cap_force["argv"]
+        assert download_calls[-1]["force"] is True
 
         # Re-seed triggers: corrupt manifest, wrong variant, wrong model_id, wrong revision, incomplete remote objects.
         await store.put_object_bytes(f"{prefix}/{MODEL_MANIFEST_FILENAME}", b"{bad")
-        assert (
-            await seed_model_to_store(
-                s3_prefix=prefix, variant="quantized", eidos_binary=str(fake_eidos), store=store, env=dirty_env
-            )
-        ).action == "seeded"
+        assert (await seed_model_to_store(s3_prefix=prefix, variant="quantized", store=store)).action == "seeded"
 
         src_fp16 = tmp_path / "src-fp16"
         _populate_harrier_dir(src_fp16, variant="fp16")
@@ -688,6 +674,12 @@ sys.stdout.write(orjson.dumps(payload).decode() + "\\n")
                 store=store,
             )
         ).action == "seeded"
+
+        # Download error surfaces as ModelSeedError.
+        monkeypatch.setenv("FAKE_DL_MODE", "fail")
+        with pytest.raises(ModelSeedError, match="download exploded"):
+            await seed_model_to_store(s3_prefix=prefix, variant="quantized", force=True, store=store)
+        monkeypatch.delenv("FAKE_DL_MODE", raising=False)
 
         # Validation errors.
         with pytest.raises(ValueError, match="timeout_seconds"):
@@ -736,35 +728,6 @@ sys.stdout.write(orjson.dumps(payload).decode() + "\\n")
         with pytest.raises(ModelSeedError, match="symlink directory"):
             await seed_model_to_store(s3_prefix=prefix, local_dir=sym_sub_dir, force=True, store=store)
 
-        # CLI subprocess failures: missing binary, non-zero exit, bad JSON, non-dict JSON, missing dir, timeout.
-        with pytest.raises(ModelSeedError, match="Failed to invoke"):
-            await seed_model_to_store(
-                s3_prefix=prefix, eidos_binary="/nonexistent/eidos", force=True, store=store, env=dirty_env
-            )
-
-        for mode, match_text in (
-            ("fail", "failed \\(exit 2\\)"),
-            ("bad_json", "invalid JSON"),
-            ("non_dict", "non-object JSON"),
-            ("missing_dir", "does not exist"),
-            ("timeout", "timed out"),
-        ):
-            wrapper = tmp_path / f"eidos_{mode}.sh"
-            wrapper.write_text(
-                f'#!/bin/sh\nFAKE_EIDOS_MODE={mode} exec {sys.executable} {fake_eidos} "$@"\n',
-                encoding="utf-8",
-            )
-            wrapper.chmod(0o755)
-            with pytest.raises(ModelSeedError, match=match_text):
-                await seed_model_to_store(
-                    s3_prefix=prefix,
-                    eidos_binary=str(wrapper),
-                    force=True,
-                    timeout_seconds=0.3 if mode == "timeout" else 10.0,
-                    store=store,
-                    env=dirty_env,
-                )
-
     asyncio.run(_run())
 
     # CLI main() with env-driven filesystem store + --local-dir + idempotent re-run + missing prefix error.
@@ -802,7 +765,7 @@ sys.stdout.write(orjson.dumps(payload).decode() + "\\n")
 
 
 def test_post_manifest_errors_fail_closed_and_fifo_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify post-manifest list_objects StorageError and OSError fail closed (integrity_error=True, /readyz=503)."""
+    """Verify post-manifest list_objects StorageError and OSError stay fail-closed and retryable (not latched -1)."""
     src_dir = tmp_path / "src"
     _populate_harrier_dir(src_dir)
     store_root = tmp_path / "store"
@@ -838,7 +801,7 @@ def test_post_manifest_errors_fail_closed_and_fifo_rejected(tmp_path: Path, monk
         assert res_pre.awaiting_seed is True
         assert "RustFS transiently down" in (res_pre.warning or "")
 
-        # 2. Post-manifest list_objects StorageError fails closed (integrity_error=True, /readyz=503, /v1/embed=503).
+        # 2. Post-manifest list_objects StorageError fails closed AND stays retryable (integrity_error=False, awaiting_seed=True).
         class _ListFailStore(FilesystemSnapshotStore):
             async def list_objects(self, prefix: str = "") -> list[StoredObjectMeta]:
                 del prefix
@@ -861,7 +824,8 @@ def test_post_manifest_errors_fail_closed_and_fifo_rejected(tmp_path: Path, monk
         ):
             sr = app_list.state.model_sync_result
             assert sr is not None and sr.succeeded is False
-            assert sr.integrity_error is True
+            assert sr.integrity_error is False
+            assert sr.awaiting_seed is True
             assert "RustFS 500 during list" in (sr.warning or "")
             assert pool_list.workers_ready == 0
             assert (await client.get("/readyz")).status_code == 503
@@ -869,7 +833,7 @@ def test_post_manifest_errors_fail_closed_and_fifo_rejected(tmp_path: Path, monk
                 await client.post("/v1/embed", headers={"Authorization": "Bearer tok"}, json={"texts": ["x"]})
             ).status_code == 503
 
-        # 3. Post-manifest OSError (e.g. disk full on manifest write) fails closed (integrity_error=True, /readyz=503).
+        # 3. Post-manifest OSError (e.g. disk full on manifest write) fails closed AND stays retryable (not latched -1).
         def _boom_write(dest: Path, data: bytes) -> None:
             del dest, data
             raise OSError("No space left on device")
@@ -892,7 +856,8 @@ def test_post_manifest_errors_fail_closed_and_fifo_rejected(tmp_path: Path, monk
         ):
             sr_os = app_os.state.model_sync_result
             assert sr_os is not None and sr_os.succeeded is False
-            assert sr_os.integrity_error is True
+            assert sr_os.integrity_error is False
+            assert sr_os.awaiting_seed is True
             assert "No space left on device" in (sr_os.warning or "")
             assert pool_os.workers_ready == 0
             assert (await client.get("/readyz")).status_code == 503
@@ -941,6 +906,7 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
             assert rz.status_code == 200
             assert rz.json()["enabled"] is False
             assert rz.json()["ready"] is True
+            assert "svc_embed_model_sync_status 1\n" in (await client.get("/metrics")).text
 
         # 2. Fresh-apply race: svc-embed boots before model-seed publishes manifest -> /readyz=503, then auto-recovers -> 200!
         store_race = FilesystemSnapshotStore(tmp_path / "race-store")
@@ -971,6 +937,7 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
             assert app_race.state.model_sync_result.integrity_error is False
             assert pool_race.workers_ready == 0
             assert (await client.get("/readyz")).status_code == 503
+            assert "svc_embed_model_sync_status 0\n" in (await client.get("/metrics")).text
             assert (
                 await client.post("/v1/embed", headers={"Authorization": "Bearer tok"}, json={"texts": ["wait"]})
             ).status_code == 503
@@ -988,6 +955,7 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
             assert recovered, "svc-embed failed to auto-recover /readyz 503->200 after model-seed completed"
             assert app_race.state.model_sync_result.manifest_verified is True
             assert app_race.state.model_sync_result.awaiting_seed is False
+            assert "svc_embed_model_sync_status 1\n" in (await client.get("/metrics")).text
             emb = await client.post("/v1/embed", headers={"Authorization": "Bearer tok"}, json={"texts": ["ready now"]})
             assert emb.status_code == 200
 
@@ -1028,6 +996,7 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
         ):
             assert app_boot.state.model_sync_result.awaiting_seed is True
             assert (await client.get("/readyz")).status_code == 503
+            assert "svc_embed_model_sync_status 0\n" in (await client.get("/metrics")).text
             booting_store.booted = True
             recovered_boot = False
             for _ in range(80):
@@ -1036,6 +1005,7 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
                     break
                 await asyncio.sleep(0.05)
             assert recovered_boot
+            assert "svc_embed_model_sync_status 1\n" in (await client.get("/metrics")).text
 
         # 4. Corrupt manifest appearing during background retry latches integrity_error=True permanently (no worker start).
         corrupt_retry_store = FilesystemSnapshotStore(tmp_path / "corrupt-retry-store")
@@ -1068,6 +1038,7 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
             assert app_cr.state.model_sync_result.awaiting_seed is False
             assert pool_cr.workers_ready == 0
             assert (await client.get("/readyz")).status_code == 503
+            assert "svc_embed_model_sync_status -1\n" in (await client.get("/metrics")).text
             emb_cr = await client.post("/v1/embed", headers={"Authorization": "Bearer tok"}, json={"texts": ["x"]})
             assert emb_cr.status_code == 503
             assert "integrity verification failed" in emb_cr.json()["error"]
@@ -1077,6 +1048,23 @@ def test_embed_disabled_skips_sync_and_awaiting_seed_auto_recovers(tmp_path: Pat
             build_svc_embed_app(model_sync_retry_seconds=0)
         with pytest.raises(ValueError, match="EMBED_MODEL_SYNC_RETRY_SECONDS"):
             build_svc_embed_app(host_env={"EMBED_MODEL_SYNC_RETRY_SECONDS": "nan"})
+
+        # 6. Unattempted failed sync (prefix set without S3 env) reports status gauge 0.0 (degraded), never 1.0.
+        from svc_embed.api.app import _compute_model_sync_status
+        from svc_embed.services.model_sync import ModelSyncResult
+
+        assert (
+            _compute_model_sync_status(enabled=True, sync_result=ModelSyncResult(attempted=False, succeeded=False))
+            == 0.0
+        )
+        assert (
+            _compute_model_sync_status(enabled=True, sync_result=ModelSyncResult(attempted=False, succeeded=True))
+            == 1.0
+        )
+        assert (
+            _compute_model_sync_status(enabled=False, sync_result=ModelSyncResult(attempted=False, succeeded=False))
+            == 1.0
+        )
 
     asyncio.run(_run())
 
@@ -1395,99 +1383,47 @@ def test_manifest_hardening_and_model_seed_resilience_guards(
                     s3_prefix=prefix, variant="quantized", local_dir=src_q, force=True, store=flaky_ok
                 )
 
-        # 5. CLI-staged mode: Git-root escape rejection, downloaded/skipped filtering, SSL_CERT_DIR, stderr+stdout error detail.
-        escaped_model_dir = tmp_path / "enclosing-git-root" / "eidos" / ".cache" / "models" / "harrier"
-        _populate_harrier_dir(escaped_model_dir, variant="quantized")
-
-        cli_captured = tmp_path / "cli_captured.json"
-        fake_cli = tmp_path / "fake_eidos_hardened.py"
-        fake_cli.write_text(
-            f"""#!/usr/bin/env python3
-import os, pathlib, sys, orjson
-argv = sys.argv[1:]
-mode = os.environ.get("FAKE_CLI_MODE", "filter")
-pathlib.Path({str(cli_captured)!r}).write_bytes(orjson.dumps({{"env": dict(os.environ)}}))
-if mode == "both_streams_fail":
-    sys.stderr.write("stderr-warning-line\\n")
-    sys.stdout.write('{{"error": "stdout-root-cause"}}\\n')
-    raise SystemExit(1)
-if mode == "escape_git_root":
-    sys.stdout.write(orjson.dumps({{"model_dir": {str(escaped_model_dir)!r}}}).decode() + "\\n")
-    raise SystemExit(0)
-eidos_dir = pathlib.Path(argv[argv.index("--path") + 1])
-model_dir = eidos_dir / ".cache" / "models" / "harrier-oss-v1-0.6b"
-(model_dir / "onnx").mkdir(parents=True, exist_ok=True)
-(model_dir / "config.json").write_bytes(b'{{"ok":true}}')
-(model_dir / "tokenizer.json").write_bytes(b'{{"v":1}}')
-(model_dir / "onnx" / "model_quantized.onnx").write_bytes(b"q-graph")
-(model_dir / "onnx" / "model_quantized.onnx_data").write_bytes(b"q-weights")
-(model_dir / "onnx" / "model_quantized.pruned.onnx").write_bytes(b"pruned-junk")
-(model_dir / "onnx" / "model_fp16.onnx").write_bytes(b"stale-fp16-in-staging")
-payload = {{
-    "model_dir": str(model_dir),
-    "model_id": "onnx-community/harrier-oss-v1-0.6b-ONNX",
-    "downloaded": [
-        "onnx/model_quantized.onnx",
-        str(model_dir / "onnx" / "model_quantized.onnx_data"),
-        "onnx/model_quantized.pruned.onnx",
-    ],
-    "skipped": ["config.json", str(model_dir / "tokenizer.json")],
-}}
-sys.stdout.write(orjson.dumps(payload).decode() + "\\n")
-""",
-            encoding="utf-8",
-        )
-        fake_cli.chmod(0o755)
-
-        def _make_wrapper(mode_name: str) -> str:
-            w = tmp_path / f"wrap_{mode_name}.sh"
-            w.write_text(
-                f'#!/bin/sh\nFAKE_CLI_MODE={mode_name} exec {sys.executable} {fake_cli} "$@"\n',
-                encoding="utf-8",
+        # 5. Staged mode: verifies allowed_rel_paths filtering via direct download_harrier_artifacts.
+        def _fake_filter_download(
+            target_dir: Path,
+            *,
+            variant: str = "quantized",
+            force: bool = False,
+            base_url: str | None = None,
+            timeout_seconds: float = 1800.0,
+        ) -> tuple[Path, str, str | None, frozenset[str]]:
+            del variant, force, base_url, timeout_seconds
+            model_dir = Path(target_dir).resolve()
+            (model_dir / "onnx").mkdir(parents=True, exist_ok=True)
+            (model_dir / "config.json").write_bytes(b'{"ok":true}')
+            (model_dir / "tokenizer.json").write_bytes(b'{"v":1}')
+            (model_dir / "onnx" / "model_quantized.onnx").write_bytes(b"q-graph")
+            (model_dir / "onnx" / "model_quantized.onnx_data").write_bytes(b"q-weights")
+            (model_dir / "onnx" / "model_quantized.pruned.onnx").write_bytes(b"pruned-junk")
+            (model_dir / "onnx" / "model_fp16.onnx").write_bytes(b"stale-fp16-in-staging")
+            return (
+                model_dir,
+                "onnx-community/harrier-oss-v1-0.6b-ONNX",
+                None,
+                frozenset(
+                    {
+                        "config.json",
+                        "tokenizer.json",
+                        "onnx/model_quantized.onnx",
+                        "onnx/model_quantized.onnx_data",
+                    }
+                ),
             )
-            w.chmod(0o755)
-            return str(w)
 
-        # Git-root escape rejected with actionable message.
-        with pytest.raises(ModelSeedError, match=r"outside staging directory.*Git"):
-            await seed_model_to_store(
+        with monkeypatch.context() as mp:
+            mp.setattr("svc_embed.services.model_seed.download_harrier_artifacts", _fake_filter_download)
+            res_filtered = await seed_model_to_store(
                 s3_prefix=prefix,
                 variant="quantized",
-                staging_dir=tmp_path / "stage-escape",
-                eidos_binary=_make_wrapper("escape_git_root"),
+                staging_dir=tmp_path / "stage-filter",
                 force=True,
                 store=flaky_ok,
-                env={"PATH": os.environ.get("PATH", "/usr/bin")},
             )
-
-        # Non-zero exit includes BOTH stderr and stdout details.
-        with pytest.raises(ModelSeedError) as exc_both:
-            await seed_model_to_store(
-                s3_prefix=prefix,
-                variant="quantized",
-                staging_dir=tmp_path / "stage-err",
-                eidos_binary=_make_wrapper("both_streams_fail"),
-                force=True,
-                store=flaky_ok,
-                env={"PATH": os.environ.get("PATH", "/usr/bin")},
-            )
-        assert "stderr-warning-line" in str(exc_both.value)
-        assert "stdout-root-cause" in str(exc_both.value)
-
-        # downloaded + skipped restricts uploads (ignoring stale fp16 & pruned ONNX in staging) + forwards SSL_CERT_DIR.
-        res_filtered = await seed_model_to_store(
-            s3_prefix=prefix,
-            variant="quantized",
-            staging_dir=tmp_path / "stage-filter",
-            eidos_binary=_make_wrapper("filter"),
-            force=True,
-            store=flaky_ok,
-            env={
-                "PATH": os.environ.get("PATH", "/usr/bin"),
-                "SSL_CERT_DIR": "/etc/ssl/certs",
-                "S3_SECRET_ACCESS_KEY": "must-not-leak",
-            },
-        )
         assert res_filtered.action == "seeded"
         filtered_rels = {entry.path for entry in res_filtered.manifest.files}
         assert filtered_rels == {
@@ -1496,13 +1432,10 @@ sys.stdout.write(orjson.dumps(payload).decode() + "\\n")
             "onnx/model_quantized.onnx",
             "onnx/model_quantized.onnx_data",
         }
-        captured_env = orjson.loads(cli_captured.read_bytes())["env"]
-        assert captured_env.get("SSL_CERT_DIR") == "/etc/ssl/certs"
-        assert "S3_SECRET_ACCESS_KEY" not in captured_env
 
     asyncio.run(_run())
 
-    # 6. CLI main(): empty EIDOS_SEMANTIC_VARIANT="" / EIDOS_BINARY="" / LOG_LEVEL="" fall back cleanly to defaults,
+    # 6. CLI main(): empty EIDOS_SEMANTIC_VARIANT="" / LOG_LEVEL="" fall back cleanly to defaults,
     #    and invalid EMBED_SEED_STORAGE_WAIT_SECONDS exits 1.
     empty_env_store = tmp_path / "empty-env-store"
     empty_env_local = tmp_path / "empty-env-local"
@@ -1512,7 +1445,6 @@ sys.stdout.write(orjson.dumps(payload).decode() + "\\n")
     monkeypatch.setenv("EMBED_MODEL_S3_PREFIX", "models/empty-env")
     monkeypatch.setenv("EMBED_SEED_LOCAL_DIR", str(empty_env_local))
     monkeypatch.setenv("EIDOS_SEMANTIC_VARIANT", "")
-    monkeypatch.setenv("EIDOS_BINARY", "")
     monkeypatch.setenv("LOG_LEVEL", "")
     monkeypatch.setenv("EMBED_SEED_STORAGE_WAIT_SECONDS", "0")
 

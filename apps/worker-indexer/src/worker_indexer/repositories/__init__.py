@@ -6,6 +6,7 @@ from worker_indexer.repositories.postgres import PostgresWorkerIndexerRepository
 from worker_indexer.repositories.protocol import (
     DiscoveredRepoOutcome,
     DiscoveredRepoUpsertResult,
+    QueueHealthMetrics,
     WorkerIndexerRepository,
 )
 
@@ -13,5 +14,6 @@ __all__ = [
     "DiscoveredRepoOutcome",
     "DiscoveredRepoUpsertResult",
     "PostgresWorkerIndexerRepository",
+    "QueueHealthMetrics",
     "WorkerIndexerRepository",
 ]

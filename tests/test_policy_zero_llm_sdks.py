@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import re
 import tomllib
+from collections import deque
 from pathlib import Path
 
 import pytest
@@ -47,15 +48,6 @@ FORBIDDEN_LLM_PACKAGES: frozenset[str] = frozenset(
         "semantic-kernel",
         "smolagents",
         "agno",
-        "transformers",
-        "huggingface-hub",
-        "onnxruntime",
-        "onnxruntime-gpu",
-        "onnx",
-        "tokenizers",
-        "sentence-transformers",
-        "torch",
-        "fastembed",
         "ai",
         "@ai-sdk/openai",
         "@ai-sdk/anthropic",
@@ -63,7 +55,27 @@ FORBIDDEN_LLM_PACKAGES: frozenset[str] = frozenset(
     }
 )
 
-FORBIDDEN_IMPORT_PREFIXES: tuple[str, ...] = (
+FORBIDDEN_ML_ONNX_PACKAGES: frozenset[str] = frozenset(
+    {
+        "transformers",
+        "huggingface-hub",
+        "onnxruntime",
+        "onnxruntime-gpu",
+        "onnx",
+        "tokenizers",
+        "numpy",
+        "sentence-transformers",
+        "torch",
+        "fastembed",
+    }
+)
+
+SVC_EMBED_ALLOWED_DIRECT_ML_PACKAGES: frozenset[str] = frozenset({"onnxruntime", "tokenizers", "numpy"})
+SVC_EMBED_ALLOWED_TRANSITIVE_ML_PACKAGES: frozenset[str] = frozenset(
+    {"onnxruntime", "tokenizers", "numpy", "huggingface-hub"}
+)
+
+FORBIDDEN_LLM_IMPORT_PREFIXES: tuple[str, ...] = (
     "openai",
     "anthropic",
     "google.genai",
@@ -86,15 +98,21 @@ FORBIDDEN_IMPORT_PREFIXES: tuple[str, ...] = (
     "semantic_kernel",
     "smolagents",
     "agno",
+)
+
+FORBIDDEN_ML_ONNX_IMPORT_PREFIXES: tuple[str, ...] = (
     "transformers",
     "huggingface_hub",
     "onnxruntime",
     "onnx",
     "tokenizers",
+    "numpy",
     "sentence_transformers",
     "torch",
     "fastembed",
 )
+
+SVC_EMBED_ALLOWED_ML_IMPORT_PREFIXES: tuple[str, ...] = ("onnxruntime", "tokenizers", "numpy")
 
 
 def _normalize_dep_name(dep: str) -> str:
@@ -104,14 +122,93 @@ def _normalize_dep_name(dep: str) -> str:
     return re.sub(r"[-_.]+", "-", name.strip().lower())
 
 
-def _is_forbidden_import(module_name: str) -> bool:
+def _matches_prefix(module_name: str, prefixes: tuple[str, ...]) -> bool:
     lowered = module_name.strip().lower()
-    return any(lowered == prefix or lowered.startswith(f"{prefix}.") for prefix in FORBIDDEN_IMPORT_PREFIXES)
+    return any(lowered == prefix or lowered.startswith(f"{prefix}.") for prefix in prefixes)
+
+
+def _is_forbidden_import(module_name: str, *, allow_svc_embed_onnx: bool = False) -> bool:
+    if _matches_prefix(module_name, FORBIDDEN_LLM_IMPORT_PREFIXES):
+        return True
+    if allow_svc_embed_onnx and _matches_prefix(module_name, SVC_EMBED_ALLOWED_ML_IMPORT_PREFIXES):
+        return False
+    return _matches_prefix(module_name, FORBIDDEN_ML_ONNX_IMPORT_PREFIXES)
+
+
+def _collect_manifest_deps(pyproject_data: dict[str, object]) -> set[str]:
+    deps: list[str] = []
+    project = pyproject_data.get("project")
+    if isinstance(project, dict):
+        raw_deps = project.get("dependencies", [])
+        if isinstance(raw_deps, list):
+            deps.extend(str(d) for d in raw_deps)
+        opt = project.get("optional-dependencies", {})
+        if isinstance(opt, dict):
+            for opt_deps in opt.values():
+                if isinstance(opt_deps, list):
+                    deps.extend(str(d) for d in opt_deps)
+    groups = pyproject_data.get("dependency-groups", {})
+    if isinstance(groups, dict):
+        for group_deps in groups.values():
+            if isinstance(group_deps, list):
+                deps.extend(str(d) for d in group_deps if isinstance(d, str))
+    return {_normalize_dep_name(d) for d in deps}
+
+
+def _transitive_lock_deps(lock_data: dict[str, object], root_package: str) -> set[str]:
+    packages = lock_data.get("package", [])
+    assert isinstance(packages, list)
+    pkg_map: dict[str, dict[str, object]] = {}
+    for pkg in packages:
+        if isinstance(pkg, dict) and pkg.get("name"):
+            pkg_map[_normalize_dep_name(str(pkg["name"]))] = pkg
+
+    def _edges(pkg_name: str, extras: frozenset[str]) -> list[tuple[str, frozenset[str]]]:
+        pkg = pkg_map.get(pkg_name)
+        if pkg is None:
+            return []
+        raw_lists: list[object] = [pkg.get("dependencies", [])]
+        opt = pkg.get("optional-dependencies")
+        if isinstance(opt, dict):
+            for extra_name in extras:
+                if extra_name in opt:
+                    raw_lists.append(opt[extra_name])
+        out: list[tuple[str, frozenset[str]]] = []
+        for raw_list in raw_lists:
+            if not isinstance(raw_list, list):
+                continue
+            for entry in raw_list:
+                if isinstance(entry, dict) and entry.get("name"):
+                    dep_name = _normalize_dep_name(str(entry["name"]))
+                    raw_extras = entry.get("extra")
+                    dep_extras = (
+                        frozenset(_normalize_dep_name(str(e)) for e in raw_extras)
+                        if isinstance(raw_extras, list)
+                        else frozenset()
+                    )
+                    out.append((dep_name, dep_extras))
+        return out
+
+    start_pkg = _normalize_dep_name(root_package)
+    visited_states: set[tuple[str, frozenset[str]]] = set()
+    visited_names: set[str] = set()
+    queue: deque[tuple[str, frozenset[str]]] = deque([(start_pkg, frozenset())])
+    while queue:
+        cur_name, cur_extras = queue.popleft()
+        state = (cur_name, cur_extras)
+        if state in visited_states:
+            continue
+        visited_states.add(state)
+        visited_names.add(cur_name)
+        for dep_name, dep_extras in _edges(cur_name, cur_extras):
+            if (dep_name, dep_extras) not in visited_states:
+                queue.append((dep_name, dep_extras))
+    return visited_names
 
 
 @pytest.mark.invariant
 def test_pyproject_contains_zero_llm_sdk_dependencies() -> None:
-    """Verify INV-POL-ZERO-LLM-SDKS across workspace pyproject.toml files, web-console package.json, uv.lock, and AST imports."""
+    """Verify INV-POL-ZERO-LLM-SDKS: zero LLM SDKs everywhere; direct Harrier ONNX deps isolated strictly to apps/svc-embed."""
     import orjson
 
     pyprojects = [
@@ -121,31 +218,37 @@ def test_pyproject_contains_zero_llm_sdk_dependencies() -> None:
     ]
     assert len(pyprojects) == 5, f"Expected root + 4 Python workspace manifests, found {pyprojects}"
 
-    deps: list[str] = []
+    all_manifest_deps: set[str] = set()
     for pyproject in pyprojects:
         data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-        project = data.get("project", {})
-        deps.extend(project.get("dependencies", []))
-        for opt_deps in project.get("optional-dependencies", {}).values():
-            deps.extend(opt_deps)
-        for group_deps in data.get("dependency-groups", {}).values():
-            deps.extend(group_deps)
+        manifest_deps = _collect_manifest_deps(data)
+        all_manifest_deps |= manifest_deps
 
-    normalized = {_normalize_dep_name(dep) for dep in deps}
+        llm_hits = sorted(manifest_deps & FORBIDDEN_LLM_PACKAGES)
+        assert llm_hits == [], f"Forbidden LLM SDK dependencies in {pyproject.relative_to(REPO_ROOT)}: {llm_hits}"
+
+        ml_hits = sorted(manifest_deps & FORBIDDEN_ML_ONNX_PACKAGES)
+        if pyproject == REPO_ROOT / "apps/svc-embed/pyproject.toml":
+            disallowed_ml = sorted(set(ml_hits) - SVC_EMBED_ALLOWED_DIRECT_ML_PACKAGES)
+            assert disallowed_ml == [], f"Disallowed ML/ONNX deps in apps/svc-embed/pyproject.toml: {disallowed_ml}"
+        else:
+            assert ml_hits == [], (
+                f"ML/ONNX SDK dependencies must stay isolated to apps/svc-embed ({pyproject.relative_to(REPO_ROOT)}): {ml_hits}"
+            )
 
     web_console_pkg = REPO_ROOT / "apps/web-console/package.json"
     assert web_console_pkg.is_file(), "apps/web-console/package.json must exist"
     pkg_json = orjson.loads(web_console_pkg.read_bytes())
+    web_deps: set[str] = set()
     for section in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
         for pkg_name in pkg_json.get(section, {}):
-            normalized.add(str(pkg_name).strip().lower().replace("_", "-"))
-
-    pyproject_violations = sorted(normalized & FORBIDDEN_LLM_PACKAGES)
-    assert pyproject_violations == [], (
-        f"Forbidden LLM or ML/ONNX SDK dependencies in workspace manifests: {pyproject_violations}"
+            web_deps.add(str(pkg_name).strip().lower().replace("_", "-"))
+    all_manifest_deps |= web_deps
+    assert sorted(web_deps & (FORBIDDEN_LLM_PACKAGES | FORBIDDEN_ML_ONNX_PACKAGES)) == [], (
+        f"Forbidden LLM/ML/ONNX deps in apps/web-console/package.json: {sorted(web_deps & (FORBIDDEN_LLM_PACKAGES | FORBIDDEN_ML_ONNX_PACKAGES))}"
     )
 
-    # Verify transitive dependency graph in uv.lock contains zero LLM or ML/ONNX SDK packages.
+    # Verify uv.lock contains zero LLM SDKs anywhere and isolates ML/ONNX/HF packages strictly to eidos-factory-svc-embed.
     uv_lock = REPO_ROOT / "uv.lock"
     assert uv_lock.is_file(), "uv.lock must exist to verify transitive dependency policy"
     lock_data = tomllib.loads(uv_lock.read_text(encoding="utf-8"))
@@ -153,10 +256,24 @@ def test_pyproject_contains_zero_llm_sdk_dependencies() -> None:
         _normalize_dep_name(str(pkg.get("name", ""))) for pkg in lock_data.get("package", []) if pkg.get("name")
     }
     assert locked_names, "uv.lock must list resolved packages"
-    lock_violations = sorted(locked_names & FORBIDDEN_LLM_PACKAGES)
-    assert lock_violations == [], f"Forbidden transitive LLM or ML/ONNX SDK packages in uv.lock: {lock_violations}"
+    lock_llm_violations = sorted(locked_names & FORBIDDEN_LLM_PACKAGES)
+    assert lock_llm_violations == [], f"Forbidden transitive LLM SDK packages in uv.lock: {lock_llm_violations}"
+    lock_disallowed_ml = sorted((locked_names & FORBIDDEN_ML_ONNX_PACKAGES) - SVC_EMBED_ALLOWED_TRANSITIVE_ML_PACKAGES)
+    assert lock_disallowed_ml == [], f"Disallowed ML/ONNX packages in uv.lock: {lock_disallowed_ml}"
 
-    # Verify every Python module under packages/*/src and apps/*/src has zero AST imports of LLM/ML/ONNX SDKs.
+    for non_embed_pkg in ("eidos-factory-core", "eidos-factory-api-index", "eidos-factory-worker-indexer"):
+        closure = _transitive_lock_deps(lock_data, non_embed_pkg)
+        leaked = sorted(closure & (FORBIDDEN_LLM_PACKAGES | FORBIDDEN_ML_ONNX_PACKAGES))
+        assert leaked == [], f"ML/ONNX/LLM packages leaked into transitive closure of {non_embed_pkg}: {leaked}"
+
+    svc_embed_closure = _transitive_lock_deps(lock_data, "eidos-factory-svc-embed")
+    assert svc_embed_closure >= SVC_EMBED_ALLOWED_DIRECT_ML_PACKAGES, (
+        f"apps/svc-embed must resolve direct ONNX runtime deps; closure missing {SVC_EMBED_ALLOWED_DIRECT_ML_PACKAGES - svc_embed_closure}"
+    )
+    assert sorted(svc_embed_closure & FORBIDDEN_LLM_PACKAGES) == []
+
+    # Verify AST imports across packages/*/src and apps/*/src: zero LLM SDKs everywhere,
+    # and onnxruntime/tokenizers strictly confined to apps/svc-embed/src/svc_embed/.
     source_roots = [
         *sorted((REPO_ROOT / "packages").glob("*/src/*")),
         *sorted((REPO_ROOT / "apps").glob("*/src/*")),
@@ -167,39 +284,58 @@ def test_pyproject_contains_zero_llm_sdk_dependencies() -> None:
         if p.is_dir() and not p.name.endswith(".egg-info") and p.name != "__pycache__" and not p.name.startswith(".")
     ]
     assert len(source_roots) == 4, f"Expected 4 Python workspace source roots, got {source_roots}"
+    svc_embed_src = (REPO_ROOT / "apps/svc-embed/src/svc_embed").resolve()
     py_files = [py_file for src_root in source_roots for py_file in sorted(src_root.rglob("*.py"))]
     assert py_files
     ast_violations: list[str] = []
     for py_file in py_files:
+        allow_onnx = py_file.resolve().is_relative_to(svc_embed_src)
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    if _is_forbidden_import(alias.name):
+                    if _is_forbidden_import(alias.name, allow_svc_embed_onnx=allow_onnx):
                         ast_violations.append(f"{py_file.relative_to(REPO_ROOT)}: import {alias.name}")
             elif isinstance(node, ast.ImportFrom) and node.module:
-                if _is_forbidden_import(node.module):
+                if _is_forbidden_import(node.module, allow_svc_embed_onnx=allow_onnx):
                     ast_violations.append(f"{py_file.relative_to(REPO_ROOT)}: from {node.module} import ...")
                 for alias in node.names:
                     combined = f"{node.module}.{alias.name}"
-                    if _is_forbidden_import(combined):
+                    if _is_forbidden_import(combined, allow_svc_embed_onnx=allow_onnx):
                         ast_violations.append(
                             f"{py_file.relative_to(REPO_ROOT)}: from {node.module} import {alias.name}"
                         )
-    assert ast_violations == [], f"Forbidden LLM or ML/ONNX SDK imports in workspace source: {ast_violations}"
+            elif isinstance(node, ast.Call) and node.args:
+                func = node.func
+                is_dynamic_import = (isinstance(func, ast.Name) and func.id in ("import_module", "__import__")) or (
+                    isinstance(func, ast.Attribute) and func.attr == "import_module"
+                )
+                first_arg = node.args[0]
+                if (
+                    is_dynamic_import
+                    and isinstance(first_arg, ast.Constant)
+                    and isinstance(first_arg.value, str)
+                    and _is_forbidden_import(first_arg.value, allow_svc_embed_onnx=allow_onnx)
+                ):
+                    ast_violations.append(f"{py_file.relative_to(REPO_ROOT)}: dynamic import {first_arg.value!r}")
+    assert ast_violations == [], f"Forbidden LLM or unauthorized ML/ONNX imports in workspace source: {ast_violations}"
 
     # Guard helper behavior against PEP 508 URL refs and ML/LLM module idioms.
     assert _normalize_dep_name("Google_GenAI @ https://example.com/pkg.whl") == "google-genai"
     assert _is_forbidden_import("google.genai")
     assert _is_forbidden_import("google.cloud.aiplatform")
-    assert _is_forbidden_import("onnxruntime.capi")
-    assert _is_forbidden_import("huggingface_hub")
+    assert _is_forbidden_import("onnxruntime.capi", allow_svc_embed_onnx=False)
+    assert not _is_forbidden_import("onnxruntime.capi", allow_svc_embed_onnx=True)
+    assert _is_forbidden_import("numpy", allow_svc_embed_onnx=False)
+    assert not _is_forbidden_import("numpy", allow_svc_embed_onnx=True)
+    assert _is_forbidden_import("huggingface_hub", allow_svc_embed_onnx=True)
+    assert _is_forbidden_import("openai", allow_svc_embed_onnx=True)
 
     # Verify retired wrapper CLI libs (typer/rich) are absent from workspace manifests & uv.lock,
     # and DB dependencies stay isolated under eidos-factory-core[db] (never installed by svc-embed).
     retired_cli_libs = {"typer", "rich"}
-    assert sorted(normalized & retired_cli_libs) == [], (
-        f"Unexpected CLI deps in manifests: {normalized & retired_cli_libs}"
+    assert sorted(all_manifest_deps & retired_cli_libs) == [], (
+        f"Unexpected CLI deps in manifests: {all_manifest_deps & retired_cli_libs}"
     )
     assert sorted(locked_names & retired_cli_libs) == [], (
         f"Unexpected CLI deps in uv.lock: {locked_names & retired_cli_libs}"
@@ -240,4 +376,7 @@ def test_pyproject_contains_zero_llm_sdk_dependencies() -> None:
     embed_norm_deps = {_normalize_dep_name(d) for d in embed_raw_deps}
     assert sorted(embed_norm_deps & db_pkgs) == [], (
         f"apps/svc-embed must not depend on DB packages: {embed_norm_deps & db_pkgs}"
+    )
+    assert sorted(svc_embed_closure & db_pkgs) == [], (
+        f"apps/svc-embed transitive closure must not contain DB packages: {svc_embed_closure & db_pkgs}"
     )

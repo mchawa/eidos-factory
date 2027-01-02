@@ -36,7 +36,7 @@ export EMBED_MODEL_S3_PREFIX="models/harrier-oss-v1-0.6b/quantized"
 export EIDOS_SEMANTIC_MODEL_DIR="/models"
 export HF_HUB_OFFLINE="1"
 
-# Download via /opt/eidos (`eidos index semantic setup`) and publish to RustFS/S3
+# Download pinned Harrier ONNX artifacts directly over HTTPS and publish to RustFS/S3
 python -m svc_embed.services.model_seed
 
 # Or import from a pre-staged local directory in air-gapped networks
