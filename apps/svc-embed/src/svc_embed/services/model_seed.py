@@ -11,7 +11,6 @@ import logging
 import math
 import os
 import stat
-import subprocess
 import sys
 import tempfile
 import time
@@ -25,7 +24,12 @@ import orjson
 
 from factory_core.observability import configure_json_logging
 from factory_core.storage import SnapshotStore, StorageError, create_snapshot_store_from_env
-from svc_embed.config.settings import DEFAULT_EIDOS_BINARY, DEFAULT_LOG_LEVEL, DEFAULT_SEMANTIC_VARIANT, SERVICE_NAME
+from svc_embed.config.settings import DEFAULT_LOG_LEVEL, DEFAULT_SEMANTIC_VARIANT, SERVICE_NAME
+from svc_embed.services.harrier import (
+    HARRIER_MODEL_ID,
+    HarrierArtifactError,
+    download_harrier_artifacts,
+)
 from svc_embed.services.model_sync import (
     MODEL_MANIFEST_FILENAME,
     MODEL_MANIFEST_SCHEMA_VERSION,
@@ -42,7 +46,7 @@ from svc_embed.services.model_sync import (
 
 _logger = logging.getLogger(__name__)
 
-DEFAULT_HARRIER_MODEL_ID = "onnx-community/harrier-oss-v1-0.6b-ONNX"
+DEFAULT_HARRIER_MODEL_ID = HARRIER_MODEL_ID
 DEFAULT_SEED_TIMEOUT_SECONDS = 1800.0
 DEFAULT_STORAGE_WAIT_SECONDS = 120.0
 _STORAGE_RETRY_INITIAL_DELAY_SECONDS = 2.0
@@ -52,22 +56,6 @@ _VARIANT_ONNX_FILENAMES: dict[str, str] = {
     "fp16": "model_fp16.onnx",
     "fp32": "model.onnx",
 }
-_SETUP_ALLOWLISTED_ENV_KEYS = (
-    "PATH",
-    "HOME",
-    "TMPDIR",
-    "LANG",
-    "TERM",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "no_proxy",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "REQUESTS_CA_BUNDLE",
-)
 
 
 class ModelSeedError(RuntimeError):
@@ -84,13 +72,6 @@ class ModelSeedResult:
     manifest_key: str
     files_uploaded: int
     manifest: ModelManifest
-
-
-def _minimal_setup_env(host_env: Mapping[str, str]) -> dict[str, str]:
-    """Build a secret-stripped environment for ``eidos index semantic setup`` (no S3/API tokens)."""
-    env = {key: host_env[key] for key in _SETUP_ALLOWLISTED_ENV_KEYS if key in host_env}
-    env["EIDOS_NO_UPDATE_CHECK"] = "1"
-    return env
 
 
 def _content_type_for_path(rel_path: str) -> str:
@@ -234,128 +215,25 @@ def _build_manifest_for_files(
     )
 
 
-def _extract_setup_allowed_rel_paths(
-    payload: Mapping[str, object],
+def _download_staged_harrier(
     *,
-    resolved_model_dir: Path,
-    eidos_binary: str,
-) -> frozenset[str] | None:
-    """Extract normalized relative artifact paths from ``downloaded`` / ``skipped`` setup JSON fields when present."""
-    raw_downloaded = payload.get("downloaded")
-    raw_skipped = payload.get("skipped")
-    if not isinstance(raw_downloaded, list) and not isinstance(raw_skipped, list):
-        return None
-
-    candidates: list[object] = []
-    if isinstance(raw_downloaded, list):
-        candidates.extend(raw_downloaded)
-    if isinstance(raw_skipped, list):
-        candidates.extend(raw_skipped)
-    if not candidates:
-        return None
-
-    allowed: set[str] = set()
-    for item in candidates:
-        if not isinstance(item, str) or not item.strip():
-            continue
-        raw_item = item.strip()
-        item_path = Path(raw_item)
-        if item_path.is_absolute():
-            resolved_item = item_path.resolve()
-            if not resolved_item.is_relative_to(resolved_model_dir):
-                raise ModelSeedError(
-                    f"'{eidos_binary} index semantic setup' reported artifact outside model_dir: {raw_item!r}"
-                )
-            rel_posix = resolved_item.relative_to(resolved_model_dir).as_posix()
-        else:
-            rel_posix = raw_item.replace("\\", "/")
-        if _should_skip_local_file(rel_posix):
-            continue
-        try:
-            norm_rel = validate_manifest_rel_path(rel_posix)
-        except (StorageError, ModelIntegrityError) as exc:
-            raise ModelSeedError(
-                f"'{eidos_binary} index semantic setup' reported invalid artifact path {raw_item!r}: {exc}"
-            ) from exc
-        allowed.add(norm_rel)
-    return frozenset(allowed)
-
-
-def _run_eidos_semantic_setup(
-    *,
-    eidos_binary: str,
+    target_dir: Path,
     variant: str,
     force: bool,
-    eidos_dir: Path,
-    host_env: Mapping[str, str],
+    base_url: str | None,
     timeout_seconds: float,
-) -> tuple[Path, str, str | None, frozenset[str] | None]:
-    """Invoke ``eidos index semantic setup`` (eidos-ai==1.4.0 CLI) into an isolated staging directory."""
-    eidos_dir.mkdir(parents=True, exist_ok=True)
-    resolved_eidos_dir = eidos_dir.resolve()
-    argv = [eidos_binary, "index", "semantic", "setup", "--model", variant]
-    if force:
-        argv.append("--force")
-    argv.extend(["--path", str(resolved_eidos_dir), "--json"])
-
+) -> tuple[Path, str, str | None, frozenset[str]]:
+    """Download and SHA-256-verify pinned Harrier ONNX artifacts directly via httpx."""
     try:
-        proc = subprocess.run(
-            argv,
-            env=_minimal_setup_env(host_env),
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            check=False,
+        return download_harrier_artifacts(
+            target_dir,
+            variant=variant,
+            force=force,
+            base_url=base_url,
+            timeout_seconds=timeout_seconds,
         )
-    except OSError as exc:
-        raise ModelSeedError(f"Failed to invoke '{eidos_binary}' for model setup: {exc}") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise ModelSeedError(f"'{eidos_binary} index semantic setup' timed out after {timeout_seconds}s.") from exc
-
-    if proc.returncode != 0:
-        detail_parts: list[str] = []
-        stderr_text = (proc.stderr or "").strip()
-        stdout_text = (proc.stdout or "").strip()
-        if stderr_text:
-            detail_parts.append(f"stderr={stderr_text[:400]}")
-        if stdout_text:
-            detail_parts.append(f"stdout={stdout_text[:400]}")
-        detail = "; ".join(detail_parts) if detail_parts else "no output"
-        raise ModelSeedError(f"'{eidos_binary} index semantic setup' failed (exit {proc.returncode}): {detail}")
-
-    try:
-        payload = orjson.loads(proc.stdout.encode("utf-8"))
-    except orjson.JSONDecodeError as exc:
-        raise ModelSeedError(f"'{eidos_binary} index semantic setup' returned invalid JSON: {exc}") from exc
-    if not isinstance(payload, dict):
-        raise ModelSeedError(f"'{eidos_binary} index semantic setup' returned non-object JSON payload.")
-
-    raw_model_dir = payload.get("model_dir")
-    if isinstance(raw_model_dir, str) and raw_model_dir.strip():
-        resolved_model_dir = Path(raw_model_dir.strip()).resolve()
-    else:
-        resolved_model_dir = (resolved_eidos_dir / ".cache" / "models" / "harrier-oss-v1-0.6b").resolve()
-    if not resolved_model_dir.is_dir():
-        raise ModelSeedError(f"Model setup completed but model_dir does not exist: '{resolved_model_dir}'.")
-    if not resolved_model_dir.is_relative_to(resolved_eidos_dir):
-        raise ModelSeedError(
-            f"'{eidos_binary} index semantic setup' resolved model_dir '{resolved_model_dir}' outside "
-            f"staging directory '{resolved_eidos_dir}'. Pass a --staging-dir / EMBED_SEED_STAGING_DIR outside "
-            "any Git repository (eidos 1.4.0 may resolve cache paths relative to an enclosing Git root)."
-        )
-
-    allowed_rel_paths = _extract_setup_allowed_rel_paths(
-        payload,
-        resolved_model_dir=resolved_model_dir,
-        eidos_binary=eidos_binary,
-    )
-    raw_model_id = payload.get("model_id")
-    model_id = (
-        raw_model_id.strip() if isinstance(raw_model_id, str) and raw_model_id.strip() else DEFAULT_HARRIER_MODEL_ID
-    )
-    raw_revision = payload.get("revision")
-    revision = raw_revision.strip() if isinstance(raw_revision, str) and raw_revision.strip() else None
-    return resolved_model_dir, model_id, revision, allowed_rel_paths
+    except (HarrierArtifactError, ValueError) as exc:
+        raise ModelSeedError(f"Failed to download Harrier ONNX artifacts: {exc}") from exc
 
 
 async def _ensure_bucket_with_retry(
@@ -475,7 +353,7 @@ async def seed_model_to_store(
     variant: str = DEFAULT_SEMANTIC_VARIANT,
     local_dir: str | Path | None = None,
     staging_dir: str | Path | None = None,
-    eidos_binary: str = DEFAULT_EIDOS_BINARY,
+    base_url: str | None = None,
     model_id: str | None = None,
     revision: str | None = None,
     force: bool = False,
@@ -493,7 +371,6 @@ async def seed_model_to_store(
     norm_variant = variant.strip().lower()
     if norm_variant not in SUPPORTED_VARIANTS:
         raise ValueError(f"Unsupported variant '{variant}'; expected one of {', '.join(SUPPORTED_VARIANTS)}.")
-    norm_eidos_binary = eidos_binary.strip() or DEFAULT_EIDOS_BINARY
     try:
         norm_prefix = normalize_model_prefix(s3_prefix)
     except StorageError as exc:
@@ -611,24 +488,22 @@ async def seed_model_to_store(
             staging_root = Path(staging_dir).resolve()
             staging_root.mkdir(parents=True, exist_ok=True)
             model_dir, detected_id, detected_rev, allowed_rels = await asyncio.to_thread(
-                _run_eidos_semantic_setup,
-                eidos_binary=norm_eidos_binary,
+                _download_staged_harrier,
+                target_dir=staging_root / norm_variant,
                 variant=norm_variant,
                 force=force,
-                eidos_dir=staging_root / "eidos",
-                host_env=source,
+                base_url=base_url,
                 timeout_seconds=timeout_seconds,
             )
             return await _upload_from_dir(model_dir, detected_id, detected_rev, allowed_rel_paths=allowed_rels)
 
         with tempfile.TemporaryDirectory(prefix="eidos-model-seed-") as tmp_dir:
             model_dir, detected_id, detected_rev, allowed_rels = await asyncio.to_thread(
-                _run_eidos_semantic_setup,
-                eidos_binary=norm_eidos_binary,
+                _download_staged_harrier,
+                target_dir=Path(tmp_dir) / norm_variant,
                 variant=norm_variant,
                 force=force,
-                eidos_dir=Path(tmp_dir) / "eidos",
-                host_env=source,
+                base_url=base_url,
                 timeout_seconds=timeout_seconds,
             )
             return await _upload_from_dir(model_dir, detected_id, detected_rev, allowed_rel_paths=allowed_rels)
@@ -657,18 +532,13 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--local-dir",
         type=Path,
         default=None,
-        help="Import artifacts from a pre-staged local directory instead of downloading via eidos CLI.",
+        help="Import artifacts from a pre-staged local directory instead of downloading over HTTPS.",
     )
     parser.add_argument(
         "--staging-dir",
         type=Path,
         default=None,
-        help="Working directory for 'eidos index semantic setup' downloads (defaults to EMBED_SEED_STAGING_DIR or temp dir).",
-    )
-    parser.add_argument(
-        "--eidos-binary",
-        default=None,
-        help="Path to isolated /opt/eidos binary (defaults to EIDOS_BINARY or 'eidos').",
+        help="Working directory for Harrier ONNX artifact downloads (defaults to EMBED_SEED_STAGING_DIR or temp dir).",
     )
     parser.add_argument("--model-id", default=None, help="Optional model_id override recorded in model-manifest.json.")
     parser.add_argument("--revision", default=None, help="Optional revision override recorded in model-manifest.json.")
@@ -686,7 +556,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--timeout-seconds",
         type=float,
         default=DEFAULT_SEED_TIMEOUT_SECONDS,
-        help="Timeout in seconds for 'eidos index semantic setup' (default: 1800).",
+        help="Per-file HTTP read timeout cap in seconds for artifact downloads (default: 1800).",
     )
     parser.add_argument(
         "--storage-wait-seconds",
@@ -711,11 +581,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.variant
         if args.variant is not None
         else (os.environ.get("EIDOS_SEMANTIC_VARIANT", "").strip() or DEFAULT_SEMANTIC_VARIANT)
-    )
-    eidos_binary = (
-        (args.eidos_binary.strip() or DEFAULT_EIDOS_BINARY)
-        if args.eidos_binary is not None
-        else (os.environ.get("EIDOS_BINARY", "").strip() or DEFAULT_EIDOS_BINARY)
     )
     raw_local_dir = (
         args.local_dir
@@ -751,7 +616,6 @@ def main(argv: Sequence[str] | None = None) -> None:
                 variant=variant,
                 local_dir=raw_local_dir,
                 staging_dir=raw_staging_dir,
-                eidos_binary=eidos_binary,
                 model_id=args.model_id,
                 revision=args.revision,
                 force=bool(args.force),

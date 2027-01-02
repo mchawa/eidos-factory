@@ -176,7 +176,7 @@ def build_svc_embed_app(
     )
     workers_ready_gauge = registry.gauge(
         "svc_embed_workers_ready",
-        "Current number of alive and ready Harrier ONNX embed-worker subprocesses.",
+        "Current number of alive and ready Harrier ONNX worker subprocesses.",
     )
     workers_total_gauge = registry.gauge(
         "svc_embed_workers_total",
@@ -184,7 +184,7 @@ def build_svc_embed_app(
     )
     worker_restarts_total = registry.counter(
         "svc_embed_worker_restarts_total",
-        "Total number of embed-worker subprocess respawns after crash or timeout.",
+        "Total number of Harrier ONNX worker subprocess respawns after crash or timeout.",
     )
     model_sync_status_gauge = registry.gauge(
         "svc_embed_model_sync_status",

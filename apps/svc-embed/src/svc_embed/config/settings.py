@@ -22,7 +22,6 @@ DEFAULT_MODEL_SYNC_RETRY_SECONDS = 5.0
 DEFAULT_MAX_EMBED_BODY_BYTES = 256 * 1024  # 256 KiB
 DEFAULT_MODEL_DIR = "/models"
 DEFAULT_SEMANTIC_VARIANT = "quantized"
-DEFAULT_EIDOS_BINARY = "eidos"
 DEFAULT_LOG_LEVEL = "INFO"
 
 
@@ -40,7 +39,6 @@ class SvcEmbedSettings(BaseModel):
     model_sync_retry_seconds: float = Field(default=DEFAULT_MODEL_SYNC_RETRY_SECONDS, gt=0)
     model_dir: Path | None = Path(DEFAULT_MODEL_DIR)
     variant: str | None = DEFAULT_SEMANTIC_VARIANT
-    eidos_binary: str = DEFAULT_EIDOS_BINARY
     model_s3_prefix: str | None = None
     log_level: str = DEFAULT_LOG_LEVEL
     max_batch_size: int = Field(default=DEFAULT_MAX_EMBED_BATCH_SIZE, ge=1)
@@ -122,7 +120,6 @@ def load_svc_embed_settings(env: Mapping[str, str] | None = None) -> SvcEmbedSet
     model_dir = Path(model_dir_str) if model_dir_str else None
 
     variant = source.get("EIDOS_SEMANTIC_VARIANT", DEFAULT_SEMANTIC_VARIANT).strip() or None
-    eidos_binary = source.get("EIDOS_BINARY", DEFAULT_EIDOS_BINARY).strip() or DEFAULT_EIDOS_BINARY
     model_s3_prefix = source.get("EMBED_MODEL_S3_PREFIX", "").strip() or None
     log_level = source.get("LOG_LEVEL", DEFAULT_LOG_LEVEL).strip() or DEFAULT_LOG_LEVEL
 
@@ -136,14 +133,12 @@ def load_svc_embed_settings(env: Mapping[str, str] | None = None) -> SvcEmbedSet
         model_sync_retry_seconds=model_sync_retry,
         model_dir=model_dir,
         variant=variant,
-        eidos_binary=eidos_binary,
         model_s3_prefix=model_s3_prefix,
         log_level=log_level,
     )
 
 
 __all__ = [
-    "DEFAULT_EIDOS_BINARY",
     "DEFAULT_EMBED_WORKERS",
     "DEFAULT_LOG_LEVEL",
     "DEFAULT_MAX_EMBED_BATCH_SIZE",
