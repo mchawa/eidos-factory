@@ -1,7 +1,7 @@
 # Multi-stage production SSR image for the Eidos Factory Web Console (CNT-WEB-CONSOLE).
 # Runs as non-root UID 1000:1000 with read-only root filesystem compatibility and root-owned /app.
 # Stateless presentation tier: no direct database access, Forge credentials, or LLM/ML SDKs.
-FROM node:22-slim AS builder
+FROM node:26-slim AS builder
 
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
@@ -18,7 +18,7 @@ COPY apps/web-console/react-router.config.ts apps/web-console/tsconfig.json apps
 RUN pnpm run build \
     && pnpm prune --prod
 
-FROM node:22-slim AS runtime
+FROM node:26-slim AS runtime
 
 RUN groupadd --gid 1000 console 2>/dev/null || true \
     && id -u 1000 >/dev/null 2>&1 || useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash console
