@@ -263,3 +263,157 @@ def test_github_app_config_pem_rejection_and_secret_file_guards(tmp_path: Path) 
     assert "ghs_secretToken_123" not in pattern_scrubbed
     assert "ghp_abc123" not in pattern_scrubbed
     assert pattern_scrubbed == "jwt=[REDACTED] tok=[REDACTED] pat=[REDACTED]"
+
+
+def test_forge_credential_profile_validation_exclusivity_and_dto_mapper(tmp_path: Path) -> None:
+    """Verify credential name/forge/auth_kind validators, profile validation, exclusivity, and DTO mapping."""
+    from datetime import UTC, datetime
+
+    from factory_core.db import (
+        CredentialInUseError,
+        ForgeCredentialUpsertInput,
+        forge_credential_to_record,
+        validate_credential_auth_kind,
+        validate_credential_forge,
+        validate_credential_name,
+    )
+    from factory_core.security import (
+        validate_auth_profile_exclusivity,
+        validate_forge_credential_profile,
+    )
+
+    pem_sample = _fake_pem_marker()
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir()
+    pem_file = secrets_dir / "app.pem"
+    pem_file.write_text(pem_sample, encoding="utf-8")
+    os.chmod(pem_file, 0o400)
+
+    # Credential name, forge, auth_kind validators
+    assert validate_credential_name("  prod-github-app_1  ") == "prod-github-app_1"
+    for bad_name in ("", "   ", "-leading-dash", "bad/slash", "x" * 121, "line\nbreak", pem_sample):
+        with pytest.raises(ValueError):
+            validate_credential_name(bad_name)
+    assert validate_credential_forge("github") == "github"
+    assert validate_credential_forge("gitlab") == "gitlab"
+    with pytest.raises(ValueError):
+        validate_credential_forge("GitHub")
+    with pytest.raises(ValueError):
+        validate_credential_forge("bare_git")
+    assert validate_credential_auth_kind("pat") == "pat"
+    assert validate_credential_auth_kind("github_app") == "github_app"
+    with pytest.raises(ValueError):
+        validate_credential_auth_kind("PAT")
+    with pytest.raises(ValueError):
+        validate_credential_auth_kind("oauth")
+
+    # PAT profile (GitHub & GitLab with SSRF-checked api_base_url)
+    base, tok, app_cfg = validate_forge_credential_profile(
+        forge="gitlab",
+        auth_kind="pat",
+        api_base_url="https://gitlab.example.com/api/v4",
+        token_env="GITLAB_TOKEN",
+        allowed_envs={"GITLAB_TOKEN"},
+    )
+    assert base == "https://gitlab.example.com/api/v4"
+    assert tok == "GITLAB_TOKEN"
+    assert app_cfg is None
+
+    # GitHub App profile with env ref and file ref
+    base_e, tok_e, app_e = validate_forge_credential_profile(
+        forge="github",
+        auth_kind="github_app",
+        api_base_url="https://ghe.example.com/api/v3",
+        private_key_env="GH_APP_KEY",
+        app_id=10,
+        installation_id=20,
+        allowed_envs={"GH_APP_KEY"},
+    )
+    assert base_e == "https://ghe.example.com/api/v3"
+    assert tok_e is None
+    assert app_e is not None and app_e.private_key_env == "GH_APP_KEY"
+
+    _, _, app_f = validate_forge_credential_profile(
+        forge="github",
+        auth_kind="github_app",
+        app_id=10,
+        installation_id=20,
+        private_key_file=str(pem_file),
+        allowed_secret_file_dirs=(secrets_dir,),
+    )
+    assert app_f is not None and app_f.private_key_file == str(pem_file)
+
+    # Reject invalid profile combinations
+    invalid_profiles: list[dict[str, Any]] = [
+        {"forge": "github", "auth_kind": "pat", "token_env": None},
+        {"forge": "github", "auth_kind": "pat", "token_env": "GITHUB_TOKEN", "app_id": 1},
+        {"forge": "github", "auth_kind": "pat", "token_env": "DATABASE_URL"},
+        {"forge": "github", "auth_kind": "pat", "token_env": pem_sample},
+        {"forge": "github", "auth_kind": "pat", "token_env": "GITHUB_TOKEN", "api_base_url": "http://169.254.169.254"},
+        {"forge": "gitlab", "auth_kind": "github_app", "app_id": 1, "installation_id": 2, "private_key_env": "K"},
+        {
+            "forge": "github",
+            "auth_kind": "github_app",
+            "token_env": "GITHUB_TOKEN",
+            "app_id": 1,
+            "installation_id": 2,
+            "private_key_env": "K",
+        },
+        {
+            "forge": "github",
+            "auth_kind": "github_app",
+            "app_id": 1,
+            "installation_id": 2,
+            "private_key_env": "K",
+            "private_key_file": str(pem_file),
+        },
+        {"forge": "github", "auth_kind": "github_app", "app_id": 1, "installation_id": 2},
+    ]
+    for kwargs in invalid_profiles:
+        with pytest.raises(ValueError):
+            validate_forge_credential_profile(allowed_secret_file_dirs=(secrets_dir,), **kwargs)
+
+    # Mutual exclusivity & forge match helper
+    validate_auth_profile_exclusivity(
+        forge="github",
+        credential_profile_id=7,
+        credential_profile_forge="github",
+    )
+    validate_auth_profile_exclusivity(forge="github", token_env="GITHUB_TOKEN")
+    bad_excls: list[dict[str, Any]] = [
+        {"forge": "bare_git", "credential_profile_id": 7},
+        {"forge": "github", "credential_profile_id": 7, "credential_profile_forge": "gitlab"},
+        {"forge": "github", "credential_profile_id": 7, "token_env": "GITHUB_TOKEN"},
+        {"forge": "github", "credential_profile_id": 7, "app_id": 1},
+    ]
+    for bad_excl in bad_excls:
+        with pytest.raises(ValueError):
+            validate_auth_profile_exclusivity(**bad_excl)
+
+    # DTO & mapper roundtrip + error hierarchy
+    now = datetime(2027, 1, 1, 0, 0, 0, tzinfo=UTC)
+    inp = ForgeCredentialUpsertInput(
+        name="prod-pat",
+        forge="github",
+        auth_kind="pat",
+        token_env="GITHUB_TOKEN",
+    )
+    assert inp.name == "prod-pat"
+    rec = forge_credential_to_record(
+        {
+            "id": 3,
+            "name": "prod-pat",
+            "forge": "github",
+            "auth_kind": "pat",
+            "api_base_url": None,
+            "token_env": "GITHUB_TOKEN",
+            "github_app_id": None,
+            "github_app_installation_id": None,
+            "github_app_private_key_env": None,
+            "github_app_private_key_file": None,
+            "created_at": now,
+            "updated_at": now,
+        }
+    )
+    assert rec.id == 3 and rec.token_env == "GITHUB_TOKEN"
+    assert issubclass(CredentialInUseError, Exception)

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Eidos Factory API Index Service
-  version: "1.1.0"
+  version: "1.2.0"
   description: >
     Stateless multi-repository HTTP API for read-only Eidos SQLite index snapshot distribution
     (streaming and optional presigned S3/RustFS 302 redirects), static Eidos Living Web Portal
@@ -209,6 +209,10 @@ components:
           type: array
           items: { type: string }
         clone_url: { type: [string, "null"] }
+        auth_mode: { type: string, enum: [none, pat, github_app, profile] }
+        credential_profile_id: { type: [integer, "null"], format: int64, minimum: 1, maximum: 9223372036854775807 }
+        credential_profile_name: { type: [string, "null"] }
+        credential_profile_auth_kind: { type: [string, "null"], enum: [pat, github_app, null] }
         token_env: { type: [string, "null"] }
         webhook_secret_env: { type: [string, "null"] }
         github_app_id: { type: [integer, "null"], format: int64, minimum: 1, maximum: 9223372036854775807 }
@@ -242,6 +246,57 @@ components:
         active_jobs:
           type: array
           items: { $ref: "#/components/schemas/IndexJob" }
+    ForgeCredential:
+      type: object
+      required:
+        - id
+        - name
+        - forge
+        - auth_kind
+        - repos_count
+        - discovery_sources_count
+        - created_at
+        - updated_at
+      properties:
+        id: { type: integer, format: int64, minimum: 1 }
+        name: { type: string, minLength: 1, maxLength: 120 }
+        forge: { type: string, enum: [github, gitlab] }
+        auth_kind: { type: string, enum: [pat, github_app] }
+        api_base_url: { type: [string, "null"] }
+        token_env: { type: [string, "null"] }
+        github_app_id: { type: [integer, "null"], format: int64, minimum: 1, maximum: 9223372036854775807 }
+        github_app_installation_id: { type: [integer, "null"], format: int64, minimum: 1, maximum: 9223372036854775807 }
+        github_app_private_key_env: { type: [string, "null"] }
+        github_app_private_key_file: { type: [string, "null"] }
+        repos_count: { type: integer, minimum: 0 }
+        discovery_sources_count: { type: integer, minimum: 0 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    ForgeCredentialCreateRequest:
+      type: object
+      required: [name, forge, auth_kind]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        forge: { type: string, enum: [github, gitlab] }
+        auth_kind: { type: string, enum: [pat, github_app] }
+        api_base_url: { type: [string, "null"] }
+        token_env: { type: [string, "null"] }
+        github_app_id: { type: [integer, "null"], format: int64, minimum: 1, maximum: 9223372036854775807 }
+        github_app_installation_id: { type: [integer, "null"], format: int64, minimum: 1, maximum: 9223372036854775807 }
+        github_app_private_key_env: { type: [string, "null"] }
+        github_app_private_key_file: { type: [string, "null"] }
+    ForgeCredentialUpdateRequest:
+      type: object
+      properties:
+        name: { type: [string, "null"], minLength: 1, maxLength: 120 }
+        forge: { type: [string, "null"], enum: [github, gitlab, null] }
+        auth_kind: { type: [string, "null"], enum: [pat, github_app, null] }
+        api_base_url: { type: [string, "null"] }
+        token_env: { type: [string, "null"] }
+        github_app_id: { type: [integer, "null"], format: int64, minimum: 1, maximum: 9223372036854775807 }
+        github_app_installation_id: { type: [integer, "null"], format: int64, minimum: 1, maximum: 9223372036854775807 }
+        github_app_private_key_env: { type: [string, "null"] }
+        github_app_private_key_file: { type: [string, "null"] }
     RepoCreateRequest:
       type: object
       required: [forge, slug]
@@ -254,6 +309,7 @@ components:
           maxItems: 50
           items: { type: string }
         clone_url: { type: [string, "null"] }
+        credential_profile_id: { type: [integer, "null"], format: int64, minimum: 1, maximum: 9223372036854775807 }
         token_env: { type: [string, "null"] }
         webhook_secret_env: { type: [string, "null"] }
         github_app_id: { type: [integer, "null"], format: int64, minimum: 1, maximum: 9223372036854775807 }
@@ -287,6 +343,7 @@ components:
           maxItems: 50
           items: { type: string }
         clone_url: { type: [string, "null"] }
+        credential_profile_id: { type: [integer, "null"], format: int64, minimum: 1, maximum: 9223372036854775807 }
         token_env: { type: [string, "null"] }
         webhook_secret_env: { type: [string, "null"] }
         github_app_id: { type: [integer, "null"], format: int64, minimum: 1, maximum: 9223372036854775807 }
@@ -1123,6 +1180,144 @@ paths:
           description: Unauthorized
         "403":
           description: Admin role required
+  /v1/admin/credentials:
+    get:
+      summary: List reusable forge credential profiles (env-var and secret-file refs only; zero raw tokens or PEMs)
+      security:
+        - adminBearer: []
+      parameters:
+        - name: forge
+          in: query
+          schema: { type: string, enum: [github, gitlab] }
+        - name: auth_kind
+          in: query
+          schema: { type: string, enum: [pat, github_app] }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 50 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        "200":
+          description: Paginated credential profiles with usage counts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total, limit, offset]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/ForgeCredential" }
+                  total: { type: integer }
+                  limit: { type: integer }
+                  offset: { type: integer }
+        "400":
+          description: Invalid filter or pagination parameters
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+    post:
+      summary: Create a reusable PAT or GitHub App forge credential profile (references only)
+      security:
+        - adminBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ForgeCredentialCreateRequest" }
+      responses:
+        "201":
+          description: Credential profile created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ForgeCredential" }
+        "400":
+          description: Validation error (raw PEM, denylisted env ref, invalid path/SSRF, XOR mismatch)
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+        "409":
+          description: Credential profile name already exists
+  /v1/admin/credentials/{credential_id}:
+    get:
+      summary: Get a single reusable forge credential profile with reference counts
+      security:
+        - adminBearer: []
+      parameters:
+        - name: credential_id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Credential profile detail
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ForgeCredential" }
+        "400":
+          description: Invalid credential_id
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+        "404":
+          description: Credential profile not found
+    patch:
+      summary: Partially update a reusable forge credential profile (forge is immutable)
+      security:
+        - adminBearer: []
+      parameters:
+        - name: credential_id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ForgeCredentialUpdateRequest" }
+      responses:
+        "200":
+          description: Updated credential profile detail
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ForgeCredential" }
+        "400":
+          description: Validation error
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+        "404":
+          description: Credential profile not found
+        "409":
+          description: Credential profile name already exists
+    delete:
+      summary: Delete an unused forge credential profile (returns 409 when referenced by repos or discovery sources)
+      security:
+        - adminBearer: []
+      parameters:
+        - name: credential_id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Credential profile deleted
+        "400":
+          description: Invalid credential_id
+        "401":
+          description: Unauthorized
+        "403":
+          description: Admin role required
+        "404":
+          description: Credential profile not found
+        "409":
+          description: Credential profile is still referenced by one or more repositories or discovery sources
   /v1/admin/discovery-sources:
     get:
       summary: List configured GitHub Org and GitLab Group auto-discovery sources
@@ -1153,7 +1348,7 @@ paths:
         "403":
           description: Admin role required
     post:
-      summary: Create a GitHub Org or GitLab Group discovery source (env-var secret refs only)
+      summary: Create a GitHub Org or GitLab Group discovery source (profile or env-var secret refs only)
       security:
         - adminBearer: []
       requestBody:
@@ -1167,7 +1362,9 @@ paths:
                 forge: { type: string, enum: [github, gitlab] }
                 org_or_group: { type: string }
                 api_base_url: { type: [string, "null"] }
+                credential_profile_id: { type: [integer, "null"], format: int64, minimum: 1, maximum: 9223372036854775807 }
                 token_env: { type: [string, "null"] }
+                webhook_token_env: { type: [string, "null"] }
                 webhook_secret_env: { type: [string, "null"] }
                 require_eidos_dir: { type: boolean, default: true }
                 topic_filter: { type: array, items: { type: string } }
@@ -1181,7 +1378,7 @@ paths:
         "201":
           description: Discovery source created
         "400":
-          description: Validation error (invalid regex/ReDoS, forbidden env ref, invalid api_base_url)
+          description: Validation error (invalid regex/ReDoS, forbidden env ref, invalid api_base_url, conflicting auth)
         "401":
           description: Unauthorized
         "403":
@@ -1210,7 +1407,7 @@ paths:
         "404":
           description: Discovery source not found
     patch:
-      summary: Partially update a discovery source (env-var secret refs and ReDoS-safe regexes only)
+      summary: Partially update a discovery source (profile or env-var secret refs and ReDoS-safe regexes only)
       security:
         - adminBearer: []
       parameters:
@@ -1226,7 +1423,9 @@ paths:
               type: object
               properties:
                 api_base_url: { type: [string, "null"] }
+                credential_profile_id: { type: [integer, "null"], format: int64, minimum: 1, maximum: 9223372036854775807 }
                 token_env: { type: [string, "null"] }
+                webhook_token_env: { type: [string, "null"] }
                 webhook_secret_env: { type: [string, "null"] }
                 require_eidos_dir: { type: boolean }
                 topic_filter: { type: array, items: { type: string } }

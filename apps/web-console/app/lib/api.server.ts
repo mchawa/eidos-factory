@@ -8,9 +8,11 @@ import type {
   BulkReposInput,
   BulkReposResult,
   CreateDiscoverySourceInput,
+  CreateForgeCredentialInput,
   CreateTokenInput,
   CreateTokenResult,
   DiscoverySourceRecord,
+  ForgeCredentialRecord,
   IndexJobRecord,
   PaginatedResponse,
   PortalTicketResult,
@@ -21,6 +23,7 @@ import type {
   ServerSettingsRecord,
   TriggerDiscoverySyncResult,
   UpdateDiscoverySourceInput,
+  UpdateForgeCredentialInput,
   UpdateSettingsInput,
 } from "./types";
 
@@ -408,6 +411,69 @@ export class ApiIndexClient {
     return {
       deleted: res.deleted ?? true,
       discovery_source_id: res.discovery_source_id ?? sourceId,
+    };
+  }
+
+  async listCredentials(
+    params: {
+      forge?: string;
+      authKind?: string;
+      limit?: number;
+      offset?: number;
+    } = {},
+  ): Promise<PaginatedResponse<ForgeCredentialRecord>> {
+    const qs = new URLSearchParams();
+    if (params.forge) qs.set("forge", params.forge);
+    if (params.authKind) qs.set("auth_kind", params.authKind);
+    if (params.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params.offset !== undefined) qs.set("offset", String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const data = await this.requestJson<{
+      items?: ForgeCredentialRecord[];
+      total?: number;
+      limit?: number;
+      offset?: number;
+    }>(`/v1/admin/credentials${suffix}`);
+    const items = Array.isArray(data.items) ? data.items : [];
+    return {
+      items,
+      total: typeof data.total === "number" ? data.total : items.length,
+      limit: typeof data.limit === "number" ? data.limit : (params.limit ?? items.length),
+      offset: typeof data.offset === "number" ? data.offset : (params.offset ?? 0),
+    };
+  }
+
+  getCredential(credentialId: number): Promise<ForgeCredentialRecord> {
+    return this.requestJson<ForgeCredentialRecord>(`/v1/admin/credentials/${credentialId}`);
+  }
+
+  createCredential(input: CreateForgeCredentialInput): Promise<ForgeCredentialRecord> {
+    return this.requestJson<ForgeCredentialRecord>("/v1/admin/credentials", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  updateCredential(
+    credentialId: number,
+    input: UpdateForgeCredentialInput,
+  ): Promise<ForgeCredentialRecord> {
+    return this.requestJson<ForgeCredentialRecord>(`/v1/admin/credentials/${credentialId}`, {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    });
+  }
+
+  async deleteCredential(
+    credentialId: number,
+  ): Promise<{ deleted: boolean; credential_id: number }> {
+    const res = await this.requestJson<{ deleted?: boolean; credential_id?: number }>(
+      `/v1/admin/credentials/${credentialId}`,
+      { method: "DELETE" },
+    );
+    return {
+      deleted: res.deleted ?? true,
+      credential_id: res.credential_id ?? credentialId,
     };
   }
 

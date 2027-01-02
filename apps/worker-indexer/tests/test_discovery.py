@@ -1100,3 +1100,259 @@ def test_discovery_hardening_slugs_inactive_webhooks_retry_after_and_isolation(t
             assert by_id[31].error is None and by_id[31].registered == 1
 
     asyncio.run(_run())
+
+
+@pytest.mark.invariant
+def test_discovery_github_app_credential_profile_and_webhook_token(tmp_path: Path) -> None:
+    """INV-DISCOVERY-GITHUB-APP-AND-CRED-PROFILES: verify reusable github_app profile org discovery,
+    api_base_url inheritance, cached 401 refresh retry, credential_profile_id propagation with token_env=None,
+    strict fail-closed webhook_token_env vs App token fallback, missing/mismatched profile fail-closed,
+    and full JWT/token/PEM/webhook redaction.
+    """
+    import subprocess
+
+    from factory_core.db.types import ForgeCredentialRecord
+    from worker_indexer.services.github_app import GitHubAppTokenManager
+
+    key_path = tmp_path / "app-pkcs8.pem"
+    subprocess.run(
+        ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(key_path)],
+        check=True,
+        capture_output=True,
+    )
+    pem_text = key_path.read_text(encoding="utf-8")
+
+    async def _run() -> None:
+        now = datetime(2027, 1, 2, 0, 0, 0, tzinfo=UTC)
+        store = _new_fake_store(clock=lambda: now)
+        await store.update_server_settings(public_api_url="https://index.acme.example")
+
+        gh_profile = store.add_forge_credential(
+            ForgeCredentialRecord(
+                id=10,
+                name="acme-gh-app",
+                forge="github",
+                auth_kind="github_app",
+                api_base_url="https://ghe.acme.example/api/v3",
+                github_app_id=101,
+                github_app_installation_id=202,
+                github_app_private_key_env="GH_APP_KEY",
+            )
+        )
+        gl_profile = store.add_forge_credential(
+            ForgeCredentialRecord(
+                id=11,
+                name="acme-gl-pat",
+                forge="gitlab",
+                auth_kind="pat",
+                token_env="GL_TOKEN",
+            )
+        )
+
+        # Manual repo with explicit inline PAT must NOT be hijacked;
+        # already-owned repo with manual github_app_id must keep manual override.
+        await store.create_repo(
+            forge="github",
+            slug="acme-org/manual",
+            token_env="MANUAL_TOKEN",
+            clone_url="https://ghe.acme.example/acme-org/manual.git",
+        )
+
+        wh_pat = "ghp_least_priv_webhook_pat_777"
+        wh_secret = "whsec_discovery_secret_999"
+        minted_tokens = ["ghs_install_tok_first_111", "ghs_install_tok_rotated_222"]
+        mint_calls = 0
+        seen_jwt_headers: list[str] = []
+        seen_repo_auths: list[str] = []
+        seen_hook_auths: list[str] = []
+        fail_first_org_call = {"active": True}
+
+        def _token_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal mint_calls
+            assert str(request.url) == "https://ghe.acme.example/api/v3/app/installations/202/access_tokens"
+            auth = request.headers.get("authorization", "")
+            assert auth.startswith("Bearer ")
+            seen_jwt_headers.append(auth[7:])
+            tok = minted_tokens[min(mint_calls, len(minted_tokens) - 1)]
+            mint_calls += 1
+            return httpx.Response(
+                201,
+                json={"token": tok, "expires_at": (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z")},
+            )
+
+        async def _forge_handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.host == "ghe.acme.example"
+            auth = request.headers.get("authorization", "")
+            path = request.url.path
+            if path == "/api/v3/orgs/acme-org/repos":
+                seen_repo_auths.append(auth)
+                if fail_first_org_call["active"]:
+                    fail_first_org_call["active"] = False
+                    return httpx.Response(401, json={"message": f"Bad token {minted_tokens[0]}"})
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "full_name": "acme-org/svc-app",
+                            "default_branch": "main",
+                            "clone_url": "https://ghe.acme.example/acme-org/svc-app.git",
+                            "archived": False,
+                            "topics": ["eidos"],
+                        },
+                        {
+                            "full_name": "acme-org/manual",
+                            "default_branch": "main",
+                            "clone_url": "https://ghe.acme.example/acme-org/manual.git",
+                            "archived": False,
+                            "topics": ["eidos"],
+                        },
+                    ],
+                )
+            if path.endswith("/contents/eidos"):
+                return httpx.Response(200, json=[])
+            if path.endswith("/hooks") and request.method == "GET":
+                seen_hook_auths.append(auth)
+                return httpx.Response(200, json=[])
+            if path.endswith("/hooks") and request.method == "POST":
+                seen_hook_auths.append(auth)
+                return httpx.Response(201, json={"id": 1})
+            return httpx.Response(404)
+
+        host_env = {
+            "GH_APP_KEY": pem_text,
+            "GH_WH_TOKEN": wh_pat,
+            "GH_WH_SECRET": wh_secret,
+            "GL_TOKEN": "glpat_123",
+        }
+        allowed_envs = frozenset(host_env.keys())
+        token_mgr = GitHubAppTokenManager(
+            http_client=httpx.Client(transport=httpx.MockTransport(_token_handler)),
+            allowed_secret_envs=allowed_envs,
+            host_env=host_env,
+            clock=lambda: now,
+        )
+        try:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(_forge_handler)) as async_http:
+                gh_client = GitHubDiscoveryClient(http_client=async_http)
+                gl_client = GitLabDiscoveryClient(http_client=async_http)
+                runner = DiscoveryRunner(
+                    state_store=store,
+                    github_client=gh_client,
+                    gitlab_client=gl_client,
+                    allowed_secret_envs=allowed_envs,
+                    host_env=host_env,
+                    github_app_token_manager=token_mgr,
+                )
+
+                # 1. Source with github_app profile (api_base_url omitted -> inherited from profile) + dedicated webhook_token_env
+                src_with_wh_pat = store.add_discovery_source(
+                    DiscoverySourceRecord(
+                        id=1,
+                        forge="github",
+                        org_or_group="acme-org",
+                        api_base_url=None,
+                        credential_profile_id=gh_profile.id,
+                        webhook_token_env="GH_WH_TOKEN",
+                        webhook_secret_env="GH_WH_SECRET",
+                        auto_provision_webhook=True,
+                    )
+                )
+                # Pre-warm token cache so the first discovery 401 exercises cached-token invalidation & single retry
+                from factory_core.security import GitHubAppAuthConfig
+
+                warm_cfg = GitHubAppAuthConfig(
+                    app_id=101,
+                    installation_id=202,
+                    private_key_env="GH_APP_KEY",
+                )
+                warmed_tok, warmed_from_cache = token_mgr.get_installation_token(
+                    warm_cfg,
+                    api_base_url="https://ghe.acme.example/api/v3",
+                )
+                assert warmed_tok == minted_tokens[0] and warmed_from_cache is False
+
+                res1 = await runner.sync_source(src_with_wh_pat)
+                assert res1.error is None, res1.error
+                assert res1.registered == 1
+                assert res1.webhooks_created == 1
+                assert mint_calls == 2  # Initial token + single 401 refresh retry
+                assert seen_repo_auths == [
+                    f"Bearer {minted_tokens[0]}",
+                    f"Bearer {minted_tokens[1]}",
+                ]
+                # Webhook calls strictly used least-privilege webhook_token_env, NOT the App token!
+                assert seen_hook_auths == [f"Bearer {wh_pat}", f"Bearer {wh_pat}"]
+
+                # Newly registered repo propagates credential_profile_id with token_env=None
+                svc_repo = next((r for r in store._repos.values() if r.slug == "acme-org/svc-app"), None)
+                assert svc_repo is not None
+                assert svc_repo.credential_profile_id == gh_profile.id
+                assert svc_repo.token_env is None
+
+                # Manual repo stayed untouched
+                manual = next((r for r in store._repos.values() if r.slug == "acme-org/manual"), None)
+                assert (
+                    manual is not None and manual.credential_profile_id is None and manual.token_env == "MANUAL_TOKEN"
+                )
+
+                # 2. Missing webhook_token_env fails CLOSED into webhook_error (never falls back to App token!)
+                seen_hook_auths.clear()
+                src_missing_wh_pat = store.add_discovery_source(
+                    DiscoverySourceRecord(
+                        id=1,
+                        forge="github",
+                        org_or_group="acme-org",
+                        credential_profile_id=gh_profile.id,
+                        webhook_token_env="MISSING_WH_ENV",
+                        webhook_secret_env="GH_WH_SECRET",
+                        auto_provision_webhook=True,
+                    )
+                )
+                res_bad_wh = await runner.sync_source(src_missing_wh_pat)
+                assert res_bad_wh.webhooks_created == 0
+                assert res_bad_wh.webhooks_verified == 0
+                assert seen_hook_auths == []
+                assert res_bad_wh.error is not None and "MISSING_WH_ENV" in res_bad_wh.error
+
+                # 3. Unset webhook_token_env falls back to resolved GitHub App installation token
+                src_fallback = store.add_discovery_source(
+                    DiscoverySourceRecord(
+                        id=1,
+                        forge="github",
+                        org_or_group="acme-org",
+                        credential_profile_id=gh_profile.id,
+                        webhook_token_env=None,
+                        webhook_secret_env="GH_WH_SECRET",
+                        auto_provision_webhook=True,
+                    )
+                )
+                res_fb = await runner.sync_source(src_fallback)
+                assert res_fb.error is None
+                assert seen_hook_auths == [
+                    f"Bearer {minted_tokens[1]}",
+                    f"Bearer {minted_tokens[1]}",
+                ]
+
+                # 4. Missing profile and forge-mismatched profile fail closed with redacted errors
+                src_missing_prof = store.add_discovery_source(
+                    DiscoverySourceRecord(id=4, forge="github", org_or_group="acme-org", credential_profile_id=999)
+                )
+                res_miss = await runner.sync_source(src_missing_prof)
+                assert res_miss.error is not None and "999" in res_miss.error
+
+                src_mismatch = store.add_discovery_source(
+                    DiscoverySourceRecord(
+                        id=5, forge="github", org_or_group="acme-org", credential_profile_id=gl_profile.id
+                    )
+                )
+                res_mm = await runner.sync_source(src_mismatch)
+                assert res_mm.error is not None and "forge" in res_mm.error.lower()
+
+                # 5. Redaction sanity: ensure no minted token, JWT, PEM, or webhook token leaked in errors/audits
+                combined = repr(res1) + repr(res_bad_wh) + repr(res_fb) + repr(res_miss) + repr(res_mm)
+                for secret in (*minted_tokens, *seen_jwt_headers, wh_pat, wh_secret, "BEGIN RSA PRIVATE KEY"):
+                    assert secret not in combined
+        finally:
+            token_mgr.close()
+
+    asyncio.run(_run())

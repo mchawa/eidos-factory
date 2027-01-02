@@ -17,6 +17,7 @@ from factory_core.db.types import (
     ApiTokenRecord,
     AuditEventRecord,
     DiscoverySourceRecord,
+    ForgeCredentialRecord,
     IndexJobRecord,
     RepoPollStateRecord,
     RepoRecord,
@@ -25,6 +26,7 @@ from factory_core.db.types import (
     TriggerSource,
     _audit_model_to_record,
     _discovery_source_model_to_record,
+    _forge_credential_model_to_record,
     _job_model_to_record,
     _poll_state_model_to_record,
     _repo_model_to_record,
@@ -207,6 +209,11 @@ def discovery_source_to_record(model: Any) -> DiscoverySourceRecord:
     return _discovery_source_model_to_record(model)
 
 
+def forge_credential_to_record(model: Any) -> ForgeCredentialRecord:
+    """Convert a ForgeCredential row or mapping to an immutable ForgeCredentialRecord."""
+    return _forge_credential_model_to_record(model)
+
+
 async def enqueue_index_job_in_session(
     session: Any,
     *,
@@ -262,6 +269,7 @@ __all__ = [
     "create_session_factory",
     "discovery_source_to_record",
     "enqueue_index_job_in_session",
+    "forge_credential_to_record",
     "job_to_record",
     "normalize_psycopg_url",
     "poll_state_to_record",

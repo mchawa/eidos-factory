@@ -370,6 +370,117 @@ def github_api_base_url(
     return f"{scheme}://{host_part}/api/v3"
 
 
+def validate_forge_credential_profile(
+    *,
+    forge: str,
+    auth_kind: str,
+    api_base_url: str | None = None,
+    token_env: str | None = None,
+    app_id: int | None = None,
+    installation_id: int | None = None,
+    private_key_env: str | None = None,
+    private_key_file: str | None = None,
+    allowed_envs: Collection[str] | None = None,
+    allowed_secret_file_dirs: Sequence[str | Path] | None = None,
+    allow_private_host: bool = False,
+    allow_loopback: bool = False,
+) -> tuple[str | None, str | None, GitHubAppAuthConfig | None]:
+    """Validate a reusable forge_credentials profile and return (api_base_url, token_env, github_app_cfg)."""
+    clean_forge = forge.strip().lower()
+    if clean_forge not in ("github", "gitlab"):
+        raise ValueError(f"Unsupported credential forge {forge!r}; expected 'github' or 'gitlab'.")
+    clean_kind = auth_kind.strip().lower()
+    if clean_kind not in ("pat", "github_app"):
+        raise ValueError(f"Unsupported credential auth_kind {auth_kind!r}; expected 'pat' or 'github_app'.")
+
+    norm_api_base: str | None = None
+    if api_base_url is not None and api_base_url.strip():
+        try:
+            norm_api_base = validate_clone_url(
+                api_base_url.strip().rstrip("/"),
+                allow_local_paths=False,
+                allow_private_host=allow_private_host,
+                allow_loopback=allow_loopback,
+            )
+        except ValueError as exc:
+            raise ValueError(str(exc).replace("'clone_url'", "'api_base_url'")) from exc
+
+    norm_token_env = validate_secret_env_ref(token_env, label="token_env", allowed_envs=allowed_envs)
+    has_app_fields = any(
+        item is not None and (not isinstance(item, str) or bool(item.strip()))
+        for item in (app_id, installation_id, private_key_env, private_key_file)
+    )
+
+    if clean_kind == "pat":
+        if not norm_token_env:
+            raise ValueError("'token_env' is required when auth_kind='pat'.")
+        if has_app_fields:
+            raise ValueError("GitHub App fields must be null when auth_kind='pat'.")
+        return norm_api_base, norm_token_env, None
+
+    if clean_forge != "github":
+        raise ValueError(f"GitHub App authentication is only supported for forge='github', not {clean_forge!r}.")
+    if norm_token_env is not None:
+        raise ValueError("'token_env' must be null when auth_kind='github_app'.")
+    if not has_app_fields:
+        raise ValueError(
+            "Specify 'github_app_id', 'github_app_installation_id', and one of 'github_app_private_key_env' "
+            "or 'github_app_private_key_file' when auth_kind='github_app'."
+        )
+    app_cfg = validate_github_app_config(
+        forge=clean_forge,
+        token_env=None,
+        app_id=app_id,
+        installation_id=installation_id,
+        private_key_env=private_key_env,
+        private_key_file=private_key_file,
+        allowed_envs=allowed_envs,
+        allowed_secret_file_dirs=allowed_secret_file_dirs,
+    )
+    assert app_cfg is not None
+    return norm_api_base, None, app_cfg
+
+
+def validate_auth_profile_exclusivity(
+    *,
+    forge: str,
+    credential_profile_id: int | None = None,
+    credential_profile_forge: str | None = None,
+    token_env: str | None = None,
+    app_id: int | None = None,
+    installation_id: int | None = None,
+    private_key_env: str | None = None,
+    private_key_file: str | None = None,
+) -> None:
+    """Enforce mutual exclusivity between credential_profile_id and inline token_env / github_app_* fields."""
+    if credential_profile_id is None:
+        return
+    if (
+        isinstance(credential_profile_id, bool)
+        or not isinstance(credential_profile_id, int)
+        or credential_profile_id < 1
+        or credential_profile_id > INT64_MAX
+    ):
+        raise ValueError(f"'credential_profile_id' must be a positive 64-bit integer (1..{INT64_MAX}).")
+    clean_forge = forge.strip().lower()
+    if clean_forge not in ("github", "gitlab"):
+        raise ValueError(f"Credential profiles are only supported for forge='github' or 'gitlab', not {clean_forge!r}.")
+    if credential_profile_forge is not None and credential_profile_forge.strip().lower() != clean_forge:
+        raise ValueError(
+            f"Credential profile forge '{credential_profile_forge}' does not match target forge '{clean_forge}'."
+        )
+    has_inline_token = token_env is not None and bool(token_env.strip())
+    has_inline_app = any(
+        item is not None and (not isinstance(item, str) or bool(item.strip()))
+        for item in (app_id, installation_id, private_key_env, private_key_file)
+    )
+    if has_inline_token or has_inline_app:
+        raise ValueError(
+            "Configure either 'credential_profile_id' or inline credentials "
+            "('token_env' / 'github_app_*'), not both simultaneously."
+        )
+
+
 __all__ = [
     "DEFAULT_ALLOWED_SECRET_FILE_DIRS",
     "INT64_MAX",
@@ -381,6 +492,8 @@ __all__ = [
     "parse_allowed_secret_file_dirs",
     "resolve_pem_secret_env",
     "resolve_secret_file",
+    "validate_auth_profile_exclusivity",
+    "validate_forge_credential_profile",
     "validate_github_app_config",
     "validate_secret_file_ref",
 ]

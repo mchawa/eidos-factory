@@ -34,7 +34,7 @@ invariants:
 # Container: SSRF Clone URL, Secret-Env & Redaction Security Library
 
 ## Architectural Boundary
-Core-tier pure-stdlib shared security library (`packages/factory-core/src/factory_core/security`, included in base `eidos-factory-core` with zero DB dependencies) consumed by both `CNT-API-INDEX` and `CNT-WORKER-INDEXER`. Provides SSRF-hardened `validate_clone_url` (HTTPS-only by default, blocking `file://`/local paths over HTTP plus cloud metadata, CGNAT `100.64.0.0/10`, `fec0::/10`, mixed Teredo IPv6, and loopback addresses), `validate_secret_env_ref` / `resolve_secret_env` enforcing the built-in control-plane secret denylist (`DEFAULT_FORBIDDEN_SECRET_ENVS`) plus optional `ALLOWED_SECRET_ENVS`, GitHub App credential profile validation (`GitHubAppAuthConfig`, `validate_github_app_config`, `validate_secret_file_ref`, `resolve_pem_secret_env`, `resolve_secret_file`, `github_api_base_url`), PEM marker detection (`contains_pem_material`), repository slug/branch validators, and `redact_secret` / `redact_secrets`.
+Core-tier pure-stdlib shared security library (`packages/factory-core/src/factory_core/security`, re-exported via `packages/factory-core/src/factory_core/security/__init__.py`, included in base `eidos-factory-core` with zero DB dependencies) consumed by both `CNT-API-INDEX` and `CNT-WORKER-INDEXER`. Provides SSRF-hardened `validate_clone_url` (HTTPS-only by default, blocking `file://`/local paths over HTTP plus cloud metadata, CGNAT `100.64.0.0/10`, `fec0::/10`, mixed Teredo IPv6, and loopback addresses), `validate_secret_env_ref` / `resolve_secret_env` enforcing the built-in control-plane secret denylist (`DEFAULT_FORBIDDEN_SECRET_ENVS`) plus optional `ALLOWED_SECRET_ENVS`, GitHub App and reusable credential profile validation (`GitHubAppAuthConfig`, `validate_github_app_config`, `validate_forge_credential_profile`, `validate_auth_profile_exclusivity`, `validate_secret_file_ref`, `resolve_pem_secret_env`, `resolve_secret_file`, `github_api_base_url`), PEM marker detection (`contains_pem_material`), repository slug/branch validators, and `redact_secret` / `redact_secrets`.
 
 ## Public Surface
 - `DEFAULT_ALLOWED_SECRET_FILE_DIRS`
@@ -56,8 +56,10 @@ Core-tier pure-stdlib shared security library (`packages/factory-core/src/factor
 - `resolve_pem_secret_env`
 - `resolve_secret_env`
 - `resolve_secret_file`
+- `validate_auth_profile_exclusivity`
 - `validate_branch_name`
 - `validate_clone_url`
+- `validate_forge_credential_profile`
 - `validate_github_app_config`
 - `validate_repo_slug`
 - `validate_secret_env_ref`

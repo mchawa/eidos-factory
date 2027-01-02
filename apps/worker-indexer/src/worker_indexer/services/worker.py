@@ -16,7 +16,7 @@ from fastapi import FastAPI
 from factory_core.db.engine import create_async_db_engine
 from factory_core.db.types import IndexJobRecord, SnapshotCreate, SnapshotRecord
 from factory_core.observability import configure_json_logging
-from factory_core.security import redact_secret
+from factory_core.security import redact_secrets
 from factory_core.storage import SnapshotStore, StorageError, create_snapshot_store_from_env, validate_prefix
 from worker_indexer.api.health import IndexerMetrics, build_indexer_health_app
 from worker_indexer.config.settings import (
@@ -285,7 +285,10 @@ class IndexerWorker:
             return JobOutcome(job_id=job.id, repo_id=job.repo_id, status="lease_lost", error=str(exc))
         except Exception as exc:
             raw_error = str(exc) or exc.__class__.__name__
-            error_text = redact_secret(raw_error, self.builder.embed_internal_token or "")
+            error_text = redact_secrets(
+                raw_error,
+                [self.builder.embed_internal_token] if self.builder.embed_internal_token else (),
+            )
             retry_delay = self._compute_retry_delay_seconds(job.attempts)
             _logger.warning(
                 "Job %s (repo_id=%s, attempt %s/%s) failed: %s",
@@ -463,6 +466,8 @@ def build_worker_runtime(
         state_store=state_store,
         metrics=metrics,
         allowed_secret_envs=config.allowed_secret_envs,
+        allowed_secret_file_dirs=config.allowed_secret_file_dirs,
+        github_app_token_manager=mirror_cache.github_app_token_manager,
         host_env=host_env,
         allow_private_clone_hosts=config.allow_private_clone_hosts,
         allow_loopback_clone_hosts=config.allow_loopback_clone_hosts,

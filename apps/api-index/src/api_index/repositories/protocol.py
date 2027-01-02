@@ -9,8 +9,10 @@ from typing import Any, Protocol
 from factory_core.db.types import (
     ApiTokenRecord,
     AuditEventRecord,
+    CredentialAuthKind,
     DiscoveryForgeKind,
     DiscoverySourceRecord,
+    ForgeCredentialRecord,
     ForgeKind,
     IndexJobRecord,
     JobStatus,
@@ -75,6 +77,7 @@ class ApiIndexRepository(Protocol):
         github_app_installation_id: int | None = None,
         github_app_private_key_env: str | None = None,
         github_app_private_key_file: str | None = None,
+        credential_profile_id: int | None = None,
     ) -> RepoRecord:
         """Register a new repository, raising ValueError if (forge, slug) already exists."""
         ...
@@ -148,6 +151,8 @@ class ApiIndexRepository(Protocol):
         clear_github_app_private_key_env: bool = False,
         github_app_private_key_file: str | None = None,
         clear_github_app_private_key_file: bool = False,
+        credential_profile_id: int | None = None,
+        clear_credential_profile_id: bool = False,
     ) -> RepoRecord:
         """Update repository attributes by ID, raising KeyError if not found."""
         ...
@@ -337,6 +342,72 @@ class ApiIndexRepository(Protocol):
         """List audit events ordered newest-first."""
         ...
 
+    # --- Forge Credential Profiles ---
+    async def create_forge_credential(
+        self,
+        *,
+        name: str,
+        forge: DiscoveryForgeKind,
+        auth_kind: CredentialAuthKind,
+        api_base_url: str | None = None,
+        token_env: str | None = None,
+        github_app_id: int | None = None,
+        github_app_installation_id: int | None = None,
+        github_app_private_key_env: str | None = None,
+        github_app_private_key_file: str | None = None,
+    ) -> ForgeCredentialRecord:
+        """Create a reusable forge credential profile, raising ValueError on duplicate name or constraint failure."""
+        ...
+
+    async def get_forge_credential(self, credential_id: int) -> ForgeCredentialRecord | None:
+        """Fetch a forge credential profile by primary key."""
+        ...
+
+    async def list_forge_credentials(
+        self,
+        *,
+        forge: DiscoveryForgeKind | None = None,
+        auth_kind: CredentialAuthKind | None = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[ForgeCredentialRecord]:
+        """List forge credential profiles ordered by ID."""
+        ...
+
+    async def get_forge_credential_usage_counts(self, credential_ids: Sequence[int]) -> dict[int, tuple[int, int]]:
+        """Return ``{credential_id: (repos_count, discovery_sources_count)}`` for the given IDs."""
+        ...
+
+    async def get_forge_credentials_by_ids(self, credential_ids: Sequence[int]) -> dict[int, ForgeCredentialRecord]:
+        """Batch-fetch forge credential profiles keyed by ID."""
+        ...
+
+    async def update_forge_credential(
+        self,
+        credential_id: int,
+        *,
+        name: str | None = None,
+        auth_kind: CredentialAuthKind | None = None,
+        api_base_url: str | None = None,
+        clear_api_base_url: bool = False,
+        token_env: str | None = None,
+        clear_token_env: bool = False,
+        github_app_id: int | None = None,
+        clear_github_app_id: bool = False,
+        github_app_installation_id: int | None = None,
+        clear_github_app_installation_id: bool = False,
+        github_app_private_key_env: str | None = None,
+        clear_github_app_private_key_env: bool = False,
+        github_app_private_key_file: str | None = None,
+        clear_github_app_private_key_file: bool = False,
+    ) -> ForgeCredentialRecord:
+        """Partially update a forge credential profile by ID, raising KeyError if not found."""
+        ...
+
+    async def delete_forge_credential(self, credential_id: int) -> bool:
+        """Delete a forge credential profile by ID, raising CredentialInUseError if referenced."""
+        ...
+
     # --- Discovery Sources ---
     async def create_discovery_source(
         self,
@@ -345,6 +416,8 @@ class ApiIndexRepository(Protocol):
         org_or_group: str,
         api_base_url: str | None = None,
         token_env: str | None = None,
+        credential_profile_id: int | None = None,
+        webhook_token_env: str | None = None,
         webhook_secret_env: str | None = None,
         require_eidos_dir: bool = True,
         topic_filter: Sequence[str] = (),
@@ -381,6 +454,10 @@ class ApiIndexRepository(Protocol):
         clear_api_base_url: bool = False,
         token_env: str | None = None,
         clear_token_env: bool = False,
+        credential_profile_id: int | None = None,
+        clear_credential_profile_id: bool = False,
+        webhook_token_env: str | None = None,
+        clear_webhook_token_env: bool = False,
         webhook_secret_env: str | None = None,
         clear_webhook_secret_env: bool = False,
         require_eidos_dir: bool | None = None,

@@ -10,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from factory_core.db.types import POLLER_LEADER_LOCK_KEY, RepoRecord
+from factory_core.db.types import POLLER_LEADER_LOCK_KEY, ForgeCredentialRecord, RepoRecord
 from factory_core.security import match_tracked_branches, validate_branch_name
 from factory_core.storage import SnapshotStore, StorageError
 from worker_indexer.api.health import IndexerMetrics
@@ -126,6 +126,7 @@ class RepoPoller:
         *,
         default_interval_seconds: int,
         semaphore: asyncio.Semaphore,
+        credential_profile: ForgeCredentialRecord | None = None,
     ) -> tuple[str, int]:
         effective_interval = (
             repo.poll_interval_seconds if repo.poll_interval_seconds is not None else default_interval_seconds
@@ -135,11 +136,31 @@ class RepoPoller:
 
         async with semaphore:
             now = self._now()
+            if repo.credential_profile_id is not None and (
+                credential_profile is None or credential_profile.forge != repo.forge
+            ):
+                _logger.warning(
+                    "Missing or mismatched credential profile %s for repo %s (%s); backing off poll.",
+                    repo.credential_profile_id,
+                    repo.id,
+                    repo.slug,
+                )
+                backoff_sec = self._compute_failure_backoff_seconds(effective_interval, repo.poll_failure_count)
+                await self.state_store.record_repo_poll_result(
+                    repo.id,
+                    next_poll_at=now + timedelta(seconds=backoff_sec),
+                    failed=True,
+                    polled_at=now,
+                )
+                if self.metrics is not None:
+                    self.metrics.poller_checks.inc(outcome="failed")
+                return "failed", repo.id
             try:
                 remote_heads = await asyncio.to_thread(
                     self.mirror_cache.ls_remote_heads,
                     repo,
                     timeout=self.ls_remote_timeout_seconds,
+                    credential_profile=credential_profile,
                 )
             except (MirrorCacheError, OSError) as exc:
                 _logger.warning("git ls-remote --heads failed for repo %s (%s): %s", repo.id, repo.slug, exc)
@@ -286,9 +307,23 @@ class RepoPoller:
             if not due_repos:
                 return PollCycleResult(acquired_lock=True)
 
+            profile_ids = sorted(
+                {repo.credential_profile_id for repo in due_repos if repo.credential_profile_id is not None}
+            )
+            profiles_by_id = await self.state_store.get_forge_credentials_by_ids(profile_ids) if profile_ids else {}
+
             semaphore = asyncio.Semaphore(self.poll_concurrency)
             tasks = [
-                self._poll_single_repo(repo, default_interval_seconds=default_interval, semaphore=semaphore)
+                self._poll_single_repo(
+                    repo,
+                    default_interval_seconds=default_interval,
+                    semaphore=semaphore,
+                    credential_profile=(
+                        profiles_by_id.get(repo.credential_profile_id)
+                        if repo.credential_profile_id is not None
+                        else None
+                    ),
+                )
                 for repo in due_repos
             ]
             outcomes = await asyncio.gather(*tasks, return_exceptions=True)

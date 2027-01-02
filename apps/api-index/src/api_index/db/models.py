@@ -96,6 +96,63 @@ class ServerSettings(ApiIndexSQLModel, table=True):
     )
 
 
+class ForgeCredential(ApiIndexSQLModel, table=True):
+    """Reusable non-secret GitHub/GitLab PAT env-var or GitHub App credential profile."""
+
+    __tablename__ = "forge_credentials"  # type: ignore[assignment]
+    __table_args__ = (
+        UniqueConstraint("name", name="forge_credentials_name_key"),
+        CheckConstraint("btrim(name) <> ''", name="forge_credentials_name_check"),
+        CheckConstraint("forge IN ('github', 'gitlab')", name="forge_credentials_forge_check"),
+        CheckConstraint("auth_kind IN ('pat', 'github_app')", name="forge_credentials_auth_kind_check"),
+        CheckConstraint(
+            "github_app_id IS NULL OR github_app_id >= 1",
+            name="forge_credentials_github_app_id_check",
+        ),
+        CheckConstraint(
+            "github_app_installation_id IS NULL OR github_app_installation_id >= 1",
+            name="forge_credentials_github_app_installation_id_check",
+        ),
+        CheckConstraint(
+            "(auth_kind = 'pat' "
+            "AND token_env IS NOT NULL AND btrim(token_env) <> '' "
+            "AND github_app_id IS NULL "
+            "AND github_app_installation_id IS NULL "
+            "AND github_app_private_key_env IS NULL "
+            "AND github_app_private_key_file IS NULL) "
+            "OR (auth_kind = 'github_app' "
+            "AND forge = 'github' "
+            "AND token_env IS NULL "
+            "AND github_app_id IS NOT NULL "
+            "AND github_app_installation_id IS NOT NULL "
+            "AND ((github_app_private_key_env IS NOT NULL AND btrim(github_app_private_key_env) <> '' "
+            "AND github_app_private_key_file IS NULL) "
+            "OR (github_app_private_key_file IS NOT NULL AND btrim(github_app_private_key_file) <> '' "
+            "AND github_app_private_key_env IS NULL)))",
+            name="forge_credentials_config_check",
+        ),
+    )
+
+    id: int | None = Field(default=None, sa_column=Column(BigInteger(), primary_key=True, autoincrement=True))
+    name: str = Field(sa_column=Column(Text(), nullable=False))
+    forge: str = Field(sa_column=Column(Text(), nullable=False))
+    auth_kind: str = Field(sa_column=Column(Text(), nullable=False))
+    api_base_url: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    token_env: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    github_app_id: int | None = Field(default=None, sa_column=Column(BigInteger(), nullable=True))
+    github_app_installation_id: int | None = Field(default=None, sa_column=Column(BigInteger(), nullable=True))
+    github_app_private_key_env: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    github_app_private_key_file: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    created_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
+    updated_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
+
+
 class DiscoverySource(ApiIndexSQLModel, table=True):
     """GitHub Organization or GitLab Group auto-discovery configuration and sync status."""
 
@@ -112,7 +169,12 @@ class DiscoverySource(ApiIndexSQLModel, table=True):
             "AND sync_failure_count >= 0",
             name="discovery_sources_counts_check",
         ),
+        CheckConstraint(
+            "credential_profile_id IS NULL OR token_env IS NULL",
+            name="discovery_sources_credential_profile_exclusivity_check",
+        ),
         Index("idx_discovery_sources_next_sync", "enabled", "next_sync_at"),
+        Index("idx_discovery_sources_credential_profile_id", "credential_profile_id"),
     )
 
     id: int | None = Field(default=None, sa_column=Column(BigInteger(), primary_key=True, autoincrement=True))
@@ -120,6 +182,11 @@ class DiscoverySource(ApiIndexSQLModel, table=True):
     org_or_group: str = Field(sa_column=Column(Text(), nullable=False))
     api_base_url: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
     token_env: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    credential_profile_id: int | None = Field(
+        default=None,
+        sa_column=Column(BigInteger(), ForeignKey("forge_credentials.id", ondelete="RESTRICT"), nullable=True),
+    )
+    webhook_token_env: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
     webhook_secret_env: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
     require_eidos_dir: bool = Field(
         default=True, sa_column=Column(Boolean(), nullable=False, server_default=text("true"))
@@ -196,8 +263,19 @@ class Repo(ApiIndexSQLModel, table=True):
             "AND github_app_private_key_env IS NULL)))",
             name="repos_github_app_config_check",
         ),
+        CheckConstraint(
+            "credential_profile_id IS NULL OR ("
+            "forge IN ('github', 'gitlab') "
+            "AND token_env IS NULL "
+            "AND github_app_id IS NULL "
+            "AND github_app_installation_id IS NULL "
+            "AND github_app_private_key_env IS NULL "
+            "AND github_app_private_key_file IS NULL)",
+            name="repos_credential_profile_exclusivity_check",
+        ),
         Index("idx_repos_enabled", "enabled", "index_enabled"),
         Index("idx_repos_discovery_source_id", "discovery_source_id"),
+        Index("idx_repos_credential_profile_id", "credential_profile_id"),
     )
 
     id: int | None = Field(default=None, sa_column=Column(BigInteger(), primary_key=True, autoincrement=True))
@@ -215,6 +293,10 @@ class Repo(ApiIndexSQLModel, table=True):
     github_app_installation_id: int | None = Field(default=None, sa_column=Column(BigInteger(), nullable=True))
     github_app_private_key_env: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
     github_app_private_key_file: str | None = Field(default=None, sa_column=Column(Text(), nullable=True))
+    credential_profile_id: int | None = Field(
+        default=None,
+        sa_column=Column(BigInteger(), ForeignKey("forge_credentials.id", ondelete="RESTRICT"), nullable=True),
+    )
     enabled: bool = Field(default=True, sa_column=Column(Boolean(), nullable=False, server_default=text("true")))
     index_enabled: bool = Field(default=True, sa_column=Column(Boolean(), nullable=False, server_default=text("true")))
     portal_enabled: bool | None = Field(default=None, sa_column=Column(Boolean(), nullable=True))
@@ -372,6 +454,7 @@ __all__ = [
     "ApiTokenRepo",
     "AuditEvent",
     "DiscoverySource",
+    "ForgeCredential",
     "Repo",
     "ServerSettings",
     "index_jobs_table",

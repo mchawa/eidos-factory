@@ -40,6 +40,7 @@ from factory_core.db.types import (
     ApiTokenRecord,
     AuditEventRecord,
     DiscoverySourceRecord,
+    ForgeCredentialRecord,
     IndexJobRecord,
     RepoRecord,
     ServerSettingsRecord,
@@ -296,9 +297,35 @@ def _sort_branch_snapshots(
     return sorted(branch_snapshots, key=lambda snap: (snap.branch != default_branch, snap.branch))
 
 
+def serialize_forge_credential(
+    credential: ForgeCredentialRecord,
+    *,
+    repos_count: int = 0,
+    discovery_sources_count: int = 0,
+) -> dict[str, Any]:
+    """Serialize ForgeCredentialRecord for /v1/admin/credentials (refs only; zero raw tokens or PEMs)."""
+    return {
+        "id": credential.id,
+        "name": credential.name,
+        "forge": credential.forge,
+        "auth_kind": credential.auth_kind,
+        "api_base_url": credential.api_base_url,
+        "token_env": credential.token_env,
+        "github_app_id": credential.github_app_id,
+        "github_app_installation_id": credential.github_app_installation_id,
+        "github_app_private_key_env": credential.github_app_private_key_env,
+        "github_app_private_key_file": credential.github_app_private_key_file,
+        "repos_count": repos_count,
+        "discovery_sources_count": discovery_sources_count,
+        "created_at": format_iso(credential.created_at),
+        "updated_at": format_iso(credential.updated_at),
+    }
+
+
 def serialize_admin_repo(
     repo: RepoRecord,
     *,
+    credential_profile: ForgeCredentialRecord | None = None,
     latest_snapshot: SnapshotRecord | None = None,
     branch_snapshots: Sequence[SnapshotRecord] | None = None,
     snapshot_count: int | None = None,
@@ -312,6 +339,14 @@ def serialize_admin_repo(
     resolved_active_job = (
         active_job if active_job is not None else (resolved_active_jobs[0] if resolved_active_jobs else None)
     )
+    if repo.credential_profile_id is not None:
+        auth_mode = "profile"
+    elif repo.github_app_id is not None:
+        auth_mode = "github_app"
+    elif repo.token_env:
+        auth_mode = "pat"
+    else:
+        auth_mode = "none"
     payload: dict[str, Any] = {
         "id": repo.id,
         "forge": repo.forge,
@@ -319,6 +354,10 @@ def serialize_admin_repo(
         "default_branch": repo.default_branch,
         "tracked_branches": list(repo.tracked_branches),
         "clone_url": repo.clone_url,
+        "auth_mode": auth_mode,
+        "credential_profile_id": repo.credential_profile_id,
+        "credential_profile_name": credential_profile.name if credential_profile is not None else None,
+        "credential_profile_auth_kind": credential_profile.auth_kind if credential_profile is not None else None,
         "token_env": repo.token_env,
         "webhook_secret_env": repo.webhook_secret_env,
         "github_app_id": repo.github_app_id,
@@ -365,14 +404,29 @@ def serialize_admin_repo(
     return payload
 
 
-def serialize_discovery_source(source: DiscoverySourceRecord) -> dict[str, Any]:
+def serialize_discovery_source(
+    source: DiscoverySourceRecord,
+    *,
+    credential_profile: ForgeCredentialRecord | None = None,
+) -> dict[str, Any]:
     """Serialize DiscoverySourceRecord for /v1/admin/discovery-sources (env-var refs only; zero raw secrets)."""
+    if source.credential_profile_id is not None:
+        auth_mode = "profile"
+    elif source.token_env:
+        auth_mode = "pat"
+    else:
+        auth_mode = "none"
     return {
         "id": source.id,
         "forge": source.forge,
         "org_or_group": source.org_or_group,
         "api_base_url": source.api_base_url,
+        "auth_mode": auth_mode,
+        "credential_profile_id": source.credential_profile_id,
+        "credential_profile_name": credential_profile.name if credential_profile is not None else None,
+        "credential_profile_auth_kind": credential_profile.auth_kind if credential_profile is not None else None,
         "token_env": source.token_env,
+        "webhook_token_env": source.webhook_token_env,
         "webhook_secret_env": source.webhook_secret_env,
         "require_eidos_dir": source.require_eidos_dir,
         "topic_filter": list(source.topic_filter),
@@ -865,6 +919,7 @@ __all__ = [
     "serialize_audit_event",
     "serialize_client_repo",
     "serialize_discovery_source",
+    "serialize_forge_credential",
     "serialize_job",
     "serialize_retained_snapshot",
     "serialize_settings",

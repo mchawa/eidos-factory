@@ -10,8 +10,11 @@ from typing import Any
 from factory_core.db.types import (
     ApiTokenRecord,
     AuditEventRecord,
+    CredentialAuthKind,
+    CredentialInUseError,
     DiscoveryForgeKind,
     DiscoverySourceRecord,
+    ForgeCredentialRecord,
     ForgeKind,
     IndexJobRecord,
     JobStateConflictError,
@@ -29,6 +32,9 @@ from factory_core.db.types import (
     ensure_utc,
     normalize_repo_slug,
     truncate_error_message,
+    validate_credential_auth_kind,
+    validate_credential_forge,
+    validate_credential_name,
     validate_discovery_bounds,
     validate_discovery_forge,
     validate_forge,
@@ -68,12 +74,55 @@ class InMemoryApiIndexRepository:
         self._audit_seq: int = 0
         self._audits: list[AuditEventRecord] = []
 
+        self._cred_seq: int = 0
+        self._credentials: dict[int, ForgeCredentialRecord] = {}
+        self._credentials_by_name: dict[str, int] = {}
+
         self._discovery_seq: int = 0
         self._discovery_sources: dict[int, DiscoverySourceRecord] = {}
         self._discovery_by_key: dict[tuple[str, str], int] = {}
 
     def _now(self) -> datetime:
         return ensure_utc(self._clock()) or _utc_now()
+
+    def _validate_profile(
+        self,
+        *,
+        credential_profile_id: int | None,
+        forge: str,
+        label: str,
+    ) -> None:
+        if credential_profile_id is None:
+            return
+        prof = self._credentials.get(credential_profile_id)
+        if prof is None:
+            raise ValueError(f"Credential profile {credential_profile_id} not found.")
+        if prof.forge != forge:
+            raise ValueError(
+                f"Credential profile {credential_profile_id} forge '{prof.forge}' does not match {label} forge '{forge}'."
+            )
+
+    @staticmethod
+    def _check_profile_exclusivity(
+        *,
+        credential_profile_id: int | None,
+        token_env: str | None,
+        github_app_id: int | None = None,
+        github_app_installation_id: int | None = None,
+        github_app_private_key_env: str | None = None,
+        github_app_private_key_file: str | None = None,
+    ) -> None:
+        if credential_profile_id is not None and any(
+            val is not None
+            for val in (
+                token_env,
+                github_app_id,
+                github_app_installation_id,
+                github_app_private_key_env,
+                github_app_private_key_file,
+            )
+        ):
+            raise ValueError("credential_profile_id cannot be combined with inline token_env or github_app_* fields.")
 
     def set_healthy(self, healthy: bool) -> None:
         """Toggle health probe response for readiness degradation tests."""
@@ -176,6 +225,7 @@ class InMemoryApiIndexRepository:
         github_app_installation_id: int | None = None,
         github_app_private_key_env: str | None = None,
         github_app_private_key_file: str | None = None,
+        credential_profile_id: int | None = None,
     ) -> RepoRecord:
         from factory_core.security import validate_tracked_branches
 
@@ -187,6 +237,19 @@ class InMemoryApiIndexRepository:
             history_depth=history_depth,
             max_snapshots=max_snapshots,
             poll_interval_seconds=poll_interval_seconds,
+        )
+        self._check_profile_exclusivity(
+            credential_profile_id=credential_profile_id,
+            token_env=token_env,
+            github_app_id=github_app_id,
+            github_app_installation_id=github_app_installation_id,
+            github_app_private_key_env=github_app_private_key_env,
+            github_app_private_key_file=github_app_private_key_file,
+        )
+        self._validate_profile(
+            credential_profile_id=credential_profile_id,
+            forge=valid_forge,
+            label="repository",
         )
         key = (valid_forge, norm_slug)
         if key in self._repos_by_key:
@@ -219,6 +282,7 @@ class InMemoryApiIndexRepository:
             github_app_installation_id=github_app_installation_id,
             github_app_private_key_env=github_app_private_key_env,
             github_app_private_key_file=github_app_private_key_file,
+            credential_profile_id=credential_profile_id,
         )
         self._repos[record.id] = record
         self._repos_by_key[key] = record.id
@@ -239,6 +303,19 @@ class InMemoryApiIndexRepository:
             history_depth=item.history_depth,
             max_snapshots=item.max_snapshots,
             poll_interval_seconds=item.poll_interval_seconds,
+        )
+        self._check_profile_exclusivity(
+            credential_profile_id=item.credential_profile_id,
+            token_env=item.token_env,
+            github_app_id=item.github_app_id,
+            github_app_installation_id=item.github_app_installation_id,
+            github_app_private_key_env=item.github_app_private_key_env,
+            github_app_private_key_file=item.github_app_private_key_file,
+        )
+        self._validate_profile(
+            credential_profile_id=item.credential_profile_id,
+            forge=valid_forge,
+            label="repository",
         )
         key = (valid_forge, norm_slug)
         existing_id = self._repos_by_key.get(key)
@@ -261,6 +338,7 @@ class InMemoryApiIndexRepository:
                 github_app_installation_id=item.github_app_installation_id,
                 github_app_private_key_env=item.github_app_private_key_env,
                 github_app_private_key_file=item.github_app_private_key_file,
+                credential_profile_id=item.credential_profile_id,
             )
             return created, True
         existing = self._repos[existing_id]
@@ -287,6 +365,7 @@ class InMemoryApiIndexRepository:
             github_app_installation_id=item.github_app_installation_id,
             github_app_private_key_env=item.github_app_private_key_env,
             github_app_private_key_file=item.github_app_private_key_file,
+            credential_profile_id=item.credential_profile_id,
             updated_at=self._now(),
         )
         self._repos[existing_id] = updated
@@ -392,6 +471,8 @@ class InMemoryApiIndexRepository:
         clear_github_app_private_key_env: bool = False,
         github_app_private_key_file: str | None = None,
         clear_github_app_private_key_file: bool = False,
+        credential_profile_id: int | None = None,
+        clear_credential_profile_id: bool = False,
     ) -> RepoRecord:
         from factory_core.security import validate_tracked_branches
 
@@ -412,12 +493,62 @@ class InMemoryApiIndexRepository:
             next_tracked = (next_default,)
         else:
             next_tracked = existing.tracked_branches
+        next_token_env = None if clear_token_env else (token_env if token_env is not None else existing.token_env)
+        next_app_id = (
+            None if clear_github_app_id else (github_app_id if github_app_id is not None else existing.github_app_id)
+        )
+        next_inst_id = (
+            None
+            if clear_github_app_installation_id
+            else (
+                github_app_installation_id
+                if github_app_installation_id is not None
+                else existing.github_app_installation_id
+            )
+        )
+        next_key_env = (
+            None
+            if clear_github_app_private_key_env
+            else (
+                github_app_private_key_env
+                if github_app_private_key_env is not None
+                else existing.github_app_private_key_env
+            )
+        )
+        next_key_file = (
+            None
+            if clear_github_app_private_key_file
+            else (
+                github_app_private_key_file
+                if github_app_private_key_file is not None
+                else existing.github_app_private_key_file
+            )
+        )
+        next_profile_id = (
+            None
+            if clear_credential_profile_id
+            else (credential_profile_id if credential_profile_id is not None else existing.credential_profile_id)
+        )
+        self._check_profile_exclusivity(
+            credential_profile_id=next_profile_id,
+            token_env=next_token_env,
+            github_app_id=next_app_id,
+            github_app_installation_id=next_inst_id,
+            github_app_private_key_env=next_key_env,
+            github_app_private_key_file=next_key_file,
+        )
+        if not clear_credential_profile_id and credential_profile_id is not None:
+            self._validate_profile(
+                credential_profile_id=credential_profile_id,
+                forge=existing.forge,
+                label="repository",
+            )
         updated = replace(
             existing,
             default_branch=next_default,
             tracked_branches=next_tracked,
             clone_url=None if clear_clone_url else (clone_url if clone_url is not None else existing.clone_url),
-            token_env=None if clear_token_env else (token_env if token_env is not None else existing.token_env),
+            token_env=next_token_env,
             webhook_secret_env=(
                 None
                 if clear_webhook_secret_env
@@ -445,38 +576,11 @@ class InMemoryApiIndexRepository:
                 if clear_poll_interval_seconds
                 else (poll_interval_seconds if poll_interval_seconds is not None else existing.poll_interval_seconds)
             ),
-            github_app_id=(
-                None
-                if clear_github_app_id
-                else (github_app_id if github_app_id is not None else existing.github_app_id)
-            ),
-            github_app_installation_id=(
-                None
-                if clear_github_app_installation_id
-                else (
-                    github_app_installation_id
-                    if github_app_installation_id is not None
-                    else existing.github_app_installation_id
-                )
-            ),
-            github_app_private_key_env=(
-                None
-                if clear_github_app_private_key_env
-                else (
-                    github_app_private_key_env
-                    if github_app_private_key_env is not None
-                    else existing.github_app_private_key_env
-                )
-            ),
-            github_app_private_key_file=(
-                None
-                if clear_github_app_private_key_file
-                else (
-                    github_app_private_key_file
-                    if github_app_private_key_file is not None
-                    else existing.github_app_private_key_file
-                )
-            ),
+            github_app_id=next_app_id,
+            github_app_installation_id=next_inst_id,
+            github_app_private_key_env=next_key_env,
+            github_app_private_key_file=next_key_file,
+            credential_profile_id=next_profile_id,
             updated_at=self._now(),
         )
         self._repos[repo_id] = updated
@@ -987,6 +1091,169 @@ class InMemoryApiIndexRepository:
         ]
         return filtered[offset : offset + limit]
 
+    # --- Forge Credential Profiles ---
+
+    async def create_forge_credential(
+        self,
+        *,
+        name: str,
+        forge: DiscoveryForgeKind,
+        auth_kind: CredentialAuthKind,
+        api_base_url: str | None = None,
+        token_env: str | None = None,
+        github_app_id: int | None = None,
+        github_app_installation_id: int | None = None,
+        github_app_private_key_env: str | None = None,
+        github_app_private_key_file: str | None = None,
+    ) -> ForgeCredentialRecord:
+        clean_name = validate_credential_name(name)
+        valid_forge = validate_credential_forge(forge)
+        valid_kind = validate_credential_auth_kind(auth_kind)
+        if clean_name in self._credentials_by_name:
+            raise ValueError(f"Credential profile '{clean_name}' already exists.")
+        now = self._now()
+        self._cred_seq += 1
+        record = ForgeCredentialRecord(
+            id=self._cred_seq,
+            name=clean_name,
+            forge=valid_forge,
+            auth_kind=valid_kind,
+            api_base_url=api_base_url,
+            token_env=token_env,
+            github_app_id=github_app_id,
+            github_app_installation_id=github_app_installation_id,
+            github_app_private_key_env=github_app_private_key_env,
+            github_app_private_key_file=github_app_private_key_file,
+            created_at=now,
+            updated_at=now,
+        )
+        self._credentials[record.id] = record
+        self._credentials_by_name[clean_name] = record.id
+        return record
+
+    async def get_forge_credential(self, credential_id: int) -> ForgeCredentialRecord | None:
+        return self._credentials.get(credential_id)
+
+    async def list_forge_credentials(
+        self,
+        *,
+        forge: DiscoveryForgeKind | None = None,
+        auth_kind: CredentialAuthKind | None = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[ForgeCredentialRecord]:
+        rows = sorted(self._credentials.values(), key=lambda c: c.id)
+        if forge is not None:
+            valid_forge = validate_credential_forge(forge)
+            rows = [c for c in rows if c.forge == valid_forge]
+        if auth_kind is not None:
+            valid_kind = validate_credential_auth_kind(auth_kind)
+            rows = [c for c in rows if c.auth_kind == valid_kind]
+        return rows[offset : offset + limit]
+
+    async def get_forge_credential_usage_counts(self, credential_ids: Sequence[int]) -> dict[int, tuple[int, int]]:
+        unique_ids = sorted({int(cid) for cid in credential_ids})
+        if not unique_ids:
+            return {}
+        out: dict[int, tuple[int, int]] = {}
+        for cid in unique_ids:
+            repos_cnt = sum(1 for r in self._repos.values() if r.credential_profile_id == cid)
+            sources_cnt = sum(1 for s in self._discovery_sources.values() if s.credential_profile_id == cid)
+            out[cid] = (repos_cnt, sources_cnt)
+        return out
+
+    async def get_forge_credentials_by_ids(self, credential_ids: Sequence[int]) -> dict[int, ForgeCredentialRecord]:
+        return {int(cid): self._credentials[int(cid)] for cid in credential_ids if int(cid) in self._credentials}
+
+    async def update_forge_credential(
+        self,
+        credential_id: int,
+        *,
+        name: str | None = None,
+        auth_kind: CredentialAuthKind | None = None,
+        api_base_url: str | None = None,
+        clear_api_base_url: bool = False,
+        token_env: str | None = None,
+        clear_token_env: bool = False,
+        github_app_id: int | None = None,
+        clear_github_app_id: bool = False,
+        github_app_installation_id: int | None = None,
+        clear_github_app_installation_id: bool = False,
+        github_app_private_key_env: str | None = None,
+        clear_github_app_private_key_env: bool = False,
+        github_app_private_key_file: str | None = None,
+        clear_github_app_private_key_file: bool = False,
+    ) -> ForgeCredentialRecord:
+        existing = self._credentials.get(credential_id)
+        if existing is None:
+            raise KeyError(f"Credential profile {credential_id} not found.")
+        next_name = existing.name if name is None else validate_credential_name(name)
+        if next_name != existing.name and next_name in self._credentials_by_name:
+            raise ValueError(f"Credential profile name '{next_name}' already exists.")
+        next_kind = existing.auth_kind if auth_kind is None else validate_credential_auth_kind(auth_kind)
+        updated = replace(
+            existing,
+            name=next_name,
+            auth_kind=next_kind,
+            api_base_url=(
+                None if clear_api_base_url else (api_base_url if api_base_url is not None else existing.api_base_url)
+            ),
+            token_env=None if clear_token_env else (token_env if token_env is not None else existing.token_env),
+            github_app_id=(
+                None
+                if clear_github_app_id
+                else (github_app_id if github_app_id is not None else existing.github_app_id)
+            ),
+            github_app_installation_id=(
+                None
+                if clear_github_app_installation_id
+                else (
+                    github_app_installation_id
+                    if github_app_installation_id is not None
+                    else existing.github_app_installation_id
+                )
+            ),
+            github_app_private_key_env=(
+                None
+                if clear_github_app_private_key_env
+                else (
+                    github_app_private_key_env
+                    if github_app_private_key_env is not None
+                    else existing.github_app_private_key_env
+                )
+            ),
+            github_app_private_key_file=(
+                None
+                if clear_github_app_private_key_file
+                else (
+                    github_app_private_key_file
+                    if github_app_private_key_file is not None
+                    else existing.github_app_private_key_file
+                )
+            ),
+            updated_at=self._now(),
+        )
+        if next_name != existing.name:
+            self._credentials_by_name.pop(existing.name, None)
+            self._credentials_by_name[next_name] = credential_id
+        self._credentials[credential_id] = updated
+        return updated
+
+    async def delete_forge_credential(self, credential_id: int) -> bool:
+        existing = self._credentials.get(credential_id)
+        if existing is None:
+            return False
+        repos_cnt = sum(1 for r in self._repos.values() if r.credential_profile_id == credential_id)
+        sources_cnt = sum(1 for s in self._discovery_sources.values() if s.credential_profile_id == credential_id)
+        if repos_cnt > 0 or sources_cnt > 0:
+            raise CredentialInUseError(
+                f"Credential profile {credential_id} is in use by {repos_cnt} repo(s) "
+                f"and {sources_cnt} discovery source(s); reassign them before deleting."
+            )
+        self._credentials.pop(credential_id, None)
+        self._credentials_by_name.pop(existing.name, None)
+        return True
+
     # --- Discovery Sources ---
 
     async def create_discovery_source(
@@ -996,6 +1263,8 @@ class InMemoryApiIndexRepository:
         org_or_group: str,
         api_base_url: str | None = None,
         token_env: str | None = None,
+        credential_profile_id: int | None = None,
+        webhook_token_env: str | None = None,
         webhook_secret_env: str | None = None,
         require_eidos_dir: bool = True,
         topic_filter: Sequence[str] = (),
@@ -1012,6 +1281,12 @@ class InMemoryApiIndexRepository:
         clean_inc = validate_safe_regex(include_regex, label="include_regex")
         clean_exc = validate_safe_regex(exclude_regex, label="exclude_regex")
         validate_discovery_bounds(sync_interval_seconds=sync_interval_seconds)
+        self._check_profile_exclusivity(credential_profile_id=credential_profile_id, token_env=token_env)
+        self._validate_profile(
+            credential_profile_id=credential_profile_id,
+            forge=valid_forge,
+            label="discovery source",
+        )
         key = (valid_forge, norm_org)
         if key in self._discovery_by_key:
             raise ValueError(f"Discovery source '{valid_forge}:{norm_org}' already exists.")
@@ -1023,6 +1298,8 @@ class InMemoryApiIndexRepository:
             org_or_group=norm_org,
             api_base_url=api_base_url,
             token_env=token_env,
+            credential_profile_id=credential_profile_id,
+            webhook_token_env=webhook_token_env,
             webhook_secret_env=webhook_secret_env,
             require_eidos_dir=require_eidos_dir,
             topic_filter=topics,
@@ -1067,6 +1344,10 @@ class InMemoryApiIndexRepository:
         clear_api_base_url: bool = False,
         token_env: str | None = None,
         clear_token_env: bool = False,
+        credential_profile_id: int | None = None,
+        clear_credential_profile_id: bool = False,
+        webhook_token_env: str | None = None,
+        clear_webhook_token_env: bool = False,
         webhook_secret_env: str | None = None,
         clear_webhook_secret_env: bool = False,
         require_eidos_dir: bool | None = None,
@@ -1103,6 +1384,19 @@ class InMemoryApiIndexRepository:
                 else existing.exclude_regex
             )
         )
+        next_token_env = None if clear_token_env else (token_env if token_env is not None else existing.token_env)
+        next_profile_id = (
+            None
+            if clear_credential_profile_id
+            else (credential_profile_id if credential_profile_id is not None else existing.credential_profile_id)
+        )
+        self._check_profile_exclusivity(credential_profile_id=next_profile_id, token_env=next_token_env)
+        if not clear_credential_profile_id and credential_profile_id is not None:
+            self._validate_profile(
+                credential_profile_id=credential_profile_id,
+                forge=existing.forge,
+                label="discovery source",
+            )
         now = self._now()
         new_enabled = existing.enabled if enabled is None else enabled
         new_interval = existing.sync_interval_seconds if sync_interval_seconds is None else sync_interval_seconds
@@ -1114,7 +1408,13 @@ class InMemoryApiIndexRepository:
             api_base_url=None
             if clear_api_base_url
             else (api_base_url if api_base_url is not None else existing.api_base_url),
-            token_env=None if clear_token_env else (token_env if token_env is not None else existing.token_env),
+            token_env=next_token_env,
+            credential_profile_id=next_profile_id,
+            webhook_token_env=(
+                None
+                if clear_webhook_token_env
+                else (webhook_token_env if webhook_token_env is not None else existing.webhook_token_env)
+            ),
             webhook_secret_env=(
                 None
                 if clear_webhook_secret_env

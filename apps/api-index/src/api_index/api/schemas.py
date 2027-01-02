@@ -20,7 +20,14 @@ from pydantic import (
     model_validator,
 )
 
-from factory_core.db.types import VALID_TOKEN_ROLES, VALID_TOKEN_SCOPE_MODES, validate_forge
+from factory_core.db.types import (
+    VALID_TOKEN_ROLES,
+    VALID_TOKEN_SCOPE_MODES,
+    validate_credential_auth_kind,
+    validate_credential_forge,
+    validate_credential_name,
+    validate_forge,
+)
 from factory_core.security import (
     INT64_MAX,
     MAX_TRACKED_BRANCHES,
@@ -133,6 +140,7 @@ class RepoCreateRequest(BaseModel):
     clone_url: StrictStr | None = None
     token_env: StrictStr | None = None
     webhook_secret_env: StrictStr | None = None
+    credential_profile_id: StrictInt | None = Field(default=None, ge=1, le=INT64_MAX)
     github_app_id: StrictInt | None = Field(default=None, ge=1, le=INT64_MAX)
     github_app_installation_id: StrictInt | None = Field(default=None, ge=1, le=INT64_MAX)
     github_app_private_key_env: StrictStr | None = None
@@ -199,6 +207,7 @@ class RepoUpdateRequest(BaseModel):
     clone_url: StrictStr | None = None
     token_env: StrictStr | None = None
     webhook_secret_env: StrictStr | None = None
+    credential_profile_id: StrictInt | None = Field(default=None, ge=1, le=INT64_MAX)
     github_app_id: StrictInt | None = Field(default=None, ge=1, le=INT64_MAX)
     github_app_installation_id: StrictInt | None = Field(default=None, ge=1, le=INT64_MAX)
     github_app_private_key_env: StrictStr | None = None
@@ -429,7 +438,9 @@ class DiscoverySourceCreateRequest(BaseModel):
     forge: StrictStr
     org_or_group: StrictStr
     api_base_url: StrictStr | None = None
+    credential_profile_id: StrictInt | None = Field(default=None, ge=1, le=INT64_MAX)
     token_env: StrictStr | None = None
+    webhook_token_env: StrictStr | None = None
     webhook_secret_env: StrictStr | None = None
     require_eidos_dir: StrictBool = True
     topic_filter: list[StrictStr] | None = Field(default_factory=list)
@@ -439,6 +450,13 @@ class DiscoverySourceCreateRequest(BaseModel):
     auto_provision_webhook: StrictBool = False
     sync_interval_seconds: StrictInt = Field(default=3600, ge=0, le=86_400)
     enabled: StrictBool = True
+
+    @field_validator("api_base_url", "token_env", "webhook_token_env", "webhook_secret_env")
+    @classmethod
+    def _reject_raw_pem(cls, value: str | None) -> str | None:
+        if value is not None and contains_pem_material(value):
+            raise ValueError("Credential references must not contain raw private key or PEM material.")
+        return value
 
     @field_validator("forge")
     @classmethod
@@ -500,7 +518,9 @@ class DiscoverySourceUpdateRequest(BaseModel):
     forge: StrictStr | None = None
     org_or_group: StrictStr | None = None
     api_base_url: StrictStr | None = None
+    credential_profile_id: StrictInt | None = Field(default=None, ge=1, le=INT64_MAX)
     token_env: StrictStr | None = None
+    webhook_token_env: StrictStr | None = None
     webhook_secret_env: StrictStr | None = None
     require_eidos_dir: StrictBool | None = None
     topic_filter: list[StrictStr] | None = None
@@ -510,6 +530,13 @@ class DiscoverySourceUpdateRequest(BaseModel):
     auto_provision_webhook: StrictBool | None = None
     sync_interval_seconds: StrictInt | None = Field(default=None, ge=0, le=86_400)
     enabled: StrictBool | None = None
+
+    @field_validator("api_base_url", "token_env", "webhook_token_env", "webhook_secret_env")
+    @classmethod
+    def _reject_raw_pem(cls, value: str | None) -> str | None:
+        if value is not None and contains_pem_material(value):
+            raise ValueError("Credential references must not contain raw private key or PEM material.")
+        return value
 
     @field_validator("forge")
     @classmethod
@@ -552,6 +579,98 @@ class DiscoverySourceUpdateRequest(BaseModel):
         return value
 
 
+class ForgeCredentialCreateRequest(BaseModel):
+    """Request schema for POST /v1/admin/credentials."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    name: StrictStr
+    forge: StrictStr
+    auth_kind: StrictStr
+    api_base_url: StrictStr | None = None
+    token_env: StrictStr | None = None
+    github_app_id: StrictInt | None = Field(default=None, ge=1, le=INT64_MAX)
+    github_app_installation_id: StrictInt | None = Field(default=None, ge=1, le=INT64_MAX)
+    github_app_private_key_env: StrictStr | None = None
+    github_app_private_key_file: StrictStr | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name_field(cls, value: str) -> str:
+        return validate_credential_name(value)
+
+    @field_validator("forge")
+    @classmethod
+    def _validate_forge_field(cls, value: str) -> str:
+        return validate_credential_forge(value.strip().lower())
+
+    @field_validator("auth_kind")
+    @classmethod
+    def _validate_auth_kind_field(cls, value: str) -> str:
+        return validate_credential_auth_kind(value.strip().lower())
+
+    @field_validator(
+        "api_base_url",
+        "token_env",
+        "github_app_private_key_env",
+        "github_app_private_key_file",
+    )
+    @classmethod
+    def _reject_raw_pem(cls, value: str | None) -> str | None:
+        if value is not None and contains_pem_material(value):
+            raise ValueError("Credential references must not contain raw private key or PEM material.")
+        return value
+
+
+class ForgeCredentialUpdateRequest(BaseModel):
+    """Partial update request schema for PATCH /v1/admin/credentials/{credential_id}."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    name: StrictStr | None = None
+    forge: StrictStr | None = None
+    auth_kind: StrictStr | None = None
+    api_base_url: StrictStr | None = None
+    token_env: StrictStr | None = None
+    github_app_id: StrictInt | None = Field(default=None, ge=1, le=INT64_MAX)
+    github_app_installation_id: StrictInt | None = Field(default=None, ge=1, le=INT64_MAX)
+    github_app_private_key_env: StrictStr | None = None
+    github_app_private_key_file: StrictStr | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name_field(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_credential_name(value)
+
+    @field_validator("forge")
+    @classmethod
+    def _validate_forge_field(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_credential_forge(value.strip().lower())
+
+    @field_validator("auth_kind")
+    @classmethod
+    def _validate_auth_kind_field(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_credential_auth_kind(value.strip().lower())
+
+    @field_validator(
+        "api_base_url",
+        "token_env",
+        "github_app_private_key_env",
+        "github_app_private_key_file",
+    )
+    @classmethod
+    def _reject_raw_pem(cls, value: str | None) -> str | None:
+        if value is not None and contains_pem_material(value):
+            raise ValueError("Credential references must not contain raw private key or PEM material.")
+        return value
+
+
 __all__ = [
     "MAX_EMBED_TEXTS",
     "MAX_EMBED_TEXT_CHARS",
@@ -560,6 +679,8 @@ __all__ = [
     "DiscoverySourceUpdateRequest",
     "EmbedRequest",
     "EmbedResponse",
+    "ForgeCredentialCreateRequest",
+    "ForgeCredentialUpdateRequest",
     "HealthResponse",
     "PortalTicketRequest",
     "ReadyResponse",

@@ -16,8 +16,9 @@ from collections import OrderedDict
 from collections.abc import Collection, Generator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from factory_core.db.types import RepoRecord
+from factory_core.db.types import ForgeCredentialRecord, RepoRecord
 from factory_core.security import (
     GitHubAppAuthConfig,
     default_clone_url_for_repo,
@@ -25,8 +26,10 @@ from factory_core.security import (
     redact_secret,
     redact_secrets,
     resolve_secret_env,
+    validate_auth_profile_exclusivity,
     validate_branch_name,
     validate_clone_url,
+    validate_forge_credential_profile,
     validate_github_app_config,
     validate_secret_env_ref,
 )
@@ -337,16 +340,89 @@ class MirrorCache:
             )
         )
 
+    @staticmethod
+    def _normalize_profile_github_api_base(api_base_url: str) -> str:
+        cleaned = api_base_url.strip().rstrip("/")
+        parsed = urlsplit(cleaned)
+        hostname = (parsed.hostname or "").lower().rstrip(".")
+        if hostname == "github.com":
+            return "https://api.github.com"
+        if hostname == "api.github.com" or (hostname.startswith("api.") and hostname.endswith(".ghe.com")):
+            return cleaned
+        if not parsed.path or parsed.path == "/":
+            return f"{cleaned}/api/v3"
+        return cleaned
+
     def _resolve_repo_credentials(
         self,
         repo: RepoRecord,
         *,
         remote_fetch: bool,
         is_local_source: bool,
+        credential_profile: ForgeCredentialRecord | None = None,
     ) -> tuple[str, GitHubAppAuthConfig | None, str | None, bool]:
-        """Resolve PAT or GitHub App installation token for remote git operations."""
+        """Resolve PAT or GitHub App installation token from credential_profile or inline repo fields."""
         if not remote_fetch or is_local_source:
             return "", None, None, False
+
+        if repo.credential_profile_id is not None:
+            if credential_profile is None or credential_profile.id != repo.credential_profile_id:
+                raise MirrorCacheError(
+                    f"Credential profile {repo.credential_profile_id} could not be resolved "
+                    f"for repo {repo.id} ({repo.slug})."
+                )
+            try:
+                validate_auth_profile_exclusivity(
+                    forge=repo.forge,
+                    credential_profile_id=repo.credential_profile_id,
+                    credential_profile_forge=credential_profile.forge,
+                    token_env=repo.token_env,
+                    app_id=repo.github_app_id,
+                    installation_id=repo.github_app_installation_id,
+                    private_key_env=repo.github_app_private_key_env,
+                    private_key_file=repo.github_app_private_key_file,
+                )
+                norm_api_base, norm_token_env, app_config = validate_forge_credential_profile(
+                    forge=credential_profile.forge,
+                    auth_kind=credential_profile.auth_kind,
+                    api_base_url=credential_profile.api_base_url,
+                    token_env=credential_profile.token_env,
+                    app_id=credential_profile.github_app_id,
+                    installation_id=credential_profile.github_app_installation_id,
+                    private_key_env=credential_profile.github_app_private_key_env,
+                    private_key_file=credential_profile.github_app_private_key_file,
+                    allowed_envs=self.allowed_secret_envs,
+                    allowed_secret_file_dirs=self.allowed_secret_file_dirs,
+                    allow_private_host=self.allow_private_host,
+                    allow_loopback=self.allow_loopback,
+                )
+                if app_config is not None:
+                    api_base = (
+                        self._normalize_profile_github_api_base(norm_api_base)
+                        if norm_api_base
+                        else github_api_base_url(
+                            repo.clone_url,
+                            allow_private_host=self.allow_private_host,
+                            allow_loopback=self.allow_loopback,
+                        )
+                    )
+                    token, from_cache = self.github_app_token_manager.get_installation_token(
+                        app_config,
+                        api_base_url=api_base,
+                    )
+                    return token, app_config, api_base, from_cache
+                assert norm_token_env is not None
+                token = resolve_secret_env(
+                    norm_token_env,
+                    host_env=self._host_env,
+                    allowed_envs=self.allowed_secret_envs,
+                )
+                return token, None, None, False
+            except (ValueError, KeyError, GitHubAppAuthError) as exc:
+                raise MirrorCacheError(
+                    f"Credential profile {credential_profile.id} resolution failed "
+                    f"for repo {repo.id} ({repo.slug}): {exc}"
+                ) from exc
 
         has_github_app = any(
             value is not None
@@ -479,6 +555,7 @@ class MirrorCache:
         timeout: int | None = None,
         remote_fetch: bool = False,
         is_local_source: bool = False,
+        credential_profile: ForgeCredentialRecord | None = None,
     ) -> str:
         """Execute git with hardened flags, validated ephemeral 0o700 GIT_ASKPASS, and secret redaction."""
         for attempt in range(2):
@@ -486,6 +563,7 @@ class MirrorCache:
                 repo,
                 remote_fetch=remote_fetch,
                 is_local_source=is_local_source,
+                credential_profile=credential_profile,
             )
             returncode, stdout_text, stderr_text = self._exec_git_once(
                 args,
@@ -529,6 +607,7 @@ class MirrorCache:
         repo: RepoRecord,
         *,
         timeout: int = 30,
+        credential_profile: ForgeCredentialRecord | None = None,
     ) -> dict[str, str]:
         """Query all remote branch refs via hardened git ls-remote --heads."""
         source, is_local_source = resolve_repo_clone_source(
@@ -543,6 +622,7 @@ class MirrorCache:
             timeout=timeout,
             remote_fetch=True,
             is_local_source=is_local_source,
+            credential_profile=credential_profile,
         )
         heads: dict[str, str] = {}
         prefix = "refs/heads/"
@@ -567,6 +647,7 @@ class MirrorCache:
         *,
         branch: str | None = None,
         timeout: int = 30,
+        credential_profile: ForgeCredentialRecord | None = None,
     ) -> str | None:
         """Query remote branch HEAD commit SHA via hardened git ls-remote."""
         source, is_local_source = resolve_repo_clone_source(
@@ -587,6 +668,7 @@ class MirrorCache:
             timeout=timeout,
             remote_fetch=True,
             is_local_source=is_local_source,
+            credential_profile=credential_profile,
         )
         for line in output.splitlines():
             parts = line.split("\t", 1)
@@ -601,6 +683,7 @@ class MirrorCache:
         requested_sha: str | None = None,
         branch: str | None = None,
         history_depth: int = 500,
+        credential_profile: ForgeCredentialRecord | None = None,
     ) -> tuple[Path, str, bool, list[int]]:
         """Sync shallow bare mirror for repo and resolve target commit SHA + branch-head flag."""
         if isinstance(history_depth, bool) or history_depth < 1:
@@ -636,6 +719,7 @@ class MirrorCache:
             repo=repo,
             remote_fetch=True,
             is_local_source=is_local_source,
+            credential_profile=credential_profile,
         )
 
         if requested_sha:
@@ -649,6 +733,7 @@ class MirrorCache:
                     repo=repo,
                     remote_fetch=True,
                     is_local_source=is_local_source,
+                    credential_profile=credential_profile,
                 )
                 resolved = self.run_git(["rev-parse", "--verify", f"{safe_req}^{{commit}}"], cwd=mirror, repo=repo)
             resolved_sha = validate_commit_sha(resolved)
@@ -705,6 +790,7 @@ class MirrorCache:
         requested_sha: str | None = None,
         branch: str | None = None,
         history_depth: int = 500,
+        credential_profile: ForgeCredentialRecord | None = None,
     ) -> Generator[CheckedOutWorktree]:
         """Pin repo mirror, sync shallow mirror, check out ephemeral detached worktree, and clean up in finally."""
         self._pin_repo(repo.id)
@@ -716,6 +802,7 @@ class MirrorCache:
                 requested_sha=requested_sha,
                 branch=target_branch,
                 history_depth=history_depth,
+                credential_profile=credential_profile,
             )
             with self.checkout_worktree(repo, mirror, resolved_sha) as wt_dir:
                 yield CheckedOutWorktree(

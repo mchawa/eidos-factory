@@ -561,12 +561,26 @@ class IncrementalSnapshotBuilder:
             else (settings.portal_enabled if settings is not None else False)
         )
 
+        credential_profile = None
+        if repo.credential_profile_id is not None:
+            credential_profile = await self.state_store.get_forge_credential(repo.credential_profile_id)
+            if credential_profile is None:
+                raise SnapshotBuildError(
+                    f"Credential profile {repo.credential_profile_id} referenced by repo '{repo.slug}' was not found."
+                )
+            if credential_profile.forge != repo.forge:
+                raise SnapshotBuildError(
+                    f"Credential profile {credential_profile.id} forge '{credential_profile.forge}' "
+                    f"does not match repo '{repo.slug}' forge '{repo.forge}'."
+                )
+
         def _acquire_and_hold() -> contextlib.AbstractContextManager[object]:
             return self.mirror_cache.acquire_worktree(
                 repo,
                 requested_sha=requested_sha,
                 branch=branch,
                 history_depth=history_depth,
+                credential_profile=credential_profile,
             )
 
         ctx = _acquire_and_hold()

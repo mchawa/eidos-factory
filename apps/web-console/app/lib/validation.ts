@@ -512,3 +512,27 @@ export function validateSecretFileRef(
   }
   return { ok: true, value: trimmed };
 }
+
+const CREDENTIAL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._ -]{0,119}$/;
+
+/**
+ * Validates a reusable forge credential profile name (1..120 chars, slug/label safe, no PEM material).
+ */
+export function validateCredentialName(
+  raw: string | null | undefined,
+): { ok: true; value: string } | { ok: false; error: string } {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed || trimmed.length > 120) {
+    return { ok: false, error: "Credential profile name is required (1..120 characters)." };
+  }
+  if (containsPemMaterial(trimmed)) {
+    return { ok: false, error: "Credential profile name must not contain raw private key or PEM material." };
+  }
+  if (!CREDENTIAL_NAME_RE.test(trimmed)) {
+    return {
+      ok: false,
+      error: "Credential profile name must start with a letter or digit and contain only letters, digits, spaces, '.', '_', or '-'.",
+    };
+  }
+  return { ok: true, value: trimmed };
+}

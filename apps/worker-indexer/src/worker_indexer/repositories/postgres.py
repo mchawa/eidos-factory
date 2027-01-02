@@ -20,6 +20,7 @@ from factory_core.db.engine import (
     create_session_factory,
     discovery_source_to_record,
     enqueue_index_job_in_session,
+    forge_credential_to_record,
     job_to_record,
     poll_state_to_record,
     repo_to_record,
@@ -29,6 +30,7 @@ from factory_core.db.engine import (
 from factory_core.db.types import (
     POLLER_LEADER_LOCK_KEY,
     DiscoverySourceRecord,
+    ForgeCredentialRecord,
     ForgeKind,
     IndexJobRecord,
     QueueStats,
@@ -46,6 +48,7 @@ from worker_indexer.db.models import (
     API_TOKENS_TABLE,
     AUDIT_EVENTS_TABLE,
     DISCOVERY_SOURCES_TABLE,
+    FORGE_CREDENTIALS_TABLE,
     REPOS_TABLE,
     SERVER_SETTINGS_TABLE,
     IndexJob,
@@ -79,6 +82,7 @@ _REPO_WITH_POLL_COLS = (
     REPOS_TABLE.c.max_snapshots,
     REPOS_TABLE.c.poll_interval_seconds,
     REPOS_TABLE.c.discovery_source_id,
+    REPOS_TABLE.c.credential_profile_id,
     REPOS_TABLE.c.created_at,
     REPOS_TABLE.c.updated_at,
     REPOS_TABLE.c.github_app_id,
@@ -912,6 +916,23 @@ class PostgresWorkerIndexerRepository:
             jobs_cancelled=counts["cancelled"],
         )
 
+    # --- Forge Credential Profiles (Read-Only) ---
+
+    async def get_forge_credential(self, credential_id: int) -> ForgeCredentialRecord | None:
+        stmt = select(FORGE_CREDENTIALS_TABLE).where(FORGE_CREDENTIALS_TABLE.c.id == credential_id)
+        async with self._open_session() as session:
+            row = (await session.execute(stmt)).mappings().one_or_none()
+            return forge_credential_to_record(row) if row is not None else None
+
+    async def get_forge_credentials_by_ids(self, credential_ids: Sequence[int]) -> dict[int, ForgeCredentialRecord]:
+        unique_ids = sorted({int(cid) for cid in credential_ids})
+        if not unique_ids:
+            return {}
+        stmt = select(FORGE_CREDENTIALS_TABLE).where(FORGE_CREDENTIALS_TABLE.c.id.in_(unique_ids))
+        async with self._open_session() as session:
+            rows = (await session.execute(stmt)).mappings().all()
+            return {int(r["id"]): forge_credential_to_record(r) for r in rows}
+
     # --- Discovery Sources ---
 
     async def list_discovery_sources_due_for_sync(
@@ -965,10 +986,12 @@ class PostgresWorkerIndexerRepository:
         token_env: str | None,
         webhook_secret_env: str | None,
         default_index_enabled: bool,
+        credential_profile_id: int | None = None,
     ) -> DiscoveredRepoUpsertResult:
         valid_forge = validate_forge(forge)
         norm_slug = normalize_repo_slug(slug)
         clean_branch = default_branch.strip() or "main"
+        insert_token_env = None if credential_profile_id is not None else token_env
         now = _utc_now()
         async with self._open_session() as session, session.begin():
             insert_stmt = (
@@ -979,7 +1002,8 @@ class PostgresWorkerIndexerRepository:
                     default_branch=clean_branch,
                     tracked_branches=[clean_branch],
                     clone_url=clone_url,
-                    token_env=token_env,
+                    token_env=insert_token_env,
+                    credential_profile_id=credential_profile_id,
                     webhook_secret_env=webhook_secret_env,
                     enabled=True,
                     index_enabled=default_index_enabled,
@@ -1010,11 +1034,24 @@ class PostgresWorkerIndexerRepository:
                 return DiscoveredRepoUpsertResult(repo=existing_rec, outcome="skipped_manual")
 
             was_disabled = not existing_rec.enabled
-            effective_token_env = existing_rec.token_env if existing_rec.github_app_id is not None else token_env
+            has_manual_override = (
+                existing_rec.github_app_id is not None or existing_rec.credential_profile_id is not None
+            )
+            if has_manual_override:
+                effective_profile_id = existing_rec.credential_profile_id
+                effective_token_env = existing_rec.token_env
+            elif credential_profile_id is not None:
+                effective_profile_id = credential_profile_id
+                effective_token_env = None
+            else:
+                effective_profile_id = None
+                effective_token_env = token_env
+
             metadata_changed = (
                 existing_rec.default_branch != clean_branch
                 or existing_rec.clone_url != clone_url
                 or existing_rec.token_env != effective_token_env
+                or existing_rec.credential_profile_id != effective_profile_id
                 or existing_rec.webhook_secret_env != webhook_secret_env
             )
             if not was_disabled and not metadata_changed:
@@ -1029,6 +1066,7 @@ class PostgresWorkerIndexerRepository:
                             default_branch=clean_branch,
                             clone_url=clone_url,
                             token_env=effective_token_env,
+                            credential_profile_id=effective_profile_id,
                             webhook_secret_env=webhook_secret_env,
                             enabled=True,
                             updated_at=now,

@@ -44,6 +44,7 @@ _TEST_DB_URL = os.environ.get("EIDOS_FACTORY_TEST_DATABASE_URL", "").strip()
 _SIBLING_EXCLUDE_TABLES = frozenset(
     {
         "server_settings",
+        "forge_credentials",
         "repos",
         "discovery_sources",
         "api_tokens",
@@ -151,6 +152,7 @@ def test_worker_indexer_alembic_migrations_offline_sql_and_model_parity(monkeypa
     expected_tables = ("snapshots", "index_jobs", "repo_poll_state")
     forbidden_api_tables = (
         "server_settings",
+        "forge_credentials",
         "repos",
         "discovery_sources",
         "api_tokens",
@@ -305,12 +307,29 @@ def test_worker_indexer_alembic_migrations_offline_sql_and_model_parity(monkeypa
     assert no_arg_proc.returncode == 2
     assert "Usage:" in no_arg_proc.stderr
 
-    # 7. Env override & lazy db.__getattr__
+    # 7. Env override & lazy db.__getattr__ + explicit Core table typing for forge_credentials
     monkeypatch.setenv("WORKER_INDEXER_ALEMBIC_INI", str(ini_path))
     assert resolve_alembic_ini() == ini_path
     import worker_indexer.db as db_pkg
+    from worker_indexer.db.models import DISCOVERY_SOURCES_TABLE, FORGE_CREDENTIALS_TABLE, REPOS_TABLE
 
     assert db_pkg.VERSION_TABLE == VERSION_TABLE
+    assert set(FORGE_CREDENTIALS_TABLE.columns.keys()) == {
+        "id",
+        "name",
+        "forge",
+        "auth_kind",
+        "api_base_url",
+        "token_env",
+        "github_app_id",
+        "github_app_installation_id",
+        "github_app_private_key_env",
+        "github_app_private_key_file",
+        "created_at",
+        "updated_at",
+    }
+    assert "credential_profile_id" in REPOS_TABLE.columns
+    assert {"credential_profile_id", "webhook_token_env"}.issubset(DISCOVERY_SOURCES_TABLE.columns.keys())
     with pytest.raises(AttributeError):
         _ = db_pkg.nonexistent_attr
 

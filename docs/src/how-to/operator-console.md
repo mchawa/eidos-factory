@@ -15,8 +15,8 @@ Navigate to `/login` and authenticate with either:
 
 The root route `/` combines overview KPIs with the paginated, searchable repository catalog:
 
-- **Single Repo Registration**: Click **Add Repository**, select the forge (`github`, `gitlab`, or `bare_git`), enter `owner/repo` slug (lowercase), default branch, comma-separated `tracked_branches` (exact branch names or case-sensitive globs such as `main, release/*`, auto-synced when editing a single-branch repo's default branch), optional custom HTTPS `clone_url`, and optional env-var references (`token_env`, `webhook_secret_env` — raw credentials are never stored in PostgreSQL).
-- **Bulk JSON/YAML Import (100+ Repos)**: Click **Bulk Import** and paste a JSON or YAML list (including inline `[...]` or multi-line YAML block lists for `tracked_branches`) of up to 500 repositories (with optional `trigger_rebuild: true`). Omitting `tracked_branches` preserves existing branch patterns on update; explicit `[]` resets to `[default_branch]`. The Console posts to `POST /v1/admin/repos/bulk` and reports created/updated counts and enqueued jobs.
+- **Single Repo Registration**: Click **Add Repository**, select the forge (`github`, `gitlab`, or `bare_git`), enter `owner/repo` slug (lowercase), default branch, comma-separated `tracked_branches` (exact branch names or case-sensitive globs such as `main, release/*`, auto-synced when editing a single-branch repo's default branch), optional custom HTTPS `clone_url`, optional `webhook_secret_env`, and choose an auth mode (**None**, **Credential Profile** matching the repo forge, **Inline PAT (`token_env`)**, or **Inline GitHub App** with `app_id`, `installation_id`, and env-var or secret-file key ref — raw credentials are never stored in PostgreSQL).
+- **Bulk JSON/YAML Import (100+ Repos)**: Click **Bulk Import** and paste a JSON or YAML list (including inline `[...]` or multi-line YAML block lists for `tracked_branches`) of up to 500 repositories (with optional `trigger_rebuild: true` and `credential_profile_id`). Omitting `tracked_branches` preserves existing branch patterns on update; explicit `[]` resets to `[default_branch]`. The Console posts to `POST /v1/admin/repos/bulk` and reports created/updated counts and enqueued jobs.
 - **Trigger Per-Branch Rebuilds & Monitor Active Jobs**: Click **Rebuild Now** for the default branch or the per-branch rebuild icon on any tracked branch row (`POST /v1/admin/repos/{repo_id}/rebuild` with optional `branch`). All concurrent queued/running branch jobs appear inline via `active_jobs`, disabling duplicate rebuild triggers per branch while active.
 - **Developer Snippets**: Select any repository to copy ready-to-paste `eidos/eidos.yaml` client configuration and GitHub/GitLab webhook URLs.
 
@@ -40,13 +40,16 @@ Issue least-privilege credentials instead of sharing `ADMIN_API_TOKEN`:
 2. Copy the **reveal-once** `plaintext_token` (`eidos_rk_...` or `eidos_ak_...`) from the confirmation banner. PostgreSQL stores only its SHA-256 hex digest and short prefix.
 3. Click **Revoke** to immediately invalidate leaked or expired credentials without restarting any service.
 
-## 5. Tune Settings, Manage Auto-Discovery & Review Audit Trail (`/settings`)
+## 5. Tune Settings, Manage Credentials & Auto-Discovery, and Review Audit Trail (`/settings`)
 
 - **Settings & Audit tab**:
   - Update singleton `server_settings`: `enable_embeddings`, `default_history_depth`, `default_max_snapshots`, `default_poll_interval_seconds`, `public_api_url`, `default_rate_limit_rpm`, `presigned_redirect_enabled`, and `presigned_ttl_seconds`.
   - Check live health cards for **PostgreSQL 18**, **RustFS / S3 Object Storage**, and **`svc-embed`** (ready workers, loaded model ID, and embedding dimension).
   - Filter the append-only `audit_events` log by actor, action, or target type.
-- **Discovery Sources tab**:
-  - Click **Add Source** to register a GitHub Organization or GitLab Group (including nested subgroups and optional self-hosted `api_base_url`), env-var credential references (`token_env`, `webhook_secret_env`), `eidos/` requirement, topic filter, ReDoS-validated `include_regex`/`exclude_regex`, default indexing toggle, optional webhook auto-provisioning, and periodic sync interval (`0` for manual-only or `60..86400`s).
+- **Credentials tab** (`?tab=credentials`):
+  - Create, edit, and delete reusable **Forge Credential Profiles** (`PAT` env-var ref or `GitHub App` `app_id`, `installation_id`, key env-var **or** secret-file ref, and optional `api_base_url`).
+  - Inspect how many repositories and discovery sources currently reference each profile; deleting an in-use profile fails cleanly with `409 Conflict` until dependents are reassigned.
+- **Discovery Sources tab** (`?tab=discovery`):
+  - Click **Add Source** to register a GitHub Organization or GitLab Group (including nested subgroups and optional self-hosted `api_base_url`), choosing either a matching-forge **Credential Profile** (`credential_profile_id`, including GitHub App profiles for App-based Org auto-discovery) or an inline `token_env`, plus optional least-privilege `webhook_token_env`, `webhook_secret_env`, `eidos/` requirement, topic filter, ReDoS-validated `include_regex`/`exclude_regex`, default indexing toggle, optional webhook auto-provisioning, and periodic sync interval (`0` for manual-only or `60..86400`s).
   - Click the **Edit** button on any row to modify settings or clear optional fields (sending explicit `null`/`[]` values via `PATCH /v1/admin/discovery-sources/{source_id}`).
   - Click **Sync Now** (`POST /v1/admin/discovery-sources/{source_id}/sync`) to queue an immediate out-of-band discovery run, **Pause / Resume** to toggle periodic scheduling, or **Delete** (confirming via dialog; previously discovered repositories and audit history are preserved).
