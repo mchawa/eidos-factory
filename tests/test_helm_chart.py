@@ -15,6 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 CHART_DIR = REPO_ROOT / "deploy" / "helm" / "eidos-factory"
 TEMPLATES_DIR = CHART_DIR / "templates"
 DASHBOARD_PATH = CHART_DIR / "dashboards" / "eidos-factory-overview.json"
+LOGS_DASHBOARD_PATH = CHART_DIR / "dashboards" / "eidos-factory-logs.json"
 
 _PROM_KEYWORDS = frozenset(
     {
@@ -257,6 +258,14 @@ def _extract_helper_static_lines() -> dict[str, str]:
     return {
         "eidos-factory.metadataLabels": _expand_body(defs["eidos-factory.metadataLabels"]),
         "eidos-factory.labels": _expand_body(defs["eidos-factory.labels"]),
+        "eidos-factory.mergedLabels": (
+            'app.kubernetes.io/instance: "placeholder"\n'
+            'app.kubernetes.io/managed-by: "Helm"\n'
+            'app.kubernetes.io/name: "eidos-factory"\n'
+            'app.kubernetes.io/part-of: "eidos-factory"\n'
+            'app.kubernetes.io/version: "0.1.0"\n'
+            'helm.sh/chart: "eidos-factory-0.1.0"'
+        ),
         "eidos-factory.selectorLabels": _expand_body(defs["eidos-factory.selectorLabels"]),
         "eidos-factory.commonAnnotations": "common.example/owner: platform",
         "eidos-factory.dnsEgressRule": (
@@ -407,9 +416,32 @@ def test_helm_chart_metadata_values_schema_and_configmap_parity() -> None:
             **values,
             "monitoring": {
                 **values["monitoring"],
+                "vmServiceScrape": {**values["monitoring"]["vmServiceScrape"], "enabled": True},
+                "vmRule": {**values["monitoring"]["vmRule"], "enabled": True},
+                "vmLogsRule": {
+                    **values["monitoring"]["vmLogsRule"],
+                    "enabled": True,
+                    "additionalLabels": {"app.kubernetes.io/component": "vmalert-logs"},
+                },
+                "grafanaDatasources": {
+                    **values["monitoring"]["grafanaDatasources"],
+                    "enabled": True,
+                    "victoriaMetrics": {
+                        **values["monitoring"]["grafanaDatasources"]["victoriaMetrics"],
+                        "type": "victoriametrics-metrics-datasource",
+                    },
+                    "victoriaTraces": {
+                        **values["monitoring"]["grafanaDatasources"]["victoriaTraces"],
+                        "enabled": True,
+                    },
+                },
+                "grafanaDashboard": {
+                    **values["monitoring"]["grafanaDashboard"],
+                    "enabled": True,
+                    "includeLogsDashboard": True,
+                },
                 "serviceMonitor": {**values["monitoring"]["serviceMonitor"], "enabled": True},
                 "prometheusRule": {**values["monitoring"]["prometheusRule"], "enabled": True},
-                "grafanaDashboard": {**values["monitoring"]["grafanaDashboard"], "enabled": True},
             },
         },
         {**values, "apiIndex": {**values["apiIndex"], "pdb": {**values["apiIndex"]["pdb"], "minAvailable": "50%"}}},
@@ -418,6 +450,28 @@ def test_helm_chart_metadata_values_schema_and_configmap_parity() -> None:
     ]
     for override in valid_overrides:
         _validate_json_schema(override, schema, schema)
+
+    # Validate values-victoriastack.yaml overlay deep-merges cleanly onto values.yaml.
+    def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+        merged = dict(base)
+        for k, v in override.items():
+            if isinstance(v, dict) and isinstance(merged.get(k), dict):
+                merged[k] = _deep_merge(merged[k], v)
+            else:
+                merged[k] = v
+        return merged
+
+    vs_overlay = _load_yaml_dict((CHART_DIR / "values-victoriastack.yaml").read_text(encoding="utf-8"))
+    vs_merged = _deep_merge(values, vs_overlay)
+    _validate_json_schema(vs_merged, schema, schema)
+    vs_monitoring = vs_merged["monitoring"]
+    assert vs_monitoring["vmServiceScrape"]["enabled"] is True
+    assert vs_monitoring["vmRule"]["enabled"] is True
+    assert vs_monitoring["vmLogsRule"]["enabled"] is False
+    assert vs_monitoring["vmLogsRule"]["additionalLabels"] == {"eidos-factory.io/rule-type": "vlogs"}
+    assert vs_monitoring["grafanaDatasources"]["enabled"] is False
+    assert vs_monitoring["grafanaDashboard"]["enabled"] is True
+    assert vs_monitoring["grafanaDashboard"]["includeLogsDashboard"] is True
 
     # Confirm schema rejects invalid values (not vacuous).
     with pytest.raises(AssertionError, match="minimum"):
@@ -447,6 +501,57 @@ def test_helm_chart_metadata_values_schema_and_configmap_parity() -> None:
             {
                 **values,
                 "apiIndex": {**values["apiIndex"], "pdb": {**values["apiIndex"]["pdb"], "minAvailable": "150%"}},
+            },
+            schema,
+            schema,
+        )
+    with pytest.raises(AssertionError, match="pattern"):
+        _validate_json_schema(
+            {
+                **values,
+                "monitoring": {
+                    **values["monitoring"],
+                    "grafanaDatasources": {
+                        **values["monitoring"]["grafanaDatasources"],
+                        "victoriaLogs": {
+                            **values["monitoring"]["grafanaDatasources"]["victoriaLogs"],
+                            "url": "ftp://vlsingle:9428",
+                        },
+                    },
+                },
+            },
+            schema,
+            schema,
+        )
+    with pytest.raises(AssertionError, match="enum"):
+        _validate_json_schema(
+            {
+                **values,
+                "monitoring": {
+                    **values["monitoring"],
+                    "grafanaDatasources": {
+                        **values["monitoring"]["grafanaDatasources"],
+                        "victoriaMetrics": {
+                            **values["monitoring"]["grafanaDatasources"]["victoriaMetrics"],
+                            "type": "invalid-ds",
+                        },
+                    },
+                },
+            },
+            schema,
+            schema,
+        )
+    with pytest.raises(AssertionError, match="minimum"):
+        _validate_json_schema(
+            {
+                **values,
+                "monitoring": {
+                    **values["monitoring"],
+                    "vmLogsRule": {
+                        **values["monitoring"]["vmLogsRule"],
+                        "thresholds": {"errorLogCount": 0},
+                    },
+                },
             },
             schema,
             schema,
@@ -730,3 +835,374 @@ def test_prometheus_rules_and_grafana_dashboard_reference_only_real_metrics() ->
         "svc_embed_worker_restarts_total",
         "svc_embed_request_duration_seconds_bucket",
     }.issubset(dashboard_metrics)
+    _assert_no_overlapping_grid_positions(panels, DASHBOARD_PATH.name)
+
+
+def _assert_no_overlapping_grid_positions(panels: list[dict[str, Any]], label: str) -> None:
+    """Ensure Grafana panels do not overlap in the 24-column grid."""
+    rects: list[tuple[int, int, int, int, int]] = []
+    for panel in panels:
+        gp = panel["gridPos"]
+        x, y, w, h = int(gp["x"]), int(gp["y"]), int(gp["w"]), int(gp["h"])
+        assert 0 <= x < 24 and w > 0 and x + w <= 24 and h > 0, f"{label}: invalid gridPos on panel {panel['id']}: {gp}"
+        for oid, ox, oy, ow, oh in rects:
+            overlaps_x = x < ox + ow and ox < x + w
+            overlaps_y = y < oy + oh and oy < y + h
+            assert not (overlaps_x and overlaps_y), f"{label}: panel {panel['id']} overlaps panel {oid}"
+        rects.append((panel["id"], x, y, w, h))
+
+
+def _extract_emitted_log_services() -> set[str]:
+    """Extract exact service names passed to configure_json_logging(...) scoped per app directory."""
+    app_constants: dict[str, dict[str, str]] = {}
+    for py_path in sorted((REPO_ROOT / "apps").rglob("*.py")):
+        if "/src/" not in str(py_path):
+            continue
+        app_name = py_path.relative_to(REPO_ROOT / "apps").parts[0]
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "SERVICE_NAME"
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+            ):
+                app_constants.setdefault(app_name, {})[node.targets[0].id] = node.value.value
+
+    services: set[str] = set()
+    for py_path in sorted((REPO_ROOT / "apps").rglob("*.py")):
+        if "/src/" not in str(py_path):
+            continue
+        app_name = py_path.relative_to(REPO_ROOT / "apps").parts[0]
+        local_constants = app_constants.get(app_name, {})
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "configure_json_logging"
+            ):
+                arg = node.args[0]
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    services.add(arg.value)
+                elif isinstance(arg, ast.Name) and arg.id in local_constants:
+                    services.add(local_constants[arg.id])
+    assert services, "Failed to discover service names passed to configure_json_logging"
+    return services
+
+
+def _simulate_go_trim_render(
+    text: str,
+    conds: dict[str, bool],
+    helper_map: dict[str, str],
+) -> str:
+    """Emulate Go text/template {{- / -}} whitespace trimming and simple boolean if/end branches."""
+    tokens = re.split(r'(\{\{-?(?:"(?:\\.|[^"\\])*"|\}(?!\})|[^}])*?-?\}\})', text, flags=re.DOTALL)
+    out: list[str] = []
+    cond_stack: list[bool] = []
+    pending_rtrim = False
+    for tok in tokens:
+        if tok.startswith("{{") and tok.endswith("}}"):
+            left_trim = tok.startswith("{{-")
+            right_trim = tok.endswith("-}}")
+            body = tok[3 if left_trim else 2 : -(3 if right_trim else 2)].strip()
+            active = all(cond_stack)
+            if left_trim and active and out:
+                out[-1] = out[-1].rstrip()
+                while out and out[-1] == "":
+                    out.pop()
+                if out:
+                    out[-1] = out[-1].rstrip()
+            if body.startswith("if "):
+                expr = body[3:].strip()
+                cond_stack.append(conds.get(expr, True))
+            elif body == "end":
+                if cond_stack:
+                    cond_stack.pop()
+            elif body.startswith("with "):
+                cond_stack.append(False)
+            elif body.startswith("fail "):
+                if active:
+                    raise RuntimeError(body[5:].strip().strip('"'))
+            elif active:
+                if body.startswith('include "'):
+                    inc_match = re.match(r'include\s+"([^"]+)"[^|]*\|\s*nindent\s+(\d+)', body)
+                    if inc_match and inc_match.group(1) in helper_map:
+                        pad = " " * int(inc_match.group(2))
+                        out.append(
+                            "\n" + "\n".join(f"{pad}{line}" for line in helper_map[inc_match.group(1)].splitlines())
+                        )
+                    elif "| nindent" not in body:
+                        out.append("placeholder")
+                elif body in ('"{{"', '"}}"'):
+                    out.append(body.strip('"'))
+                elif ":=" in body or body.startswith("toYaml "):
+                    pass
+                elif body.startswith("$") or body.startswith("."):
+                    if "| quote" in body:
+                        out.append('"placeholder"')
+                    else:
+                        out.append("placeholder")
+                elif "default " in body:
+                    out.append('"placeholder"')
+            pending_rtrim = right_trim
+        else:
+            chunk = tok.lstrip() if pending_rtrim else tok
+            pending_rtrim = False
+            if all(cond_stack):
+                out.append(chunk)
+    return "".join(out)
+
+
+def test_victoriastack_rules_and_logs_dashboard_reference_only_real_signals() -> None:
+    """Verify VMServiceScrape, VMRule (metrics + vlogs), Grafana datasources, and VictoriaLogs dashboard."""
+    exported = _extract_exported_metrics()
+    log_services = _extract_emitted_log_services()
+    assert log_services == {"api-index", "eidos-factory-svc-embed", "eidos-factory-worker-indexer"}
+    logging_src = (REPO_ROOT / "packages/factory-core/src/factory_core/observability/logging.py").read_text(
+        encoding="utf-8"
+    )
+    for field in ('"timestamp"', '"level"', '"service"', '"logger"', '"message"'):
+        assert field in logging_src, f"Missing JsonLogFormatter field {field}"
+
+    helper_map = _extract_helper_static_lines()
+
+    # 1. VMServiceScrape uses native VictoriaMetrics Operator CRD fields (relabelConfigs / metricRelabelConfigs).
+    vs_raw = (TEMPLATES_DIR / "vmservicescrape.yaml").read_text(encoding="utf-8")
+    assert "relabelings" not in vs_raw and "metricRelabelings" not in vs_raw
+    assert "relabelConfigs" in vs_raw and "metricRelabelConfigs" in vs_raw
+    assert "eidos-factory.mergedLabels" in vs_raw
+    vs_docs = [
+        cast(dict[str, Any], doc)
+        for doc in fast_yaml.safe_load_all(_render_yaml_skeleton(vs_raw, helper_map=helper_map))
+        if doc is not None
+    ]
+    assert len(vs_docs) == 3
+    ports_by_svc: dict[str, str] = {}
+    for doc in vs_docs:
+        assert doc["apiVersion"] == "operator.victoriametrics.com/v1beta1"
+        assert doc["kind"] == "VMServiceScrape"
+        assert doc["spec"]["endpoints"][0]["path"] == "/metrics"
+        match_labels = doc["spec"]["selector"]["matchLabels"]
+        ports_by_svc[doc["metadata"]["name"]] = doc["spec"]["endpoints"][0]["port"]
+        assert "app" in match_labels and "app.kubernetes.io/component" in match_labels
+    assert ports_by_svc == {
+        "placeholder-api-index": "http",
+        "placeholder-svc-embed": "http",
+        "placeholder-worker-indexer": "ops",
+    }
+
+    # 2. VMRule renders valid multi-doc YAML across ALL enabled combinations with exact Go {{- trimming.
+    vr_raw = (TEMPLATES_DIR / "vmrule.yaml").read_text(encoding="utf-8")
+    assert "eidos-factory.mergedLabels" in vr_raw
+    for vm_on, vl_on, expected_count in ((True, True, 2), (True, False, 1), (False, True, 1)):
+        rendered_vr = _simulate_go_trim_render(
+            vr_raw,
+            {
+                ".Values.monitoring.vmRule.enabled": vm_on,
+                ".Values.monitoring.vmLogsRule.enabled": vl_on,
+                'eq (toString .Values.config.EMBED_ENABLED) "true"': True,
+            },
+            helper_map,
+        )
+        assert "---#" not in rendered_vr, f"Document separator glued to comment for ({vm_on}, {vl_on}): {rendered_vr!r}"
+        parsed_vr = [cast(dict[str, Any], doc) for doc in fast_yaml.safe_load_all(rendered_vr) if doc is not None]
+        assert len(parsed_vr) == expected_count, f"Expected {expected_count} VMRule docs for ({vm_on}, {vl_on})"
+
+    vr_docs = [
+        cast(dict[str, Any], doc)
+        for doc in fast_yaml.safe_load_all(
+            _simulate_go_trim_render(
+                vr_raw,
+                {
+                    ".Values.monitoring.vmRule.enabled": True,
+                    ".Values.monitoring.vmLogsRule.enabled": True,
+                    'eq (toString .Values.config.EMBED_ENABLED) "true"': True,
+                },
+                helper_map,
+            )
+        )
+        if doc is not None
+    ]
+    metrics_rule, logs_rule = vr_docs
+    assert metrics_rule["apiVersion"] == "operator.victoriametrics.com/v1beta1"
+    assert metrics_rule["kind"] == "VMRule"
+    assert logs_rule["apiVersion"] == "operator.victoriametrics.com/v1beta1"
+    assert logs_rule["kind"] == "VMRule"
+
+    vm_alerts: dict[str, dict[str, Any]] = {}
+    for group in metrics_rule["spec"]["groups"]:
+        assert group["type"] == "prometheus", f"Explicit type: prometheus required on group {group['name']}"
+        for rule in group["rules"]:
+            vm_alerts[rule["alert"]] = rule
+            refs = _extract_metric_refs_from_promql(rule["expr"])
+            assert refs, f"VMRule alert '{rule['alert']}' has no recognized metric refs"
+            for metric_name, label_keys in refs:
+                if metric_name == "placeholder":
+                    continue
+                assert metric_name in exported, (
+                    f"VMRule alert '{rule['alert']}' references unknown metric '{metric_name}'"
+                )
+                _, known_labels = exported[metric_name]
+                unknown_labels = label_keys - known_labels
+                assert not unknown_labels, (
+                    f"VMRule alert '{rule['alert']}' uses unknown labels {unknown_labels} on '{metric_name}'"
+                )
+
+    expected_metric_alerts = {
+        "EidosIndexerQueueLagHigh",
+        "EidosIndexerQueueDepthHigh",
+        "EidosIndexerStaleSnapshots",
+        "EidosIndexerPollFailures",
+        "EidosDiscoveryRateLimited",
+        "EidosDiscoveryWebhookErrors",
+        "EidosSvcEmbedQueueSaturation",
+        "EidosSvcEmbedModelSyncDegraded",
+        "EidosSvcEmbedModelIntegrityError",
+        "EidosSvcEmbedNoReadyWorkers",
+        "EidosApiIndexHigh5xxRate",
+    }
+    assert set(vm_alerts) == expected_metric_alerts
+    assert vm_alerts["EidosSvcEmbedNoReadyWorkers"]["for"] == "5m"
+    assert "/healthz|/readyz|/metrics" in vm_alerts["EidosApiIndexHigh5xxRate"]["expr"]
+    assert "humanizePercentage" in vm_alerts["EidosApiIndexHigh5xxRate"]["annotations"]["description"]
+
+    # Validate VictoriaLogs VMRule (explicit type: vlogs, no volatile row_*() calls, real services/phrases/levels).
+    model_sync_src = (REPO_ROOT / "apps/svc-embed/src/svc_embed/services/model_sync.py").read_text(encoding="utf-8")
+    portal_src = (REPO_ROOT / "apps/api-index/src/api_index/services/portal.py").read_text(encoding="utf-8")
+    assert "_logger.error(warning)" in model_sync_src and "Model integrity verification failed" in model_sync_src
+    assert "_logger.warning(" in portal_src and "ephemeral per-process portal signing key" in portal_src
+
+    vlogs_alerts: dict[str, dict[str, Any]] = {}
+    for group in logs_rule["spec"]["groups"]:
+        assert group["type"] == "vlogs", f"Explicit type: vlogs required on group {group['name']}"
+        for rule in group["rules"]:
+            expr = rule["expr"]
+            assert "row_any(" not in expr and "row_max(" not in expr and "row_min(" not in expr
+            # VictoriaLogs vmalert automatically appends _time:<group_interval> and supports replay only without _time:.
+            assert "_time:" not in expr
+            assert "| stats" in expr and "| filter " in expr
+            vlogs_alerts[rule["alert"]] = rule
+            for svc_match in re.findall(r'service:"([^"]+)"', expr):
+                assert svc_match in log_services, f"Unknown service '{svc_match}' in {rule['alert']}"
+            for in_match in re.findall(r"service:in\(([^)]+)\)", expr):
+                for svc_item in re.findall(r'"([^"]+)"', in_match):
+                    assert svc_item in log_services, f"Unknown service '{svc_item}' in {rule['alert']}"
+    assert set(vlogs_alerts) == {
+        "EidosServiceErrorLogSpike",
+        "EidosModelIntegrityLogDetected",
+        "EidosPortalEphemeralSigningKey",
+    }
+    assert "service" not in vlogs_alerts["EidosModelIntegrityLogDetected"]["labels"]
+    assert "service" not in vlogs_alerts["EidosPortalEphemeralSigningKey"]["labels"]
+
+    # 3. Grafana datasources ConfigMap guards empty list, rejects dual defaults, and parses nested YAML directly.
+    ds_raw = (TEMPLATES_DIR / "grafana-datasources-configmap.yaml").read_text(encoding="utf-8")
+    assert "eidos-factory.mergedLabels" in ds_raw
+    empty_ds = _simulate_go_trim_render(
+        ds_raw,
+        {
+            "and $ds.enabled (or $ds.victoriaMetrics.enabled $ds.victoriaLogs.enabled $ds.victoriaTraces.enabled)": False,
+        },
+        helper_map,
+    )
+    assert empty_ds.strip() == "", "ConfigMap must be omitted when all 3 datasources are disabled"
+
+    with pytest.raises(
+        RuntimeError, match=re.escape("at most one of victoriaMetrics.isDefault and victoriaLogs.isDefault")
+    ):
+        _simulate_go_trim_render(
+            ds_raw,
+            {
+                "and $ds.enabled (or $ds.victoriaMetrics.enabled $ds.victoriaLogs.enabled $ds.victoriaTraces.enabled)": True,
+                "and $ds.victoriaMetrics.enabled $ds.victoriaMetrics.isDefault $ds.victoriaLogs.enabled $ds.victoriaLogs.isDefault": True,
+            },
+            helper_map,
+        )
+
+    for vm_d, vl_d, vt_d, expected_types in (
+        (True, True, True, ["placeholder", "victoriametrics-logs-datasource", "jaeger"]),
+        (True, False, False, ["placeholder"]),
+        (False, True, False, ["victoriametrics-logs-datasource"]),
+    ):
+        rendered_ds = _simulate_go_trim_render(
+            ds_raw,
+            {
+                "and $ds.enabled (or $ds.victoriaMetrics.enabled $ds.victoriaLogs.enabled $ds.victoriaTraces.enabled)": True,
+                "and $ds.victoriaMetrics.enabled $ds.victoriaMetrics.isDefault $ds.victoriaLogs.enabled $ds.victoriaLogs.isDefault": False,
+                "$ds.victoriaMetrics.enabled": vm_d,
+                "$ds.victoriaLogs.enabled": vl_d,
+                "$ds.victoriaTraces.enabled": vt_d,
+            },
+            helper_map,
+        )
+        ds_doc = _load_yaml_dict(rendered_ds)
+        assert ds_doc["kind"] == "ConfigMap"
+        embedded_ds = _load_yaml_dict(ds_doc["data"]["eidos-factory-victoriastack.yaml"])
+        assert embedded_ds["apiVersion"] == 1
+        assert [d["type"] for d in embedded_ds["datasources"]] == expected_types
+
+    # 4. Grafana VictoriaLogs dashboard JSON structure, variable expansion safety, LogsQL shape, and size limit.
+    logs_dashboard = orjson.loads(LOGS_DASHBOARD_PATH.read_bytes())
+    assert logs_dashboard["uid"] == "eidos-factory-logs"
+    assert logs_dashboard["schemaVersion"] >= 30
+    assert logs_dashboard["__inputs"][0]["name"] == "DS_VICTORIALOGS"
+    assert logs_dashboard["__inputs"][0]["pluginId"] == "victoriametrics-logs-datasource"
+    svc_var = logs_dashboard["templating"]["list"][1]
+    assert "allValue" not in svc_var, "Comma-joined allValue breaks ${service:doublequote} in LogsQL service:in(...)"
+    assert set(svc_var["query"].split(",")) == log_services
+    assert logs_dashboard["panels"]
+    seen_ids: set[int] = set()
+    for panel in logs_dashboard["panels"]:
+        pid = panel["id"]
+        assert pid not in seen_ids, f"Duplicate VictoriaLogs panel id {pid}"
+        seen_ids.add(pid)
+        if panel["type"] == "row":
+            continue
+        assert panel["datasource"]["type"] == "victoriametrics-logs-datasource"
+        for target in panel["targets"]:
+            assert target["queryType"] in ("stats", "statsRange", "instant")
+            if panel["type"] == "logs":
+                assert target["queryType"] == "instant"
+                assert "| stats" not in target["expr"]
+            elif panel["type"] == "timeseries":
+                assert target["queryType"] == "statsRange"
+                assert "| stats" in target["expr"]
+            else:
+                assert target["queryType"] == "stats"
+                assert "| stats" in target["expr"]
+            for svc_match in re.findall(r'service:"([^"]+)"', target["expr"]):
+                assert svc_match in log_services
+            for in_match in re.findall(r"service:in\(([^)]+)\)", target["expr"]):
+                for svc_item in re.findall(r'"([^"]+)"', in_match):
+                    assert svc_item in log_services
+    _assert_no_overlapping_grid_positions(logs_dashboard["panels"], LOGS_DASHBOARD_PATH.name)
+
+    # Combined ConfigMap payload stays well below Kubernetes' 1 MiB limit.
+    assert DASHBOARD_PATH.stat().st_size + LOGS_DASHBOARD_PATH.stat().st_size < 512 * 1024
+
+    # Dashboard ConfigMap bundles overview always and logs dashboard conditionally.
+    cm_tpl = (TEMPLATES_DIR / "grafana-dashboard-configmap.yaml").read_text(encoding="utf-8")
+    assert "eidos-factory.mergedLabels" in cm_tpl
+    cm_with_logs = _simulate_go_trim_render(
+        cm_tpl,
+        {
+            ".Values.monitoring.grafanaDashboard.enabled": True,
+            ".Values.monitoring.grafanaDashboard.folder": False,
+            ".Values.monitoring.grafanaDashboard.includeLogsDashboard": True,
+        },
+        helper_map,
+    )
+    assert "eidos-factory-overview.json:" in cm_with_logs and "eidos-factory-logs.json:" in cm_with_logs
+    cm_without_logs = _simulate_go_trim_render(
+        cm_tpl,
+        {
+            ".Values.monitoring.grafanaDashboard.enabled": True,
+            ".Values.monitoring.grafanaDashboard.folder": False,
+            ".Values.monitoring.grafanaDashboard.includeLogsDashboard": False,
+        },
+        helper_map,
+    )
+    assert "eidos-factory-overview.json:" in cm_without_logs and "eidos-factory-logs.json:" not in cm_without_logs

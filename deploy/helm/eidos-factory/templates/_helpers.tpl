@@ -51,6 +51,31 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
 {{/*
+Merged standalone labels with extra overrides deduplicated and coerced to strings.
+Usage: {{ include "eidos-factory.mergedLabels" (dict "context" . "extra" .Values.monitoring.vmRule.additionalLabels) }}
+*/}}
+{{- define "eidos-factory.mergedLabels" -}}
+{{- $ctx := .context -}}
+{{- $out := dict
+  "helm.sh/chart" (include "eidos-factory.chart" $ctx)
+  "app.kubernetes.io/name" (include "eidos-factory.name" $ctx)
+  "app.kubernetes.io/version" ($ctx.Chart.AppVersion | toString)
+  "app.kubernetes.io/managed-by" $ctx.Release.Service
+  "app.kubernetes.io/part-of" "eidos-factory"
+  "app.kubernetes.io/instance" $ctx.Release.Name
+-}}
+{{- range $k, $v := ($ctx.Values.commonLabels | default dict) }}
+{{- $_ := set $out $k ($v | toString) }}
+{{- end }}
+{{- range $k, $v := (.extra | default dict) }}
+{{- $_ := set $out $k ($v | toString) }}
+{{- end }}
+{{- range $i, $k := (keys $out | sortAlpha) }}
+{{- if $i }}{{ "\n" }}{{ end }}{{ $k }}: {{ index $out $k | quote }}
+{{- end }}
+{{- end -}}
+
+{{/*
 Common annotations applied across chart resources.
 */}}
 {{- define "eidos-factory.commonAnnotations" -}}

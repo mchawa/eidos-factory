@@ -7,10 +7,7 @@ metadata:
   name: {{ include "eidos-factory.fullname" . }}-alerts
   namespace: {{ $prNamespace | quote }}
   labels:
-    {{- include "eidos-factory.labels" . | nindent 4 }}
-    {{- with .Values.monitoring.prometheusRule.additionalLabels }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
+    {{- include "eidos-factory.mergedLabels" (dict "context" . "extra" .Values.monitoring.prometheusRule.additionalLabels) | nindent 4 }}
   {{- with (include "eidos-factory.commonAnnotations" .) }}
   annotations:
     {{- . | nindent 4 }}

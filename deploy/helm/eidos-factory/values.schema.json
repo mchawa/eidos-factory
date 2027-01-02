@@ -420,10 +420,117 @@
     },
     "monitoring": {
       "type": "object",
-      "required": ["serviceMonitor", "prometheusRule", "grafanaDashboard"],
+      "required": [
+        "vmServiceScrape",
+        "vmRule",
+        "vmLogsRule",
+        "grafanaDatasources",
+        "grafanaDashboard",
+        "serviceMonitor",
+        "prometheusRule"
+      ],
       "properties": {
         "scrapeNamespaceSelector": { "type": "object" },
         "scrapePodSelector": { "type": "object" },
+        "vmServiceScrape": {
+          "type": "object",
+          "required": ["enabled", "interval", "scrapeTimeout"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "namespace": { "type": "string" },
+            "interval": { "type": "string", "minLength": 1 },
+            "scrapeTimeout": { "type": "string", "minLength": 1 },
+            "additionalLabels": { "type": "object", "additionalProperties": { "type": ["string", "number", "boolean"] } },
+            "relabelConfigs": { "type": "array" },
+            "metricRelabelConfigs": { "type": "array" }
+          },
+          "additionalProperties": false
+        },
+        "vmRule": {
+          "type": "object",
+          "required": ["enabled", "thresholds"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "namespace": { "type": "string" },
+            "additionalLabels": { "type": "object", "additionalProperties": { "type": ["string", "number", "boolean"] } },
+            "thresholds": { "$ref": "#/definitions/alertThresholds" }
+          },
+          "additionalProperties": false
+        },
+        "vmLogsRule": {
+          "type": "object",
+          "required": ["enabled", "interval", "thresholds"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "namespace": { "type": "string" },
+            "interval": { "type": "string", "minLength": 1 },
+            "additionalLabels": { "type": "object", "additionalProperties": { "type": ["string", "number", "boolean"] } },
+            "thresholds": {
+              "type": "object",
+              "required": ["errorLogCount"],
+              "properties": {
+                "errorLogCount": { "type": "integer", "minimum": 1 }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        "grafanaDatasources": {
+          "type": "object",
+          "required": [
+            "enabled",
+            "sidecarLabel",
+            "sidecarLabelValue",
+            "victoriaMetrics",
+            "victoriaLogs",
+            "victoriaTraces"
+          ],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "namespace": { "type": "string" },
+            "sidecarLabel": { "type": "string", "minLength": 1 },
+            "sidecarLabelValue": { "type": "string", "minLength": 1 },
+            "annotations": { "type": "object", "additionalProperties": { "type": "string" } },
+            "victoriaMetrics": {
+              "type": "object",
+              "required": ["enabled", "name", "uid", "type", "url", "isDefault"],
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "name": { "type": "string", "minLength": 1 },
+                "uid": { "type": "string", "minLength": 1 },
+                "type": { "type": "string", "enum": ["prometheus", "victoriametrics-metrics-datasource"] },
+                "url": { "type": "string", "pattern": "^https?://" },
+                "isDefault": { "type": "boolean" }
+              },
+              "additionalProperties": false
+            },
+            "victoriaLogs": {
+              "type": "object",
+              "required": ["enabled", "name", "uid", "url", "isDefault"],
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "name": { "type": "string", "minLength": 1 },
+                "uid": { "type": "string", "minLength": 1 },
+                "url": { "type": "string", "pattern": "^https?://" },
+                "isDefault": { "type": "boolean" }
+              },
+              "additionalProperties": false
+            },
+            "victoriaTraces": {
+              "type": "object",
+              "required": ["enabled", "name", "uid", "url"],
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "name": { "type": "string", "minLength": 1 },
+                "uid": { "type": "string", "minLength": 1 },
+                "url": { "type": "string", "pattern": "^https?://" }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
         "serviceMonitor": {
           "type": "object",
           "required": ["enabled", "interval", "scrapeTimeout"],
@@ -432,7 +539,7 @@
             "namespace": { "type": "string" },
             "interval": { "type": "string", "minLength": 1 },
             "scrapeTimeout": { "type": "string", "minLength": 1 },
-            "additionalLabels": { "type": "object" },
+            "additionalLabels": { "type": "object", "additionalProperties": { "type": ["string", "number", "boolean"] } },
             "relabelings": { "type": "array" },
             "metricRelabelings": { "type": "array" }
           },
@@ -444,19 +551,8 @@
           "properties": {
             "enabled": { "type": "boolean" },
             "namespace": { "type": "string" },
-            "additionalLabels": { "type": "object" },
-            "thresholds": {
-              "type": "object",
-              "required": ["queueLagSeconds", "queueDepth", "api5xxRate", "apiMinRequests5m", "embedQueueDepth"],
-              "properties": {
-                "queueLagSeconds": { "type": "number", "minimum": 1 },
-                "queueDepth": { "type": "integer", "minimum": 1 },
-                "api5xxRate": { "type": "number", "minimum": 0, "maximum": 1 },
-                "apiMinRequests5m": { "type": "integer", "minimum": 1 },
-                "embedQueueDepth": { "type": "integer", "minimum": 1 }
-              },
-              "additionalProperties": false
-            }
+            "additionalLabels": { "type": "object", "additionalProperties": { "type": ["string", "number", "boolean"] } },
+            "thresholds": { "$ref": "#/definitions/alertThresholds" }
           },
           "additionalProperties": false
         },
@@ -469,7 +565,8 @@
             "sidecarLabel": { "type": "string", "minLength": 1 },
             "sidecarLabelValue": { "type": "string", "minLength": 1 },
             "folder": { "type": "string" },
-            "annotations": { "type": "object" }
+            "annotations": { "type": "object", "additionalProperties": { "type": "string" } },
+            "includeLogsDashboard": { "type": "boolean" }
           },
           "additionalProperties": false
         }
@@ -567,6 +664,18 @@
           }
         },
         "tls": { "type": "array" }
+      },
+      "additionalProperties": false
+    },
+    "alertThresholds": {
+      "type": "object",
+      "required": ["queueLagSeconds", "queueDepth", "api5xxRate", "apiMinRequests5m", "embedQueueDepth"],
+      "properties": {
+        "queueLagSeconds": { "type": "number", "minimum": 1 },
+        "queueDepth": { "type": "integer", "minimum": 1 },
+        "api5xxRate": { "type": "number", "minimum": 0, "maximum": 1 },
+        "apiMinRequests5m": { "type": "integer", "minimum": 1 },
+        "embedQueueDepth": { "type": "integer", "minimum": 1 }
       },
       "additionalProperties": false
     }

@@ -169,7 +169,7 @@ spec:
     {{- include "eidos-factory.externalS3EgressRule" . | nindent 4 }}
     {{- end }}
 ---
-# Restrict svc-embed ingress exclusively to api-index, worker-indexer, and optional Prometheus scraper.
+# Restrict svc-embed ingress exclusively to api-index, worker-indexer, and optional metrics scraper (VMAgent / Prometheus).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

@@ -31,12 +31,16 @@ Eidos Factory (`{{ .Chart.Name }}` {{ .Chart.Version }}) has been deployed to na
    {{- if and (or .Values.argocd.enabled .Values.migrations.helmHooks.enabled .Values.modelSeed.helmHooks.enabled) (or .Values.postgresql.enabled (eq (include "eidos-factory.bundledRustfsEnabled" .) "true")) }}
    - WARNING: PreSync/Helm hooks expect external or pre-existing PostgreSQL, S3, ConfigMap, and Secrets. Keep hooks disabled on fresh installs with bundled PostgreSQL/RustFS.
    {{- end }}
-   - Redact `/portal/<ticket>` and `/v1/portal/<ticket>` in your Ingress controller access logs.
+   - Redact `/portal/<ticket>` and `/v1/portal/<ticket>` in your Ingress controller access logs and log shippers feeding VictoriaLogs.
    - If installing outside namespace `eidos-factory`, override `config.S3_ENDPOINT_URL`, `config.API_INDEX_URL`, and `config.EMBED_SERVICE_URL` to match `{{ .Release.Namespace }}.svc.cluster.local`.
-{{- if or .Values.monitoring.serviceMonitor.enabled .Values.monitoring.prometheusRule.enabled .Values.monitoring.grafanaDashboard.enabled }}
+{{- if or .Values.monitoring.vmServiceScrape.enabled .Values.monitoring.vmRule.enabled .Values.monitoring.vmLogsRule.enabled .Values.monitoring.grafanaDatasources.enabled .Values.monitoring.grafanaDashboard.enabled .Values.monitoring.serviceMonitor.enabled .Values.monitoring.prometheusRule.enabled }}
 
 5. Observability resources enabled:
-   - ServiceMonitor:   {{ .Values.monitoring.serviceMonitor.enabled }}
-   - PrometheusRule:   {{ .Values.monitoring.prometheusRule.enabled }}
-   - GrafanaDashboard: {{ .Values.monitoring.grafanaDashboard.enabled }}
+   - VMServiceScrape:    {{ .Values.monitoring.vmServiceScrape.enabled }}
+   - VMRule (metrics):   {{ .Values.monitoring.vmRule.enabled }}
+   - VMRule (vlogs):     {{ .Values.monitoring.vmLogsRule.enabled }}
+   - GrafanaDatasources: {{ .Values.monitoring.grafanaDatasources.enabled }}
+   - GrafanaDashboard:   {{ .Values.monitoring.grafanaDashboard.enabled }}{{ if .Values.monitoring.grafanaDashboard.enabled }} (logs dashboard: {{ .Values.monitoring.grafanaDashboard.includeLogsDashboard }}){{ end }}
+   - ServiceMonitor:     {{ .Values.monitoring.serviceMonitor.enabled }} (legacy Prometheus Operator)
+   - PrometheusRule:     {{ .Values.monitoring.prometheusRule.enabled }} (legacy Prometheus Operator)
 {{- end }}

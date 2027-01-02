@@ -1,0 +1,32 @@
+# Ready-to-use observability preset for VictoriaStack (victoria-metrics-k8s-stack + VictoriaLogs) and Grafana.
+# Usage:
+#   helm upgrade --install eidos-factory deploy/helm/eidos-factory \
+#     --namespace eidos-factory \
+#     -f deploy/helm/eidos-factory/values-victoriastack.yaml
+#
+# Notes:
+# - victoria-metrics-k8s-stack already provisions VictoriaMetrics (uid: VictoriaMetrics) and
+#   VictoriaLogs (uid: VictoriaLogs) datasources when those components are enabled. Keep
+#   monitoring.grafanaDatasources.enabled=false unless targeting a standalone Grafana instance.
+# - Stock victoria-metrics-k8s-stack deploys a single metrics VMAlert selecting all VMRules.
+#   Keep monitoring.vmLogsRule.enabled=false until you deploy a dedicated VictoriaLogs VMAlert
+#   selecting eidos-factory.io/rule-type: vlogs (and exclude it from your metrics VMAlert).
+# - Optionally set monitoring.scrapePodSelector.matchLabels to your VMAgent pod labels so
+#   only VMAgent (not all pods in `monitoring`) can reach :8081/:8082/:8083 /metrics.
+monitoring:
+  scrapeNamespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: monitoring
+  vmServiceScrape:
+    enabled: true
+  vmRule:
+    enabled: true
+  vmLogsRule:
+    enabled: false
+    additionalLabels:
+      eidos-factory.io/rule-type: vlogs
+  grafanaDatasources:
+    enabled: false
+  grafanaDashboard:
+    enabled: true
+    includeLogsDashboard: true

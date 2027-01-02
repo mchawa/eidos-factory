@@ -1,8 +1,8 @@
 {
   "uid": "eidos-factory-overview",
   "title": "Eidos Factory Overview",
-  "description": "Operational telemetry for Eidos Factory (api-index, worker-indexer, discovery, orphan GC, and svc-embed).",
-  "tags": ["eidos-factory", "indexing", "embeddings"],
+  "description": "Operational telemetry for Eidos Factory (api-index, worker-indexer, discovery, orphan GC, and svc-embed) via VictoriaMetrics or Prometheus.",
+  "tags": ["eidos-factory", "victoriastack", "victoriametrics", "indexing", "embeddings"],
   "timezone": "browser",
   "schemaVersion": 39,
   "version": 1,
@@ -15,8 +15,8 @@
   "__inputs": [
     {
       "name": "DS_PROMETHEUS",
-      "label": "Prometheus",
-      "description": "Prometheus datasource scraping eidos-factory /metrics endpoints",
+      "label": "VictoriaMetrics / Prometheus",
+      "description": "VictoriaMetrics (Prometheus-compatible API) or Prometheus datasource scraping eidos-factory /metrics endpoints",
       "type": "datasource",
       "pluginId": "prometheus",
       "pluginName": "Prometheus"

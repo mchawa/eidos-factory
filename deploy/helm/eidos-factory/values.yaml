@@ -411,9 +411,78 @@ networkPolicies:
   workerIndexerIngressFrom: []
 
 monitoring:
-  # Optional Prometheus scraper selector allowing ingress to :8081/:8082/:8083 /metrics under NetworkPolicies.
+  # Optional metrics scraper selector allowing ingress to :8081/:8082/:8083 /metrics under NetworkPolicies
+  # (works for VictoriaMetrics VMAgent and Prometheus Operator scrapers).
   scrapeNamespaceSelector: {}
   scrapePodSelector: {}
+  # Primary VictoriaStack (VictoriaMetrics Operator CRDs: operator.victoriametrics.com/v1beta1)
+  vmServiceScrape:
+    enabled: false
+    namespace: ""
+    interval: 30s
+    scrapeTimeout: 10s
+    additionalLabels: {}
+    relabelConfigs: []
+    metricRelabelConfigs: []
+  vmRule:
+    enabled: false
+    namespace: ""
+    additionalLabels: {}
+    thresholds:
+      queueLagSeconds: 600
+      queueDepth: 50
+      api5xxRate: 0.05
+      apiMinRequests5m: 20
+      embedQueueDepth: 24
+  # Separate VictoriaLogs LogsQL VMRule (type: vlogs). Because a VMAlert binds a single datasource,
+  # set additionalLabels to match your VictoriaLogs VMAlert ruleSelector and exclude them on your metrics VMAlert.
+  vmLogsRule:
+    enabled: false
+    namespace: ""
+    interval: 5m
+    additionalLabels: {}
+    thresholds:
+      errorLogCount: 10
+  # Optional Grafana sidecar datasource provisioning ConfigMap (for standalone Grafana instances).
+  # Keep false when victoria-metrics-k8s-stack already provisions VictoriaMetrics and VictoriaLogs datasources.
+  grafanaDatasources:
+    enabled: false
+    namespace: ""
+    sidecarLabel: grafana_datasource
+    sidecarLabelValue: "1"
+    annotations: {}
+    victoriaMetrics:
+      enabled: true
+      name: VictoriaMetrics
+      uid: VictoriaMetrics
+      # Keep "prometheus" for eidos-factory-overview.json (uses query: "prometheus").
+      # "victoriametrics-metrics-datasource" works for Explore or custom dashboards after updating the dashboard variable.
+      type: prometheus
+      url: http://vmsingle-vmstack-victoria-metrics-k8s-stack.monitoring.svc.cluster.local:8428
+      isDefault: true
+    victoriaLogs:
+      enabled: true
+      name: VictoriaLogs
+      uid: VictoriaLogs
+      url: http://vlsingle-victoria-logs-single.monitoring.svc.cluster.local:9428
+      isDefault: false
+    # Optional future-ready datasource (eidos-factory does not emit OTLP traces yet).
+    # VictoriaTraces serves the Jaeger Query API under /select/jaeger.
+    victoriaTraces:
+      enabled: false
+      name: VictoriaTraces
+      uid: VictoriaTraces
+      url: http://vtsingle-victoria-traces-single.monitoring.svc.cluster.local:10428/select/jaeger
+  # Grafana sidecar dashboard ConfigMap (packages eidos-factory-overview.json and optional eidos-factory-logs.json).
+  grafanaDashboard:
+    enabled: false
+    namespace: ""
+    sidecarLabel: grafana_dashboard
+    sidecarLabelValue: "1"
+    folder: ""
+    annotations: {}
+    includeLogsDashboard: true
+  # Legacy Prometheus Operator compatibility (optional; VM Operator also converts these automatically).
   serviceMonitor:
     enabled: false
     namespace: ""
@@ -432,10 +501,3 @@ monitoring:
       api5xxRate: 0.05
       apiMinRequests5m: 20
       embedQueueDepth: 24
-  grafanaDashboard:
-    enabled: false
-    namespace: ""
-    sidecarLabel: grafana_dashboard
-    sidecarLabelValue: "1"
-    folder: ""
-    annotations: {}

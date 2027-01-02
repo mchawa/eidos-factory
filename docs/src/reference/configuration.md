@@ -14,7 +14,7 @@
   - `apps/web-console/config/.env.example` (zero `DATABASE_URL` or Forge tokens)
 - **Kubernetes & Observability**:
   - `deploy/k8s/` — Kustomize `base/` + `overlays/external-s3/`
-  - `deploy/helm/eidos-factory/` — Helm v3 chart (`values.yaml`, `values.schema.json`, optional Argo CD `PreSync` hooks, Prometheus `ServiceMonitor` / `PrometheusRule`, Grafana dashboard `dashboards/eidos-factory-overview.json`)
+  - `deploy/helm/eidos-factory/` — Helm v3 chart (`values.yaml`, `values-victoriastack.yaml`, `values.schema.json`, optional Argo CD `PreSync` hooks, VictoriaStack `VMServiceScrape` / `VMRule` (metrics + VictoriaLogs) & optional Prometheus `ServiceMonitor` / `PrometheusRule`, Grafana datasource provisioning & dashboards `dashboards/eidos-factory-{overview,logs}.json`)
 
 ## PostgreSQL 18
 

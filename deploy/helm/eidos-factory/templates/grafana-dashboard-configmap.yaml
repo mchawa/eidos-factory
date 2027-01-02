@@ -1,13 +1,15 @@
 {{- if .Values.monitoring.grafanaDashboard.enabled }}
 {{- $dbNamespace := default .Release.Namespace .Values.monitoring.grafanaDashboard.namespace -}}
+{{- $dbLabels := dict .Values.monitoring.grafanaDashboard.sidecarLabel (.Values.monitoring.grafanaDashboard.sidecarLabelValue | toString) -}}
+# Note: Grafana sidecar provisioning does not substitute __inputs placeholders (${DS_PROMETHEUS} / ${DS_VICTORIALOGS}).
+# Pick your provisioned VictoriaMetrics / VictoriaLogs datasource on first open, or replace the placeholders before provisioning.
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: {{ include "eidos-factory.fullname" . }}-grafana-dashboard
   namespace: {{ $dbNamespace | quote }}
   labels:
-    {{- include "eidos-factory.labels" . | nindent 4 }}
-    {{ .Values.monitoring.grafanaDashboard.sidecarLabel }}: {{ .Values.monitoring.grafanaDashboard.sidecarLabelValue | quote }}
+    {{- include "eidos-factory.mergedLabels" (dict "context" . "extra" $dbLabels) | nindent 4 }}
   {{- $dbAnn := mergeOverwrite (dict) (.Values.commonAnnotations | default dict) (.Values.monitoring.grafanaDashboard.annotations | default dict) }}
   {{- if .Values.monitoring.grafanaDashboard.folder }}
   {{- $_ := set $dbAnn "grafana_folder" .Values.monitoring.grafanaDashboard.folder }}
@@ -19,4 +21,8 @@ metadata:
 data:
   eidos-factory-overview.json: |-
 {{ .Files.Get "dashboards/eidos-factory-overview.json" | indent 4 }}
+  {{- if .Values.monitoring.grafanaDashboard.includeLogsDashboard }}
+  eidos-factory-logs.json: |-
+{{ .Files.Get "dashboards/eidos-factory-logs.json" | indent 4 }}
+  {{- end }}
 {{- end }}

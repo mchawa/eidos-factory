@@ -1,6 +1,6 @@
 # Eidos Factory Helm Chart
 
-Versioned Helm v3 chart (`apiVersion: v2`) mirroring the hardened Kustomize manifests in `deploy/k8s/base/` and `deploy/k8s/overlays/external-s3/`, with optional Argo CD `PreSync` hooks, Prometheus Operator `ServiceMonitor` / `PrometheusRule` alerts, and an importable Grafana dashboard.
+Versioned Helm v3 chart (`apiVersion: v2`) mirroring the hardened Kustomize manifests in `deploy/k8s/base/` and `deploy/k8s/overlays/external-s3/`, with optional Argo CD `PreSync` hooks, native VictoriaStack (`VMServiceScrape` / `VMRule` for VictoriaMetrics and VictoriaLogs) + Grafana dashboards/datasources, and optional Prometheus Operator (`ServiceMonitor` / `PrometheusRule`) compatibility.
 
 ## Security Defaults
 
@@ -66,22 +66,27 @@ helm template eidos-factory deploy/helm/eidos-factory \
 
 When `argocd.enabled=true`, conflicting `helm.sh/hook` annotations are suppressed automatically. Both `argocd.enabled=true` and `migrations.helmHooks.enabled=true` / `modelSeed.helmHooks.enabled=true` expect external or pre-existing PostgreSQL, S3, `ConfigMap`, and `Secrets` (do not enable `PreSync`/`pre-install` hooks on a fresh install with bundled PostgreSQL/RustFS).
 
-## Prometheus & Grafana Observability Pack
+## VictoriaStack & Grafana Observability Pack
+
+Use the ready-to-use [`values-victoriastack.yaml`](values-victoriastack.yaml) preset targeting [VictoriaStack](https://docs.victoriametrics.com/helm/victoria-metrics-k8s-stack/) (`VictoriaMetrics` + `VictoriaLogs` + `VictoriaTraces` via VictoriaMetrics Operator CRDs) and Grafana:
 
 ```bash
 helm upgrade --install eidos-factory deploy/helm/eidos-factory \
   --namespace eidos-factory \
-  --set monitoring.serviceMonitor.enabled=true \
-  --set monitoring.prometheusRule.enabled=true \
-  --set monitoring.grafanaDashboard.enabled=true \
-  --set monitoring.scrapeNamespaceSelector.matchLabels.kubernetes\\.io/metadata\\.name=monitoring
+  -f deploy/helm/eidos-factory/values-victoriastack.yaml
 ```
 
 Included artifacts:
 
-- `templates/servicemonitor.yaml`: scrapes `/metrics` on `api-index:8081`, `svc-embed:8082`, and `worker-indexer:8083`.
-- `templates/prometheusrule.yaml`: alerts for queue lag (`indexer_oldest_queued_job_age_seconds`), queue depth (`indexer_jobs_queued`), stale repos (`indexer_repos_stale_total`), poll failures (`indexer_poller_checks_total{outcome="failed"}`), discovery rate limits & webhook errors (`indexer_discovery_sources_synced_total`), `svc-embed` queue saturation / model sync degraded / integrity error (`svc_embed_model_sync_status`) / no ready workers (`for: 5m`), and `api-index` 5xx rate (`eidos_api_http_requests_total`, excluding `/healthz`, `/readyz`, `/metrics`).
-- `dashboards/eidos-factory-overview.json`: importable Grafana dashboard (using `${DS_PROMETHEUS}`) covering API latency/errors/downloads/webhooks, worker queue/throughput/poller/discovery/GC, and `svc-embed` model sync/workers/latency.
+- `templates/vmservicescrape.yaml` (`operator.victoriametrics.com/v1beta1` `VMServiceScrape`): scrapes `/metrics` on `api-index:8081` (`http`), `svc-embed:8082` (`http`), and `worker-indexer:8083` (`ops`) using `relabelConfigs` / `metricRelabelConfigs`.
+- `templates/vmrule.yaml` (`operator.victoriametrics.com/v1beta1` `VMRule`):
+  - Metrics alerting rule (`<fullname>-alerts`, groups explicitly tagged `type: prometheus`): 11 alerts covering queue lag (`indexer_oldest_queued_job_age_seconds`), queue depth (`indexer_jobs_queued`), stale repos (`indexer_repos_stale_total`), poll failures (`indexer_poller_checks_total{outcome="failed"}`), discovery rate limits & webhook errors (`indexer_discovery_sources_synced_total`), `svc-embed` queue saturation / model sync degraded / integrity error (`svc_embed_model_sync_status`) / no ready workers (`for: 5m`), and `api-index` 5xx rate (`eidos_api_http_requests_total`, excluding `/healthz`, `/readyz`, `/metrics`).
+  - Optional **VictoriaLogs LogsQL** alerting rule (`<fullname>-logs-alerts`, group explicitly tagged `type: vlogs`): alerts on `ERROR`/`CRITICAL` log spikes, `svc-embed` model integrity failure logs, and `api-index` ephemeral portal signing key fallback warnings using exact `JsonLogFormatter` fields (`service`, `level`, `_msg`/`message`). Because a `VMAlert` binds a single datasource, `values-victoriastack.yaml` leaves `monitoring.vmLogsRule.enabled=false` until you deploy a dedicated VictoriaLogs `VMAlert` selecting `eidos-factory.io/rule-type: vlogs` (and exclude that label from your metrics `VMAlert`).
+- `templates/grafana-datasources-configmap.yaml`: optional sidecar-labeled (`grafana_datasource: "1"`) ConfigMap provisioning `VictoriaMetrics` (`type: prometheus`; set `victoriametrics-metrics-datasource` only if using Explore or updating `eidos-factory-overview.json`), `VictoriaLogs` (`type: victoriametrics-logs-datasource`), and optional `VictoriaTraces` (`type: jaeger` at `/select/jaeger`, disabled by default because `eidos-factory` does not emit OTLP traces yet). Keep `monitoring.grafanaDatasources.enabled=false` when `victoria-metrics-k8s-stack` already provisions those datasources.
+- `dashboards/eidos-factory-overview.json`: importable Grafana metrics dashboard (using `${DS_PROMETHEUS}`, compatible with VictoriaMetrics' Prometheus API and Prometheus) covering API latency/errors/downloads/webhooks, worker queue/throughput/poller/discovery/GC, and `svc-embed` model sync/workers/latency.
+- `dashboards/eidos-factory-logs.json`: importable Grafana VictoriaLogs dashboard (using `${DS_VICTORIALOGS}` / `victoriametrics-logs-datasource`) covering log volume by service/level, model integrity & ephemeral portal key signals, top noisy loggers, and filterable live streams. Note: Grafana sidecar provisioning does not substitute `__inputs` placeholders, so select your provisioned datasource once on first open (or replace `${DS_*}` before provisioning).
+- **Security reminder**: redact `/portal/<ticket>` and `/v1/portal/<ticket>` in Ingress controller access logs and log shippers (`vlagent` / Vector / Fluent Bit) before shipping logs to VictoriaLogs.
+- **Legacy Prometheus Operator compatibility**: `templates/servicemonitor.yaml` and `templates/prometheusrule.yaml` remain available behind `monitoring.serviceMonitor.enabled` and `monitoring.prometheusRule.enabled` (both default `false`; VM Operator also converts them automatically).
 
 ## Key Values
 
@@ -100,6 +105,11 @@ Included artifacts:
 | `argocd.enabled` | `false` | Emit Argo CD `PreSync` + `BeforeHookCreation` + sync-wave annotations (external DB/S3/upgrades only) |
 | `ingress.enabled` | `false` | Expose `api-index` and `web-console` only (redact `/portal/*` in access logs) |
 | `networkPolicies.enabled` | `true` | Least-privilege Ingress/Egress NetworkPolicies |
-| `monitoring.serviceMonitor.enabled` | `false` | Render Prometheus Operator `ServiceMonitor` resources |
-| `monitoring.prometheusRule.enabled` | `false` | Render alerting `PrometheusRule` |
-| `monitoring.grafanaDashboard.enabled` | `false` | Render Grafana sidecar `ConfigMap` from `dashboards/eidos-factory-overview.json` |
+| `monitoring.vmServiceScrape.enabled` | `false` | Render VictoriaMetrics Operator `VMServiceScrape` resources |
+| `monitoring.vmRule.enabled` | `false` | Render metrics `VMRule` (`type: prometheus`) |
+| `monitoring.vmLogsRule.enabled` | `false` | Render VictoriaLogs LogsQL `VMRule` (`type: vlogs`) |
+| `monitoring.grafanaDatasources.enabled` | `false` | Render Grafana sidecar datasource `ConfigMap` (standalone Grafana only) |
+| `monitoring.grafanaDashboard.enabled` | `false` | Render Grafana sidecar dashboard `ConfigMap` |
+| `monitoring.grafanaDashboard.includeLogsDashboard` | `true` | Bundle `dashboards/eidos-factory-logs.json` alongside the overview dashboard |
+| `monitoring.serviceMonitor.enabled` | `false` | Legacy Prometheus Operator `ServiceMonitor` resources |
+| `monitoring.prometheusRule.enabled` | `false` | Legacy Prometheus Operator `PrometheusRule` |
