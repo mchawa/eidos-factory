@@ -25,7 +25,7 @@ Four focused, stateless, horizontally scalable services backed by **PostgreSQL 1
 
 ```text
 eidos-factory/
-├── .devcontainer/              # VS Code / Codespaces Dev Container (Ubuntu 26.04, Python 3.14, uv, Node 22/pnpm, prek, DinD)
+├── .devcontainer/              # VS Code / Codespaces Dev Container (Ubuntu 26.04, Python 3.14, uv, Node 22/pnpm, prek, DinD, kubectl, helm, kubeconform)
 ├── pyproject.toml              # Root uv workspace coordinating packages/* and apps/*
 ├── docs/                       # Zensical documentation site (docs/zensical.toml + docs/src/)
 ├── eidos/                      # Living specifications, SpecDeltas, design tokens, policies, team memory & eidos.yaml
@@ -48,7 +48,7 @@ eidos-factory/
 
 ## Quickstart (Development)
 
-Open the repository in a **Dev Container** / **GitHub Codespace** (`.devcontainer/devcontainer.json` installs Python 3.14 via `uv 0.13.13`, locked Python workspace + dev/docs groups, pinned `eidos-ai==1.4.0`, Node 22 / `pnpm 12.21.0`, `prek`, and Docker-in-Docker), or run locally:
+Open the repository in a **Dev Container** / **GitHub Codespace** (`.devcontainer/devcontainer.json` installs Python 3.14 via `uv 0.13.13`, locked Python workspace + dev/docs groups, pinned `eidos-ai==1.4.0`, Node 22 / `pnpm 12.21.0`, `prek`, Docker-in-Docker, `kubectl 1.38.0`, `helm 4.3.3`, and `kubeconform v0.8.0`), or run locally:
 
 ```bash
 uv sync --all-groups
