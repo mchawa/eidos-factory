@@ -4,7 +4,7 @@ id: CAP-DISTRIBUTED-INDEXING
 title: "Distributed PG Job Queue, Incremental Indexer & Poller"
 domain: DOM-REMOTE-INDEXING
 status: active
-version: "1.2.0"
+version: "1.2.1"
 
 business:
   personas:
@@ -12,6 +12,7 @@ business:
     - eidos/personas/developer-client.md
   policies:
     - eidos/policies/zero-llm-sdks.md
+    - eidos/policies/security-scope.md
 
 technical:
   containers:

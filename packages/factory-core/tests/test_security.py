@@ -99,7 +99,9 @@ def test_ssrf_and_secret_env_guards() -> None:
     # 2. Built-in secret-env denylist + ALLOWED_SECRET_ENVS allowlist
     assert DEFAULT_FORBIDDEN_SECRET_ENVS == FORBIDDEN_SECRET_ENV_NAMES
     assert "PORTAL_SIGNING_SECRET" in DEFAULT_FORBIDDEN_SECRET_ENVS
+    assert "EMBED_UPSTREAM_API_KEY" in DEFAULT_FORBIDDEN_SECRET_ENVS
     assert "S3_" in FORBIDDEN_SECRET_ENV_PREFIXES
+    assert "EMBED_" in FORBIDDEN_SECRET_ENV_PREFIXES
     assert "PORTAL_" in FORBIDDEN_SECRET_ENV_PREFIXES
     assert validate_secret_env_ref("GITHUB_TOKEN", label="token_env") == "GITHUB_TOKEN"
     assert validate_secret_env_ref(None, label="token_env") is None
@@ -109,6 +111,8 @@ def test_ssrf_and_secret_env_guards() -> None:
         "DATABASE_URL",
         "ADMIN_API_TOKEN",
         "EMBED_INTERNAL_TOKEN",
+        "EMBED_UPSTREAM_API_KEY",
+        "EMBED_CUSTOM_SECRET",
         "CONSOLE_SESSION_SECRET",
         "PORTAL_SIGNING_SECRET",
         "PORTAL_TICKET_TTL_SECONDS",

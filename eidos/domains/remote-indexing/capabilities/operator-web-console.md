@@ -4,13 +4,14 @@ id: CAP-OPERATOR-WEB-CONSOLE
 title: "Operator Web Console, Admin API & Deployment Isolation"
 domain: DOM-REMOTE-INDEXING
 status: active
-version: "1.3.0"
+version: "1.3.1"
 
 business:
   personas:
     - eidos/personas/factory-operator.md
   policies:
     - eidos/policies/zero-llm-sdks.md
+    - eidos/policies/security-scope.md
 
 experience:
   clients:

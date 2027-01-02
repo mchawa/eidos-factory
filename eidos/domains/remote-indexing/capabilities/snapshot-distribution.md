@@ -4,7 +4,7 @@ id: CAP-SNAPSHOT-DISTRIBUTION
 title: "Stateless Snapshot Distribution & Scoped Token Auth"
 domain: DOM-REMOTE-INDEXING
 status: active
-version: "1.2.0"
+version: "1.2.1"
 
 business:
   personas:
@@ -12,6 +12,7 @@ business:
     - eidos/personas/factory-operator.md
   policies:
     - eidos/policies/zero-llm-sdks.md
+    - eidos/policies/security-scope.md
 
 technical:
   containers:

@@ -148,7 +148,7 @@ class SvcEmbedSettings(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
-    internal_token: str = ""
+    internal_token: str = Field(default="", repr=False)
     enabled: bool = True
     backend: EmbedBackendType = DEFAULT_EMBED_BACKEND
     num_workers: int = Field(default=DEFAULT_EMBED_WORKERS, ge=1)

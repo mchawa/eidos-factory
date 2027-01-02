@@ -8,7 +8,7 @@ import os
 import re
 import tempfile
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -44,11 +44,11 @@ class S3Config:
     endpoint_url: str
     bucket: str
     access_key_id: str
-    secret_access_key: str
+    secret_access_key: str = field(repr=False)
     region: str = "us-east-1"
     force_path_style: bool = True
     public_endpoint_url: str | None = None
-    session_token: str | None = None
+    session_token: str | None = field(default=None, repr=False)
     timeout_seconds: float = 60.0
 
     def __post_init__(self) -> None:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from urllib.parse import SplitResult, parse_qsl, quote, unquote, urlsplit, urlunsplit
 
@@ -21,9 +21,9 @@ class SigV4Credentials:
     """AWS SigV4 credentials for S3-compatible object storage (RustFS, AWS S3, GCS, R2)."""
 
     access_key_id: str
-    secret_access_key: str
+    secret_access_key: str = field(repr=False)
     region: str = "us-east-1"
-    session_token: str | None = None
+    session_token: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not self.access_key_id.strip():

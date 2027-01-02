@@ -56,14 +56,14 @@ def _parse_bounded_int_env(raw: str | None, *, default: int, minimum: int, maxim
 class ApiIndexSettings(BaseModel):
     """Typed Pydantic v2 runtime settings loaded from canonical api-index environment variables."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
-    database_url: str = Field(min_length=1)
-    admin_api_token: str | None = None
-    portal_signing_secret: str | None = None
+    database_url: str = Field(min_length=1, repr=False)
+    admin_api_token: str | None = Field(default=None, repr=False)
+    portal_signing_secret: str | None = Field(default=None, repr=False)
     portal_ticket_ttl_seconds: int = Field(default=DEFAULT_PORTAL_TICKET_TTL_SECONDS, ge=60, le=86_400)
     embed_service_url: str | None = None
-    embed_internal_token: str | None = None
+    embed_internal_token: str | None = Field(default=None, repr=False)
     embed_proxy_timeout_seconds: float = Field(default=DEFAULT_EMBED_PROXY_TIMEOUT_SECONDS, ge=1.0)
     embed_health_timeout_seconds: float = Field(default=DEFAULT_EMBED_HEALTH_TIMEOUT_SECONDS, ge=0.5)
     allowed_secret_envs: frozenset[str] | None = None

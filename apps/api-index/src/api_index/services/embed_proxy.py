@@ -147,7 +147,7 @@ class EmbedProxyClient:
             return self._http_client
         loop = asyncio.get_running_loop()
         if self._owned_client is None or self._owned_client.is_closed or self._owned_loop is not loop:
-            self._owned_client = httpx.AsyncClient(timeout=self._timeout_seconds)
+            self._owned_client = httpx.AsyncClient(timeout=self._timeout_seconds, follow_redirects=False)
             self._owned_loop = loop
         return self._owned_client
 
@@ -174,7 +174,13 @@ class EmbedProxyClient:
         body = orjson.dumps({"texts": texts, "is_query": is_query})
         client = self._get_client()
         try:
-            response = await client.post(url, headers=headers, content=body, timeout=self._timeout_seconds)
+            response = await client.post(
+                url,
+                headers=headers,
+                content=body,
+                timeout=self._timeout_seconds,
+                follow_redirects=False,
+            )
         except httpx.TimeoutException as exc:
             raise EmbedProxyError("Embedding service request timed out.", status_code=504) from exc
         except httpx.HTTPError as exc:
@@ -235,7 +241,7 @@ class EmbedProxyClient:
         )
         client = self._get_client()
         try:
-            response = await client.get(url, timeout=effective_timeout)
+            response = await client.get(url, timeout=effective_timeout, follow_redirects=False)
         except httpx.HTTPError as exc:
             return EmbedHealthStatus(
                 enabled=embeddings_enabled_setting,

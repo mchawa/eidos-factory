@@ -87,7 +87,7 @@ def default_worker_id() -> str:
 class IndexerWorkerConfig(BaseModel):
     """Validated Pydantic v2 runtime configuration for worker-indexer loaded from environment variables."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     worker_id: str = Field(min_length=1)
     work_dir: Path
@@ -120,7 +120,7 @@ class IndexerWorkerConfig(BaseModel):
     allow_private_clone_hosts: bool = False
     allow_loopback_clone_hosts: bool = False
     embed_service_url: str | None = None
-    embed_internal_token: str | None = None
+    embed_internal_token: str | None = Field(default=None, repr=False)
     allowed_secret_envs: frozenset[str] | None = None
     allowed_secret_file_dirs: tuple[str, ...] | None = None
     eidos_binary: str = Field(default="eidos", min_length=1)
